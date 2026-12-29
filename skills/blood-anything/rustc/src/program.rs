@@ -7142,6 +7142,29 @@ impl<'tcx> Program<'tcx> {
                                 !self.concrete_local_witness_supported(owner, actual)
                             })
                             || transitive.get(&id).is_some_and(|required| {
+                                let tcx = self.types.tcx;
+                                // The TrustedLen specialization of eq fires
+                                // only when BOTH cursors carry the marker:
+                                // it then answers false for provably different
+                                // lengths without polling, changing observable
+                                // poll counts. Count the eq-deferred entries of
+                                // this instance; two marked sides refuse it.
+                                let trusted_len = crate::types::trusted_len_def(tcx);
+                                // The left cursor carries the eq entry, the
+                                // right one the ne marker. The specialization
+                                // fires only when one marked type appears on
+                                // each side of the same instance.
+                                let trusted = |name: &str| {
+                                    required.iter().any(|&(owner, actual)| {
+                                        tcx.item_name(owner).as_str() == name
+                                            && trusted_len.is_some_and(|tr| {
+                                                Function::implied_trait(tcx, id.id, tr, actual)
+                                            })
+                                    })
+                                };
+                                if trusted("eq") && trusted("ne") {
+                                    return true;
+                                }
                                 required.iter().any(|&(owner, actual)| {
                                     let tcx = self.types.tcx;
                                     if tcx.def_kind(owner) == DefKind::AssocFn {
@@ -7159,16 +7182,7 @@ impl<'tcx> Program<'tcx> {
                                         let overridden = crate::lower::iterator_method_overridden(
                                             tcx, env, owner, actual,
                                         );
-                                        // The TrustedLen specialization of eq
-                                        // skips polling when lengths provably
-                                        // differ; observable poll counts
-                                        // change, so any implementor is
-                                        // refused at instantiation.
-                                        let trusted_len_risk = tcx.item_name(owner).as_str() == "eq"
-                                            && crate::types::trusted_len_def(tcx).is_some_and(|tr| {
-                                                Function::implied_trait(tcx, id.id, tr, actual)
-                                            });
-                                        tra_risk || overridden || trusted_len_risk
+                                        tra_risk || overridden
                                             // Enumerated comparisons use the concrete cursor's
                                             // next and potentially an associated item comparison.
                                             // Check the complete impl even through forwarders.

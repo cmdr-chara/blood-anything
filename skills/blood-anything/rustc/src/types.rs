@@ -68,9 +68,11 @@ pub fn trusted_len_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
         index: rustc_span::def_id::DefIndex::from_u32(0),
     };
     let mut stack = vec![root];
-    let mut depth = 0usize;
-    while let (Some(module), true) = (stack.pop(), depth < 40) {
-        depth += 1;
+    let mut visited = std::collections::HashSet::new();
+    while let Some(module) = stack.pop() {
+        if !visited.insert(module) || visited.len() > 2000 {
+            continue;
+        }
         if !matches!(tcx.def_kind(module), hir::def::DefKind::Mod) {
             continue;
         }
