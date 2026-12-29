@@ -12,6 +12,17 @@ REAL = pathlib.Path(
     os.environ.get("BA_ALGORITHMS_CHECKOUT", "clones/Rust")
 ) / "src/data_structures/probabilistic/bloom_filter.rs"
 
+
+
+EXTRA_TWO = """
+pub struct XorHasher { pub acc: u64 }
+impl Hasher for XorHasher {
+    fn finish(&self) -> u64 { self.acc }
+    fn write(&mut self, bytes: &[u8]) { for b in bytes { self.acc = self.acc.wrapping_mul(31).wrapping_add(*b as u64); } }
+}
+pub fn hash_with_xor(x: u32) -> u64 { let mut h = XorHasher { acc: 7 }; x.hash(&mut h); h.finish() }
+"""
+
 EXTRA = """
 pub struct AddHasher {
     pub sum: u64,
@@ -44,6 +55,7 @@ class HasherUserDefined(unittest.TestCase):
         shutil.copy(REAL, crate / "src/bloom_filter.rs")
         with open(crate / "src/bloom_filter.rs", "a") as f:
             f.write(EXTRA)
+            f.write(EXTRA_TWO)
         (crate / "src/lib.rs").write_text("pub mod bloom_filter;\n")
         (crate / "Cargo.toml").write_text(
             '[package]\nname = "ch"\nversion = "0.1.0"\nedition = "2021"\n'
@@ -51,10 +63,10 @@ class HasherUserDefined(unittest.TestCase):
         (crate / "src/bin").mkdir()
         (crate / "src/bin/oracle.rs").write_text(
             'mod bf { include!("../bloom_filter.rs");\n}\n'
-            "use bf::hash_with_add;\n"
+            "use bf::{hash_with_add, hash_with_xor};\n"
             "fn main() {\n"
             "    for x in [0u32, 1, 255, 256, 65536, u32::MAX] {\n"
-            '        println!("{}:{}", x, hash_with_add(x));\n'
+            '        println!("{}:{}:{}", x, hash_with_add(x), hash_with_xor(x));\n'
             "    }\n"
             "}\n"
         )
@@ -71,13 +83,17 @@ class HasherUserDefined(unittest.TestCase):
         self.assertEqual(orc.returncode, 0, orc.stderr[-300:])
         lines = []
         for row in orc.stdout.strip().splitlines():
-            x, v = row.split(":")
+            x, v, w = row.split(":")
             lines.append(f"    assert hash_with_add({x}u32) == {v}u64")
+            lines.append(f"    assert hash_with_xor({x}u32) == {w}u64")
         work = tmp / "work"
         work.mkdir()
         shutil.copy(out / "package.blood", work / "package.blood")
         text = (out / "port.blood").read_text()
         self.assertIn("impl BaTrait_std_hash_Hasher for AddHasher", text)
+        # second witness: no write_u32 override — the pinned core default
+        # (native-endian bytes through the user's write) must be emitted
+        self.assertIn("impl BaTrait_std_hash_Hasher for XorHasher", text)
         (work / "port.blood").write_text(
             text + '\ntest "addhash" {\n' + "\n".join(lines) + "\n}\n"
         )
