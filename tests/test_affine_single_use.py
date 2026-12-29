@@ -6,15 +6,17 @@ import unittest
 from pathlib import Path
 
 BA = Path(__file__).parent.parent
-ITERWIT = Path("/tmp/iterwit")
+sys.path.insert(0, str(Path(__file__).parent))
+import fixture_iterwit
 
 
 def translate_iterwit(out):
     env = dict(os.environ)
-    env["PATH"] = str(Path.home() / ".local" / "ba-tools-023") + ":" + env.get("PATH", "")
+    # blood comes from the caller's PATH — no machine-local fallback.
+    crate = fixture_iterwit.materialize_iterwit(out.parent)
     result = subprocess.run(
         ["python3", str(BA / "skills" / "blood-anything" / "scripts" / "ba.py"),
-         "translate", "--rustc", str(ITERWIT / "Cargo.toml"), str(out)],
+         "translate", "--rustc", str(crate / "Cargo.toml"), str(out)],
         capture_output=True, text=True, env=env, cwd=BA,
     )
     return result
@@ -27,8 +29,6 @@ class AffineSingleUseTest(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        if not ITERWIT.exists():
-            raise unittest.SkipTest("iterwit fixture crate missing")
         cls.out = Path(tempfile.mkdtemp(prefix="affine")) / "out"
         cls.result = translate_iterwit(cls.out)
         cls.port = (cls.out / "port.blood").read_text()

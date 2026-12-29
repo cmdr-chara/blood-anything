@@ -15,7 +15,10 @@ import tempfile
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
-ITERWIT = pathlib.Path("/tmp/iterwit")
+import sys
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import fixture_iterwit
+
 
 OVERRIDE_IN_BLANKET = """
 pub trait Tools: Iterator {
@@ -94,12 +97,12 @@ def translate(source, out):
 
 
 def installed():
-    return shutil.which("blood") or pathlib.Path("/home/ubuntu/.local/ba-tools-023/blood").exists()
+    return shutil.which("blood") is not None
 
 
 def blood_env():
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-    env["PATH"] = "/home/ubuntu/.local/ba-tools-023:" + env.get("PATH", "")
+    # blood comes from the caller's PATH — no machine-local fallback.
     return env
 
 
@@ -109,10 +112,11 @@ class BlanketTraitForwardingTest(unittest.TestCase):
         # unique-blanket Itertools trait makes the generic position_minmax
         # driver directly callable: blood check passes and the oracles match
         # the Rust binary exactly (-1, 1000, 1002, 3002, 3005).
-        if not installed() or not (ITERWIT / "Cargo.toml").exists():
+        if not installed():
             self.skipTest("requires blood and the patched itertools fixture")
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="btfw"))
-        out = translate(ITERWIT / "Cargo.toml", tmp / "out")
+        crate = fixture_iterwit.materialize_iterwit(tmp)
+        out = translate(crate / "Cargo.toml", tmp / "out")
         port = (out / "port.blood").read_text()
         # The forwarding impl appears exactly when every row of the unified
         # trait has a monomorphic instance for the implementor. The fixture
@@ -126,23 +130,8 @@ class BlanketTraitForwardingTest(unittest.TestCase):
         # no Copy bound, no slice rewrite, no unbound instantiation.
         self.assertIn("pub fn pmm_nu_generic<I: BaTrait_Itertools<u64>>(move it: I) -> i64", port)
         self.assertNotIn("position_minmax<u64, I>", port)
-        # Drop the pre-existing cv_* fixture noise (unbound generic in the
-        # fixture itself, unrelated to forwarding) and append the direct
-        # generic driver plus oracle tests.
-        lines = port.split("\n")
-        result_lines = []
-        skip = False
-        import re
-        for line in lines:
-            if re.match(r"pub fn cv_", line):
-                skip = True
-                continue
-            if skip:
-                if line.startswith("}") or line.strip() == "":
-                    skip = False
-                continue
-            result_lines.append(line)
-        port = "\n".join(result_lines)
+        # No output rewriting: the fixture is constructed upstream so the
+        # emitted package stands as generated.
         port += """
 
 pub fn pmm_direct(len: u32) -> i64 {
