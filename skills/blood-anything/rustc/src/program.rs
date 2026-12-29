@@ -8927,6 +8927,7 @@ fn hash_host_service() -> String {
     let mut service = String::from("extern service BaHashHost {\n");
     service.push_str("    fn map_len(token: u64) -> u64 = \"map_len\"\n");
     service.push_str("    fn map_key_at(token: u64, at: u64) -> u64 = \"map_key_at\"\n");
+    service.push_str("    fn map_value_at(token: u64, at: u64) -> u64 = \"map_value_at\"\n");
     service.push('}');
     service
 }
