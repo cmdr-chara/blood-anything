@@ -44,6 +44,12 @@ class BloomFull(unittest.TestCase):
                 "pub fn insert_i32_8(f: &mut BasicBloomFilter<8>, v: i32) {\n"
                 "    BloomFilter::insert(f, v);\n"
                 "}\n"
+                "pub fn insert_i8_8(f: &mut BasicBloomFilter<8>, v: i8) {\n"
+                "    BloomFilter::insert(f, v);\n"
+                "}\n"
+                "pub fn insert_i64_16(f: &mut BasicBloomFilter<16>, v: i64) {\n"
+                "    BloomFilter::insert(f, v);\n"
+                "}\n"
                 "pub fn insert_u32_1(f: &mut BasicBloomFilter<1>, v: u32) {\n"
                 "    BloomFilter::insert(f, v);\n"
                 "}\n"
@@ -101,6 +107,24 @@ pub fn oracle_out() -> String {
         result.push('|');
     }
     {
+        let mut filter = BasicBloomFilter::<8>::default();
+        for v in [-128i8, -1, 0, 127] {
+            BloomFilter::insert(&mut filter, v);
+            let bits: String = filter.vec.iter().map(|b| if *b { '1' } else { '0' }).collect();
+            result.push_str(&format!("{}={};", v, bits));
+        }
+        result.push('|');
+    }
+    {
+        let mut filter = BasicBloomFilter::<16>::default();
+        for v in [-1i64, -9223372036854775808, 9223372036854775807, 0] {
+            BloomFilter::insert(&mut filter, v);
+            let bits: String = filter.vec.iter().map(|b| if *b { '1' } else { '0' }).collect();
+            result.push_str(&format!("{}={};", v, bits));
+        }
+        result.push('|');
+    }
+    {
         let mut filter = BasicBloomFilter::<1>::default();
         BloomFilter::insert(&mut filter, 7u32);
         let bits: String = filter.vec.iter().map(|b| if *b { '1' } else { '0' }).collect();
@@ -148,7 +172,7 @@ pub fn oracle_out() -> String {
         )
         self.assertEqual(run.returncode, 0, run.stderr[-600:])
         parts = run.stdout.strip().split("|")
-        self.assertEqual(len(parts), 6, run.stdout[:200])
+        self.assertEqual(len(parts), 8, run.stdout[:200])
         return parts
 
     def translate(self):
@@ -164,7 +188,7 @@ pub fn oracle_out() -> String {
 
     def test_bloom_matches_rust(self):
         parts = self.oracle()
-        seq16, signed8, edge1_part, edge2_part, basic, fp = parts
+        seq16, signed8, i8w, i64w, edge1_part, edge2_part, basic, fp = parts
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
@@ -200,6 +224,24 @@ pub fn oracle_out() -> String {
             lines.append(f"    insert_i32_8(mut f8, {lit})")
             for i, b in enumerate(bits):
                 lines.append(f"    assert bit_at_8(f8, {i}u64) == {'true' if b == '1' else 'false'}")
+        # i8 width, capacity 8
+        lines.append("    let f8b = default_8()")
+        for piece in i8w.split(";"):
+            if not piece:
+                continue
+            value, bits = piece.split("=")
+            lines.append(f"    insert_i8_8(mut f8b, {value}i8)")
+            for i, b in enumerate(bits):
+                lines.append(f"    assert bit_at_8(f8b, {i}u64) == {'true' if b == '1' else 'false'}")
+        # i64 width, capacity 16
+        lines.append("    let f16c = default_16()")
+        for piece in i64w.split(";"):
+            if not piece:
+                continue
+            value, bits = piece.split("=")
+            lines.append(f"    insert_i64_16(mut f16c, {value}i64)")
+            for i, b in enumerate(bits):
+                lines.append(f"    assert bit_at_16(f16c, {i}u64) == {'true' if b == '1' else 'false'}")
         # edge capacity 1 and 2
         lines.append("    let f1 = default_1()")
         lines.append("    insert_u32_1(mut f1, 7u32)")
