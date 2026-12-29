@@ -34,7 +34,19 @@ extern "C" fn read_op(key: i32, op: i32) -> i32 {
     match (key, op) {
         (0, 0) => SLOT.with(|s| s.try_borrow().map_or(-1, |v| i32::from(v.is_some()))),
         (1, 0) => RAW.with(|s| s.try_borrow().map_or(-1, |_| 1)),
-        (0, 1) => {
+        // Only the Default call can re-enter Rust between these steps.
+        // Invoke it with the real exclusive loan and stop panic at the ABI.
+        (2, 0) => SLOT.with(|s| s.try_borrow_mut().map_or(-1, |v| i32::from(v.is_some()))),
+        (2, 3) => i32::from(
+            catch_unwind(|| {
+                SLOT.with_borrow_mut(|slot| {
+                    assert!(slot.is_none());
+                    *slot = Some(Handle::default());
+                })
+            })
+            .is_ok(),
+        ),
+        (0 | 2, 1) => {
             RETAINED.set(SLOT.with_borrow(Clone::clone));
             1
         }
@@ -45,6 +57,61 @@ extern "C" fn read_op(key: i32, op: i32) -> i32 {
         (_, 2) => 1,
         _ => -1,
     }
+}
+
+fn initialize(port: bool, mode: i32, expected_ops: &[i32]) -> Result<Handle, ()> {
+    if !port {
+        return catch_unwind(|| match mode {
+            6 => canonical(),
+            7 | 8 => lazy_tagged(42u8),
+            9 => lazy_outer(42),
+            _ => lazy(),
+        })
+        .map_err(|_| ());
+    }
+    // SAFETY: scalar ABI with the runtime entered on this thread.
+    let (ticket, trap) = unsafe {
+        let ticket = fetch(mode);
+        (ticket, blood_last_trap_code())
+    };
+    assert_eq!(
+        READS.take(),
+        expected_ops.iter().map(|op| (2, *op)).collect::<Vec<_>>()
+    );
+    let value = RETAINED.take();
+    if trap != 0 {
+        assert!(value.is_none());
+        return Err(());
+    }
+    assert_eq!(ticket, 331);
+    Ok(value.unwrap())
+}
+
+fn exercise_default(port: bool) {
+    COUNT.set(0);
+    for mode in 5..=9 {
+        let previous = COUNT.get();
+        FAIL.set(true);
+        SLOT.with_borrow(|_| assert!(initialize(port, mode, &[0]).is_err()));
+        SLOT.with_borrow_mut(|_| assert!(initialize(port, mode, &[0]).is_err()));
+        assert_eq!(COUNT.get(), previous);
+        assert!(initialize(port, mode, &[0, 3, 2]).is_err());
+        assert!(SLOT.with_borrow(Option::is_none));
+        assert_eq!(COUNT.get(), previous + 1);
+        FAIL.set(false);
+        let fresh = initialize(port, mode, &[0, 3, 1, 2]).unwrap();
+        assert_eq!(fresh.borrow().0, [255, 0, previous + 2]);
+        assert_eq!(Rc::strong_count(&fresh), 2);
+        fresh.borrow_mut().0.push(42);
+        FAIL.set(true);
+        let hit = initialize(port, mode, &[0, 1, 2]).unwrap();
+        assert_eq!(COUNT.get(), previous + 2);
+        assert!(Rc::ptr_eq(&hit, &fresh));
+        assert_eq!(Rc::strong_count(&fresh), 3);
+        assert!(Rc::ptr_eq(&SLOT.take().unwrap(), &hit));
+        assert_eq!(hit.borrow().0, [255, 0, previous + 2, 42]);
+    }
+    FAIL.set(false);
 }
 
 fn load(port: bool, mode: i32) -> Result<Option<Handle>, ()> {
@@ -227,6 +294,7 @@ fn exercise(port: bool) -> Trace {
     RAW.set(Rc::new(RefCell::new(Payload(vec![]))));
     assert_eq!(Rc::strong_count(&alias), 1);
     drop(alias);
+    exercise_default(port);
     Trace {
         results,
         drops: DROPS.take(),

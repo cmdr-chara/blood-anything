@@ -619,6 +619,32 @@ pub fn get_callback() -> Option<Callback> { CALLBACK.with(|s| s.borrow().clone()
 pub fn get_tagged<T: Copy>(_tag: T) -> Option<Handle> { read() }
 pub fn middle(tag: u8) -> Option<Handle> { get_tagged(tag) }
 pub fn outer(tag: u8) -> Option<Handle> { middle(tag) }
+pub fn lazy() -> Handle { SLOT.with(|s| s.borrow_mut().get_or_insert_with(Default::default).clone()) }
+pub fn canonical() -> Handle { SLOT.with(|s| s.borrow_mut().get_or_insert_default().clone()) }
+pub fn lazy_tagged<T: Copy>(_tag: T) -> Handle { lazy() }
+pub fn lazy_middle(tag: u8) -> Handle { lazy_tagged(tag) }
+pub fn lazy_outer(tag: u8) -> Handle { lazy_middle(tag) }
+impl Default for Payload {
+    fn default() -> Self {
+        SLOT.with(|s| assert!(s.try_borrow().is_err()));
+        COUNT.set(COUNT.get() + 1);
+        if FAIL.get() { panic!("initializer failed") }
+        Payload(vec![255, 0, COUNT.get()])
+    }
+}
+thread_local! {
+    static COUNT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+fn custom_default() -> Handle { FAIL.set(true); Rc::default() }
+pub fn custom_init() -> Handle { SLOT.with(|s| s.borrow_mut().get_or_insert_with(custom_default).clone()) }
+pub fn capture_init(h: Handle) -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(move || h).clone())
+}
+pub fn early_init() -> Handle { SLOT.with(|s| s.borrow_mut().get_or_insert(Rc::default()).clone()) }
+pub fn effect_init() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with({ set(None); Rc::default }).clone())
+}
 pub fn discarded() { read(); }
 pub fn extra_effect() -> Option<Handle> { SLOT.with(|s| { set(None); s.borrow().clone() }) }
 pub fn wrong_borrow() -> Option<Handle> { SLOT.with(|s| s.borrow_mut().clone()) }
@@ -650,16 +676,20 @@ pub fn recursion(h: Handle) { recursion(h) }
         report = self.translate(source)
         functions = {f["name"]: f["todo"] for f in report["functions"]}
         for name in ("install", "set", "raw", "tagged", "call", "relay", "checked", "register",
-                     "read", "current", "get_callback", "get_tagged", "middle", "outer"):
+                     "read", "current", "get_callback", "get_tagged", "middle", "outer",
+                     "lazy", "canonical", "lazy_tagged", "lazy_middle", "lazy_outer"):
             self.assertIsNone(functions[name], name)
         for name in ("conditional", "effect", "indirect", "cloned", "before", "argument",
                      "custom", "extra", "recursion", "convert", "discarded", "extra_effect",
-                     "wrong_borrow", "indirect_read", "conditional_read"):
+                     "wrong_borrow", "indirect_read", "conditional_read",
+                     "custom_init", "capture_init", "early_init", "effect_init"):
             self.assertTrue(functions[name], name)
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
         self.assertIsNone(instance["todo"])
         getter, = [f for f in report["instances"] if f["rust"] == "get_tagged"]
         self.assertIsNone(getter["todo"])
+        lazy, = [f for f in report["instances"] if f["rust"] == "lazy_tagged"]
+        self.assertIsNone(lazy["todo"])
         code = (self.port / "port.blood").read_text()
         stores = dict(re.findall(r"fn (\w+)\(.*?needs \{ BaThreadStore(\d+) \}", code))
         self.assertNotEqual(stores["raw"], stores["install"])
@@ -723,10 +753,32 @@ layer ReadingRaw: BaThreadLoadRAW needs { Host } {
     }
     fn release() { assert Host.read_op(1, 2) == 1 }
 }
+layer Initializing: BaThreadDefaultSLOT needs { Host } {
+    fn borrow_mut() -> bool {
+        let state = Host.read_op(2, 0)
+        assert state >= 0
+        state == 1
+    }
+    fn insert_default() -> bool { Host.read_op(2, 3) == 1 }
+    fn retain() -> BaOpaqueThreadOwnerSLOT {
+        assert Host.read_op(2, 1) == 1
+        BaOpaqueThreadOwnerSLOT { ticket: 331u64 }
+    }
+    fn release() { assert Host.read_op(2, 2) == 1 }
+}
+fn ticket(move value: BaOpaqueThreadOwnerSLOT) -> u64 {
+    let BaOpaqueThreadOwnerSLOT { ticket: id } = move value
+    id
+}
 @export("fetch")
 pub fn fetch(mode: i32) -> u64 {
     provide { Host } {
-        provide { Reading, ReadingRaw } {
+        provide { Reading, ReadingRaw, Initializing } {
+            if mode == 5 { return ticket(move lazy()) }
+            if mode == 6 { return ticket(move canonical()) }
+            if mode == 7 { return ticket(move lazy_tagged<u8>(move 42u8)) }
+            if mode == 8 { return ticket(move LAZYINSTANCE(42u8)) }
+            if mode == 9 { return ticket(move lazy_outer(42u8)) }
             if mode == 1 { return unpack(move get_tagged<u8>(move 255u8)) }
             if mode == 2 { return unpack(move GETTER(1u8)) }
             if mode == 3 { return unpack(move outer(2u8)) }
@@ -769,7 +821,7 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
         (self.port / "bridge.blood").write_text(
             bridge.replace("SLOT", stores["install"]).replace("RAW", stores["raw"])
             .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"])
-            .replace("GETTER", getter["name"]))
+            .replace("GETTER", getter["name"]).replace("LAZYINSTANCE", lazy["name"]))
         subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
                         "--emit", "staticlib", "-o", self.root / "libowner.a"],
                        cwd=self.port, check=True)

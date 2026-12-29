@@ -4142,8 +4142,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
         if let Some(load) = &function.thread_load
-            && (payload.is_some() || bound_args.is_some()
-                || !self.program.functions[&self.key].thread_load.as_ref()
+            && (payload.is_some()
+                || bound_args.is_some()
+                || !self.program.functions[&self.key]
+                    .thread_load
+                    .as_ref()
                     .is_some_and(|caller| caller.forwards(load, key.id)))
         {
             return Err("thread-local clone needs a proved owner return".into());

@@ -3,9 +3,16 @@
 use super::*;
 use crate::program::direct_tail;
 
+#[derive(PartialEq)]
+enum Access {
+    Shared,
+    Optional,
+    InsertDefault,
+}
+
 pub(crate) struct ThreadLoad {
     key: DefId,
-    optional: bool,
+    access: Access,
     callback: hir::HirId,
     callee: Option<DefId>,
 }
@@ -61,10 +68,10 @@ impl ThreadLoad {
             if tcx.item_name(method).as_str() != "with" {
                 return None;
             }
-            prove_clone(tcx, check, args.type_at(0), callback, output)?;
+            let access = prove_clone(types, check, args.type_at(0), callback, output)?;
             return Some(Self {
                 key,
-                optional: optional.is_some(),
+                access,
                 callback: callback.hir_id,
                 callee,
             });
@@ -73,11 +80,11 @@ impl ThreadLoad {
     }
 
     pub(crate) fn output(&self, types: &Types<'_>) -> String {
-        owner_type(types, self.key, self.optional)
+        owner_type(types, self.key, self.access == Access::Optional)
     }
 
     pub(crate) fn forwards(&self, next: &Self, id: DefId) -> bool {
-        self.callee == Some(id) && self.key == next.key && self.optional == next.optional
+        self.callee == Some(id) && self.key == next.key && self.access == next.access
     }
 }
 
@@ -85,18 +92,17 @@ impl ThreadLoad {
 // itself. Cloning a Ref, a custom wrapper or a projected payload may have
 // other observable behavior.
 fn prove_clone<'tcx>(
-    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
     check: &TypeckResults<'tcx>,
     cell_ty: Ty<'tcx>,
     callback: &Expr<'tcx>,
     output: Ty<'tcx>,
-) -> Option<()> {
+) -> Option<Access> {
+    let tcx = types.tcx;
     let ty::Adt(cell, args) = *cell_ty.kind() else {
         return None;
     };
-    if !tcx.is_diagnostic_item(sym::RefCell, cell.did())
-        || tcx.erase_and_anonymize_regions(args.type_at(0)) != output
-    {
+    if !tcx.is_diagnostic_item(sym::RefCell, cell.did()) {
         return None;
     }
     let E::Closure(closure) = callback.kind else {
@@ -111,7 +117,21 @@ fn prove_clone<'tcx>(
     while let E::Block(_, None) = cloned.kind {
         cloned = direct_tail(cloned)?;
     }
-    let E::MethodCall(_, guard, [], _) = cloned.kind else {
+    let E::MethodCall(_, source, [], _) = cloned.kind else {
+        return None;
+    };
+    let stored = tcx.erase_and_anonymize_regions(args.type_at(0));
+    let (guard, access, method) = if stored == output {
+        let access = if types.option_payload(output).is_some() {
+            Access::Optional
+        } else {
+            Access::Shared
+        };
+        (source, access, "borrow")
+    } else if types.option_payload(stored) == Some(output) {
+        let guard = default_slot(types, check, source, output)?;
+        (guard, Access::InsertDefault, "borrow_mut")
+    } else {
         return None;
     };
     let E::MethodCall(_, target, [], _) = guard.kind else {
@@ -128,7 +148,7 @@ fn prove_clone<'tcx>(
             .skip_binder()
             .ty_adt_def()?
             != cell
-        || tcx.item_name(borrow).as_str() != "borrow"
+        || tcx.item_name(borrow).as_str() != method
         || !tcx.is_lang_item(
             check.type_dependent_def_id(cloned.hir_id)?,
             crate::LangItem::CloneFn,
@@ -138,7 +158,39 @@ fn prove_clone<'tcx>(
     {
         return None;
     }
-    Some(())
+    Some(access)
+}
+
+// Only a resolved Default::default function item has no captures, no
+// observable construction and no drop on a hit. On a miss the provider
+// must run this exact Default implementation while holding the RefMut.
+fn default_slot<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    source: &'tcx Expr<'tcx>,
+    output: Ty<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    let tcx = types.tcx;
+    let E::MethodCall(_, slot, args, _) = source.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(source.hir_id)?;
+    if !types.is_option_method(method) {
+        return None;
+    }
+    match (tcx.item_name(method).as_str(), args) {
+        ("get_or_insert_default", []) => Some(slot),
+        ("get_or_insert_with", [init]) if matches!(init.kind, E::Path(_)) => {
+            let ty::FnDef(id, args) = *check.expr_ty(init).kind() else {
+                return None;
+            };
+            (tcx.is_diagnostic_item(sym::default_fn, id)
+                && tcx.erase_and_anonymize_regions(args.skip_binder().type_at(0)) == output
+                && check.expr_adjustments(init).is_empty())
+            .then_some(slot)
+        }
+        _ => None,
+    }
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -154,16 +206,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
-        let service = format!("BaThreadLoad{}", key.index.as_u32());
+        let prefix = match proof.access {
+            Access::InsertDefault => "BaThreadDefault",
+            _ => "BaThreadLoad",
+        };
+        let service = format!("{prefix}{}", key.index.as_u32());
         if self.unique_local(service.clone()) != service {
             return Err("thread-local service name collision".into());
         }
         let owner = owner_type(&self.program.types, key, false);
         // A conflict traps in borrow before a guard is installed. For
         // optional slots false means a successfully borrowed empty slot.
-        let result = if proof.optional { " -> bool" } else { "" };
+        let acquire = match proof.access {
+            Access::Shared => "fn borrow();",
+            Access::Optional => "fn borrow() -> bool;",
+            Access::InsertDefault => "fn borrow_mut() -> bool;\n    fn insert_default() -> bool;",
+        };
         let decl = format!(
-            "pub service {service} {{\n    fn borrow(){result};\n    fn retain() -> {owner};\n    fn release();\n}}"
+            "pub service {service} {{\n    {acquire}\n    fn retain() -> {owner};\n    fn release();\n}}"
         );
         self.program
             .types
@@ -173,13 +233,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             .or_insert(decl);
         self.effects.needs.insert(service.clone());
         let release = format!("defer {service}.release()");
-        let lines = if proof.optional {
+        let lines = if proof.access == Access::Optional {
             let present = self.unique_local("baPresent".into());
             [
                 format!("let {present} = {service}.borrow()"),
                 release,
                 format!("if {present} {{ .Some(move {service}.retain()) }} else {{ .None }}"),
             ]
+        } else if proof.access == Access::InsertDefault {
+            // Report an initializer panic after releasing the guard. Blood
+            // traps do not guarantee execution of deferred statements.
+            let ready = self.unique_local("baReady".into());
+            return Ok(Some(block(&[
+                format!("let {ready} = {service}.borrow_mut() || {service}.insert_default()"),
+                format!("if !{ready} {{ {service}.release() }}"),
+                format!("assert {ready}"),
+                release,
+                format!("{service}.retain()"),
+            ])));
         } else {
             [
                 format!("{service}.borrow()"),
