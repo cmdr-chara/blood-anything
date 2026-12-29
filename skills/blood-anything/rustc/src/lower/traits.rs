@@ -1448,6 +1448,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
                 let implementor = type_param_name(param.name, param.index);
                 let owner_name = trait_name(self.tcx, owner);
+                // The conversion dispatches through the witness: declare the
+                // operation so the trait carries the method and instantiation
+                // registers the concrete demand.
+                if let Some(into_iter_method) = self
+                    .tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "into_iter")
+                    && !self.operations.iter().any(|operation| {
+                        operation.owner == owner && operation.name == "into_iter"
+                    })
+                {
+                    self.operations.push(Operation {
+                        owner,
+                        method: into_iter_method.def_id,
+                        name: "into_iter".into(),
+                        declaration: "fn into_iter(move arg0: Self) -> Self_IntoIter".into(),
+                        result: "Self_IntoIter".into(),
+                        arg_count: 1,
+                        fallible: false,
+                        error_value: false,
+                        constant: false,
+                        projection: None,
+                        method_types: Vec::new(),
+                        concrete_witness: false,
+                        nested_witness: None,
+                        byte_buffer_args: Vec::new(),
+                    });
+                }
                 Some(format!("{owner_name}.into_iter<{implementor}>({other_value})"))
             } else {
                 Some(other_value)

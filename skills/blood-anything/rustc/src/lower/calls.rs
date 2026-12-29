@@ -4939,7 +4939,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
                     && !actual.has_non_region_param()
                     && function.operations.iter().any(|operation| {
-                        operation.owner == owner && operation.name == "into_iter_next"
+                        operation.owner == owner
+                            && matches!(operation.name.as_str(), "into_iter_next" | "into_iter")
                     })
                 {
                     self.concrete_witnesses.push((owner, actual));
