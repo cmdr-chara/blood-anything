@@ -1314,62 +1314,162 @@ struct HashHostScan<'a, 'tcx> {
     check: &'a TypeckResults<'tcx>,
     // param index -> binding HirId for hash-map-reference params
     candidates: Vec<(u32, hir::HirId)>,
+    // path HirIds approved as the receiver base of a proven read-only call
+    approved: HashSet<hir::HirId>,
     // binding -> disqualified
     bad: HashSet<hir::HirId>,
+    // bindings iterated by a direct for-loop — the order-dependent shape the
+    // native order-independent reductions cannot cover. Token typing only
+    // pays for itself there; pure reduction chains keep the native path so
+    // callers composing native maps stay well-typed.
+    for_looped: HashSet<hir::HirId>,
+}
+
+impl HashHostScan<'_, '_> {
+    fn binding_of(&self, expr: &hir::Expr<'_>) -> Option<hir::HirId> {
+        if let hir::ExprKind::Path(ref qpath) = expr.kind
+            && let Res::Local(binding) = self.check.qpath_res(qpath, expr.hir_id)
+            && self.candidates.iter().any(|(_, key)| *key == binding)
+        {
+            return Some(binding);
+        }
+        None
+    }
 }
 
 impl<'tcx> hir::intravisit::Visitor<'tcx> for HashHostScan<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        if let hir::ExprKind::MethodCall(seg, receiver, _args, _) = expr.kind {
-            let base = {
-                let mut inner = receiver;
-                while let hir::ExprKind::AddrOf(_, hir::Mutability::Not, next) = inner.kind {
-                    inner = next;
+        // Closure bodies typecheck under their own tables: a capture of the
+        // map binding is invisible to the outer check, so scan the body with
+        // the closure's own typeck. Any capture is a use outside the proven
+        // receiver chains and disqualifies conservatively, since a closure
+        // outliving the scan could observe or mutate through it.
+        if let hir::ExprKind::Closure(closure) = expr.kind {
+            let inner_body = self.tcx.hir_body(closure.body);
+            let inner_check = self.tcx.typeck(closure.def_id);
+            struct CaptureScan<'a, 'tcx> {
+                check: &'a TypeckResults<'tcx>,
+                targets: Vec<hir::HirId>,
+                found: Vec<hir::HirId>,
+            }
+            impl<'v> hir::intravisit::Visitor<'v> for CaptureScan<'_, '_> {
+                fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+                    if let hir::ExprKind::Path(ref qpath) = expr.kind
+                        && let Res::Local(binding) = self.check.qpath_res(qpath, expr.hir_id)
+                        && self.targets.contains(&binding)
+                    {
+                        self.found.push(binding);
+                    }
+                    hir::intravisit::walk_expr(self, expr);
                 }
-                inner
+            }
+            let targets: Vec<hir::HirId> = self.candidates.iter().map(|(_, key)| *key).collect();
+            let mut nested = CaptureScan {
+                check: inner_check,
+                targets,
+                found: Vec::new(),
             };
-            if let hir::ExprKind::Path(ref qpath) = base.kind
-                && let Res::Local(binding) = self.check.qpath_res(qpath, base.hir_id)
-                && self.candidates.iter().any(|(_, key)| *key == binding)
-            {
-                let name = seg.ident.as_str();
-                let genuine = self
-                    .check
-                    .type_dependent_def_id(expr.hir_id)
-                    .is_some_and(|method| {
-                        self.tcx.trait_of_assoc(method).is_none()
-                            && matches!(self.tcx.crate_name(method.krate).as_str(), "std" | "alloc" | "core")
-                    });
-                if !(genuine && matches!(name, "keys" | "values" | "iter" | "get")) {
-                    self.bad.insert(binding);
+            hir::intravisit::Visitor::visit_expr(&mut nested, inner_body.value);
+            for binding in nested.found {
+                self.bad.insert(binding);
+            }
+            return;
+        }
+        if let hir::ExprKind::Match(head, _, hir::MatchSource::ForLoopDesugar) = expr.kind {
+            // a direct for-loop over the map view is the order-dependent
+            // shape: find keys/values/iter receiver chains inside the head
+            struct HeadScan<'a, 'tcx> {
+                check: &'a TypeckResults<'tcx>,
+                tcx: TyCtxt<'tcx>,
+                candidates: &'a [hir::HirId],
+                found: Vec<hir::HirId>,
+            }
+            impl<'v> hir::intravisit::Visitor<'v> for HeadScan<'_, '_> {
+                fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+                    if let hir::ExprKind::MethodCall(seg, receiver, _, _) = expr.kind
+                        && matches!(seg.ident.as_str(), "keys" | "values" | "iter")
+                    {
+                        let mut base = receiver;
+                        loop {
+                            match base.kind {
+                                hir::ExprKind::AddrOf(_, hir::Mutability::Not, next)
+                                | hir::ExprKind::DropTemps(next)
+                                | hir::ExprKind::Use(next, _) => base = next,
+                                _ => break,
+                            }
+                        }
+                        if let hir::ExprKind::Path(ref qpath) = base.kind
+                            && let Res::Local(binding) = self.check.qpath_res(qpath, base.hir_id)
+                            && self.candidates.contains(&binding)
+                        {
+                            let genuine = self
+                                .check
+                                .type_dependent_def_id(expr.hir_id)
+                                .is_some_and(|method| {
+                                    self.tcx.trait_of_assoc(method).is_none()
+                                        && matches!(self.tcx.crate_name(method.krate).as_str(), "std" | "alloc" | "core")
+                                });
+                            if genuine {
+                                self.found.push(binding);
+                            }
+                        }
+                    }
+                    hir::intravisit::walk_expr(self, expr);
                 }
-                hir::intravisit::walk_expr(self, expr);
-                return;
+            }
+            let keys: Vec<hir::HirId> = self.candidates.iter().map(|(_, key)| *key).collect();
+            let mut head_scan = HeadScan {
+                check: self.check,
+                tcx: self.tcx,
+                candidates: &keys,
+                found: Vec::new(),
+            };
+            hir::intravisit::Visitor::visit_expr(&mut head_scan, head);
+            for binding in head_scan.found {
+                self.for_looped.insert(binding);
+            }
+        }
+        if let hir::ExprKind::MethodCall(seg, receiver, _args, _) = expr.kind {
+            // Only a genuine inherent std/alloc/core read-only method whose
+            // receiver base IS the candidate approves the receiver path —
+            // and only the exact exprs forming that receiver chain.
+            let genuine = self
+                .check
+                .type_dependent_def_id(expr.hir_id)
+                .is_some_and(|method| {
+                    self.tcx.trait_of_assoc(method).is_none()
+                        && matches!(self.tcx.crate_name(method.krate).as_str(), "std" | "alloc" | "core")
+                });
+            let mut chain = Vec::new();
+            let mut base = receiver;
+            loop {
+                chain.push(base.hir_id);
+                match base.kind {
+                    hir::ExprKind::AddrOf(_, hir::Mutability::Not, next)
+                    | hir::ExprKind::DropTemps(next)
+                    | hir::ExprKind::Use(next, _) => base = next,
+                    _ => break,
+                }
+            }
+            if genuine
+                && matches!(seg.ident.as_str(), "keys" | "values" | "iter" | "get")
+                && self.binding_of(base).is_some()
+            {
+                self.approved.extend(chain);
+            } else if self.binding_of(base).is_some() {
+                // a genuine use of the map in receiver position but with a
+                // method outside the read-only set — mutation or escape
+                self.bad.insert(self.binding_of(base).unwrap());
             }
         }
         if let hir::ExprKind::Path(ref qpath) = expr.kind
             && let Res::Local(binding) = self.check.qpath_res(qpath, expr.hir_id)
             && self.candidates.iter().any(|(_, key)| *key == binding)
+            && !self.approved.contains(&expr.hir_id)
         {
-            // any path use not matched above as an approved method receiver
-            // disqualifies: passes the map elsewhere or reads it wholesale
-            let parent = self.tcx.parent_hir_node(expr.hir_id);
-            let approved_receiver = matches!(
-                parent,
-                hir::Node::Expr(hir::Expr {
-                    kind: hir::ExprKind::MethodCall(..),
-                    ..
-                })
-            ) || matches!(
-                parent,
-                hir::Node::Expr(hir::Expr {
-                    kind: hir::ExprKind::AddrOf(_, hir::Mutability::Not, _),
-                    ..
-                })
-            );
-            if !approved_receiver {
-                self.bad.insert(binding);
-            }
+            // any use outside a proven receiver chain: method argument,
+            // reborrow passed elsewhere, wholesale read, closure capture
+            self.bad.insert(binding);
         }
         hir::intravisit::walk_expr(self, expr);
     }
@@ -1421,12 +1521,14 @@ fn hash_host_params<'tcx>(
         tcx,
         check,
         candidates: candidates.clone(),
+        approved: HashSet::new(),
         bad: HashSet::new(),
+        for_looped: HashSet::new(),
     };
     hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
     candidates
         .into_iter()
-        .filter(|(_, binding)| !scan.bad.contains(binding))
+        .filter(|(_, binding)| !scan.bad.contains(binding) && scan.for_looped.contains(binding))
         .map(|(index, _)| index)
         .collect()
 }
