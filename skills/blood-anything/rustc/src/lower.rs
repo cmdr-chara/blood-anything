@@ -34,7 +34,7 @@ mod thread_local;
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;
-pub(crate) use transparent::returns_regrouped_slice;
+pub(crate) use transparent::{returns_regrouped_slice, virtual_slice_conversion};
 mod vector_tree;
 mod wide;
 mod wide_division;
@@ -12234,10 +12234,13 @@ let {pair} = {value}[{at}].clone()
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
-        if self.program.functions[&self.key].snapshot_borrows
-            && let Some(result) = self.regrouped_slice_return(expr)?
-        {
-            return Ok(result);
+        if self.program.functions[&self.key].snapshot_borrows {
+            if let Some(result) = self.regrouped_slice_return(expr)? {
+                return Ok(result);
+            }
+            if let Some(result) = self.virtual_slice_conversion_return(expr)? {
+                return Ok(result);
+            }
         }
         let result = self.direct_value(expr)?;
         let option_none = if let E::Path(ref path) = expr.kind {

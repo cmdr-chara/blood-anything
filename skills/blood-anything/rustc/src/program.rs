@@ -5019,7 +5019,8 @@ impl<'tcx> Function<'tcx> {
             && (types.static_borrowed_output(output)
                 || crate::lower::returns_static_slice(tcx, body, output)
                 || (crate::types::shared_slice(output)
-                    && crate::lower::returns_regrouped_slice(tcx, key))
+                    && (crate::lower::returns_regrouped_slice(tcx, types, key)
+                        || crate::lower::virtual_slice_conversion(tcx, types, key).is_some()))
                 || (!self.snapshot_text && types.snapshot_borrowed_output(output)))
         {
             types.snapshot_type(output).ok()

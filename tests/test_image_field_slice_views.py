@@ -211,6 +211,8 @@ impl BaTrait_traits_Pixel<u8> for Luma<u8> {
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 1u8 }
     fn HAS_ALPHA() -> bool { false }
+    fn alpha(p: Self) -> u8 { 255u8 }
+    fn pixels_from_channels(arg0: [u8]) -> [Luma<u8>] { assert false }
     fn apply(mut arg0: Luma<u8>, arg1: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }
     fn apply2(mut arg0: Luma<u8>, arg1: Luma<u8>, arg2: (u8, u8) -> u8) -> () { arg0.field0[0] = arg2(arg0.field0[0], arg1.field0[0]) }
     fn apply_with_alpha(mut arg0: Luma<u8>, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }
@@ -524,6 +526,8 @@ impl BaTrait_traits_Pixel<u8> for Rgb<u8> {
     fn channels(p: Self) -> [u8] { p.field0[..] }
     fn CHANNEL_COUNT() -> u8 { 3u8 }
     fn HAS_ALPHA() -> bool { false }
+    fn alpha(p: Self) -> u8 { 255u8 }
+    fn pixels_from_channels(arg0: [u8]) -> [Rgb<u8>] { assert false }
     fn apply(mut arg0: Rgb<u8>, arg1: (u8) -> u8) -> () {
         arg0.field0[0] = arg1(arg0.field0[0])
         arg0.field0[1] = arg1(arg0.field0[1])
@@ -631,6 +635,31 @@ test "from fn callback panic propagates" {
 """
 
 
+PIXELS_POSITIVE = r"""
+test "specialized pixels preserve snapshot and owner storage" {
+    let rgbspace = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
+    let luma = ImageBuffer<Luma<u8>, Vec<u8>> { width: 2, height: 2, _phantom: (), color: rgbspace, data: [7u8, 9u8, 11u8, 13u8] }
+    let pixels = images__buffer__ImageBuffer_P__Container__pixels__color__Luma_u8__std__vec__Vec_u8_(luma)
+    assert pixels.len() == 4u64
+    assert pixels[0].field0[0] == 7u8
+    assert pixels[1].field0[0] == 9u8
+    assert pixels[2].field0[0] == 11u8
+    assert pixels[3].field0[0] == 13u8
+    assert luma.data == [7u8, 9u8, 11u8, 13u8]
+    let empty = ImageBuffer<Luma<u8>, Vec<u8>> { width: 0, height: 2, _phantom: (), color: rgbspace, data: [] }
+    assert images__buffer__ImageBuffer_P__Container__pixels__color__Luma_u8__std__vec__Vec_u8_(empty).len() == 0u64
+
+    let rgb = ImageBuffer<Rgb<u8>, Vec<u8>> { width: 2, height: 1, _phantom: (), color: rgbspace, data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8] }
+    let rgb_pixels = images__buffer__ImageBuffer_P__Container__pixels__color__Rgb_u8__std__vec__Vec_u8_(rgb)
+    assert rgb_pixels.len() == 2u64
+    assert rgb_pixels[0].field0 == [1u8, 2u8, 3u8]
+    assert rgb_pixels[1].field0 == [4u8, 5u8, 6u8]
+    assert rgb.data == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+
+}
+"""
+
+
 def layout_checks(oracle):
     fields = "channels channel_stride width width_stride height height_stride".split()
     forms = "Unaliased PixelPacked ImagePacked RowMajorPacked ColumnMajorPacked".split()
@@ -726,6 +755,68 @@ class ImageBufferFromFn(unittest.TestCase):
                                    cwd=port, env=env, text=True, capture_output=True)
             panic_output = panic.stdout + panic.stderr
             self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)
+
+
+@unittest.skipUnless(IMAGE and shutil.which("blood") and shutil.which("cargo"),
+                     "requires BA_IMAGE_CHECKOUT, cargo and Blood")
+class ImageBufferPixels(unittest.TestCase):
+    def test_pinned_specialized_pixels(self):
+        image = Path(IMAGE).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text(r'''use image::{GrayImage, RgbImage};
+fn main() {
+    let luma = GrayImage::from_raw(2, 2, vec![7, 9, 11, 13]).unwrap();
+    let pixels = luma.pixels();
+    println!("luma len={} first={} last={} raw={:?}", pixels.len(), pixels[0].0[0], pixels[3].0[0], luma.as_raw());
+    let empty = GrayImage::new(0, 2);
+    println!("empty len={}", empty.pixels().len());
+    let rgb = RgbImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6]).unwrap();
+    let pixels = rgb.pixels();
+    println!("rgb len={} first={:?} second={:?} raw={:?}", pixels.len(), pixels[0].0, pixels[1].0, rgb.as_raw());
+    let mut narrow = empty.enumerate_pixels();
+    println!("narrow {} {}", narrow.next().is_none(), narrow.next().is_none());
+    let wide = GrayImage::new(2, 0);
+    let mut wide_cursor = wide.enumerate_pixels();
+    println!("wide {} {} {}", wide_cursor.next().is_none(), wide_cursor.next().is_none(), wide_cursor.next().is_none());
+}
+''')
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "pixels-oracle"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\nimage = { path = ' + json.dumps(str(image)) +
+                ', default-features = false }\n'
+            )
+            oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=root, text=True)
+            self.assertEqual(oracle.splitlines(), [
+                "luma len=4 first=7 last=13 raw=[7, 9, 11, 13]",
+                "empty len=0",
+                "rgb len=2 first=[1, 2, 3] second=[4, 5, 6] raw=[1, 2, 3, 4, 5, 6]",
+                "narrow true true",
+                "wide true true true",
+            ])
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run([*CLI, image / "Cargo.toml", port], check=True, env=env,
+                           stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item["todo"] for item in report["functions"]}
+            self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::pixels"])
+            self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::enumerate_pixels"])
+            self.assertIsNone(functions["imageops::resize::has_constant_alpha_f32"])
+            self.assertEqual(
+                functions["images::buffer_par::<impl images::buffer::ImageBuffer<P, Container>>::par_enumerate_pixels"],
+                "method rayon::iter::IntoParallelRefIterator::par_iter",
+            )
+            check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
+            self.assertTrue(json.loads(check)["ok"])
+            positive = port / "pixels_test.blood"
+            positive.write_text(NATIVE + PIXELS_POSITIVE)
+            result = subprocess.run(["blood", "test", "--engine", "native", positive.name],
+                                    cwd=port, env=env, text=True, capture_output=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("executed=9 passed=9", output)
 
 
 EXPAND_SKILL = ROOT / "skills/blood-anything"

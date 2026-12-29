@@ -32,6 +32,11 @@ struct MirValue<'tcx> {
 #[derive(Clone)]
 enum MirShape<'tcx> {
     Plain,
+    // Provenance classes for shared slices crossing an external MIR
+    // boundary. Borrowed means a Rust reference whose owner outlives the
+    // call; owned snapshot means the Blood value is only a temporary copy.
+    BorrowedSlice,
+    OwnedSliceSnapshot,
     // Facts produced by a length test on an immutable slice. The
     // address never becomes an observable Blood value.
     FixedSlice(u64),
@@ -710,7 +715,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Ok(MirValue {
                         text: format!("{}.clone()", value.text),
                         ty: value.ty,
-                        shape: value.shape,
+                        shape: if matches!(value.shape, MirShape::BorrowedSlice) {
+                            // The erased machine copy materializes the slice
+                            // instead of copying the Rust reference. It is no
+                            // longer a view into the original owner.
+                            MirShape::OwnedSliceSnapshot
+                        } else {
+                            value.shape
+                        },
                     });
                 }
                 Ok(value)
@@ -1489,6 +1501,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             .ok_or_else(|| "mir adt projection".into())
                     }
                     MirShape::FixedSlice(_)
+                    | MirShape::BorrowedSlice
+                    | MirShape::OwnedSliceSnapshot
                     | MirShape::SliceAddress { .. }
                     | MirShape::MutSliceAddress { .. } => Err("mir slice field".into()),
                     MirShape::BoxStorage(_) | MirShape::BoxDeref | MirShape::BoxAddress { .. } => {
@@ -2614,6 +2628,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         let ty::Adt(def, _) = dest_ty.kind() else {
                             return Err("mir adt aggregate type".into());
                         };
+                        // External lifetime-bearing aggregates can store a
+                        // real borrow in a field. MIR machinery cannot yet
+                        // distinguish that from a temporary owned snapshot
+                        // after moves through machine locals, so keep such
+                        // construction conservative.
+                        if !def.did().is_local()
+                            && dest_ty.walk().any(|part| part.as_region().is_some())
+                            && values.iter().any(|value| {
+                                crate::types::shared_slice(value.ty)
+                                    && !matches!(value.shape, MirShape::BorrowedSlice)
+                            })
+                        {
+                            return Err("borrowed aggregate from temporary slice snapshot".into());
+                        }
                         if def.is_phantom_data() {
                             return Ok(MirValue {
                                 text: "()".into(),
@@ -8818,6 +8846,64 @@ impl<'tcx> Lower<'_, 'tcx> {
         (value.ty == scalar && matches!(value.shape, MirShape::ScalarConst(_))).then_some(value.text)
     }
 
+    fn external_shared_slice_shape(&self, expr: &Expr<'tcx>, depth: u32) -> MirShape<'tcx> {
+        if depth > 8 {
+            return MirShape::Plain;
+        }
+        let expr = crate::program::strip_trivial_hir(expr);
+        let call = match expr.kind {
+            hir::ExprKind::Call(fun, _) => {
+                let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                    return MirShape::Plain;
+                };
+                Some((id, args.skip_binder()))
+            }
+            hir::ExprKind::MethodCall(..) => self
+                .check
+                .type_dependent_def_id(expr.hir_id)
+                .map(|id| (id, self.check.node_args(expr.hir_id))),
+            _ => None,
+        };
+        if let Some((id, args)) = call {
+            let key = Key {
+                id,
+                args: Some(args),
+                array_views: 0,
+            };
+            if self.program.functions.get(&key).is_some_and(|function| function.snapshot_borrows)
+                || self
+                    .program
+                    .functions
+                    .get(&Key::original(id))
+                    .is_some_and(|function| function.snapshot_borrows)
+                || crate::lower::virtual_slice_conversion(
+                    self.tcx,
+                    &self.program.types,
+                    key,
+                )
+                .is_some()
+                || crate::lower::returns_regrouped_slice(self.tcx, &self.program.types, key)
+            {
+                return MirShape::OwnedSliceSnapshot;
+            }
+            return MirShape::Plain;
+        }
+        let hir::ExprKind::Path(ref path) = expr.kind else {
+            return MirShape::Plain;
+        };
+        let Res::Local(binding) = self.check.qpath_res(path, expr.hir_id) else {
+            return MirShape::Plain;
+        };
+        match self.tcx.parent_hir_node(binding) {
+            hir::Node::Param(_) => MirShape::BorrowedSlice,
+            hir::Node::LetStmt(local) => local
+                .init
+                .map(|init| self.external_shared_slice_shape(init, depth + 1))
+                .unwrap_or(MirShape::Plain),
+            _ => MirShape::Plain,
+        }
+    }
+
     // Inline a small acyclic dependency body from MIR. This is deliberately a
     // value-level compiler for pure control flow: effects are only accepted
     // through explicitly understood standard operations. Anything else stays
@@ -9158,7 +9244,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (
                     name.clone(),
-                    if self.program.types.is_partial_view(input_ty)
+                    if crate::types::shared_slice(input_ty) {
+                        self.external_shared_slice_shape(arg, 0)
+                    } else if self.program.types.is_partial_view(input_ty)
                         && input_ty.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
                     {
                         if !self.empty_partial_input(arg, input_ty) {
