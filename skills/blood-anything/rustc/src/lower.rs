@@ -31,6 +31,7 @@ mod dynamic_output;
 pub(crate) use dynamic_output::DynamicOutput;
 mod integer;
 mod indexed_read;
+mod indexed_slice;
 pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod loan_operation;
@@ -11891,11 +11892,13 @@ let {pair} = {value}[{at}].clone()
             return Ok(None);
         }
         let key = self.call_key(target, types)?;
-        let map_value = self.program.functions.get(&key)
+        let projection = self.program.functions.get(&key)
             .and_then(|f| f.loan_projection.as_ref())
-            .filter(|loan| matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_)));
+            .filter(|loan| loan.input == 0);
         let binding = self.unique_local(format!("baIndexAssign{}", place.hir_id.local_id.as_u32()));
-        let (annotation, slot) = if let Some(loan) = map_value {
+        let (annotation, slot) = if let Some(loan) = projection
+            && matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_))
+        {
             if !self.local_field_place(base)
                 || self.check.expr_ty_adjusted(base).peel_refs() != self.check.expr_ty(base).peel_refs()
             {
@@ -11905,6 +11908,16 @@ let {pair} = {value}[{at}].clone()
             (String::new(), loan.kind.slot(&binding))
         } else {
             let item = self.check.expr_ty(cursor);
+            if let Some(loan) = projection {
+                if !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_))
+                    || loan.payload != item
+                    || !self.local_field_place(base)
+                    || !crate::program::builtin_reborrow(self.check.expr_adjustments(base))
+                {
+                    return Err("unproven indexed assignment loan".into());
+                }
+                self.loan_claimed = true;
+            }
             let element = self.ty(item.peel_refs())?;
             // Writing through a returned slice requires a plain stored item.
             // Copy alone also admits handles carrying an immutable loan.
@@ -11966,6 +11979,18 @@ let {pair} = {value}[{at}].clone()
         let mut cursor = expr;
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
             cursor = inner;
+        }
+        if let E::MethodCall(_, owner, _, _) = cursor.kind
+            && self.mutable_unit_source(cursor) == Some(output.peel_refs())
+            && self.fixed_local(owner)
+            && crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+            && let Some(root) = self.place_root(owner)
+            && self.tcx.hir_body_owned_by(self.id.expect_local()).params.iter().any(|param| {
+                matches!(param.pat.kind, PatKind::Binding(_, local, _, None) if local == root)
+                    && matches!(self.check.pat_ty(param.pat).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            })
+        {
+            return self.expr(cursor).map(Some);
         }
         let E::AddrOf(_, hir::Mutability::Mut, place) = cursor.kind else {
             return Err("mutable unit view source".into());
@@ -12124,6 +12149,27 @@ let {pair} = {value}[{at}].clone()
             {
                 self.unwrap_indexed_loan(source, fallback, root)
             }
+            E::MethodCall(_, owner, _, _)
+                if self.place_root(owner) == Some(root)
+                    && self.fixed_local(owner)
+                    && crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+                    && matches!(self.check.expr_ty(expr).kind(), ty::Ref(_, _, hir::Mutability::Mut)) =>
+            {
+                // Invoking first requests any missing specialization. Only
+                // propagate the slice after checking its concrete source.
+                let claim = std::mem::replace(&mut self.loan_claimed, true);
+                let result = self.expr(expr);
+                self.loan_claimed = claim;
+                let value = result?;
+                let (loan, _) = self.loan_source(expr).ok_or("indexed loan callee")?;
+                if loan.input != 0
+                    || !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_))
+                    || loan.payload != self.check.expr_ty(expr).peel_refs()
+                {
+                    return Err("indexed loan source".into());
+                }
+                Ok(value)
+            }
             _ => Err("mutable loan projection".into()),
         }
     }
@@ -12255,6 +12301,9 @@ let {pair} = {value}[{at}].clone()
             return Ok(result);
         }
         if let Some(result) = self.mutable_unit_return(expr)? {
+            return Ok(result);
+        }
+        if let Some(result) = self.indexed_slice_return(expr)? {
             return Ok(result);
         }
         if self.program.functions[&self.key].snapshot_borrows
