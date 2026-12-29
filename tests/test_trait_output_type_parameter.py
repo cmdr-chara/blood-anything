@@ -290,13 +290,7 @@ class AsRefToVec(unittest.TestCase):
             self.assertNotIn("impl BaTrait_std_convert_AsRef for BufU8", blood)
             self.assertNotIn("impl BaTrait_std_convert_AsRefSlice<str> for BufU8", blood)
 
-            clone_from = "    fn clone_from(mut arg0: Self, arg1: Self) -> ()\n" in blood
-            def clone_impl(ty):
-                extra = f"    fn clone_from(mut arg0: {ty}, arg1: {ty}) -> () {{ arg0 = arg1 }}\n" if clone_from else ""
-                return f"impl BaTrait_std_clone_Clone for {ty} {{\n{extra}    fn clone_op(arg0: {ty}) -> {ty} {{ arg0 }}\n}}\n"
-            clone_impls = clone_impl("BufU8") + clone_impl("BufInc") + clone_impl("Guarded")
             (port / "asref_test.blood").write_text(f'''namespace baport
-{clone_impls}
 impl BaTrait_std_convert_AsRef for BufU8 {{
     fn as_ref_str(arg0: Self) -> str {{
         if arg0.field0[0] == 88u8 {{ assert false }}
