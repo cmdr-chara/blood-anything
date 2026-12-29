@@ -4903,6 +4903,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if !function.effects.fails.is_empty() {
                         return Err("branch rows boundary across unproven exit".into());
                     }
+                    if values.len() != index {
+                        // Argument representations can expand or collapse
+                        // (wide pairs, forwarded objects): positional
+                        // indexing is only exact when one value per
+                        // position exists up to the conversion point.
+                        return Err("branch rows boundary argument positions".into());
+                    }
                     self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
                     let serial = arg.hir_id.local_id.as_u32();
                     let sel_name = self.unique_local(format!("baProjSel{serial}"));
@@ -4946,7 +4953,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.inert_place(place_expr) {
                     return Err("branch rows boundary place with effects".into());
                 }
-                self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
+                if values.len() != index {
+                        // Argument representations can expand or collapse
+                        // (wide pairs, forwarded objects): positional
+                        // indexing is only exact when one value per
+                        // position exists up to the conversion point.
+                        return Err("branch rows boundary argument positions".into());
+                    }
+                    self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
                 // The extraction setup is emitted before every argument of
                 // the invocation, so an exit through `?` in ANY other
                 // argument — not only the later ones — would leave the place
@@ -13203,15 +13217,51 @@ impl<'tcx> Lower<'_, 'tcx> {
     // dereferences of the same. Calls, indexing and arithmetic are excluded
     // conservatively: each can panic or observe ordering.
     fn inert_no_panic(&self, expr: &Expr<'tcx>) -> bool {
+        // Any custom overloaded deref in the projection chain can run user
+        // code (panic, side effects through shared state): the expression is
+        // inert only when every dereference is builtin.
+        let overloaded = |e: &Expr<'tcx>| {
+            self.check.type_dependent_def_id(e.hir_id).is_some()
+                || self.check.expr_adjustments(e).iter().any(|adj| {
+                    matches!(adj.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+                })
+        };
+        if overloaded(expr) {
+            return false;
+        }
         match expr.kind {
             E::Lit(_) | E::Path(_) => true,
             E::Field(base, _) | E::Unary(UnOp::Deref, base) => self.inert_no_panic(base),
             E::DropTemps(inner) | E::Use(inner, _) => self.inert_no_panic(inner),
-            E::Tup(items) | E::Array(items) => items.iter().all(|item| self.inert_no_panic(item)),
-            E::Struct(_, fields, _) => fields.iter().all(|field| self.inert_no_panic(field.expr)),
+            E::Tup(items) | E::Array(items) => {
+                self.inert_construct(expr) && items.iter().all(|item| self.inert_no_panic(item))
+            }
+            E::Struct(_, fields, base) => {
+                // The functional-update base is an arbitrary expression and
+                // can panic or observe ordering; it must be inert as well.
+                self.inert_construct(expr)
+                    && fields.iter().all(|field| self.inert_no_panic(field.expr))
+                    && match base {
+                    hir::StructTailExpr::Base(rest) => self.inert_no_panic(rest),
+                    hir::StructTailExpr::None => true,
+                    _ => false,
+                }
+            }
             _ => false,
         }
     }
+
+    // Constructing a temporary of a type with drop glue runs user code when
+    // the temporary dies (the glue can panic or touch shared state while the
+    // place is emptied), so only drop-free constructions are inert.
+    fn inert_construct(&self, expr: &Expr<'tcx>) -> bool {
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id.expect_local().to_def_id());
+        !self
+            .check
+            .expr_ty(expr)
+            .needs_drop(self.tcx, env)
+    }
+
 
     fn exact_chunk_argument(&self, arg: &'tcx Expr<'tcx>) -> Option<String> {
         let ty::Ref(_, slice, _) = self.check.expr_ty_adjusted(arg).kind() else {
