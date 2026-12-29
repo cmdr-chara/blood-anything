@@ -118,6 +118,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
+            affine_aliases: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             // All non-Copy values here are indices. A MIR move transfers the
             // index without cloning the underlying Rust value.
             machine: false,

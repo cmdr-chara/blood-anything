@@ -199,6 +199,23 @@ struct MirInline<'a, 'b, 'tcx> {
     // Machine mode only: a borrow of a closure is the receiver of a standard
     // closure trait call. It has no Blood place, so track the borrowed closure local.
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
+    // Machine locals aliasing a caller slot without any binding (hoisted
+    // affine inputs): they are never re-initialised inside this frame, so
+    // moving them inside the dispatch loop is textually a re-move to
+    // Blood even when MIR proves single execution. Moves are only sound
+    // in the separated entry prelude of a top-level machine, where
+    // re-execution re-evaluates the whole machine block.
+    affine_aliases: std::cell::RefCell<std::collections::HashSet<mir::Local>>,
+    machine_in_entry_prelude: std::cell::Cell<bool>,
+    machine_loop_writes: std::cell::RefCell<std::collections::HashSet<mir::Local>>,
+    machine_cyclic_blocks: std::cell::RefCell<std::collections::HashSet<mir::BasicBlock>>,
+    // True when this machine's block is emitted outside every enclosing
+    // dispatch loop — a top-level machine always is, a nested one only
+    // when the enclosing frame produces it inside its own separated entry
+    // prelude, transitively. Input moves are sound there because the whole
+    // block re-evaluates per enclosing execution.
+    machine_emitted_sound: bool,
+    machine_current_cyclic: std::cell::Cell<bool>,
     machine: bool,
     // Machine locals of parametric type have no zero value in Blood.
     // They are declared as Option slots initialized to None; writes wrap
@@ -257,6 +274,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
+            affine_aliases: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -389,6 +412,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // disqualifies it. Writes through mutable borrows before the move are
     // observed exactly by the aliased slot, and after the move borrow
     // checking has already killed every borrow of the source.
+    fn emitted_sound_transitive(&self) -> bool {
+        self.machine_emitted_sound && self.machine_in_entry_prelude.get()
+    }
+
     fn machine_local_invariant(&self, local: mir::Local) -> bool {
         if self.assignments(local) != 1 {
             return false;
@@ -1029,6 +1056,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<MirValue<'tcx>, String> {
         match operand {
             mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                // An affine alias is never re-initialised inside this
+                // frame: moving it inside the dispatch loop is a textual
+                // re-move to Blood even when MIR proves the arm executes
+                // once. The only sound point is the separated entry
+                // prelude of the top-level machine, whose re-execution
+                // re-evaluates the machine block as a whole. Anything
+                // else refuses rather than emitting invalid Blood.
+                if self.machine
+                    && place.projection.is_empty()
+                    && !matches!(self.place_ty_of(operand).kind(), ty::Ref(..))
+                    && self.machine_current_cyclic.get()
+                    && !self.machine_loop_writes.borrow().contains(&place.local)
+                    && !(self.depth == 0 && self.machine_in_entry_prelude.get())
+                {
+                    // A slot never written inside the dispatch loop cannot
+                    // chain a move there: Blood reads the second iteration
+                    // as a re-move regardless of the single-execution proof
+                    // MIR carries. Inputs, hoisted aliases and preamble
+                    // constants all share this shape. Copies of genuinely
+                    // Copy types duplicate freely and stay exempt.
+                    let operand_ty = self.place_ty_of(operand);
+                    let duplicates = self.lower.program.types.is_copy(operand_ty)
+                        || self.machine_erased_copy(operand_ty, 0);
+                    if !duplicates {
+                        return Err("machine affine consumption inside dispatch loop".into());
+                    }
+                }
                 if place.projection.is_empty()
                     && let Some((id, closure_args, captures)) =
                         self.closures.borrow().get(&place.local).cloned()
@@ -4105,6 +4159,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             alias_shapes: Default::default(),
             closures: Default::default(),
             closure_refs: Default::default(),
+            affine_aliases: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -4960,6 +5020,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
                         machine: false,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
@@ -5628,6 +5694,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 && !input.text.is_empty()
                 && matches!(input.shape, MirShape::Plain)
             {
+                self.affine_aliases.borrow_mut().insert(local);
                 env.insert(local, input);
                 continue;
             }
@@ -5697,6 +5764,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             } else {
                 input.text.clone()
             };
+            // A nested machine evaluates inside an arm of the outer
+            // dispatch loop: binding a non-Copy input here moves the
+            // caller's slot inside that loop, which Blood reads as a
+            // potential re-move no matter what MIR proves about single
+            // execution. Hoisting eliminates the binding for plain
+            // invariant slots; anything still needing a move — constructed
+            // inputs like adapter literals capture-move their fields — is
+            // refused rather than emitted invalid. References are
+            // provenance, Copy inputs duplicate, and top-level machines
+            // re-evaluate per real call, so none of them falls under this.
+            if self.depth >= 1
+                && !matches!(input.ty.kind(), ty::Ref(..))
+                && !input.ty.is_unit()
+                && !self.lower.program.types.is_copy(input.ty)
+                && !self.machine_erased_copy(input.ty, 0)
+            {
+                // A composite input text — an adapter construction moving
+                // its fields inline — hides moves the hoist scan never
+                // sees, and the sound-context chain does not cover them:
+                // the construction may sit in a later arm even when the
+                // machine itself is seeded in the prelude. Only simple
+                // slot texts in a proven sound context may bind.
+                let simple_slot = !input_text.is_empty()
+                    && input_text.chars().all(|c| c.is_alphanumeric() || c == '_');
+                if !(self.machine_emitted_sound && simple_slot) {
+                    return Err("machine nested affine input inside dispatch loop".into());
+                }
+            }
             declarations.push(format!("let {name}: {rendered} = {input_text}"));
             env.insert(
                 local,
@@ -6105,6 +6200,71 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
         }
+        // The entry block can execute outside the dispatch loop when no
+        // edge of the CFG ever targets it again: it runs exactly once,
+        // before every other block, and nothing in it can observe
+        // loop-carried state because there is no loop yet. Moves of
+        // invariant caller slots — the iterator a consumer is about to
+        // fuse, typically — then happen in the prelude rather than inside
+        // the while body, where Blood would read them as potential
+        // re-moves. Effect order, drops and early returns are unchanged:
+        // the same statements run in the same order at the same program
+        // point, only the textual nesting differs.
+        let start_reentered = self.body.basic_blocks.iter().any(|data| {
+            data.terminator()
+                .successors()
+                .any(|target| target == mir::START_BLOCK)
+        });
+        let separate_entry = !start_reentered;
+        // Blood re-verifies moves textually: a move inside the dispatch
+        // loop is only chainable when the slot is written again inside
+        // the loop. Writes in the separated entry prelude do not count —
+        // they execute before the loop, not within each iteration.
+        {
+            let mut loop_writes = std::collections::HashSet::new();
+            for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+                if separate_entry && bb == mir::START_BLOCK {
+                    continue;
+                }
+                for statement in data.statements.iter() {
+                    if let mir::StatementKind::Assign(assign) = &statement.kind
+                        && assign.0.projection.is_empty()
+                    {
+                        loop_writes.insert(assign.0.local);
+                    }
+                }
+                if let mir::TerminatorKind::Call { destination, .. } = &data.terminator().kind
+                    && destination.projection.is_empty()
+                {
+                    loop_writes.insert(destination.local);
+                }
+            }
+            *self.machine_loop_writes.borrow_mut() = loop_writes;
+            // A move inside a block that cannot execute twice is not a
+            // re-move hazard even textually: control reaches it once per
+            // machine evaluation, exactly as the separated entry. Blood's
+            // own flow analysis accepts those moves, so the gate restricts
+            // itself to blocks a cycle can revisit.
+            let mut cyclic = std::collections::HashSet::new();
+            for (bb, _) in self.body.basic_blocks.iter_enumerated() {
+                let mut seen = std::collections::HashSet::new();
+                let mut worklist: Vec<mir::BasicBlock> = self.body.basic_blocks[bb]
+                    .terminator()
+                    .successors()
+                    .collect();
+                while let Some(next) = worklist.pop() {
+                    if next == bb {
+                        cyclic.insert(bb);
+                        break;
+                    }
+                    if seen.insert(next) {
+                        worklist.extend(self.body.basic_blocks[next].terminator().successors());
+                    }
+                }
+            }
+            *self.machine_cyclic_blocks.borrow_mut() = cyclic;
+        }
+        let mut prelude: Vec<String> = Vec::new();
         let mut arms = Vec::new();
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
             if !reachable.contains(&bb) {
@@ -6114,6 +6274,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 // A failed borrow traps, so unwinding paths are unreachable.
                 continue;
             }
+            self.machine_in_entry_prelude
+                .set(separate_entry && bb == mir::START_BLOCK);
+            self.machine_current_cyclic
+                .set(self.machine_cyclic_blocks.borrow().contains(&bb));
             let mut lines = Vec::new();
             let proven_diverging_trap = match &data.terminator().kind {
                 mir::TerminatorKind::Call { func, args, target: None, .. } => {
@@ -7432,9 +7596,32 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             // Blood cannot prove single ownership of the variable.
             format!("{result_name}.clone()")
         };
+        // With the no-reentry proof above, the entry arm is lifted out of
+        // the dispatch loop: its statements are the loop prelude, executed
+        // once in the same order at the same program point. The arm text
+        // is self-generated with a fixed wrapper, so the extraction is
+        // exact; a mismatch leaves the arm inside the loop unchanged.
+        if separate_entry
+            && arms.first().is_some_and(|arm| arm.starts_with("if baMbb == 0u32 {\n"))
+        {
+            let arm = arms.remove(0);
+            let inner = arm
+                .strip_prefix("if baMbb == 0u32 {\n")
+                .and_then(|rest| rest.strip_suffix("\n}"));
+            if let inner_text @ Some(_) = inner {
+                prelude.extend(
+                    inner_text
+                        .unwrap()
+                        .lines()
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                );
+            } else {
+                arms.insert(0, arm);
+            }
+        }
         let machine = format!(
-            "let baMbb: u32 = 0u32
-while baMbb != 4294967295u32 {{
+            "while baMbb != 4294967295u32 {{
 {}
 }}
 {escape}",
@@ -7445,6 +7632,8 @@ else "
         );
         let mut all = declarations;
         all.extend(std::mem::take(&mut self.mutable_view_declarations));
+        all.push("let baMbb: u32 = 0u32".to_string());
+        all.extend(prelude);
         all.push(machine);
         Ok(block(&all))
     }
@@ -7655,6 +7844,12 @@ else "
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -9215,15 +9410,22 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         {
             return Err("machine call expansion limit".into());
         }
+        let nested_sound = self.emitted_sound_transitive();
         let mut nested = MirInline {
             lower: self.lower,
             body,
             args: resolved_args,
             depth: self.depth + 1,
+            machine_emitted_sound: nested_sound,
             aliases: std::cell::RefCell::new(HashMap::new()),
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -9255,6 +9457,12 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -9431,6 +9639,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -9599,6 +9813,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
                 machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
@@ -9634,6 +9854,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 alias_shapes: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
                 machine: false,
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
@@ -9714,6 +9940,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -9841,6 +10073,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
+            affine_aliases: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: true,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
@@ -10048,6 +10286,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: enum_allowed
@@ -10411,6 +10655,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                         alias_shapes: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
+                        affine_aliases: Default::default(),
+                        machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
                         machine: true,
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
