@@ -2863,9 +2863,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(imp) = self.tcx.all_impls(tr).next() else {
             return false;
         };
-        self.tcx.param_env(imp).caller_bounds()
-            .filter_map(|clause| clause.as_trait_clause())
-            .any(|bound| bound.skip_binder().def_id() == iterator)
+        // The blanket must not implement any item at all: every forwarded
+        // row can only reproduce the trait default bodies, and an item
+        // written in the impl is exactly where rustc would dispatch
+        // instead. Required items fail the same way downstream, so the
+        // conservative empty check loses nothing provable.
+        if !self.tcx.impl_item_implementor_ids(imp).is_empty() {
+            return false;
+        }
+        // The entire obligation on the enumerate cursor must hold in the
+        // caller environment — every predicate of the blanket, not only
+        // the Iterator one: extra bounds (Clone, Item constraints, bounds
+        // on other parameters) all become obligations on the inner type
+        // once the impl is instantiated at the receiver. rustc solving
+        // the obligation is the same proof the monomorphizer relies on.
+        self.trait_bound_proven(tr, ty)
     }
 
     // The generated Map witness is structural: `Map<I, F>: Iterator` is

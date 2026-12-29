@@ -8183,11 +8183,18 @@ fn unique_blanket_forwarding_impls<'tcx>(
             return proven;
         }
         // Demonstrated shape only: one receiver input moved in, nothing
-        // else. Anything with additional arguments, borrowed receivers or
-        // different conventions is outside the proven forwarding shape.
-        if operation.arg_count != 1
-            || !operation.declaration.contains("(move arg0: Self)")
-        {
+        // else. Proven from the rustc type of the method — exactly one
+        // input which is the bare Self type parameter — not from the
+        // rendered declaration text. Anything with additional arguments,
+        // borrowed receivers or different conventions is outside the
+        // proven forwarding shape.
+        if operation.arg_count != 1 {
+            return proven;
+        }
+        let sig = tcx.fn_sig(operation.method).instantiate_identity().skip_binder();
+        let receiver_proven = sig.inputs().len() == 1
+            && matches!(sig.inputs()[0].kind(), ty::Param(_));
+        if !receiver_proven {
             return proven;
         }
         for (key, f) in &program.functions {
