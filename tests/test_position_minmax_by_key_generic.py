@@ -69,6 +69,24 @@ pub fn gmk_ties() -> i64 {
     gmk_concrete(vec![105u64, 3, 9, 103, 9, 5, 109, 7])
 }
 
+pub fn gmk_u8_direct<I: Iterator<Item = u8>>(iter: I) -> i64 {
+    match iter.position_minmax_by_key(|x| x % 7u8) {
+        itertools::MinMaxResult::NoElements => -1,
+        itertools::MinMaxResult::OneElement(i) => 1000 + i as i64,
+        itertools::MinMaxResult::MinMax(a, b) => (a * 1000 + b) as i64,
+    }
+}
+
+pub fn gmk_u8_len(len: u32) -> i64 {
+    let mut v = Vec::new();
+    let mut x = 3u8;
+    for _ in 0..len {
+        x = x.wrapping_mul(13).wrapping_add(5);
+        v.push(x);
+    }
+    gmk_u8_direct(v.into_iter())
+}
+
 pub fn gmk_even_odd(len: u32) -> i64 {
     let mut v = Vec::new();
     for i in 0..len {
@@ -101,6 +119,7 @@ fn main() {
         println!("len {} {}", len, fusetest::gmk_len(len));
         println!("tlv {} {}", len, fusetest::gmk_two_level_len(len));
         println!("evo {} {}", len, fusetest::gmk_even_odd(len));
+        println!("uuu {} {}", len, fusetest::gmk_u8_len(len));
     }
     println!("ties 0 {}", fusetest::gmk_ties());
 }
@@ -157,11 +176,11 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
             oracle[(prefix, int(length))] = int(value)
         expected_keys = {
             (prefix, length)
-            for prefix in ("len", "tlv", "evo")
+            for prefix in ("len", "tlv", "evo", "uuu")
             for length in (0, 1, 2, 3, 5, 8)
         } | {("ties", 0)}
         self.assertEqual(set(oracle), expected_keys)
-        self.assertEqual(len(oracle), 19)
+        self.assertEqual(len(oracle), 25)
         # Exhaustion parity and emptiness must be non-vacuous: length zero is
         # NoElements, length one is OneElement, and ties select first-min
         # last-max positions rather than any other consistent rule.
@@ -195,6 +214,8 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
         # emitting wrong code.
         self.assertIn("TODO gmk_noncopy_capture", port)
         self.assertIn("TODO gmk_noncopy_key", port)
+        self.assertNotIn("TODO gmk_u8_direct", port)
+        self.assertNotIn("TODO gmk_u8_len", port)
         # Capture closures cannot cross the fused consumption even when the
         # captured data is Copy: the concrete seed of gmk_capture fails and
         # every capture caller stays an honest TODO rather than executing
@@ -211,6 +232,10 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
                 tests.append(
                     f'test "two level {length}" {{\n    assert gmk_two_level_len({length}) == {expr}\n}}'
                 )
+            elif prefix == "uuu":
+                tests.append(
+                    f'test "u8 {length}" {{\n    assert gmk_u8_len({length}) == {expr}\n}}'
+                )
             elif prefix == "evo":
                 tests.append(
                     f'test "even odd {length}" {{\n    assert gmk_even_odd({length}) == {expr}\n}}'
@@ -219,7 +244,7 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
                 tests.append(
                     f'test "ties" {{\n    assert gmk_ties() == {expr}\n}}'
                 )
-        self.assertEqual(len(tests), 19)
+        self.assertEqual(len(tests), 25)
         with open(target / "port.blood", "a") as handle:
             handle.write("\n" + "\n".join(tests) + "\n")
 
@@ -242,7 +267,7 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
         self.assertEqual(
             (counters["listed"], counters["picked"], counters["executed"], counters["passed"],
              counters["failed"], counters["skipped"], counters["refused"]),
-            (0, 19, 19, 19, 0, 0, 0), summary)
+            (0, 25, 25, 25, 0, 0, 0), summary)
 
 
 if __name__ == "__main__":
