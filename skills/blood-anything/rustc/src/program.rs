@@ -12379,12 +12379,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // dead code, never incoherent: the impl matches the trait exactly.
         let mut user_rows = Vec::new();
         let mut user_witnesses_emitted = false;
-        let mut impls: Vec<_> = tcx
-            .all_impls(hash_trait)
-            .filter(|imp| {
-                imp.is_local() && tcx.impl_polarity(*imp) == ty::ImplPolarity::Positive
-            })
-            .collect();
+        let mut impls: Vec<_> = if hash_trait_used {
+            tcx
+                .all_impls(hash_trait)
+                .filter(|imp| {
+                    imp.is_local() && tcx.impl_polarity(*imp) == ty::ImplPolarity::Positive
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         impls.sort_by_key(|imp| imp.index);
         for imp in impls {
             let self_ty = tcx.type_of(imp).skip_binder();
@@ -12432,14 +12436,30 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // carries. Detect each candidate with a needle ending at the
             // opening parenthesis so `write` cannot match the write_u* family.
             let mut methods = Vec::new();
-            for (needle, signature, helper) in [
-                ("BaTrait_std_hash_Hasher.write(", "fn write(mut arg0: Self, arg1: [u8]) -> ()", "baSipWrite(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u16(", "fn write_u16(mut arg0: Self, arg1: u16) -> ()", "baSipWriteU16(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
+            let declarations: std::collections::HashMap<String, String> = program
+                .functions
+                .values()
+                .flat_map(|f| f.operations.iter())
+                .filter(|op| {
+                    tcx.item_name(op.owner).as_str() == "Hasher"
+                        && tcx.crate_name(op.owner.krate).as_str() == "core"
+                })
+                .map(|op| {
+                    (
+                        tcx.item_name(op.method).as_str().to_string(),
+                        op.declaration.clone(),
+                    )
+                })
+                .collect();
+            for (method, needle, fallback, helper) in [
+                ("write", "BaTrait_std_hash_Hasher.write(", "fn write(mut arg0: Self, arg1: [u8]) -> ()", "baSipWrite(mut arg0, arg1)"),
+                ("write_u8", "BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
+                ("write_u16", "BaTrait_std_hash_Hasher.write_u16(", "fn write_u16(mut arg0: Self, arg1: u16) -> ()", "baSipWriteU16(mut arg0, arg1)"),
+                ("write_u32", "BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
+                ("write_u64", "BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
             ] {
                 if used_external.contains(needle) {
+                    let signature = declarations.get(method).map_or(fallback, String::as_str);
                     methods.push(format!("{signature} {{
     {helper}
 }}"));
