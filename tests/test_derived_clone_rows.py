@@ -177,5 +177,97 @@ class DerivedCloneRows(unittest.TestCase):
             )
 
 
+COPY_LIB = """
+#[derive(Copy)]
+pub struct X(pub u32);
+impl Clone for X {
+    fn clone(&self) -> Self { Self(self.0 + 1) }
+}
+
+#[derive(Copy, Clone)]
+pub struct Both(pub X);
+
+#[derive(Clone)]
+pub struct One(pub X);
+
+pub fn clone_both(x: u32) -> u32 {
+    let both = Both(X(x % 90));
+    let mut target = Both(X(0));
+    target.clone_from(&both);
+    target.0.0
+}
+
+pub fn clone_one(x: u32) -> u32 {
+    let one = One(X(x % 90));
+    let mut target = One(X(0));
+    target.clone_from(&one);
+    target.0.0
+}
+"""
+
+FAKE_LIB = """
+pub struct Fake(pub u32);
+
+// A user-written impl carrying the marker is NOT derive expansion: the
+// custom behavior must never be replaced by a generated structural row.
+// Registration treats it as neither handwritten nor derived, so the
+// dependent falls — sound refusal, never an approximation.
+#[automatically_derived]
+impl Clone for Fake {
+    fn clone(&self) -> Self { Fake(self.0 + 7) }
+}
+
+pub fn clone_fake(x: u32) -> u32 {
+    let fake = Fake(x % 90);
+    let mut target = Fake(0);
+    target.clone_from(&fake);
+    target.0
+}
+"""
+
+
+class CopyAndMarkerProof(unittest.TestCase):
+    def test_copy_implementor_clones_bitwise(self):
+        # rustc's derived Clone copies a Copy implementor wholesale: the
+        # custom Clone inside the Copy field is never invoked: verified
+        # against rustc, Both yields the copy and One yields the dispatch.
+        with tempfile.TemporaryDirectory() as temporary:
+            port = translate(temporary, COPY_LIB)
+            blood = (port / "port.blood").read_text()
+            self.assertIn(
+                "fn clone_op(arg0: Both) -> Both { (arg0).clone() }", blood)
+            self.assertIn(
+                "One { field0: BaTrait_std_clone_Clone.clone_op(arg0.field0) }",
+                blood,
+            )
+            lines = []
+            for x in [0, 5, 42, 89]:
+                lines.append(f"assert clone_both({x}u32) == {x % 90}u32")
+                lines.append(f"assert clone_one({x}u32) == {x % 90 + 1}u32")
+            (port / "direct_test.blood").write_text(
+                "namespace baport\n\ntest \"copy bitwise\" {\n    "
+                + "\n    ".join(lines)
+                + "\n}\n")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", Path(temporary) / "db"],
+                cwd=port, capture_output=True, text=True,
+            )
+            self.assertEqual(
+                result.returncode, 0, result.stdout + result.stderr)
+
+    def test_fake_automatically_derived_never_structural(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            port = translate(temporary, FAKE_LIB)
+            blood = (port / "port.blood").read_text()
+            # No structural row may be minted on the marker alone, and the
+            # dependent falls with it; the port stays type-valid.
+            self.assertNotIn("impl BaTrait_std_clone_Clone for Fake", blood)
+            self.assertNotIn("pub fn clone_fake", blood)
+            subprocess.run(
+                ["blood", "check", "port.blood"], cwd=port,
+                capture_output=True, text=True, check=True,
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

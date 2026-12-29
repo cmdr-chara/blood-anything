@@ -6902,7 +6902,9 @@ impl<'tcx> Program<'tcx> {
         // dependent of a row that cannot render is refused here rather than
         // leaving the port type-invalid.
         if tcx.is_lang_item(owner, crate::LangItem::Clone)
-            && tcx.is_automatically_derived(imp)
+            && tcx.lang_items().clone_fn().is_some_and(|clone_fn| {
+                self.types.derived_clone(imp, clone_fn)
+            })
         {
             let Ok(implementor) = self.types.blood(implementor_ty) else {
                 return false;
@@ -8781,7 +8783,75 @@ fn derived_clone_field<'tcx>(
     }
     // The row exists only when the implementor is itself representable.
     program.types.blood(ty).ok()?;
+    // The dispatch is meaningful only when the nested row exists in the
+    // port. A handwritten implementor's row forwards to its translated
+    // method body, which must survive lowering; a derived implementor's
+    // row must render by the same proof applied recursively here.
+    if program.types.derived_clone(imp, clone_fn) {
+        derived_clone_row_renderable(tcx, program, ty, depth + 1)?;
+    } else {
+        let target = tcx
+            .impl_item_implementor_ids(imp)
+            .get(&clone_fn)
+            .copied()
+            .unwrap_or(instance.def_id());
+        let key = Key::original(target);
+        let function = program.functions.get(&key)?;
+        if function.todo.is_some() {
+            return None;
+        }
+    }
     Some(format!("{witness}.clone_op({value})"))
+}
+
+// Recursive renderability proof for a nested derived implementor: every
+// field must dispatch by the same rules the row generator applies, so a
+// row is never emitted for a dispatch whose target row does not exist.
+fn derived_clone_row_renderable<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    implementor_ty: Ty<'tcx>,
+    depth: u32,
+) -> Option<()> {
+    if depth > 8 {
+        return None;
+    }
+    if implementor_ty
+        .walk()
+        .any(|part| part.as_type().is_some_and(|ty| ty.is_ref()))
+        || implementor_ty.has_regions()
+    {
+        return None;
+    }
+    if tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), implementor_ty) {
+        return Some(());
+    }
+    let ty::Adt(def, args) = implementor_ty.kind() else {
+        return None;
+    };
+    if !(def.is_struct() || def.is_enum()) {
+        return None;
+    }
+    for variant in def.variants() {
+        for field in &variant.fields {
+            let field_ty = tcx
+                .type_of(field.did)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            // The proof walks the same decision the renderer makes: inert
+            // data needs no row, anything else must resolve recursively.
+            let clone_fn = tcx.lang_items().clone_fn()?;
+            let inert = program.types.cloneable_data(field_ty)
+                && !program
+                    .types
+                    .handwritten_clone_in_tree(field_ty, 0, &mut HashSet::new());
+            if inert {
+                continue;
+            }
+            derived_clone_field(tcx, program, field_ty, "", "", depth + 1)?;
+        }
+    }
+    Some(())
 }
 
 // A derived Clone row clones every field in declaration order through the
@@ -8817,7 +8887,17 @@ fn derived_clone_row<'tcx>(
     for operation in operations.values() {
         match operation.name.as_str() {
             "clone_op" => {
-                let body = if def.is_struct() {
+                let copy_wholesale = tcx
+                    .type_is_copy_modulo_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        implementor_ty,
+                    );
+                let body = if copy_wholesale {
+                    // rustc's derived Clone copies a Copy implementor
+                    // bitwise instead of dispatching fieldwise: even a
+                    // custom Clone inside a Copy field is not invoked.
+                    format!("(arg0).clone()")
+                } else if def.is_struct() {
                     let variant = def.non_enum_variant();
                     if variant.fields.is_empty() {
                         format!("{implementor} {{}}")
@@ -11425,7 +11505,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         for (imp, implementor_ty, implementor) in local_impls {
             if tcx.is_lang_item(id, crate::LangItem::Clone)
-                && tcx.is_automatically_derived(imp)
+                && tcx.lang_items().clone_fn().is_some_and(|clone_fn| {
+                    program.types.derived_clone(imp, clone_fn)
+                })
             {
                 if let Some(row) = derived_clone_row(
                     tcx,
