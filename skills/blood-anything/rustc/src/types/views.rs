@@ -921,6 +921,61 @@ impl<'tcx> Types<'tcx> {
         Some((id, index, binding))
     }
 
+    fn rc_inherent(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        fun: &'tcx hir::Expr<'tcx>,
+        method: &str,
+    ) -> Option<()> {
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if id.is_local() || tcx.item_name(id).as_str() != method || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx
+            .type_of(tcx.impl_of_assoc(id)?)
+            .instantiate_identity()
+            .skip_normalization();
+        tcx.is_diagnostic_item(rustc_span::sym::Rc, owner.ty_adt_def()?.did())
+            .then_some(())
+    }
+
+    // Casting between raw pointers preserves the data address, even when
+    // it discards metadata. Only expose the final usize, never a pointer
+    // that could be dereferenced or stored as an opaque token.
+    pub fn rc_address(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<hir::HirId> {
+        let E::Cast(mut pointer, _) = expr.kind else {
+            return None;
+        };
+        if check.expr_ty(expr) != self.tcx.types.usize {
+            return None;
+        }
+        while check.expr_ty(pointer).is_raw_ptr() && check.expr_adjustments(pointer).is_empty() {
+            match pointer.kind {
+                E::Cast(inner, _) => pointer = inner,
+                E::Call(fun, [handle]) => {
+                    self.rc_inherent(check, fun, "as_ptr")?;
+                    let binding = self.rc_identity_binding(check, handle)?;
+                    // A captured token could outlive the allocation.
+                    return (self.tcx.hir_enclosing_body_owner(expr.hir_id) == binding.owner.def_id)
+                        .then_some(binding);
+                }
+                _ => break,
+            }
+        }
+        None
+    }
+
     pub fn rc_ptr_eq(
         &self,
         check: &ty::TypeckResults<'tcx>,
@@ -929,26 +984,7 @@ impl<'tcx> Types<'tcx> {
         let E::Call(fun, [left, right]) = expr.kind else {
             return None;
         };
-        let E::Path(ref path) = fun.kind else {
-            return None;
-        };
-        let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, fun.hir_id) else {
-            return None;
-        };
-        let tcx = self.tcx;
-        if id.is_local()
-            || tcx.item_name(id).as_str() != "ptr_eq"
-            || tcx.trait_of_assoc(id).is_some()
-        {
-            return None;
-        }
-        let owner = tcx
-            .type_of(tcx.impl_of_assoc(id)?)
-            .instantiate_identity()
-            .skip_normalization();
-        if !tcx.is_diagnostic_item(rustc_span::sym::Rc, owner.ty_adt_def()?.did()) {
-            return None;
-        }
+        self.rc_inherent(check, fun, "ptr_eq")?;
         Some([
             self.rc_identity_binding(check, left)?,
             self.rc_identity_binding(check, right)?,
@@ -1382,7 +1418,10 @@ struct IdentityUses<'a, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for IdentityUses<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        if self.invalid || self.types.rc_ptr_eq(self.check, expr).is_some() {
+        if self.invalid
+            || self.types.rc_ptr_eq(self.check, expr).is_some()
+            || self.types.rc_address(self.check, expr).is_some()
+        {
             return;
         }
         if self
