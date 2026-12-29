@@ -978,6 +978,22 @@ impl<P: Pix> Store<P> {
         PxFold { chunks: self.data.chunks_exact_mut(P::WIDTH as usize) }
     }
 }
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct RefPix {
+    pub word: u64,
+    pub reference: &'static u8,
+}
+impl Pix for RefPix {
+    type Sub = u64;
+    const WIDTH: u8 = 2;
+    fn inc(&mut self) {}
+    fn write(items: &mut [u64]) -> &mut Self {
+        assert!(items.len() == 2);
+        unsafe { &mut *(items.as_mut_ptr() as *mut Self) }
+    }
+}
 '''
 
 MPF_APP_RS = r'''
@@ -1238,7 +1254,48 @@ pub fn map_callback_return(store: &mut Store<u8>) {
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertIsNotNone(items["map_callback_return"]["todo"])
+            self.assertEqual(items["map_callback_return"]["todo"], "early return from iterator closure")
+            generated = (port / "port.blood").read_text()
+            self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
+            self.assertNotIn("std.Storable", generated)
+
+
+    def test_non_storable_projection_stays_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dep = root / "dep"
+            app = root / "app"
+            (dep / "src").mkdir(parents=True)
+            (app / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('''
+[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+''')
+            (dep / "src/lib.rs").write_text(MPF_DEP_RS)
+            (app / "Cargo.toml").write_text(f'''
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+dep = {{ path = {json.dumps(str(dep))} }}
+''')
+            (app / "src/lib.rs").write_text(r'''
+use dep::{RefPix, Store};
+pub fn map_ref_target(store: &mut Store<RefPix>) {
+    store.pixels_mut().for_each(|pixel| *pixel = *pixel);
+}
+''')
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, app / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNotNone(items["map_ref_target"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
             self.assertNotIn("std.Storable", generated)
