@@ -8,12 +8,14 @@ use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 mod field;
+mod lookup;
 mod projection;
 mod scope;
 mod transfer;
 
 #[derive(PartialEq)]
 enum Access {
+    Lookup(lookup::Lookup),
     Handle(field::Handle),
     Scope(scope::Scope),
     Transfer(transfer::Guard),
@@ -87,14 +89,27 @@ impl<'tcx> SharedRead<'tcx> {
                 || !def.did().is_local()
                 || params.types().next().is_some()
                 || params.consts().next().is_some()
-                || rest.iter().any(|param| {
-                    let t = check.pat_ty(param.pat);
-                    !scalar(t)
-                        && !(matches!(t.kind(), ty::Param(_))
-                            && tcx.type_is_copy_modulo_regions(env, t))
-                })
             {
                 return None;
+            }
+            let lookup = lookup::Lookup::prove(types, body, result);
+            if rest.iter().any(|param| {
+                let t = check.pat_ty(param.pat);
+                !scalar(t)
+                    && !(lookup.is_some() && crate::types::shared_str(t))
+                    && !(matches!(t.kind(), ty::Param(_))
+                        && tcx.type_is_copy_modulo_regions(env, t))
+            }) {
+                return None;
+            }
+            if let Some((path, lookup)) = lookup {
+                return Some(Self {
+                    path,
+                    access: Access::Lookup(lookup),
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
             }
             if let Some((path, scope)) = scope::Scope::prove(types, body, result) {
                 return Some(Self {
@@ -302,6 +317,7 @@ impl<'tcx> SharedRead<'tcx> {
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         let name = match self.access {
+            Access::Lookup(ref lookup) => lookup.owner(&self.path),
             Access::Handle(ref handle) => return handle.output(types, &self.path),
             Access::Scope(_) => return types.blood(self.result),
             Access::Transfer(ref guard) => return guard.output(types, &self.path),
@@ -352,6 +368,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let path_id = proof.path.name();
         let (name, description) = match proof.access {
+            Access::Lookup(ref lookup) => return lookup.lower(self, &proof.path),
             Access::Handle(ref handle) => return handle.lower(self, &proof.path),
             Access::Scope(ref scope) => return scope.lower(self, body, &proof.path),
             Access::Transfer(ref guard) => return Ok(guard.acquire(self, &proof.path)?.1),

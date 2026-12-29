@@ -4074,6 +4074,148 @@ pub fn transfer(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "guard_transfer_host.rs",
                             ["transfer", "acquire_guard", "finish_guard"])
 
+    def test_guarded_lookup(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{Ref,RefCell};
+use std::rc::Rc;
+use std::collections::HashMap;
+pub struct Item(i32);
+#[derive(Clone)]
+pub struct Pair(Rc<Item>, Rc<Item>);
+pub struct Grid {
+    list: Vec<Rc<Item>>,
+    by_key: HashMap<(i32, i32),Rc<Item>>,
+    by_name: HashMap<String,Pair>,
+}
+impl Grid {
+    fn find(&self, key: i32) -> Option<&Rc<Item>> {
+        assert_ne!(key, 42);
+        self.list.get(key as usize)
+    }
+    #[track_caller]
+    fn tracked(&self, key: usize) -> Option<&Rc<Item>> { self.list.get(key) }
+}
+pub struct Store {
+    events: Rc<RefCell<Vec<Rc<Item>>>>,
+    grid: RefCell<Grid>,
+}
+impl Store {
+    fn view(&self) -> Ref<'_,Grid> { self.grid.borrow() }
+}
+pub fn indexed<T: Copy>(s: &Store, i: usize, _v: T) -> Option<Rc<Item>> {
+    s.events.borrow().get(i).cloned()
+}
+pub fn event(s: &Store, i: usize) -> Option<Rc<Item>> { indexed(s, i, 1u8) }
+pub fn signed(s: &Store, i: i32) -> Option<Rc<Item>> {
+    if i < 0 {return None;}
+    s.events.borrow().get(i as usize).cloned()
+}
+pub fn list(s: &Store, i: usize) -> Option<Rc<Item>> { s.view().list.get(i).cloned() }
+pub fn key(s: &Store, x:i32, y:i32) -> Option<Rc<Item>> { s.view().by_key.get(&(y,x)).cloned() }
+pub fn name(s: &Store, k:&str) -> Option<Pair> { s.view().by_name.get(k).cloned() }
+pub fn find(s: &Store, i:i32) -> Option<Rc<Item>> { s.view().find(i).cloned() }
+pub fn forward(s: &Store, i: usize) -> Option<Rc<Item>> { event(s, i) }
+pub fn tracked(s: &Store, i: usize) -> Option<Rc<Item>> { s.view().tracked(i).cloned() }
+pub fn wrong(s: &Store, i: i32, j: i32) -> Option<Rc<Item>> {
+    if i < 0 {return None;}
+    s.events.borrow().get(j as usize).cloned()
+}
+pub fn wrong_bound(s: &Store, i: i32) -> Option<Rc<Item>> {
+    if i < 1 {return None;}
+    s.events.borrow().get(i as usize).cloned()
+}
+pub fn side(s: &Store, i: usize) -> Option<Rc<Item>> { s.events.borrow().get({println!("side");i}).cloned() }
+impl Grid {
+    fn indexed<const N: usize>(&self, i: usize) -> Option<&Rc<Item>> { self.list.get(i + N) }
+}
+pub fn const_arg(s:&Store, i:usize) -> Option<Rc<Item>> { s.view().indexed::<1>(i).cloned() }
+pub struct Custom(Rc<Item>);
+impl Clone for Custom { fn clone(&self) -> Self { panic!("custom") } }
+pub struct Others(RefCell<Vec<Custom>>);
+pub fn custom(s:&Others, i:usize) -> Option<Custom> { s.0.borrow().get(i).cloned() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("wrong", "wrong_bound", "side", "tracked", "const_arg", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "indexed"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn event\(s: (\w+)", code)[1]
+        bridge = [r"""
+namespace baport
+extern service Host {
+    fn start_query(token: u64, op: i32) -> bool = "start_query"
+    fn select_query(token: u64, i: u64, a: i32, b: i32) -> i32 = "select_query"
+    fn copy_query(token: u64) -> i32 = "copy_query"
+}
+fn text_code(k: str) -> i32 {
+    if k == "界\u{0}β" { 1 } else if k == "" { 0 } else { assert false }
+}
+"""]
+        layers = []
+        for op, (fun, key, values) in enumerate([
+                ("event", "k: u64", "k, 0, 0"),
+                ("list", "k: u64", "k, 0, 0"),
+                ("key", "k: i32, second: i32", "0u64, k, second"),
+                ("name", "k: str", "0u64, text_code(k), 0"),
+                ("find", "k: i32", "0u64, k, 0")]):
+            self.assertIsNone(functions[fun]["todo"], fun)
+            service, = functions[fun]["needs"]
+            self.assertTrue(service.startswith("BaGuardLookup"))
+            layer = f"Lookup{op}"
+            layers.append(layer)
+            owner = service.replace("BaGuardLookup", "BaLookupOwner")
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> Option<{service}Lease> {{
+        if Host.start_query(token, {op}) {{ .Some(move {service}Lease {{ ticket: token }}) }}
+        else {{ .None }}
+    }}
+    fn select(move guard: {service}Lease, {key}) -> Option<{service}Hit> {{
+        let {service}Lease {{ ticket: token }} = move guard
+        let status = Host.select_query(token, {values})
+        assert status >= 0
+        if status == 1 {{ .Some(move {service}Hit {{ ticket: token }}) }} else {{ .None }}
+    }}
+    fn copyHit(move hit: {service}Hit) -> {owner} {{
+        let {service}Hit {{ ticket: token }} = move hit
+        {owner} {{ ticket: Host.copy_query(token).to_u64() }}
+    }}
+}}""")
+        arms = []
+        for mode, call in enumerate([
+                "event(s, i)", "signed(s, index)", "forward(s, i)", "list(s, i)",
+                "key(s, index, 7)", "name(s, k)", "find(s, index)",
+                "indexed<u8>(s, i, move 1u8)", instance["name"] + "(s, i, 1u8)"]):
+            fun = "indexed" if mode >= 7 else call.split("(")[0]
+            self.assertIsNone(functions[fun]["todo"], fun)
+            owner = re.search(r"fn " + fun + r"(?:<[^>]+>)?\(.*?\) -> Option<(\w+)>", code)[1]
+            arms.append(f"""if mode == {mode} {{
+                match move {call} {{
+                    .None => 0,
+                    .Some(v) => {{
+                        let {owner} {{ ticket: id }} = move v
+                        id.to_i32()
+                    }}
+                }}
+            }}""")
+        bridge.append(rf"""
+@export("query")
+pub fn query(token: u64, mode: i32, index: i32, i: u64) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            let k = if index == 1 {{ "界\u{{0}}β" }} else {{ "" }}
+            {" else ".join(arms)} else {{ assert false }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guarded_lookup_host.rs",
+                            ["query", "start_query", "select_query", "copy_query"])
+
     def test_guarded_calls(self):
         source = r"""
 #![allow(dead_code)]

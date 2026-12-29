@@ -4,7 +4,7 @@ use super::*;
 
 // A derived Clone preserves all Rc fields, including two handles to the
 // same allocation with different trait-object metadata.
-fn owner<'tcx>(types: &Types<'tcx>, item: Ty<'tcx>) -> bool {
+pub(super) fn owner<'tcx>(types: &Types<'tcx>, item: Ty<'tcx>) -> bool {
     if types.rc_target(item).is_some() {
         return true;
     }
