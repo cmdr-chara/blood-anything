@@ -97,38 +97,65 @@ priv fn baSipFinish(h: BaSip) -> u64 {
 }
 
 priv fn baSipWriteU16(mut h: BaSip, x: u16) {
-    // Native-endian byte write on this little-endian target, matching the
-    // default Hasher::write_u16 of the pinned Rust core.
-    baSipWrite(mut h, [
-        (x & 0xffu16).to_u8(),
-        ((x >> 8u16) & 0xffu16).to_u8(),
-    ])
+    // Hasher::write_u16 writes native-endian bytes. The translator defines
+    // baSipNativeBigEndian for the actual rustc target.
+    if baSipNativeBigEndian() {
+        baSipWrite(mut h, [
+            ((x >> 8u16) & 0xffu16).to_u8(),
+            (x & 0xffu16).to_u8(),
+        ])
+    } else {
+        baSipWrite(mut h, [
+            (x & 0xffu16).to_u8(),
+            ((x >> 8u16) & 0xffu16).to_u8(),
+        ])
+    }
 }
 
 priv fn baSipWriteU32(mut h: BaSip, x: u32) {
-    // Rust's default write_u32 writes the native-endian bytes; this machine
-    // is little-endian so the low byte comes first.
-    baSipWrite(mut h, [
-        (x & 0xffu32).to_u8(),
-        ((x >> 8u32) & 0xffu32).to_u8(),
-        ((x >> 16u32) & 0xffu32).to_u8(),
-        ((x >> 24u32) & 0xffu32).to_u8(),
-    ])
+    // Hasher::write_u32 writes native-endian bytes for the actual target.
+    if baSipNativeBigEndian() {
+        baSipWrite(mut h, [
+            ((x >> 24u32) & 0xffu32).to_u8(),
+            ((x >> 16u32) & 0xffu32).to_u8(),
+            ((x >> 8u32) & 0xffu32).to_u8(),
+            (x & 0xffu32).to_u8(),
+        ])
+    } else {
+        baSipWrite(mut h, [
+            (x & 0xffu32).to_u8(),
+            ((x >> 8u32) & 0xffu32).to_u8(),
+            ((x >> 16u32) & 0xffu32).to_u8(),
+            ((x >> 24u32) & 0xffu32).to_u8(),
+        ])
+    }
 }
 
 priv fn baSipWriteU64(mut h: BaSip, x: u64) {
-    // Native-endian byte write on this little-endian target, matching the
-    // default Hasher::write_u64 of the pinned Rust core.
-    baSipWrite(mut h, [
-        (x & 0xffu64).to_u8(),
-        ((x >> 8u64) & 0xffu64).to_u8(),
-        ((x >> 16u64) & 0xffu64).to_u8(),
-        ((x >> 24u64) & 0xffu64).to_u8(),
-        ((x >> 32u64) & 0xffu64).to_u8(),
-        ((x >> 40u64) & 0xffu64).to_u8(),
-        ((x >> 48u64) & 0xffu64).to_u8(),
-        ((x >> 56u64) & 0xffu64).to_u8(),
-    ])
+    // Hasher::write_u64 writes native-endian bytes for the actual target.
+    if baSipNativeBigEndian() {
+        baSipWrite(mut h, [
+            ((x >> 56u64) & 0xffu64).to_u8(),
+            ((x >> 48u64) & 0xffu64).to_u8(),
+            ((x >> 40u64) & 0xffu64).to_u8(),
+            ((x >> 32u64) & 0xffu64).to_u8(),
+            ((x >> 24u64) & 0xffu64).to_u8(),
+            ((x >> 16u64) & 0xffu64).to_u8(),
+            ((x >> 8u64) & 0xffu64).to_u8(),
+            (x & 0xffu64).to_u8(),
+        ])
+    } else {
+        baSipWrite(mut h, [
+            (x & 0xffu64).to_u8(),
+            ((x >> 8u64) & 0xffu64).to_u8(),
+            ((x >> 16u64) & 0xffu64).to_u8(),
+            ((x >> 24u64) & 0xffu64).to_u8(),
+            ((x >> 32u64) & 0xffu64).to_u8(),
+            ((x >> 40u64) & 0xffu64).to_u8(),
+            ((x >> 48u64) & 0xffu64).to_u8(),
+            ((x >> 56u64) & 0xffu64).to_u8(),
+        ])
+    }
 }
 
 priv fn baSipWriteU8(mut h: BaSip, x: u8) {

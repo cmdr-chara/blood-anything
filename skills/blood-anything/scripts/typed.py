@@ -85,6 +85,7 @@ def analyze(source, stage, edition, workspace=False):
     driver_env = os.environ.copy()
     driver_env.pop("RUSTFLAGS", None)
     driver_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+    driver_env.pop("CARGO_BUILD_TARGET", None)
     subprocess.run(
         [*rustup, "cargo", "build", "--locked", "--quiet", "--target-dir", target],
         cwd=DRIVER, env=driver_env, check=True, timeout=180,

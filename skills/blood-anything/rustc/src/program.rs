@@ -12282,7 +12282,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {
-        for source in crate::helpers::sources(name) {
+        for mut source in crate::helpers::sources(name) {
+            if source.contains("baSipNativeBigEndian()") {
+                let big = tcx.data_layout.endian == rustc_abi::Endian::Big;
+                source.push_str(&format!(
+                    "\npriv fn baSipNativeBigEndian() -> bool {{ {big} }}\n"
+                ));
+            }
             if emitted.insert(source.clone()) {
                 definitions.push(source);
             }
@@ -12541,8 +12547,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         // Pinned core default: native-endian bytes through
                         // the user's write — the same decomposition the
                         // baSipWriteU32 helper uses. write_u8 degenerates to
-                        // the single byte. The pinned target is
-                        // little-endian, matching to_ne_bytes.
+                        // the single byte. The shift order follows the actual
+                        // rustc target endianness, matching to_ne_bytes.
                         // Widths must be demonstrated, never guessed: the
                         // unsigned family is fixed-size, and write_usize
                         // follows the target pointer width — rustc reports it
@@ -12566,15 +12572,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             continue;
                         }
                         let write_target = bodies.get("write").unwrap();
+                        let big_endian = tcx.data_layout.endian == rustc_abi::Endian::Big;
                         let bytes: Vec<String> = if count == 1 {
                             vec!["arg1".to_string()]
                         } else {
                             (0..count)
                                 .map(|i| {
-                                    if i == 0 {
+                                    let shift = if big_endian {
+                                        width - 8 - i * 8
+                                    } else {
+                                        i * 8
+                                    };
+                                    if shift == 0 {
                                         format!("(arg1 & 0xffu{width}).to_u8()")
                                     } else {
-                                        format!("((arg1 >> {}u{width}) & 0xffu{width}).to_u8()", i * 8)
+                                        format!("((arg1 >> {shift}u{width}) & 0xffu{width}).to_u8()")
                                     }
                                 })
                                 .collect()
