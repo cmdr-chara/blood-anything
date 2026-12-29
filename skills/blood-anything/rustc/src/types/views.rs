@@ -790,20 +790,35 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, weak, hir::Mutability::Not) = *check.expr_ty_adjusted(field).kind() else {
             return None;
         };
-        let ty::Adt(def, args) = *weak.kind() else {
+        let ty::Adt(def, _) = *weak.kind() else {
             return None;
         };
-        if !self.global_allocator(args)
-            || tcx
-                .type_of(tcx.impl_of_assoc(method)?)
-                .skip_binder()
-                .ty_adt_def()?
-                != def
+        if tcx
+            .type_of(tcx.impl_of_assoc(method)?)
+            .skip_binder()
+            .ty_adt_def()?
+            != def
+            || self.weak_target(weak)? != self.rc_target(rc)?
         {
             return None;
         }
+        Some((field, weak))
+    }
+
+    // The return type of the diagnostic Rc's inherent downgrade identifies
+    // Weak even through reexports and aliases. A user allocator can have
+    // observable destruction even when the pointer has no allocation.
+    pub(crate) fn weak_target(&self, weak: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *weak.kind() else {
+            return None;
+        };
+        let rc = tcx.get_diagnostic_item(rustc_span::sym::Rc)?;
+        if def.did().krate != rc.krate || !self.global_allocator(args) {
+            return None;
+        }
         let downgrade = tcx
-            .inherent_impls(rc.ty_adt_def()?.did())
+            .inherent_impls(rc)
             .iter()
             .flat_map(|&imp| tcx.associated_items(imp).in_definition_order())
             .map(|item| item.def_id)
@@ -816,10 +831,7 @@ impl<'tcx> Types<'tcx> {
             .skip_normalization()
             .skip_binder()
             .output();
-        if output.ty_adt_def()? != def || args.type_at(0) != self.rc_target(rc)? {
-            return None;
-        }
-        Some((field, weak))
+        (output.ty_adt_def()? == def).then(|| args.type_at(0))
     }
 
     fn rc_cell(&self, ty: Ty<'tcx>) -> bool {

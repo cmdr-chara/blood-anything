@@ -1,4 +1,4 @@
-//! Prove a private field's omitted options are always None. The type of
+//! Prove omitted fields are empty at construction or across updates. The type of
 //! the partial view alone says nothing about values supplied by a caller.
 use super::*;
 use crate::LangItem;
@@ -302,7 +302,104 @@ impl<'tcx> intravisit::Visitor<'tcx> for SlotScan<'_, 'tcx> {
     }
 }
 
+// Prove a nullary method only returns a constant of the given ADT. Track
+// copies across blocks, rejecting computation, calls, drops and other effects.
+// Compare the result with the standard Default instance, not a hard-coded
+// pointer representation (which can vary between targets).
+fn constant_adt_result(tcx: TyCtxt<'_>, method: DefId, adt: DefId) -> Option<u128> {
+    if !tcx.is_mir_available(method) {
+        return None;
+    }
+    let body = tcx.optimized_mir(method);
+    if body.arg_count != 0 || body.return_ty().ty_adt_def()?.did() != adt {
+        return None;
+    }
+    let mut known = HashMap::new();
+    let mut block = mir::BasicBlock::ZERO;
+    let mut visited = HashSet::new();
+    while visited.insert(block) {
+        let data = &body.basic_blocks[block];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                mir::StatementKind::Assign(assign) => {
+                    let (dest, mir::Rvalue::Use(source, _)) = &**assign else {
+                        return None;
+                    };
+                    let bits = match source {
+                        mir::Operand::Constant(c) => {
+                            let mir::Const::Val(value, _) = c.const_ else {
+                                return None;
+                            };
+                            value.try_to_bits(tcx.data_layout.pointer_size())?
+                        }
+                        _ => *known.get(&source.place()?.as_local()?)?,
+                    };
+                    known.insert(dest.as_local()?, bits);
+                }
+                mir::StatementKind::StorageLive(local) | mir::StatementKind::StorageDead(local) => {
+                    known.remove(local);
+                }
+                mir::StatementKind::Nop => {}
+                _ => return None,
+            }
+        }
+        match data.terminator().kind {
+            mir::TerminatorKind::Return => return known.get(&mir::RETURN_PLACE).copied(),
+            mir::TerminatorKind::Goto { target } => block = target,
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // Weak::new() has Drop glue but holds neither an allocation nor a
+    // reference count. The host can reconstruct this field with Weak::new()
+    // for the returned view. This says nothing about borrowed input views,
+    // or even about Weak values with zero strong owners.
+    pub(super) fn empty_weak_constructor(&self, expr: &'tcx Expr<'tcx>) -> Option<()> {
+        let E::Call(callee, []) = expr.kind else {
+            return None;
+        };
+        let E::Path(ref path) = callee.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::AssocFn, method) = self.check.qpath_res(path, callee.hir_id) else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let weak = self.check.expr_ty(expr);
+        self.program.types.weak_target(weak)?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let adt = weak.ty_adt_def()?.did();
+        let default = tcx.get_diagnostic_item(sym::default_fn)?;
+        let provider = ty::Instance::try_resolve(tcx, env, default, tcx.mk_args(&[weak.into()]))
+            .ok()??
+            .def_id();
+        let args = self.check.node_args(callee.hir_id);
+        let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+        if !self.check.expr_adjustments(expr).is_empty()
+            || !self.check.expr_adjustments(callee).is_empty()
+            || provider.krate != adt.krate
+        {
+            return None;
+        }
+        let empty = constant_adt_result(tcx, provider, adt)?;
+        if method == default && instance.def_id() == provider {
+            return Some(());
+        }
+        (instance.def_id() == method
+            && tcx.trait_of_assoc(method).is_none()
+            && tcx
+                .type_of(tcx.impl_of_assoc(method)?)
+                .skip_binder()
+                .ty_adt_def()?
+                .did()
+                == adt
+            && constant_adt_result(tcx, method, adt)? == empty)
+            .then_some(())
+    }
+
     pub(super) fn empty_partial_is_inert(&self, value: Ty<'tcx>) -> bool {
         Partial::new(self, value).is_some()
     }
