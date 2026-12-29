@@ -992,6 +992,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                     return Ok(value);
                 }
+                // Virtual closure-bearing values never duplicate: they do
+                // not materialise at all, so neither the affine pass-through
+                // question nor the clone fallback applies to them. Moving
+                // the shape forward unchanged preserves the identity the
+                // invocation path resolves.
+                if self.machine && Self::shape_bears_closure(&value.shape) {
+                    return Ok(value);
+                }
                 // A structural aggregate move transfers its fields. In
                 // particular a mutable-reference field is an alias and can
                 // never be cloned merely to satisfy the affine machine
