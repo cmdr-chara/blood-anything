@@ -7581,6 +7581,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 return Ok(format!("{container}.new()"));
             }
+            // VecDeque/LinkedList default on the vector emulation: the empty
+            // vector, exactly as the standard structural impl produces. Only
+            // std's own impl can exist for these types.
+            if let ty::Adt(def, params) = out.kind()
+                && tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+            {
+                let elem = self.ty(params.type_at(0))?;
+                let inner = self.unique_local(format!("baDequeDefault{}", e.hir_id.local_id.as_u32()));
+                return Ok(format!(
+                    "{{ let {inner}: Vec<{elem}> = [] {inner} }}"
+                ));
+            }
         }
         // hasher is never spelled out in a new/with_capacity call, so the
         // receiver type alone decides.
