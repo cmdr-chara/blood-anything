@@ -2157,6 +2157,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{operation}.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
     }
 
+    fn normalized_item(&self, assoc: DefId, owner: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let projected = Ty::new_projection(self.tcx, ty::IsRigid::No, assoc, [owner]);
+        self.tcx.try_normalize_erasing_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            ty::Unnormalized::new_wip(projected),
+        ).ok()
+    }
+
     // The iterator may override fold, even when next is also available.
     // Dispatch on its actual type and pass the callback itself exactly once.
     fn forward_fold(
@@ -2215,11 +2223,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let item = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
-        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [iterator]);
-        let item = tcx.try_normalize_erasing_regions(
-            ty::TypingEnv::post_analysis(tcx, self.id),
-            ty::Unnormalized::new_wip(projected),
-        ).ok()?;
+        let item = self.normalized_item(item, iterator)?;
         if closure {
             if !matches!(init.kind, E::Tup([]))
                 || !matches!(item.kind(), ty::Tuple(fields) if !fields.is_empty()
@@ -2256,6 +2260,95 @@ impl<'tcx> Lower<'_, 'tcx> {
         })())
     }
 
+    // Extend can observe the exact source type. A collection passed as its
+    // own source determines the element type through IntoIterator::Item.
+    fn extend_self(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let site = self.check.node_args(expr.hir_id);
+        let owner = site.type_at(0);
+        if !self.key.is_original()
+            || !self.projected_receiver(owner)
+            || self.check.expr_ty(receiver) != owner
+            || self.check.expr_ty(source) != owner
+            || site.type_at(2) != owner
+            || self.expr_local(receiver).is_none()
+            || self.expr_local(source).is_none()
+            || !self.check.expr_adjustments(source).is_empty()
+            || self.program.types.is_copy(owner)
+        {
+            return None;
+        }
+        let into = tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
+        let item = crate::types::associated_types(tcx, into).into_iter()
+            .find(|&id| tcx.item_name(id).as_str() == "Item")?;
+        if site.type_at(1) != self.normalized_item(item, owner)? {
+            return None;
+        }
+        Some((|| {
+            let place = self.exclusive_place(receiver, &mut Vec::new())?.ok_or("extension place")?;
+            let value = self.value(source)?;
+            let witness = tcx.mk_args(&[owner.into()]);
+            self.method_witnesses.push((rustc_span::Symbol::intern("BaExtendSelf"), witness));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "BaExtendSelf".into(),
+                "pub trait BaExtendSelf {\n    fn extend(mut collection: Self, move source: Self)\n}".into(),
+            );
+            Ok(format!("BaExtendSelf.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
+        })())
+    }
+
+    // Pass the closure to the cursor's reduce implementation. Even a cursor
+    // with a known next method can override reduce and skip calls to it.
+    fn forward_reduce(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let site = self.check.node_args(expr.hir_id);
+        let cursor = self.check.expr_ty(receiver);
+        let E::Closure(closure) = callback.kind else { return None };
+        if !self.key.is_original()
+            || !tcx.closure_captures(closure.def_id).is_empty()
+            || !matches!(cursor.kind(), ty::Param(_) | ty::Alias(..))
+            || site.type_at(0) != cursor
+            || site.type_at(1) != self.check.expr_ty(callback)
+            || !self.check.expr_adjustments(receiver).is_empty()
+            || !self.check.expr_adjustments(callback).is_empty()
+            || self.program.types.is_copy(cursor)
+        {
+            return None;
+        }
+        let ty::Adt(def, args) = *self.check.expr_ty(expr).kind() else { return None };
+        let assoc = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+        let item = self.normalized_item(assoc, cursor)?;
+        if !tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            || args.type_at(0) != item
+            || !matches!(item.kind(), ty::Param(_) | ty::Alias(..))
+            || self.program.types.is_copy(item)
+        {
+            return None;
+        }
+        Some((|| {
+            let owner = self.ty(cursor)?;
+            let source = self.value(receiver)?;
+            let f = self.closure_literal(callback, Some(&[true, true]))?;
+            let witness = tcx.mk_args(&[cursor.into(), item.into()]);
+            self.method_witnesses.push((rustc_span::Symbol::intern("BaIteratorReduce"), witness));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "BaIteratorReduce".into(),
+                "pub trait BaIteratorReduce<A> {\n    fn reduce(move iter: Self, f: (move A, move A) -> A) -> Option<A>\n}".into(),
+            );
+            Ok(format!("BaIteratorReduce.reduce<{owner}>(move {source}, {f})"))
+        })())
+    }
+
     pub(super) fn trait_operation(&mut self, e: &'tcx Expr<'tcx>, capture: bool) -> Option<Code> {
         let E::MethodCall(_, receiver, args, _) = e.kind else {
             return None;
@@ -2282,6 +2375,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let receiver_ty = self.check.expr_ty(receiver);
+        if let [source] = args
+            && crate::types::extend_method(self.tcx, method)
+            && let Some(code) = self.extend_self(e, receiver, source)
+        {
+            return Some(code);
+        }
+        if let [callback] = args
+            && self.iterator_method(e, "reduce")
+            && let Some(code) = self.forward_reduce(e, receiver, callback)
+        {
+            return Some(code);
+        }
         if matches!(receiver_ty.peel_refs().kind(), ty::Param(_))
             && let Some((item, operation)) = crate::types::extend_singleton(self.tcx, &self.check, method, args)
         {
@@ -2524,7 +2629,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !matches!(sig.inputs(), [arg] if arg.is_param(from)) || !sig.output().is_param(to) {
             return None;
         }
-        tcx.param_env(self.id).caller_bounds().find_map(|clause| {
+        self.exact_projection_bound(tr, site)
+    }
+
+    pub(super) fn exact_projection_bound(
+        &self,
+        tr: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> Option<(String, ty::TraitRef<'tcx>)> {
+        self.tcx.param_env(self.id).caller_bounds().find_map(|clause| {
             let bound = clause.as_trait_clause()?.no_bound_vars()?;
             if bound.polarity != ty::ClausePolarity::Positive
                 || bound.def_id() != tr
@@ -3134,7 +3247,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(bound) = projected_bound {
             self.propagated_refs.borrow_mut().push(bound);
         }
-        let direct_bound = self.projected_conversion_bound(tr, method, site);
+        let direct_bound = if tcx.is_diagnostic_item(rustc_span::sym::default_fn, method) {
+            self.exact_projection_bound(tr, site)
+        } else {
+            self.projected_conversion_bound(tr, method, site)
+        };
         let mut direct_projection_implementor = None;
         let projection_receiver = args
             .first()

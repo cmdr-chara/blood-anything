@@ -10880,13 +10880,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             "Set.new()".into()
         } else if types.tree_map(payload) {
             "[]".into()
-        } else if matches!(payload.kind(), ty::Param(_))
-            && self.tcx.type_is_copy_modulo_regions(
-                ty::TypingEnv::post_analysis(self.tcx, self.id),
-                payload,
-            )
-            && let Some(method) = self.tcx.get_diagnostic_item(sym::default_fn)
-            && let Some(owner) = self.bound_trait(method, payload)
+        } else if let Some(method) = self.tcx.get_diagnostic_item(sym::default_fn)
+            && let Some(owner) = self.tcx.trait_of_assoc(method)
+            && (self.projected_receiver(payload)
+                && self.exact_projection_bound(owner, self.tcx.mk_args(&[payload.into()])).is_some()
+                || matches!(payload.kind(), ty::Param(_))
+                    && self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        payload,
+                    )
+                    && self.bound_trait(method, payload).is_some())
         {
             // Default belongs to the payload, not Option. Keep dispatch in
             // the None arm so the implementation only runs on that path.

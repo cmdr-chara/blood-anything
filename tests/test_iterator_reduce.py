@@ -180,6 +180,127 @@ def blood_test_and_check(test, root, port):
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class IteratorReduce(unittest.TestCase):
+    def test_reduce_projected_item_forwards_override_and_default(self):
+        source = r"""
+pub fn combine<I>(input: I) -> I::Item
+where
+    I: IntoIterator,
+    I::Item: Default + IntoIterator + Extend<<I::Item as IntoIterator>::Item>,
+{
+    input.into_iter().reduce(|mut first, next| {
+        first.extend(next);
+        first
+    }).unwrap_or_default()
+}
+
+pub fn forward<J>(input: J) -> J::Item
+where
+    J: IntoIterator,
+    J::Item: Default + IntoIterator + Extend<<J::Item as IntoIterator>::Item>,
+{
+    combine(input)
+}
+
+pub fn nested<K>(input: K) -> K::Item
+where
+    K: IntoIterator,
+    K::Item: Default + IntoIterator + Extend<<K::Item as IntoIterator>::Item>,
+{
+    forward(input)
+}
+
+pub fn captured<I: Iterator>(it: I, calls: &mut usize) -> Option<I::Item> {
+    it.reduce(|a, _| { *calls += 1; a })
+}
+"""
+        oracle = r"""
+struct Bag(i32);
+impl Default for Bag {
+    fn default() -> Self { Bag(-1) }
+}
+impl IntoIterator for Bag {
+    type Item = i32;
+    type IntoIter = std::iter::Once<i32>;
+    fn into_iter(self) -> Self::IntoIter { std::iter::once(self.0) }
+}
+impl Extend<i32> for Bag {
+    fn extend<T: IntoIterator<Item=i32>>(&mut self, input: T) {
+        for value in input { self.0 = self.0 * 10 + value; }
+    }
+}
+struct Cursor(i32);
+impl Iterator for Cursor {
+    type Item = Bag;
+    fn next(&mut self) -> Option<Bag> { panic!("unexpected next") }
+    fn reduce<F: FnMut(Bag, Bag) -> Bag>(self, f: F) -> Option<Bag> {
+        (1..=self.0).rev().map(Bag).reduce(f)
+    }
+}
+fn main() {
+    for n in 0..=6 {
+        let result = combine(Cursor(n)).0;
+        assert_eq!(forward(Cursor(n)).0, result);
+        assert_eq!(nested(Cursor(n)).0, result);
+        println!("{result}");
+    }
+}
+"""
+        witnesses = r"""namespace baport
+pub struct Bag { value: i32 }
+pub struct Cursor { count: i32 }
+impl BaTrait_std_default_Default for Bag {
+    fn default() -> Self { Bag { value: -1 } }
+}
+impl BaExtendSelf for Bag {
+    fn extend(mut collection: Self, move source: Self) {
+        collection.value = collection.value * 10 + source.value
+    }
+}
+impl BaTrait_std_iter_IntoIterator<Bag, Cursor> for Cursor {
+    fn into_iter(move arg0: Self) -> Cursor { arg0 }
+}
+impl BaTrait_std_iter_Iterator<Bag> for Cursor {}
+impl BaIteratorReduce<Bag> for Cursor {
+    fn reduce(move iter: Self, f: (move Bag, move Bag) -> Bag) -> Option<Bag> {
+        if iter.count == 0 { return .None }
+        let result = Bag { value: iter.count }
+        let i = iter.count - 1
+        while i > 0 {
+            result = f(move result, Bag { value: i })
+            i = i - 1
+        }
+        .Some(move result)
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "oracle.rs").write_text(source + oracle)
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", "oracle.rs"],
+                cwd=root, check=True,
+            )
+            expected = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            self.assertEqual(len(expected), 7)
+            port = root / "port"
+            (root / "combine.rs").write_text(source)
+            subprocess.run([*CLI, root / "combine.rs", port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["rust"]: item for item in report["functions"]}
+            self.assertIn("capture", items["captured"]["todo"])
+            checks = []
+            for name in ("combine", "forward", "nested"):
+                self.assertIsNone(items[name]["todo"], name)
+                for n, value in enumerate(expected):
+                    call = f"{name}<Bag, Cursor, Cursor>(Cursor {{ count: {n} }})"
+                    checks.append(f"    assert {call}.value == {value}")
+            test = port / "combine_test.blood"
+            test.write_text(witnesses + 'test "projected reduce" {\n' + "\n".join(checks) + "\n}\n")
+            native, check = blood_test_and_check(test, root, port)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+
     def test_reduce_generic_composite_callback_effects_and_negatives(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
