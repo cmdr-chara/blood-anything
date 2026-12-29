@@ -1132,6 +1132,13 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
     out
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum DerivedCloneSemantics {
+    CopyWholesale,
+    Fieldwise,
+    Unknown,
+}
+
 pub struct Types<'tcx> {
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub vector_trees: HashMap<DefId, VectorTree>,
@@ -1655,6 +1662,179 @@ impl<'tcx> Types<'tcx> {
     // A local Clone for a wrapper can be as inert as a derive. Verify a
     // single record construction, copying or cloning each corresponding
     // field. The caller checks the entire tree for custom field effects.
+    // Semantics of the actual derive-generated clone body, proven from its
+    // HIR rather than from predicates on the type: rustc emits a wholesale
+    // copy for the Copy fast path (`let _: AssertParamIsClone<..>; *self`)
+    // and a fieldwise dispatch otherwise. Anything else is not a derive
+    // clone body this translation can stand behind.
+    pub(crate) fn derived_clone_semantics(&self, method: DefId) -> DerivedCloneSemantics {
+        let Some(local) = method.as_local() else { return DerivedCloneSemantics::Unknown };
+        let body = self.tcx.hir_body_owned_by(local);
+        let [param] = body.params else { return DerivedCloneSemantics::Unknown };
+        let hir::PatKind::Binding(_, binding, _, None) = param.pat.kind else {
+            return DerivedCloneSemantics::Unknown;
+        };
+        let hir::ExprKind::Block(block, None) = body.value.kind else {
+            return DerivedCloneSemantics::Unknown;
+        };
+        let check = self.tcx.typeck(local);
+        let is_self_deref = |expr: &hir::Expr<'_>| {
+            matches!(expr.kind, hir::ExprKind::Unary(hir::UnOp::Deref, inner)
+                if matches!(inner.kind, hir::ExprKind::Path(ref path)
+                    if check.qpath_res(path, inner.hir_id) == hir::def::Res::Local(binding)))
+        };
+        // The Copy fast path asserts every parameter is Clone and copies
+        // the receiver bitwise. The assertions are type-only bindings with
+        // no initializer at all, so they cannot compute anything: a body of
+        // pure assertions followed by *self is the wholesale copy, however
+        // rustc happened to spell it.
+        let assertions_only = block.stmts.iter().all(|stmt| {
+            let hir::StmtKind::Let(let_stmt) = stmt.kind else { return false };
+            let_stmt.init.is_none() && let_stmt.ty.is_some()
+        });
+        if let Some(tail) = block.expr {
+            if assertions_only && is_self_deref(tail) {
+                return DerivedCloneSemantics::CopyWholesale;
+            }
+            if block.stmts.is_empty() && matches!(tail.kind, hir::ExprKind::Struct(..) | hir::ExprKind::Call(..)) {
+                // Struct fieldwise derive: the constructor lists every
+                // field in declaration order and each value is the UFCS
+                // Clone::clone of a shared reference to that same field of
+                // the receiver.
+                if self.struct_clone_body_fieldwise(tail, binding, check) {
+                    return DerivedCloneSemantics::Fieldwise;
+                }
+            }
+            if block.stmts.is_empty() && matches!(tail.kind, hir::ExprKind::Match(..)) {
+                // Enum fieldwise derive: each arm clones the variant's
+                // fields in order and rebuilds the same variant.
+                if self.enum_clone_body_fieldwise(method, tail, binding, check) {
+                    return DerivedCloneSemantics::Fieldwise;
+                }
+            }
+        }
+        DerivedCloneSemantics::Unknown
+    }
+
+    // A Clone::clone call of a shared borrow of the receiver's own field.
+    fn fieldwise_clone_of_receiver_field(
+        &self,
+        expr: &hir::Expr<'_>,
+        field_name: rustc_span::Symbol,
+        binding: hir::HirId,
+        check: &rustc_middle::ty::TypeckResults<'_>,
+    ) -> bool {
+        let Some(clone_fn) = self.tcx.lang_items().clone_fn() else { return false };
+        let hir::ExprKind::Call(callee, [source]) = expr.kind else { return false };
+        if check.type_dependent_def_id(expr.hir_id) != Some(clone_fn)
+            && check.type_dependent_def_id(callee.hir_id) != Some(clone_fn)
+            && !matches!(callee.kind, hir::ExprKind::Path(ref path)
+                if matches!(check.qpath_res(path, callee.hir_id), hir::def::Res::Def(_, id) if id == clone_fn))
+        {
+            return false;
+        }
+        let hir::ExprKind::AddrOf(_, hir::Mutability::Not, inner) = source.kind else {
+            return false;
+        };
+        let hir::ExprKind::Field(base, name) = inner.kind else { return false };
+        name.name == field_name
+            && matches!(base.kind, hir::ExprKind::Path(ref path)
+                if check.qpath_res(path, base.hir_id) == hir::def::Res::Local(binding))
+    }
+
+    fn struct_clone_body_fieldwise(
+        &self,
+        tail: &hir::Expr<'_>,
+        binding: hir::HirId,
+        check: &rustc_middle::ty::TypeckResults<'_>,
+    ) -> bool {
+        let Some(record) = check.expr_ty(tail).ty_adt_def() else { return false };
+        if !record.is_struct() {
+            return false;
+        }
+        match tail.kind {
+            hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) => {
+                if fields.len() != record.all_fields().count() {
+                    return false;
+                }
+                fields.iter().zip(record.all_fields()).all(|(field, expected)| {
+                    field.ident.name == expected.name
+                        && self.fieldwise_clone_of_receiver_field(
+                            field.expr, expected.name, binding, check,
+                        )
+                })
+            }
+            // Tuple structs construct positionally through the constructor.
+            hir::ExprKind::Call(_, values) => {
+                let declared: Vec<_> = record.non_enum_variant().fields.iter().collect();
+                values.len() == declared.len()
+                    && values.iter().zip(declared).all(|(value, expected)| {
+                        self.fieldwise_clone_of_receiver_field(
+                            value, expected.name, binding, check,
+                        )
+                    })
+            }
+            _ => false,
+        }
+    }
+
+    fn enum_clone_body_fieldwise(
+        &self,
+        method: DefId,
+        tail: &hir::Expr<'_>,
+        binding: hir::HirId,
+        check: &rustc_middle::ty::TypeckResults<'_>,
+    ) -> bool {
+        let hir::ExprKind::Match(scrutinee, arms, hir::MatchSource::Normal) = tail.kind else {
+            return false;
+        };
+        let is_self = matches!(scrutinee.kind, hir::ExprKind::Path(ref path)
+            if check.qpath_res(path, scrutinee.hir_id) == hir::def::Res::Local(binding));
+        if !is_self {
+            return false;
+        }
+        let Some(clone_fn) = self.tcx.lang_items().clone_fn() else { return false };
+        // A UFCS Clone::clone whose single argument is one of the arm's
+        // pattern bindings: the value cloned is exactly the payload field.
+        let clones_binding = |expr: &hir::Expr<'_>, bindings: &[hir::HirId]| {
+            let hir::ExprKind::Call(callee, [source]) = expr.kind else { return false };
+            let is_clone = check.type_dependent_def_id(callee.hir_id) == Some(clone_fn)
+                || matches!(callee.kind, hir::ExprKind::Path(ref path)
+                    if matches!(check.qpath_res(path, callee.hir_id), hir::def::Res::Def(_, id) if id == clone_fn));
+            is_clone
+                && matches!(source.kind, hir::ExprKind::Path(ref path)
+                    if matches!(check.qpath_res(path, source.hir_id), hir::def::Res::Local(local)
+                        if bindings.contains(&local)))
+        };
+        arms.iter().all(|arm| {
+            let bindings: Vec<hir::HirId> = {
+                let mut found = Vec::new();
+                arm.pat.walk_short(|pat| {
+                    if let hir::PatKind::Binding(_, local, _, None) = pat.kind {
+                        found.push(local);
+                    }
+                    true
+                });
+                found
+            };
+            match arm.body.kind {
+                // Unit variants rebuild without any field.
+                hir::ExprKind::Path(..) => bindings.is_empty(),
+                // Struct variants clone each field binding exactly once.
+                hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) => {
+                    fields.len() == bindings.len()
+                        && fields.iter().all(|field| clones_binding(field.expr, &bindings))
+                }
+                // Tuple variants clone the bindings positionally.
+                hir::ExprKind::Call(_, values) => {
+                    values.len() == bindings.len()
+                        && values.iter().all(|value| clones_binding(value, &bindings))
+                }
+                _ => false,
+            }
+        })
+    }
+
     pub(crate) fn structural_clone_body(&self, method: DefId) -> bool {
         let Some(local) = method.as_local() else { return false };
         let body = self.tcx.hir_body_owned_by(local);
