@@ -17,11 +17,31 @@ use std::hash::{Hash, Hasher};
 pub fn hash_u16(x: u16) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
 pub fn hash_u32(x: u32) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
 pub fn hash_u64(x: u64) -> u64 { let mut h = DefaultHasher::new(); x.hash(&mut h); h.finish() }
+
+pub struct ProbeHasher { pub acc: u64 }
+impl Hasher for ProbeHasher {
+    fn finish(&self) -> u64 { self.acc }
+    fn write(&mut self, bytes: &[u8]) {
+        self.acc = self.acc.wrapping_mul(256).wrapping_add(bytes.len() as u64);
+        for (i, b) in bytes.iter().enumerate() {
+            self.acc = self.acc.wrapping_mul(256).wrapping_add((*b as u64).wrapping_add(i as u64));
+        }
+    }
+}
+pub fn probe_hash_u32(x: u32) -> u64 { let mut h = ProbeHasher { acc: 1 }; x.hash(&mut h); h.finish() }
+pub fn probe_hash_u64(x: u64) -> u64 { let mut h = ProbeHasher { acc: 1 }; x.hash(&mut h); h.finish() }
 '''
 
 ORACLE = '''
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
+fn probe_write(acc: u64, bytes: &[u8]) -> u64 {
+    let mut acc = acc.wrapping_mul(256).wrapping_add(bytes.len() as u64);
+    for (i, b) in bytes.iter().enumerate() {
+        acc = acc.wrapping_mul(256).wrapping_add((*b as u64).wrapping_add(i as u64));
+    }
+    acc
+}
 fn main() {
     for x in [0u16, 1, 0x1234, u16::MAX] {
         let mut h = DefaultHasher::new();
@@ -37,6 +57,12 @@ fn main() {
         let mut h = DefaultHasher::new();
         h.write(&x.to_be_bytes());
         println!("u64:{}:{}", x, h.finish());
+    }
+    for x in [0u32, 1, 0x12345678, u32::MAX] {
+        println!("pu32:{}:{}", x, probe_write(1, &x.to_be_bytes()));
+    }
+    for x in [0u64, 1, 0x123456789abcdef0, u64::MAX] {
+        println!("pu64:{}:{}", x, probe_write(1, &x.to_be_bytes()));
     }
 }
 '''
@@ -91,7 +117,11 @@ class HashBigEndianTarget(unittest.TestCase):
         assertions = []
         for row in oracle.stdout.strip().splitlines():
             width, value, expected = row.split(":")
-            assertions.append(f"    assert hash_{width}({value}{width}) == {expected}u64")
+            if width.startswith("p"):
+                width = width[1:]
+                assertions.append(f"    assert probe_hash_{width}({value}{width}) == {expected}u64")
+            else:
+                assertions.append(f"    assert hash_{width}({value}{width}) == {expected}u64")
         work = tmp / "work"
         work.mkdir()
         shutil.copy(out / "package.blood", work / "package.blood")

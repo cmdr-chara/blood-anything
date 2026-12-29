@@ -12434,10 +12434,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut methods = Vec::new();
             for (needle, signature, helper) in [
                 ("BaTrait_std_hash_Hasher.write(", "fn write(mut arg0: Self, arg1: [u8]) -> ()", "baSipWrite(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, move arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u16(", "fn write_u16(mut arg0: Self, move arg1: u16) -> ()", "baSipWriteU16(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, move arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
-                ("BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, move arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u16(", "fn write_u16(mut arg0: Self, arg1: u16) -> ()", "baSipWriteU16(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
             ] {
                 if used_external.contains(needle) {
                     methods.push(format!("{signature} {{
