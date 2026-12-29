@@ -601,8 +601,14 @@ mod writers {
             println!("        .Ok(())\n    }}\n}}");
         }
         if let Some((tr, wrapper)) = seek {
+            // Seek's default stream_position calls seek(Current(0)).
+            // Sink counts that call and returns zero for non-Start seeks.
+            println!("impl {tr} for Sink {{");
+            println!("    fn stream_position(mut s: Self) -> std.Result<u64, {wrapper}> {{");
+            step(wrapper);
+            println!("        .Ok(0)\n    }}");
             println!(
-                "impl {tr} for Sink {{\n    fn seek(mut s: Self, move to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
+                "    fn seek(mut s: Self, move to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
             );
             step(wrapper);
             println!(

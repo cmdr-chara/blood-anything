@@ -3766,6 +3766,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
         let mut copied_elements = HashSet::new();
         let mut receiver_binding = None;
+        let mut range_bounds = Vec::new();
         if site_override.is_none()
             && let Some((reader, target)) = self.projected_deref_read(e)
             && reader == tr
@@ -3813,6 +3814,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .ok_or("raw byte buffer provenance")?;
                     let base = self.expr(source)?;
                     format!("({base})[..]")
+                } else if let Some(alias) = self.mutable_range_alias(arg)
+                    && matches!(declaration_sig.inputs()[index].kind(),
+                        ty::Ref(_, slice, hir::Mutability::Mut) if slice.is_slice())
+                {
+                    // A bound can read the owner's length. Evaluate the
+                    // disjoint range before borrowing the owner exclusively.
+                    let n = arg.hir_id.local_id.as_u32();
+                    let start = self.unique_local(format!("baStart{n}"));
+                    let end = self.unique_local(format!("baEnd{n}"));
+                    range_bounds.push(format!("let {start}: u64 = {}", alias.start));
+                    range_bounds.push(format!("let {end}: u64 = {}", alias.end));
+                    format!("{}[{start}..{end}]", alias.base)
                 } else if let Some(assoc) = self.byte_buffer_projection(self.check.expr_ty(arg)) {
                     let formal = declaration_sig.inputs()[index];
                     if self.byte_buffer_projection(formal) != Some(assoc)
@@ -4823,6 +4836,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{owner_name}.{name}({})", values.join(", "))
             };
+        if !range_bounds.is_empty() {
+            range_bounds.push(call);
+            call = super::block(&range_bounds);
+        }
         if let Some(binding) = receiver_binding {
             call = format!("{{ {binding}; {call} }}");
         }

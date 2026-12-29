@@ -974,6 +974,11 @@ impl Write for Tape {
     }
 }
 impl Seek for Tape {
+    fn stream_position(&mut self) -> std::io::Result<u64> {
+        self.step()?;
+        Ok(self.at as u64)
+    }
+
     fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
         self.step()?;
         let SeekFrom::Start(n) = to else { panic!() };
@@ -1010,6 +1015,10 @@ impl BaTrait_std_io_Write for WitnessTape {
     }
 }
 impl BaTrait_std_io_Seek for WitnessTape {
+    fn stream_position(mut arg0: Self) -> std.Result<u64, BaIoError> {
+        if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        .Ok(arg0.at)
+    }
     fn seek(mut arg0: Self, move arg1: Ext_std__io__SeekFrom) -> std.Result<u64, BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         match arg1 { .Start { field0: n } => { arg0.at = n

@@ -361,6 +361,9 @@ class ReborrowWitnessTest(unittest.TestCase):
         self.assertIn("Decoder_R__read_header", names)
         self.assertIn("fill_array", names)
         self.assertIn("fill_slice", names)
+        self.assertIn("read_prefix", names)
+        self.assertIn("read_suffix", names)
+        self.assertNotIn("escape_last", names)
         port = Path(out, "port.blood").read_text()
         for name in ("fill_custom", "fill_prefix"):
             self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
@@ -393,6 +396,20 @@ test "full slices write into the original array and caller slice" {
     let c = try fill_array<Feed>(mut f)
     assert match c { .Ok(_) => false, .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof }
 }
+test "split endpoints share the caller buffer and respect read errors" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
+    let empty: Vec<u8> = []
+    assert match (try read_prefix<Feed>(mut f, mut empty[..])) { .Ok(_) => true, _ => false }
+    assert f.pos == 0
+    let buf: [u8; 3] = [11, 12, 13]
+    assert match (try read_prefix<Feed>(mut f, mut buf)) { .Ok(_) => true, _ => false }
+    assert buf[0] == 7 && buf[1] == 8 && buf[2] == 0 && f.pos == 2
+    assert match (try read_suffix<Feed>(mut f, mut buf)) { .Ok(_) => true, _ => false }
+    assert buf[0] == 0 && buf[1] == 9 && buf[2] == 10 && f.pos == 4
+    let result = try read_prefix<Feed>(mut f, mut buf)
+    assert match result { .Ok(_) => false, .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof }
+    assert buf[2] == 10 && f.pos == 4
+}
 test "reborrow read_exact fills place and short read fails" {
     let d = Decoder { reader: Feed { bytes: [7, 8, 9, 10], pos: 0 } }
     let rv = (try Decoder_R__read_header<Feed>(mut d))
@@ -412,12 +429,26 @@ test "reborrow read_exact fills place and short read fails" {
             cwd=out, capture_output=True,
         )
         output = r.stdout + r.stderr
-        self.assertIn(b"passed=2", output, output[-400:])
-        self.assertIn(b"failed=0", output, output[-400:])
-        self.assertIn(b"refused=0", output, output[-400:])
+        self.assertIn(b"picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", output, output[-1000:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
+pub fn read_prefix<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
+    let Some((last, head)) = buf.split_last_mut() else { return Ok(()) };
+    r.read_exact(head)?;
+    *last = 0;
+    Ok(())
+}
+pub fn read_suffix<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
+    let Some((first, tail)) = buf.split_first_mut() else { return Ok(()) };
+    r.read_exact(tail)?;
+    *first = 0;
+    Ok(())
+}
+pub fn escape_last(buf: &mut [u8]) -> Option<&mut u8> {
+    let Some((last, _head)) = buf.split_last_mut() else { return None };
+    Some(last)
+}
 pub fn fill_array<R: Read>(r: &mut R) -> io::Result<u8> {
     let mut buf = [0u8; 2];
     r.read_exact(&mut buf[..])?;

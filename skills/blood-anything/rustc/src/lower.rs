@@ -1924,6 +1924,73 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(true)
     }
 
+    // A let-else separates a single element from the remaining disjoint
+    // slice. Both places still refer to the caller's original storage.
+    fn mutable_split_end(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        fallback: &'tcx hir::Block<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, owner, [], _) = init.kind else {
+            return Ok(None);
+        };
+        let Some(method) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(None);
+        };
+        if !self.inherent_slice_method(method, &["split_last_mut", "split_first_mut"]) {
+            return Ok(None);
+        }
+        let Some(inner) = self.some_payload(pat) else {
+            return Ok(None);
+        };
+        let PatKind::Tuple([item, rest], dots) = inner.kind else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, item, _, None) = item.kind else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, rest, _, None) = rest.kind else {
+            return Ok(None);
+        };
+        let ty::Slice(element) = *self.check.expr_ty(owner).peel_refs().kind() else {
+            return Err("mutable split endpoint receiver".into());
+        };
+        if dots.as_opt_usize().is_some()
+            || !element.is_primitive()
+            || !matches!(owner.kind, E::Path(_))
+            || self.mutable_range_alias(owner).is_some()
+            || self.mutable_slice_chunk(owner).is_some()
+        {
+            return Err("mutable split endpoint place".into());
+        }
+        let mut scan = PayloadUses::new(self, item);
+        intravisit::Visitor::visit_block(&mut scan, block);
+        if scan.violation {
+            return Err("mutable split endpoint escape".into());
+        }
+        let mut setup = Vec::new();
+        let base = self
+            .exclusive_place(owner, &mut setup)?
+            .ok_or("mutable split endpoint owner")?;
+        if !setup.is_empty() {
+            return Err("computed mutable split endpoint".into());
+        }
+        let failure = self.statements(fallback)?;
+        let len = format!("{base}.len()");
+        let (index, start, end) = if self.tcx.item_name(method).as_str() == "split_last_mut" {
+            let last = format!("({len} - 1)");
+            (last.clone(), "0u64".to_owned(), last)
+        } else {
+            ("0".to_owned(), "1u64".to_owned(), len.clone())
+        };
+        self.bindings.insert(item, format!("{base}[{index}]"));
+        self.mutable_range_aliases
+            .insert(rest, MutableRangeAlias { base, start, end });
+        Ok(Some(format!("if {len} == 0 {failure}")))
+    }
+
     // Destructuring split_at_mut creates two disjoint symbolic windows over
     // the original storage. The split itself is a checked division, not a
     // copy: writes through either part must remain writes to the owner.
@@ -10390,6 +10457,12 @@ let {pair} = {value}[{at}].clone()
                             local.pat.kind
                         && self.let_unwrapped_payload(b, key, init, &mut lines)?
                     {
+                        continue;
+                    }
+                    if let (Some(init), Some(fallback)) = (local.init, local.els)
+                        && let Some(line) = self.mutable_split_end(b, local.pat, init, fallback)?
+                    {
+                        lines.push(line);
                         continue;
                     }
                     if let (Some(init), Some(fallback)) = (local.init, local.els)
