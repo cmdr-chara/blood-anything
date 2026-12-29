@@ -76,6 +76,46 @@ test "conversion evaluates input once" {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_infallible_conversion_with_mapped_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "mapped.rs"
+            port = root / "port"
+            source.write_text(r"""
+pub fn mapped(x: &mut u8) -> Result<i32, u16> {
+    Ok(i32::try_from({ *x += 1; *x }).map_err(|_| 7u8)?)
+}
+pub fn via_into(x: i16) -> Result<i64, u16> {
+    Ok(x.try_into().map_err(|_| 7u8)?)
+}
+pub fn effectful_callee(x: &mut u8) -> Result<i32, u16> {
+    Ok(({ *x += 1; i32::try_from })(*x).map_err(|_| 7u8)?)
+}
+pub fn narrow(x: u32) -> Result<u8, u16> {
+    Ok(x.try_into().map_err(|_| 7u8)?)
+}
+pub fn captured(x: u8, code: u8) -> Result<u32, u16> {
+    Ok(x.try_into().map_err(|_| code)?)
+}
+""")
+            report = self.translate(source, port)
+            self.assertCountEqual(report["symbols"], ["mapped", "via_into"])
+            self.assertEqual(report["blocked"], 3)
+            (port / "mapped_test.blood").write_text("""namespace baport
+
+test "mapped conversion evaluates the operand once" {
+    let x: u8 = 254
+    assert match (try mapped(mut x)) { .Ok(n) => n == 255, _ => false }
+    assert x == 255
+    assert match (try via_into(-32768)) { .Ok(n) => n == -32768, _ => false }
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", result.stdout + result.stderr)
+
     def test_all_integer_conversion_pairs_pass_blood_check(self):
         types = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"]
         with tempfile.TemporaryDirectory() as temporary:

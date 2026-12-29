@@ -106,17 +106,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    // A primitive integer `TryFrom` conversion consumed only by a refutable
-    // `Ok`/`Err` test can use a unit stand-in for the error payload. Coherence
-    // fixes the primitive conversion semantics, and the caller-side pattern
-    // proof shows that the real error value cannot be observed or escape.
-    pub(super) fn integer_try_from_unobserved(
-        &mut self,
+    fn integer_conversion(
+        &self,
         conversion: &'tcx Expr<'tcx>,
-        pat: &'tcx Pat<'tcx>,
-    ) -> Result<Option<String>, String> {
+    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
         let mut value = None;
         if let E::Call(fun, [input]) = conversion.kind
+            && matches!(fun.kind, E::Path(_))
             && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
             && self
                 .tcx
@@ -134,16 +130,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             value = Some(input);
         }
-        let Some(value) = value else {
-            return Ok(None);
+        let value = value?;
+        let (dest, _) = result_parts(self.tcx, self.check.expr_ty(conversion))?;
+        let source = self.check.expr_ty(value);
+        (source.is_integral() && dest.is_integral()).then_some((value, dest))
+    }
+
+    // Neither map_err nor the implicit From conversion can run when every
+    // source value fits. Constructing the mapper must also be unobservable.
+    pub(super) fn infallible_mapped_integer(&mut self, expr: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, conversion, [mapper], _) = expr.kind else {
+            return None;
         };
-        let Some((dest, _)) = result_parts(self.tcx, self.check.expr_ty(conversion)) else {
+        let method = self.check.type_dependent_def_id(expr.hir_id)?;
+        if method.is_local() || self.tcx.item_name(method).as_str() != "map_err"
+            || self.tcx.trait_of_assoc(method).is_some()
+        {
+            return None;
+        }
+        let E::Closure(closure) = mapper.kind else { return None };
+        if !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return None;
+        }
+        let (value, dest) = self.integer_conversion(conversion)?;
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) || !self.check.expr_adjustments(value).is_empty() {
+            return None;
+        }
+        let (from, signed) = source.int_size_and_signed(self.tcx);
+        let (to, target_signed) = dest.int_size_and_signed(self.tcx);
+        let fits = if signed == target_signed {
+            from <= to
+        } else {
+            target_signed && from < to
+        };
+        fits.then(|| self.integer_try_from_unwrap(value, dest))
+    }
+
+    // A primitive integer `TryFrom` conversion consumed only by a refutable
+    // `Ok`/`Err` test can use a unit stand-in for the error payload. Coherence
+    // fixes the primitive conversion semantics, and the caller-side pattern
+    // proof shows that the real error value cannot be observed or escape.
+    pub(super) fn integer_try_from_unobserved(
+        &mut self,
+        conversion: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some((value, dest)) = self.integer_conversion(conversion) else {
             return Ok(None);
         };
         let source = self.check.expr_ty(value);
-        if !source.is_integral() || !dest.is_integral() {
-            return Ok(None);
-        }
         let constructor = |pat: &'tcx Pat<'tcx>| {
             let PatKind::TupleStruct(path, parts, dots) = pat.kind else {
                 return false;

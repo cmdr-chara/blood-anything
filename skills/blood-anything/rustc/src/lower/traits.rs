@@ -3991,11 +3991,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // Compound-assignment places are indexed only after their
                     // indices were stabilized in receiver-evaluation order.
                     E::Index(..) if self.loan_receivers.contains_key(&peeled.hir_id) => true,
-                    // A full slice of a local array or slice lowers directly to
-                    // a writable view. Custom indexing and computed bounds may
-                    // instead produce a temporary.
-                    E::Index(base, range, _) if self.range_full(range) => {
-                        matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+                    // Direct slices of local storage stay writable. For a
+                    // prefix, require an inert bound and no escaping loan.
+                    E::Index(base, range, _) => {
+                        let prefix = index + 1 == args.len()
+                            && !self.borrowed_ty(sig.output())
+                            && self.check.expr_ty(range).ty_adt_def().is_some_and(|def| {
+                                self.tcx.is_lang_item(def.did(), crate::LangItem::RangeTo)
+                            })
+                            && matches!(range.kind, E::Struct(_, [field], hir::StructTailExpr::None)
+                                if self.expr_local(field.expr).is_some()
+                                    && self.check.expr_ty(field.expr) == self.tcx.types.usize);
+                        (self.range_full(range) || prefix)
+                            && matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
                             && matches!(
                                 self.check.expr_ty(base).peel_refs().kind(),
                                 ty::Array(..) | ty::Slice(_)

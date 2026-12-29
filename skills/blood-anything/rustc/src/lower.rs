@@ -15544,6 +15544,9 @@ let {pair} = {value}[{at}].clone()
                     .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
                     != Some(self.tcx.erase_and_anonymize_regions(error))
                 {
+                    if let Some(converted) = self.infallible_mapped_integer(value) {
+                        return converted;
+                    }
                     // `?` applies From::from to the error before propagating.
                     // When exactly one impl converts the source error into the
                     // function's error type, run it on the failure path alone.

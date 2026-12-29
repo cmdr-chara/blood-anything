@@ -372,7 +372,8 @@ class ReborrowWitnessTest(unittest.TestCase):
         self.assertIn("read_suffix", names)
         self.assertNotIn("escape_last", names)
         port = Path(out, "port.blood").read_text()
-        for name in ("fill_custom", "fill_prefix"):
+        self.assertIn("fill_prefix", names)
+        for name in ("fill_custom", "fill_computed"):
             self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
         test = """namespace baport
 
@@ -413,6 +414,16 @@ test "virtual reads share one exclusive receiver and propagate the second error"
     let second = try read_twice<Feed>(mut f, mut buf)
     assert match second { .Ok(_) => false, .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof }
     assert f.pos == 3 && buf[0] == 8 && buf[1] == 9
+}
+test "a bounded mutable view leaves the tail intact" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 1 }
+    let buf: [u8; 3] = [1, 2, 3]
+    assert match (try fill_prefix<Feed>(mut f, mut buf, 0)) { .Ok(_) => true, _ => false }
+    assert f.pos == 1 && buf[0] == 1
+    assert match (try fill_prefix<Feed>(mut f, mut buf, 2)) { .Ok(_) => true, _ => false }
+    assert f.pos == 3 && buf[0] == 8 && buf[1] == 9 && buf[2] == 3
+    assert match (try fill_prefix<Feed>(mut f, mut buf, 3)) { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
+    assert f.pos == 3 && buf[0] == 8 && buf[1] == 9 && buf[2] == 3
 }
 test "full slices write into the original array and caller slice" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
@@ -458,7 +469,7 @@ test "reborrow read_exact fills place and short read fails" {
             cwd=out, capture_output=True,
         )
         output = r.stdout + r.stderr
-        self.assertIn(b"picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", output, output[-1000:])
+        self.assertIn(b"picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0", output, output[-1000:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
@@ -519,6 +530,9 @@ where B: std::ops::IndexMut<std::ops::RangeFull, Output = [u8]> {
 }
 pub fn fill_prefix<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
     r.read_exact(&mut buf[..n])
+}
+pub fn fill_computed<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
+    r.read_exact(&mut buf[..n + 1])
 }
 pub struct Decoder<R: Read> { reader: R }
 impl<R: Read> Decoder<R> {
