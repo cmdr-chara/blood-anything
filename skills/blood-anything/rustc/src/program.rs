@@ -3901,6 +3901,9 @@ impl<'tcx> Function<'tcx> {
                 }
             }
         }
+        // Projection names declared by the witness requirements render in
+        // the positional inputs and output through the shared type tables.
+        types.projections.replace(self.projections.clone());
         let has_self = tcx
             .opt_associated_item(id)
             .is_some_and(|assoc| matches!(assoc.kind, ty::AssocKind::Fn { has_self: true, .. }));
