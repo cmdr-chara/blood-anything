@@ -1,4 +1,4 @@
-//! An affine host ticket carries exactly one strong reference. Only admit an
+//! A linear host ticket carries exactly one strong reference. Only admit an
 //! unconditional move from a parameter to a real thread-local slot. No Rc
 //! contents or reference counts are reconstructed in Blood.
 use super::*;
@@ -51,6 +51,15 @@ fn first<'tcx>(mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         };
     }
     Some(expr)
+}
+
+fn inert(check: &TypeckResults<'_>, arg: &Expr<'_>) -> bool {
+    check.expr_adjustments(arg).is_empty()
+        && match arg.kind {
+            E::Lit(_) => true,
+            E::Path(ref path) => matches!(check.qpath_res(path, arg.hir_id), Res::Local(_)),
+            _ => false,
+        }
 }
 
 impl ThreadOwner {
@@ -108,14 +117,7 @@ impl ThreadOwner {
                     if i == position {
                         continue;
                     }
-                    let inert = match arg.kind {
-                        E::Lit(_) => true,
-                        E::Path(ref path) => {
-                            matches!(check.qpath_res(path, arg.hir_id), Res::Local(_))
-                        }
-                        _ => false,
-                    };
-                    if !inert || !check.expr_adjustments(arg).is_empty() {
+                    if !inert(check, arg) {
                         return None;
                     }
                 }
@@ -144,23 +146,30 @@ impl ThreadOwner {
     }
 
     pub(crate) fn input(&self, types: &Types<'_>) -> String {
-        let owner = format!("BaOpaqueThreadOwner{}", self.key.index.as_u32());
-        types
-            .witness_declarations
-            .borrow_mut()
-            .entry(owner.clone())
-            .or_insert_with(|| format!("pub struct {owner} {{ ticket: u64 }}"));
-        if self.optional {
-            format!("Option<{owner}>")
-        } else {
-            owner
-        }
+        owner_type(types, self.key, self.optional)
     }
 
     pub(crate) fn forwards(&self, next: &Self, arg: hir::HirId) -> bool {
         self.site == arg && self.key == next.key && self.optional == next.optional
     }
 }
+
+fn owner_type(types: &Types<'_>, key: DefId, optional: bool) -> String {
+    let owner = format!("BaOpaqueThreadOwner{}", key.index.as_u32());
+    types
+        .witness_declarations
+        .borrow_mut()
+        .entry(owner.clone())
+        .or_insert_with(|| format!("pub linear struct {owner} {{ ticket: u64 }}"));
+    if optional {
+        format!("Option<{owner}>")
+    } else {
+        owner
+    }
+}
+
+mod load;
+pub(crate) use load::ThreadLoad;
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn transfer_owner(
