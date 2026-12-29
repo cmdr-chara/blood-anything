@@ -8938,6 +8938,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 },
             );
         }
+        // Linear bodies are expressions, not machines: the structured
+        // evaluator emits them with definite assignment, which is the only
+        // correct rendering for affine parametric and projection types
+        // that admit neither zero-initialization nor implicit duplication.
+        // Multi-block iteration still falls back to the machine, whose own
+        // type gates decide what is representable.
+        let structured_result = {
+            let mut gas = 220;
+            let mut path = HashSet::new();
+            let mut structured = MirInline::structured(self, body, args);
+            for (local, target) in aliases.clone() {
+                structured.aliases.borrow_mut().insert(local, target);
+            }
+            structured.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)
+        };
+        if let Ok(result) = structured_result {
+            if !MirInline::shape_has_address(&result.shape)
+                && !MirInline::shape_has_erased_dyn(&result.shape)
+                && !matches!(result.shape, MirShape::LocalTail(_))
+            {
+                // A function body is a braced block; the structured value
+                // is the tail expression of the only one.
+                return Ok(format!("{{\n{}\n}}", result.text));
+            }
+        }
         let mut inline = MirInline {
             lower: self,
             body,
