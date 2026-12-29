@@ -177,6 +177,59 @@ pub fn bad(edges: &[(u32, u32)]) -> u64 {
         self.assertIn("mutation ordering", str(todo))
 
 
+    def test_abstract_generic_entry_and_deref_mutation(self):
+        # abstract-keyed hash maps: bare or_insert plus the pre-existing
+        # deref-mutation form *entry.or_insert(0) += 1 on a generic body,
+        # invoked directly with a concrete instance — results bit-exact
+        # against the Rust oracle for distinct keys, self-edges and empty
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "abs.rs"
+        probe.write_text(
+            """
+use std::collections::HashMap;
+use std::hash::Hash;
+pub fn count<Node: Hash + Eq + Copy>(edges: &Vec<(Node, Node)>) -> u64 {
+    let mut incoming: HashMap<Node, usize> = HashMap::default();
+    for (source, destination) in edges {
+        incoming.entry(*source).or_insert(0);
+        *incoming.entry(*destination).or_insert(0) += 1;
+    }
+    incoming.len() as u64
+}
+"""
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        rep = json.loads((out / "translation.json").read_text())
+        self.assertIsNone(rep["functions"][0].get("todo"), rep["functions"][0].get("todo"))
+        (out / "abs_test.blood").write_text(
+            """
+namespace baport
+test "abstract entry oracle" {
+    assert count<u32>([(1u32, 2u32), (1u32, 3u32), (2u32, 3u32)]) == 3u64
+    assert count<u32>([(1u32, 1u32)]) == 1u64
+    let e3: Vec<(u32, u32)> = []
+    assert count<u32>(e3) == 0u64
+}
+"""
+        )
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(out / "db")],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-400:]
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()
