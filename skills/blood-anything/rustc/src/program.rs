@@ -7219,7 +7219,7 @@ impl<'tcx> Program<'tcx> {
             let function = &self.functions[&key];
             read.render(&function.params[0].0, function.error.as_deref())
         } else if let Some(read) = self.types.field_summary(body) {
-            Ok(read.render(&self.functions[&key].params[0].0))
+            read.render(&self.functions[&key].params[0].0, |expr| lower.expr(expr))
         } else if self.functions[&key].loan_projection.is_none()
             && let Ok(sig) = normalized_signature(self.types.tcx, key)
             && let Some((field, _)) = self.types.nested_view_getter(body, sig.output())
