@@ -11554,6 +11554,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             definitions.push(declaration.clone());
         }
     }
+    // Primitive witnesses for the core Hash trait on the SipHash support
+    // type. The semantics are the pinned core impls: integers write their
+    // native-endian bytes (little-endian on this target), bool writes one
+    // byte, str writes its bytes plus the 0xff terminator. Emission is
+    // conditional on the dispatch being used at all.
+    if used_external.contains("BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher(") {
+        let method = "hash_std__hash__DefaultHasher";
+        for (scalar, write) in [
+            ("u8", "baSipWriteU8(mut arg1, arg0)"),
+            ("u32", "baSipWriteU32(mut arg1, arg0)"),
+            ("u64", "baSipWriteU64(mut arg1, arg0)"),
+            ("bool", "baSipWriteU8(mut arg1, if arg0 { 1u8 } else { 0u8 })"),
+        ] {
+            definitions.push(format!(
+                "impl BaTrait_std_hash_Hash for {scalar} {{ fn {method}(arg0: Self, mut arg1: BaSip) -> () {{
+    {write}
+}} }}"
+            ));
+        }
+    }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
     if display_text {
         scalar_text_witnesses(&mut definitions, "BaDisplayText", "render");

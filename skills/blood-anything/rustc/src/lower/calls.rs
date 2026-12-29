@@ -6731,6 +6731,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
+        // The zero-key SipHash constructor: keys are fixed, so the support
+        // constructor is exact and deterministic.
+        if let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+            && args.is_empty()
+            && self.tcx.item_name(callee).as_str() == "new"
+            && self
+                .tcx
+                .impl_of_assoc(callee)
+                .is_some_and(|imp| {
+                    self.tcx
+                        .type_of(imp)
+                        .skip_binder()
+                        .ty_adt_def()
+                        .is_some_and(|adt| {
+                            self.tcx.crate_name(adt.did().krate).as_str() == "std"
+                                && self.tcx.item_name(adt.did()).as_str() == "DefaultHasher"
+                        })
+                })
+        {
+            self.helper("baSipNew");
+            return Ok("baSipNew()".into());
+        }
         let function = &self.program.functions[&self.key];
         if let Some(op) = &function.shared_operation
             && op.call == e.hir_id
@@ -18639,6 +18661,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
 
+        if self.program.types.sip_hasher(ty)
+            && self.sip_hasher_method(id, name)
+        {
+            return self.sip_operation(receiver, name, args);
+        }
+
+        // `value.hash(&mut sip)`: the core Hash trait method invoked with the
+        // SipHash support type as the hasher. Concrete receivers dispatch
+        // statically to the primitive witness with the pinned core semantics.
+        if name == "hash"
+            && args.len() == 1
+            && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                self.tcx.crate_name(tr.krate).as_str() == "core"
+                    && self.tcx.item_name(tr).as_str() == "Hash"
+            })
+            && self.program.types.sip_hasher(self.check.expr_ty_adjusted(&args[0]).peel_refs())
+        {
+            let receiver_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+            let scalar = match receiver_ty.kind() {
+                ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8) => "u8",
+                ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32) => "u32",
+                ty::Uint(ty::UintTy::U64) | ty::Int(ty::IntTy::I64) => "u64",
+                ty::Bool => "bool",
+                _ => return Err("hash receiver type".into()),
+            };
+            let _ = scalar;
+            self.helper("baSipWrite");
+            let item = self.expr(receiver)?;
+            let mut setup = Vec::new();
+            let Some(place) = self.exclusive_place(&args[0], &mut setup)? else {
+                return Err("hash hasher place".into());
+            };
+            setup.push(format!(
+                "BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher({item}, mut {place})"
+            ));
+            return Ok(block(&setup));
+        }
+
         if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
@@ -19348,6 +19408,57 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.method_witnesses.push((rustc_span::Symbol::intern(bound), args));
         }
         Ok(())
+    }
+
+    // Trait-method identity for core/std Hasher on the SipHash support type:
+    // the method must genuinely belong to the Hasher impl, not a lookalike.
+    fn sip_hasher_method(&self, id: DefId, name: &str) -> bool {
+        let Some(tr) = self.tcx.trait_of_assoc(id) else {
+            return false;
+        };
+        self.tcx.crate_name(tr.krate).as_str() == "core"
+            && self.tcx.item_name(tr).as_str() == "Hasher"
+            && matches!(
+                name,
+                "finish" | "write" | "write_u8" | "write_u32" | "write_u64" | "write_str"
+            )
+    }
+
+    // Lowering of the Hasher operations to the baSip support helpers. finish
+    // takes &self and copies the state, so the value copy is exact; the
+    // integer writes go through the native-endian byte path, matching the
+    // default trait implementations of the pinned core.
+    fn sip_operation(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if name == "finish" && args.is_empty() {
+            self.helper("baSipFinish");
+            let place = self.expr(receiver)?;
+            return Ok(format!("baSipFinish({place})"));
+        }
+        let helper = match name {
+            "write" => "baSipWrite",
+            "write_u8" => "baSipWriteU8",
+            "write_u32" => "baSipWriteU32",
+            "write_u64" => "baSipWriteU64",
+            _ => return Err("sip operation".into()),
+        };
+        let [value] = args else {
+            return Err("sip operation arity".into());
+        };
+        // The receiver is a mutable borrow of the hasher place; write it in
+        // place through the helper and evaluate to unit.
+        let mut setup = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("sip receiver place".into());
+        };
+        let operand = self.expr(value)?;
+        self.helper(helper);
+        setup.push(format!("{helper}(mut {place}, {operand})"));
+        Ok(block(&setup))
     }
 
     fn hash_operation(

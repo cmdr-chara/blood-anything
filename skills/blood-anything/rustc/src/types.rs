@@ -2831,6 +2831,10 @@ impl<'tcx> Types<'tcx> {
                 if let Some(element) = self.tree_set_parts(ty) {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
+                if self.sip_hasher(ty) {
+                    self.helpers.borrow_mut().insert("baSipNew".into());
+                    return Ok("BaSip".into());
+                }
                 if self.hash_map(ty) {
                     // The storage type itself has no Eq/Hash requirement.
                     // Operations on an abstract key supply their own witnesses.
@@ -3690,6 +3694,17 @@ impl<'tcx> Types<'tcx> {
 
     pub fn hash_set(&self, ty: Ty<'tcx>) -> bool {
         self.hash_container(ty, sym::HashSet, 1)
+    }
+
+    // std's DefaultHasher (SipHash-1-3, zero keys) maps to the emitted BaSip
+    // support struct; every operation on it lowers to the baSip helpers.
+    pub fn sip_hasher(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        let id = def.did();
+        self.tcx.crate_name(id.krate).as_str() == "std"
+            && self.tcx.item_name(id).as_str() == "DefaultHasher"
     }
 
     fn hash_container(&self, ty: Ty<'tcx>, name: rustc_span::Symbol, payload: usize) -> bool {
