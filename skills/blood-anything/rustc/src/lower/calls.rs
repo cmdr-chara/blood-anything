@@ -4141,6 +4141,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if let Some(load) = &function.thread_load
+            && (payload.is_some() || bound_args.is_some()
+                || !self.program.functions[&self.key].thread_load.as_ref()
+                    .is_some_and(|caller| caller.forwards(load, key.id)))
+        {
+            return Err("thread-local clone needs a proved owner return".into());
+        }
         if function.shared_operation.is_some() {
             if payload.is_some() || bound_args.is_some() {
                 return Err("shared operation needs direct arguments".into());

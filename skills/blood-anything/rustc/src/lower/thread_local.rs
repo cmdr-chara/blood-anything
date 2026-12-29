@@ -1,6 +1,6 @@
 mod owner;
 mod record;
-pub(crate) use owner::ThreadOwner;
+pub(crate) use owner::{ThreadLoad, ThreadOwner};
 
 use super::*;
 use hir::def::DefKind;
@@ -125,6 +125,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(code) = self.load_owner(key, callback)?
+        {
+            return Ok(Some(code));
+        }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
             && let Some(code) = self.transfer_owner(key, callback)?

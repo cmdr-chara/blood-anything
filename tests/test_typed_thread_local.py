@@ -613,6 +613,17 @@ thread_local! {
     static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
 }
 pub fn register(cb: Callback) { CALLBACK.with(|slot| *slot.borrow_mut() = Some(cb)); }
+pub fn read() -> Option<Handle> { SLOT.with(|slot| slot.borrow().clone()) }
+pub fn current() -> Handle { RAW.with(|slot| { slot.borrow().clone() }) }
+pub fn get_callback() -> Option<Callback> { CALLBACK.with(|s| s.borrow().clone()) }
+pub fn get_tagged<T: Copy>(_tag: T) -> Option<Handle> { read() }
+pub fn middle(tag: u8) -> Option<Handle> { get_tagged(tag) }
+pub fn outer(tag: u8) -> Option<Handle> { middle(tag) }
+pub fn discarded() { read(); }
+pub fn extra_effect() -> Option<Handle> { SLOT.with(|s| { set(None); s.borrow().clone() }) }
+pub fn wrong_borrow() -> Option<Handle> { SLOT.with(|s| s.borrow_mut().clone()) }
+pub fn indirect_read() -> Option<Handle> { let key = &SLOT; key.with(|s| s.borrow().clone()) }
+pub fn conditional_read(b: bool) -> Option<Handle> { if b { read() } else { None } }
 pub fn convert(cb: Rc<fn(u8) -> u8>) { CALLBACK.with(|slot| *slot.borrow_mut() = Some(cb)); }
 pub fn install(value: Handle) { SLOT.with(|slot| *slot.borrow_mut() = Some(value)); }
 pub fn set(next: Option<Handle>) { SLOT.with(move |cell| { *cell.borrow_mut() = next; }) }
@@ -638,13 +649,17 @@ pub fn recursion(h: Handle) { recursion(h) }
 """
         report = self.translate(source)
         functions = {f["name"]: f["todo"] for f in report["functions"]}
-        for name in ("install", "set", "raw", "tagged", "call", "relay", "checked", "register"):
+        for name in ("install", "set", "raw", "tagged", "call", "relay", "checked", "register",
+                     "read", "current", "get_callback", "get_tagged", "middle", "outer"):
             self.assertIsNone(functions[name], name)
         for name in ("conditional", "effect", "indirect", "cloned", "before", "argument",
-                     "custom", "extra", "recursion", "convert"):
+                     "custom", "extra", "recursion", "convert", "discarded", "extra_effect",
+                     "wrong_borrow", "indirect_read", "conditional_read"):
             self.assertTrue(functions[name], name)
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
         self.assertIsNone(instance["todo"])
+        getter, = [f for f in report["instances"] if f["rust"] == "get_tagged"]
+        self.assertIsNone(getter["todo"])
         code = (self.port / "port.blood").read_text()
         stores = dict(re.findall(r"fn (\w+)\(.*?needs \{ BaThreadStore(\d+) \}", code))
         self.assertNotEqual(stores["raw"], stores["install"])
@@ -655,25 +670,72 @@ pub fn recursion(h: Handle) { recursion(h) }
         # the same Rust keys as the original calls and consumes each ticket.
         package = self.port / "package.blood"
         package.write_text(package.read_text().replace(
-            "\n}", '\n    ffi: Ffi { symbols: ["transfer", "put"] }\n}'))
+            "\n}", '\n    ffi: Ffi { symbols: ["transfer", "put", "fetch", "read_op"] }\n}'))
         bridge = r"""
 namespace baport
-extern service Host { fn put(key: i32, value: u64) -> i32 = "put" }
+extern service Host {
+    fn put(key: i32, value: u64) -> i32 = "put"
+    fn read_op(key: i32, op: i32) -> i32 = "read_op"
+}
+fn unpack(move value: Option<BaOpaqueThreadOwnerSLOT>) -> u64 {
+    match move value {
+        .None => 0u64,
+        .Some(v) => { let BaOpaqueThreadOwnerSLOT { ticket: id } = move v; id },
+    }
+}
 layer Slot: BaThreadStoreSLOT needs { Host } {
     fn replace(move value: Option<BaOpaqueThreadOwnerSLOT>) {
-        let id: u64 = match value { .None => 0u64, .Some(v) => v.ticket }
-        assert Host.put(0, id) == 1
+        assert Host.put(0, unpack(move value)) == 1
     }
 }
 layer Raw: BaThreadStoreRAW needs { Host } {
     fn replace(move value: BaOpaqueThreadOwnerRAW) {
-        assert Host.put(1, value.ticket) == 1
+        let BaOpaqueThreadOwnerRAW { ticket: id } = move value
+        assert Host.put(1, id) == 1
     }
 }
 layer CallbackSlot: BaThreadStoreCALLBACK needs { Host } {
     fn replace(move value: Option<BaOpaqueThreadOwnerCALLBACK>) {
-        let id: u64 = match value { .None => 0u64, .Some(v) => v.ticket }
+        let id: u64 = match move value {
+            .None => 0u64,
+            .Some(v) => { let BaOpaqueThreadOwnerCALLBACK { ticket: t } = move v; t },
+        }
         assert Host.put(2, id) == 1
+    }
+}
+layer Reading: BaThreadLoadSLOT needs { Host } {
+    fn borrow() -> bool {
+        let state = Host.read_op(0, 0)
+        assert state >= 0
+        state == 1
+    }
+    fn retain() -> BaOpaqueThreadOwnerSLOT {
+        assert Host.read_op(0, 1) == 1
+        BaOpaqueThreadOwnerSLOT { ticket: 329u64 }
+    }
+    fn release() { assert Host.read_op(0, 2) == 1 }
+}
+layer ReadingRaw: BaThreadLoadRAW needs { Host } {
+    fn borrow() { assert Host.read_op(1, 0) == 1 }
+    fn retain() -> BaOpaqueThreadOwnerRAW {
+        assert Host.read_op(1, 1) == 1
+        BaOpaqueThreadOwnerRAW { ticket: 330u64 }
+    }
+    fn release() { assert Host.read_op(1, 2) == 1 }
+}
+@export("fetch")
+pub fn fetch(mode: i32) -> u64 {
+    provide { Host } {
+        provide { Reading, ReadingRaw } {
+            if mode == 1 { return unpack(move get_tagged<u8>(move 255u8)) }
+            if mode == 2 { return unpack(move GETTER(1u8)) }
+            if mode == 3 { return unpack(move outer(2u8)) }
+            if mode == 4 {
+                let BaOpaqueThreadOwnerRAW { ticket: id } = move current()
+                return id
+            }
+            unpack(move read())
+        }
     }
 }
 @export("transfer")
@@ -706,7 +768,8 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
 """
         (self.port / "bridge.blood").write_text(
             bridge.replace("SLOT", stores["install"]).replace("RAW", stores["raw"])
-            .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"]))
+            .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"])
+            .replace("GETTER", getter["name"]))
         subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
                         "--emit", "staticlib", "-o", self.root / "libowner.a"],
                        cwd=self.port, check=True)

@@ -175,6 +175,7 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
+    pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
@@ -4869,6 +4870,11 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if let Some(load) = crate::lower::ThreadLoad::prove(types, body, output) {
+            self.output = load.output(types);
+            self.thread_load = Some(load);
+            return Ok(());
+        }
         // A link payload occupies one slot in the owner's packed Vec.
         // The body must prove that exact projection or forward the same view.
         if let [input] = sig.inputs()
