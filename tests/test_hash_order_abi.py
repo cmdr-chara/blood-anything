@@ -92,39 +92,6 @@ fn main() {
 '''
 
 
-@unittest.skipUnless(shutil.which("blood"), "blood required")
-class HashOrderAbi(unittest.TestCase):
-    def test_token_borrowed_order_exact(self):
-        tmp = pathlib.Path(tempfile.mkdtemp())
-        self.addCleanup(shutil.rmtree, tmp, True)
-        port = tmp / "port"
-        port.mkdir()
-        (port / "package.blood").write_text(
-            'Package {\n    name: "baport"\n    version: "0.1.0"\n'
-            '    toolchain: "0.0.23"\n'
-            '    ffi: Ffi { symbols: ["scan_map", "map_len", "map_key_at", "host_record"] }\n}\n'
-        )
-        (port / "port.blood").write_text("namespace baport\n")
-        (port / "bridge.blood").write_text(BRIDGE)
-        build = subprocess.run(
-            ["blood", "build", "baport", "--db", str(tmp / "ffi.db"), "--release",
-             "--emit", "staticlib", "-o", str(tmp / "libowner.a")],
-            cwd=port, capture_output=True, text=True,
-        )
-        self.assertEqual(build.returncode, 0, (build.stderr or build.stdout)[-400:])
-        host = tmp / "host.rs"
-        host.write_text(HOST)
-        compile = subprocess.run(
-            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
-             str(host), "-L", str(tmp), "-o", str(tmp / "host")],
-            capture_output=True, text=True,
-        )
-        self.assertEqual(compile.returncode, 0, compile.stderr[-300:])
-        run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
-        self.assertIn("HASH-ORDER-ABI-OK", run.stdout)
-
-
 MUTATION_HOST = '''
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -203,6 +170,39 @@ fn main() {
     println!("HASH-MUTATION-ABI-OK");
 }
 '''
+
+
+@unittest.skipUnless(shutil.which("blood"), "blood required")
+class HashOrderAbi(unittest.TestCase):
+    def test_token_borrowed_order_exact(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        port = tmp / "port"
+        port.mkdir()
+        (port / "package.blood").write_text(
+            'Package {\n    name: "baport"\n    version: "0.1.0"\n'
+            '    toolchain: "0.0.23"\n'
+            '    ffi: Ffi { symbols: ["scan_map", "map_len", "map_key_at", "host_record"] }\n}\n'
+        )
+        (port / "port.blood").write_text("namespace baport\n")
+        (port / "bridge.blood").write_text(BRIDGE)
+        build = subprocess.run(
+            ["blood", "build", "baport", "--db", str(tmp / "ffi.db"), "--release",
+             "--emit", "staticlib", "-o", str(tmp / "libowner.a")],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, (build.stderr or build.stdout)[-400:])
+        host = tmp / "host.rs"
+        host.write_text(HOST)
+        compile = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
+             str(host), "-L", str(tmp), "-o", str(tmp / "host")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile.returncode, 0, compile.stderr[-300:])
+        run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
+        self.assertIn("HASH-ORDER-ABI-OK", run.stdout)
 
 
     def test_mutations_through_token_exact_order(self):
