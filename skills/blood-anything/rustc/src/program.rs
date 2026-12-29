@@ -11293,6 +11293,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 {
                     continue;
                 }
+                // Concrete primitive pairs need no cross-equality row: the
+                // instantiated eq machine re-lowers with concrete types and
+                // emits primitive equality, so the synthetic witness never
+                // appears in the instance body. User types are not skipped:
+                // their instance fails honestly at the item-witness gate.
+                if matches!(kind, Witness::Method(name) if name.as_str() == "BaCrossPartialEq")
+                    && (self_ty.is_bool() || self_ty.is_char()
+                        || (self_ty.is_integral() && !crate::types::wide_int(self_ty)))
+                    && args.len() >= 2
+                    && {
+                        let rhs = args.type_at(1);
+                        rhs.is_bool() || rhs.is_char()
+                            || (rhs.is_integral() && !crate::types::wide_int(rhs))
+                    }
+                {
+                    continue;
+                }
                 // Rust String is an owned Blood str. Its standard text
                 // witnesses are available even without a specialized body.
                 if matches!(kind, Witness::Method(name) if matches!(name.as_str(), "std.Hash" | "std.Eq"))
@@ -13639,6 +13656,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             || (clock_used && matches!(name.as_str(), "BaDuration" | "BaDurationError"))
         {
             definitions.push(declaration.clone());
+        }
+    }
+    // Concrete primitive instantiations of the eq machine still reference
+    // the cross witness in the generic signature type. Rows for the scalar
+    // pairs are primitive equality, exactly the Rust PartialEq behavior for
+    // these types.
+    if used_external.contains("BaCrossPartialEq") {
+        for scalar in ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"] {
+            definitions.push(format!(
+                "impl BaCrossPartialEq<{scalar}> for {scalar} {{ fn eq(arg0: Self, arg1: {scalar}) -> bool {{ arg0 == arg1 }} }}"
+            ));
         }
     }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
