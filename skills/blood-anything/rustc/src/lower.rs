@@ -10677,6 +10677,20 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    // A host-backed local mints its token at the constructor:
+                    // the scan proved the whole lifecycle forwards to the
+                    // host collection, so the fresh token identity is exact.
+                    if local.els.is_none()
+                        && let PatKind::Binding(_, key, _, None) = local.pat.kind
+                        && self.program.functions[&self.key]
+                            .hash_host_locals
+                            .contains(&key)
+                    {
+                        let name = self.local_name(key);
+                        self.effects.needs.insert("BaHashHost".into());
+                        lines.push(format!("let {name} = BaHashHost.map_new(0u64)"));
+                        continue;
+                    }
                     if self.projected_slice_pair(b, statement_index, local, &mut lines)? {
                         statements.next();
                         continue;

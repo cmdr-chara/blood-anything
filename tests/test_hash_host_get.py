@@ -165,7 +165,7 @@ pub fn caller_b_x(token: u64, stop: u64) -> u64 needs { BaHashHost } {
 }
 '''
 
-FFI = 'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    ffi: Ffi { symbols: ["lookup_x", "early_x", "caller_b_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for"] }\n}\n'
+FFI = 'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    ffi: Ffi { symbols: ["lookup_x", "early_x", "caller_b_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for", "map_new", "map_insert"] }\n}\n'
 
 
 def translate(root: pathlib.Path, source: pathlib.Path, out: pathlib.Path) -> dict:
@@ -191,9 +191,11 @@ class HashHostGet(unittest.TestCase):
         todos = {f["name"]: f.get("todo") for f in report["functions"]}
         for name in ["lookup_scan", "early_return", "two_caller_a", "two_caller_b"]:
             self.assertIsNone(todos.get(name), f"{name}: {todos.get(name)}")
-        # a locally built native map has no host identity: the caller must be
-        # refused rather than passing the native map where the token belongs
-        self.assertIn("host-backed", str(todos.get("native_caller")))
+        # mutation-forwarding: the locally built map mints a host token at
+        # the constructor, its insert forwards to the host collection, and
+        # passing it to the host-backed callee is exact token composition —
+        # this is the intended coverage gain, not a native-map leak
+        self.assertIsNone(todos.get("native_caller"), str(todos.get("native_caller")))
         port = self.tmp / "port"
         (port / "package.blood").write_text(FFI)
         (port / "bridge.blood").write_text(BRIDGE)

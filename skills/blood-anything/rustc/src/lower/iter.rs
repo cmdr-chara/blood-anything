@@ -8918,6 +8918,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     // Whether the binding is one of the current function's parameters typed
     // as a host token backing a borrowed scalar hash map.
     pub(super) fn host_token_binding(&self, binding: hir::HirId) -> bool {
+        if self.program.functions[&self.key]
+            .hash_host_locals
+            .contains(&binding)
+        {
+            return true;
+        }
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
         for (index, param) in body.params.iter().enumerate() {
             if let PatKind::Binding(_, key, _, None) = param.pat.kind

@@ -169,7 +169,7 @@ pub fn scan_entries(map: &HashMap<u64, u64>) -> u64 {
         (port / "package.blood").write_text(
             'Package {\n    name: "baport"\n    version: "0.1.0"\n'
             '    toolchain: "0.0.23"\n'
-            '    ffi: Ffi { symbols: ["scan_keys_export", "scan_values_x", "scan_entries_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for"] }\n}\n'
+            '    ffi: Ffi { symbols: ["scan_keys_export", "scan_values_x", "scan_entries_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for", "map_new", "map_insert"] }\n}\n'
         )
         (port / "bridge.blood").write_text('''
 namespace baport
