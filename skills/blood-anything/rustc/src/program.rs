@@ -12182,12 +12182,52 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 matches!(param.kind, ty::GenericParamDefKind::Type { .. })
             }).count();
             if item_params <= 1 {
+                // The row is emitted only when every required method — one
+                // without a trait default body — can forward to its standalone
+                // generic function. A missing row is an honest blood
+                // diagnostic wherever the witness is genuinely demanded,
+                // while an incomplete row would be invalid emission.
                 let iterator_name = trait_name(tcx, iterator);
                 let args = if item_params == 1 { "<(u64, I_Item)>" } else { "" };
-                definitions.push(format!(
-                    "impl<I_Item, I: {iterator_name}<I_Item>> {name}{args} for {enumerate}<I> {{
-}}"
-                ));
+                let mut methods = Vec::new();
+                let mut coverable = true;
+                for operation in operations.values() {
+                    let defaulted = iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                        || iterator_find_trait_default(tcx, operation, &operations).is_some()
+                        || iterator_size_hint_trait_default(tcx, operation).is_some()
+                        || iterator_terminal_trait_default(tcx, operation, &operations).is_some();
+                    if defaulted {
+                        continue;
+                    }
+                    let forward = program.functions.iter().find(|(key, function)| {
+                        key.id == operation.method
+                            && key.args.is_none()
+                            && function.todo.is_none()
+                    });
+                    if let Some((_, function)) = forward {
+                        let declaration = operation.declaration.clone();
+                        let forward_args = (0..operation.arg_count)
+                            .map(|index| format!("arg{index}"))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        methods.push(format!(
+                            "{} {{ {}({}) }}",
+                            declaration, function.name, forward_args
+                        ));
+                    } else {
+                        coverable = false;
+                        break;
+                    }
+                }
+                if coverable {
+                    definitions.push(format!(
+                        "impl<I_Item, I: {iterator_name}<I_Item>> {name}{args} for {enumerate}<I> {{
+    {}
+}}",
+                        methods.join("
+    ")
+                    ));
+                }
             }
         }
         if tcx.crate_name(id.krate).as_str() == "core"
