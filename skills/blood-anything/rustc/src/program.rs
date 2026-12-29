@@ -3458,6 +3458,11 @@ fn loan_projection<'tcx>(
     }
     let tail = direct_tail(body.value)?;
     if !optional && !matches!(tail.kind, hir::ExprKind::Match(..)) {
+        if payload == owner && body.params.len() == 2
+            && let Some(kind) = forwarded_keyed_loan(types, check, body, tail, input_index, owner)
+        {
+            return Some(LoanProjection { input: input_index, payload, kind });
+        }
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
             && check.expr_ty(base).peel_refs() == owner
@@ -3766,8 +3771,29 @@ fn forwarded_keyed_loan<'tcx>(
     let instance = ty::Instance::try_resolve(tcx, env, id, args).ok()??;
     let id = instance.def_id();
     let callee = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
-    if !matches!(direct_tail(callee.value)?.kind, hir::ExprKind::Match(..))
-        || !check.expr_adjustments(tail).is_empty()
+    // A direct keyed lookup has no statements; the insertion shape may have
+    // its proven inert owner replacement before the same match tail. The
+    // projection call below validates those statements: here the match tail
+    // only proves that this callee is not itself a forwarder, so projection
+    // recursion cannot cycle.
+    let callee_tail = match direct_tail(callee.value) {
+        Some(tail) => Some(tail),
+        None => match callee.value.kind {
+            hir::ExprKind::Block(block, _) => block.expr,
+            _ => None,
+        },
+    };
+    // The result of a non-optional mutable-reference forward is often an
+    // implicit builtin reborrow (`*&mut T` spelled by rustc's adjustments).
+    // That reborrow is the same loan; any other adjustment can change the
+    // value and rejects the composition.
+    let adjustments = check.expr_adjustments(tail);
+    let transparent_result = adjustments.is_empty()
+        || matches!(adjustments, [deref, borrow]
+            if matches!(deref.kind, Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin))
+                && matches!(borrow.kind, Adjust::Borrow(_)));
+    if !callee_tail.is_some_and(|tail| matches!(tail.kind, hir::ExprKind::Match(..)))
+        || !transparent_result
         || actual.iter().any(|arg| adjusted_deref(check, arg))
     {
         return None;
@@ -3775,8 +3801,12 @@ fn forwarded_keyed_loan<'tcx>(
     let sig = tcx.fn_sig(id).instantiate(tcx, instance.args).skip_binder();
     let key = Key { id, args: None, array_views: 0 };
     let loan = loan_projection(tcx, types, key, sig)?;
-    let LoanProjectionKind::EnumVariantKeyed(variant, Some(_), param, field) = loan.kind else {
-        return None;
+    let (variant, param, field) = match loan.kind {
+        LoanProjectionKind::EnumVariantKeyed(variant, Some(_), param, field)
+        | LoanProjectionKind::EnumVariantKeyedInsert(variant, _, param, field, ..) => {
+            (variant, param, field)
+        }
+        _ => return None,
     };
     let value = actual[loan.input];
     if loan.payload != owner || loan_param_position(check, value, body)? != input {

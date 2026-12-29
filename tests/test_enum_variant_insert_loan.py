@@ -174,6 +174,121 @@ pub fn probe(x: u32) -> u32 {
         self.assertIsNone(todos["index_or_insert"])
         self.assertIsNone(todos["probe"])
 
+    def test_string_forwarding_insert(self):
+        # The `self[..].index_or_insert(v)` whole-body forward composes the
+        # str probe-or-insert loan one level up. Consumption is verified
+        # through the free-function-shaped caller, which the transport
+        # already handles; the forwarder translation itself is asserted.
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+trait Index {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val;
+}
+
+impl Index for str {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val {
+        match v {
+            Val::Obj(map) => map.entry(self.to_owned()).or_insert(Val::N(0)),
+            _ => panic!("cannot access key"),
+        }
+    }
+}
+
+impl Index for String {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val {
+        self[..].index_or_insert(v)
+    }
+}
+
+fn insert_at<'a>(v: &'a mut Val, key: &str) -> &'a mut Val {
+    match v {
+        Val::Obj(map) => map.entry(key.to_owned()).or_insert(Val::N(0)),
+        _ => panic!("cannot access key"),
+    }
+}
+
+fn insert_with(v: &mut Val, key: &str, with: u32) {
+    let loan = insert_at(v, key);
+    *loan = Val::N(with);
+}
+
+fn total(v: &Val) -> u32 {
+    match v {
+        Val::Obj(map) => map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut owner = Val::Obj(BTreeMap::new());
+    insert_with(&mut owner, "first", 100);
+    let a = total(&owner);
+    insert_with(&mut owner, "first", x % 13 + 1);
+    let b = total(&owner);
+    insert_with(&mut owner, "zz", 7);
+    let c = total(&owner);
+    a * 1000000 + b * 1000 + c
+}
+""")
+        assert todos is not None
+        forwarder = [name for name in todos if "String" in name and "index_or_insert" in name]
+        assert forwarder, list(todos)
+        for name in forwarder:
+            self.assertIsNone(todos[name])
+        self.assertIsNone(todos["probe"])
+
+    def test_method_call_loan_consumption(self):
+        # `key.index_or_insert(v)` is a method call whose loan input sits in
+        # a later argument position: the extraction owner is the argument at
+        # the loan input, with the receiver counting as position zero.
+        todos = self.verify("""
+use std::collections::BTreeMap;
+
+pub enum Val { Obj(BTreeMap<String, Val>), N(u32) }
+
+trait Index {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val;
+}
+
+impl Index for str {
+    fn index_or_insert<'v>(&self, v: &'v mut Val) -> &'v mut Val {
+        match v {
+            Val::Obj(map) => map.entry(self.to_owned()).or_insert(Val::N(0)),
+            _ => panic!("cannot access key"),
+        }
+    }
+}
+
+fn insert_with(v: &mut Val, key: &str, with: u32) {
+    let loan = key.index_or_insert(v);
+    *loan = Val::N(with);
+}
+
+fn total(v: &Val) -> u32 {
+    match v {
+        Val::Obj(map) => map.values().map(|it| match it { Val::N(n) => *n, _ => 0 }).sum(),
+        _ => 0,
+    }
+}
+
+pub fn probe(x: u32) -> u32 {
+    let mut owner = Val::Obj(BTreeMap::new());
+    insert_with(&mut owner, "first", 100);
+    let a = total(&owner);
+    insert_with(&mut owner, "first", x % 13 + 1);
+    let b = total(&owner);
+    insert_with(&mut owner, "zz", 7);
+    let c = total(&owner);
+    a * 1000000 + b * 1000 + c
+}
+""")
+        assert todos is not None
+        self.assertIsNone(todos["insert_with"])
+        self.assertIsNone(todos["probe"])
+
     def test_positive_pure_display_in_insert_panic(self):
         # A formatting implementation made only of a match and formatter
         # writes is part of the panic machinery, as in serde_json::Type.
