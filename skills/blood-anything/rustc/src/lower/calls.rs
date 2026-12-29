@@ -9,6 +9,7 @@ use rustc_span::sym;
 enum ClosureForm {
     Bare,
     Typed,
+    MapPredicate,
     TupleFold,
     SliceSnapshot,
 }
@@ -2854,7 +2855,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
-        self.closure_literal_shape(expr, expected_moves, false)
+        self.closure_literal_shape(expr, expected_moves, ClosureForm::Typed)
     }
 
     fn closure_uses_try(value: &'tcx Expr<'tcx>) -> bool {
@@ -2913,7 +2914,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let output = self.ty(output)?;
-        let value = self.closure_literal_shape(expr, None, true)?;
+        let value = self.closure_literal_shape(expr, None, ClosureForm::Bare)?;
         Ok(Some((
             format!("fn({}) -> {output}", input_types.join(", ")),
             value,
@@ -3042,11 +3043,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
+    fn closure_literal_shape(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        expected_moves: Option<&[bool]>,
+        form: ClosureForm,
+    ) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
         };
         let body = self.tcx.hir_body(closure.body);
+        if form == ClosureForm::MapPredicate {
+            // A moved capture may have private mutable state. The generated
+            // closure instead refers to the caller's original bindings.
+            if self.tcx.closure_captures(closure.def_id).iter().any(|capture| {
+                matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue)
+            }) {
+                return Err("map predicate with moved captures".into());
+            }
+            let [_, value] = body.params else { return Err("map predicate arity".into()) };
+            if !matches!(value.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)) {
+                return Err("map predicate needs a direct value binding".into());
+            }
+        }
         // A reborrow of a static object may appear as a dereference projection
         // in the capture list. Only a direct static parameter can be returned
         // this way. Cloning the handle keeps the original object identity.
@@ -3112,7 +3131,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported closure capture".into());
             }
         }
-        let form = if bare { ClosureForm::Bare } else { ClosureForm::Typed };
         self.closure_literal_body(expr, body, expected_moves, form)
     }
 
@@ -3181,6 +3199,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if bare {
                 parameters.push(parameter);
+            } else if form == ClosureForm::MapPredicate && param_index == 1 {
+                parameters.push(format!("mut {parameter}: {mapped}"));
             } else {
                 let consume = if consume { "move " } else { "" };
                 parameters.push(format!("{consume}{parameter}: {mapped}"));
@@ -5130,6 +5150,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(binding) = payload
             {
                 binding.to_owned()
+            } else if callable_param.is_some_and(|p| function.callables[&p].map_predicate) {
+                self.closure_literal_shape(arg, None, ClosureForm::MapPredicate)?
             } else if callable {
                 let moves = callable_param.and_then(|param| {
                     function
@@ -19191,6 +19213,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let base = tcx.type_of(imp).skip_binder();
                 base.ty_adt_def() == ty.ty_adt_def()
             });
+            if inherent && name == "retain" && let [predicate] = args {
+                return self.retain_map(receiver, ty, predicate);
+            }
             if inherent && matches!(
                 name,
                 "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value"
@@ -20670,6 +20695,39 @@ let {mapped}: {output_text} = {value}
             ty::Ref(_, inner, hir::Mutability::Not)
                 if self.tcx.erase_and_anonymize_regions(*inner)
                     == self.tcx.erase_and_anonymize_regions(key))
+    }
+
+    fn retain_map(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        map: Ty<'tcx>,
+        predicate: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let (key, _) = self.program.types.tree_map_parts(map).ok_or("retain receiver")?;
+        if !self.local_field_place(receiver) || !self.blood_ordered(key)
+            || !matches!(self.check.expr_ty(predicate).kind(), ty::Param(p)
+                if self.program.functions[&self.key].callables.get(&p.index)
+                    .is_some_and(|cb| cb.map_predicate))
+        {
+            return Err("map retain requires a direct mutable predicate".into());
+        }
+        let place = self.expr(receiver)?;
+        let callback = self.expr(predicate)?;
+        let at = self.unique_local("baRetainAt".into());
+        let key_copy = self.unique_local("baRetainKey".into());
+        // The vector is in key order. Removal shifts the next unvisited
+        // pair into the current slot, while a kept pair retains its edits.
+        let remove = format!(
+            "match (try {place}.remove({at})) {{ .Ok(_) => (), .Err(_) => assert false }}"
+        );
+        let visit = block(&[
+            format!("let {key_copy} = {place}[{at}].0.clone()"),
+            format!("if {callback}({key_copy}, mut {place}[{at}].1) {{ {at} += 1 }} else {{ {remove} }}"),
+        ]);
+        Ok(block(&[
+            format!("let {at} = 0u64"),
+            format!("while {at} < {place}.len() {visit}"),
+        ]))
     }
 
     // Keep pairs in ascending key order, as BTreeMap iteration requires.

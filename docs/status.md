@@ -325,7 +325,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.93% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,209 bodies (18.07%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.95% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,208 bodies (18.05%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -338,18 +338,20 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 228 | 83 | 73.31% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 931 | 78 | 92.27% | 621 |
+| json | 1,009 | 932 | 77 | 92.37% | 621 |
 | image | 1,441 | 923 | 518 | 64.05% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,483** | **1,209** | **81.93%** | **2,603** |
+| **Total** | **6,692** | **5,484** | **1,208** | **81.95%** | **2,603** |
 
-Compared with `410828b1`, the driver adds `itertools::free::zip` and preserves all previous signatures, bodies and 1,142 implementation blocks. Sequential translation took 19.72 seconds. Rust oracle generation and native testing took 29.72 seconds.
+Compared with `2652d81a`, the driver adds `serde_json::Map::retain` and preserves all previous signatures, bodies and 1,142 implementation blocks. Sequential translation took 17.66 seconds. Rust oracle generation and native testing took 18.47 seconds.
+
+The [ordered map tests](../tests/test_ordered_map_collect.py) call the generic predicate wrapper directly and through a closure that updates a counter. The driver checks that the wrapper forwards its predicate to the standard `BTreeMap::retain` method. It snapshots the key and passes the stored value by mutable reference. Separate Rust comparisons exercised all 256 combinations of input and retention masks over four keys, including empty and multibyte strings. Predicates with moved captures and values with observable destructors remain blocked on this path.
 
 The [constructor tests](../tests/test_std_iter_constructors.py) call generic `zip` directly and compare its two stored cursors with Rust's first pair on 256 inputs. Handwritten Blood callers implement `BaDefaultZipSource` on the left source only when its converted iterator uses the default `zip` method and lacks the random-access specialization. Concrete calls retain Rust overrides, including a tested panic. Forwarders with one fixed operand still require specialization.
 
 The [pixel write tests](../tests/test_image_put_pixel.py) compare two writes on each of the 12 `DynamicImage` variants against Rust, first through a generic `GenericImage` bound and then directly. They also check two concrete buffers and an out-of-bounds write. The pixel update in `410828b1` added one source body, 42 specializations and one implementation.
 
-Compared with `d4dca919`, the driver translates 18 more bodies. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
+Compared with `d4dca919`, the driver translates 19 more bodies. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
 
 The [image view tests](../tests/test_image_shared_result.py) compare `try_view` on a copyable image. The [drawing tests](../tests/test_imageproc_unit_result.py) exercise `draw_cross` and check five expected traps, including four dimension mismatches in the underlying copy operation. Handwritten implementations of the generated imageproc `GenericImageView` trait now supply `pixel_CHANNEL_COUNT`.
 

@@ -101,6 +101,7 @@ pub struct Call<'tcx> {
 #[derive(Clone, Default)]
 pub struct Callable {
     pub text: String,
+    pub map_predicate: bool,
     // A shared success payload can move through the callback without Copy.
     // Its concrete representation must be proved when binding the callback.
     pub snapshot_param: Option<u32>,
@@ -551,6 +552,42 @@ pub fn lower_hex_fmt(tcx: TyCtxt<'_>) -> Option<DefId> {
         .map(|item| item.def_id)
 }
 
+// A mutable callback input must be passed as a place, never a snapshot.
+// Prove the sole use is the standard retain operation on the matching map.
+fn forwards_map_predicate<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    index: u32,
+    key: Ty<'tcx>,
+    value: Ty<'tcx>,
+) -> bool {
+    let tcx = types.tcx;
+    let body = tcx.hir_body_owned_by(id.expect_local());
+    let check = tcx.typeck_body(body.id());
+    let call = match body.value.kind {
+        ExprKind::Block(block, _) if block.expr.is_none()
+            && let [stmt] = block.stmts
+            && let hir::StmtKind::Semi(expr) = stmt.kind => strip_trivial_hir(expr),
+        _ => strip_trivial_hir(body.value),
+    };
+    let ExprKind::MethodCall(_, receiver, [arg], _) = call.kind else { return false };
+    let Some(method) = check.type_dependent_def_id(call.hir_id) else { return false };
+    let map = check.expr_ty(receiver).peel_refs();
+    let Some((k, v)) = types.tree_map_parts(map) else { return false };
+    !map.has_non_region_param()
+        && tcx.item_name(method).as_str() == "retain"
+        && tcx.trait_of_assoc(method).is_none()
+        && tcx.impl_of_assoc(method).is_some_and(|imp| {
+            tcx.type_of(imp).skip_binder().ty_adt_def() == map.ty_adt_def()
+        })
+        && tcx.erase_and_anonymize_regions(k) == key
+        && tcx.erase_and_anonymize_regions(v) == value
+        && matches!(check.expr_ty(arg).kind(), ty::Param(p) if p.index == index)
+        && loan_path_local(check, arg).is_some_and(|binding| {
+            body.params.iter().any(|p| binding_of_pattern(p.pat) == Some(binding))
+        })
+}
+
 // Describe the Blood function type and which arguments the callback owns.
 fn callable<'tcx>(
     function: &Function<'tcx>,
@@ -656,6 +693,24 @@ fn callable<'tcx>(
     let Some(erased_output) = erased.term.as_type() else { return Ok(None) };
     let output = normalize(tcx.erase_and_anonymize_regions(erased_output))?;
     let env = ty::TypingEnv::post_analysis(tcx, id);
+    if let [key_ref, value_ref] = inputs.as_slice()
+        && let ty::Ref(_, key_ty, hir::Mutability::Not) = *key_ref.kind()
+        && let ty::Ref(_, value_ty, hir::Mutability::Mut) = *value_ref.kind()
+        && output.is_bool()
+        && kinds.contains(&ty::ClosureKind::FnMut)
+        && key.args.is_none()
+        && forwards_map_predicate(types, id, param.index, key_ty, value_ty)
+        && !wide_int(key_ty) && !wide_int(value_ty)
+        && !types.borrowed(key_ty) && !types.borrowed(value_ty)
+        && !types.has_observable_drop(key_ty, env)
+        && !types.has_observable_drop(value_ty, env)
+    {
+        return Ok(Some(Callable {
+            text: format!("({}, mut {}) -> bool", types.blood(key_ty)?, types.blood(value_ty)?),
+            map_predicate: true,
+            ..Callable::default()
+        }));
+    }
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
         !crate::types::wide_int(inner)
@@ -771,6 +826,7 @@ fn callable<'tcx>(
     };
     Ok(Some(Callable {
         text: format!("({inputs}) -> {output}"),
+        map_predicate: false,
         snapshot_param,
         moves,
     }))
@@ -844,6 +900,7 @@ pub(crate) fn item_callback<'tcx>(
     }
     Some(Callable {
         text: format!("({}) -> {}", types.blood(*input).ok()?, types.blood(sig.output()).ok()?),
+        map_predicate: false,
         snapshot_param: None,
         moves: vec![false],
     })

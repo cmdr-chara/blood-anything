@@ -96,6 +96,38 @@ impl<'a> IntoIterator for &'a TextSource {
 pub fn extend_borrowed(map: &mut BTreeMap<String, u32>, iter: &TextSource) {
     map.extend(iter)
 }
+
+pub fn select<F: FnMut(&String, &mut u32) -> bool>(map: &mut BTreeMap<String, u32>, f: F) {
+    map.retain(f)
+}
+pub fn select_nonempty(map: &mut BTreeMap<String, u32>) -> u32 {
+    let mut count = 0;
+    select(map, |key, value| {
+        count += 1;
+        *value += count;
+        !key.is_empty()
+    });
+    count
+}
+pub fn reused<F: FnMut(&String, &mut u32) -> bool>(map: &mut BTreeMap<String, u32>, mut f: F) {
+    map.retain(&mut f);
+    map.retain(f);
+}
+pub fn private_counter(map: &mut BTreeMap<String, u32>, mut count: u32) -> u32 {
+    select(map, move |_, value| {
+        count += 1;
+        *value = count;
+        true
+    });
+    count
+}
+pub struct Noisy { pub value: u32 }
+impl Drop for Noisy {
+    fn drop(&mut self) { eprintln!("drop"); }
+}
+pub fn observable_drop<F: FnMut(&String, &mut Noisy) -> bool>(map: &mut BTreeMap<String, Noisy>, f: F) {
+    map.retain(f);
+}
 """
 
 
@@ -129,8 +161,12 @@ class OrderedMapCollect(unittest.TestCase):
                 "Table_from_iter",
                 "extend_plain",
                 "extend_table",
+                "select",
+                "select_nonempty",
             ):
                 self.assertIsNone(items[name]["todo"], name)
+            for name in ("reused", "private_counter", "observable_drop"):
+                self.assertIsNotNone(items[name]["todo"], name)
             self.assertEqual(items["collect_custom"]["todo"], "collect target")
             self.assertEqual(items["custom_keyed"]["todo"], "ordered map from_iter item")
             self.assertEqual(items["extend_custom_key"]["todo"], "ordered map extend item")
@@ -165,6 +201,13 @@ test "ordered collect direct generic" {
     extend_table<TextStream, TextSource>(mut table_extend, TextSource { start: 4u32 })
     assert table_extend.map == [("a", 3u32), ("b", 4u32)]
 }
+test "retain forwards mutable value and counter" {
+    let m: Vec<(str, u32)> = [("", 1), ("a", 2), ("b", 4)]
+    assert select_nonempty(mut m) == 3
+    assert m == [("a", 4u32), ("b", 7u32)]
+    select(mut m, { (key: str, mut value: u32) -> bool => { value += 1; key == "b" } })
+    assert m == [("b", 8u32)]
+}
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             runtime = subprocess.run(
@@ -175,7 +218,8 @@ test "ordered collect direct generic" {
                 env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+            self.assertIn("listed=0 picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0",
+                          runtime.stdout + runtime.stderr)
 
             oracle = root / "oracle.rs"
             oracle.write_text(SOURCE + r"""
@@ -208,6 +252,11 @@ fn main() {
     let mut table_extend = Table { map: extended.clone() };
     extend_table(&mut table_extend, TextSource { start: 4 });
     println!("{} {} {}", table_extend.map.len(), table_extend.map["a"], table_extend.map["b"]);
+    let mut m = BTreeMap::from([("".into(), 1), ("a".into(), 2), ("b".into(), 4)]);
+    assert_eq!(select_nonempty(&mut m), 3);
+    assert_eq!(m, BTreeMap::from([("a".into(), 4), ("b".into(), 7)]));
+    select(&mut m, |key, value| { *value += 1; key == "b" });
+    assert_eq!(m, BTreeMap::from([("b".into(), 8)]));
 }
 """)
             binary = root / "oracle-bin"
@@ -238,6 +287,7 @@ fn main() {
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["value__Value_from_iter_2"]["todo"])
             self.assertIsNone(items["map__Map_alloc__string__String__value__Value__from_iter"]["todo"])
+            self.assertIsNone(items["map__Map_alloc__string__String__value__Value__retain"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn("while baCollectMapAt", generated)
             self.assertIn("move baCollectMapOld", generated)
@@ -341,6 +391,15 @@ test "serde direct map extend sorted duplicate keys" {
     map__Map_alloc__string__String__value__Value__extend<RawPairStream, RawPairSource>(mut target, RawPairSource { start: 3u64 })
     assert target.map.len() == 3
     assert target.map[0].0 == "a"
+    let count = 0u64
+    map__Map_alloc__string__String__value__Value__retain(mut target, { (key: str, mut value: Value) -> bool => {
+        count += 1
+        value = Value.Bool { field0: count != 3 }
+        key == "z"
+    } })
+    assert count == 3
+    assert target.map.len() == 1 && target.map[0].0 == "z"
+    assert match target.map[0].1 { .Bool { field0: value } => !value, _ => false }
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -352,7 +411,8 @@ test "serde direct map extend sorted duplicate keys" {
                 env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("passed=3", runtime.stdout + runtime.stderr)
+            self.assertIn("listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0",
+                          runtime.stdout + runtime.stderr)
 
             oracle_dir = root / "oracle"
             (oracle_dir / "src").mkdir(parents=True)
@@ -431,6 +491,15 @@ fn main() {
     let target_third = target_entries[2].0 == "z" && matches!(target_entries[2].1, serde_json::Value::Bool(true));
     target.extend(RawPairSource { start: 3 });
     println!("{} {} {} {} {}", target.len(), target_first, target_second, target_third, before_len);
+    let mut count = 0;
+    target.retain(|key, value| {
+        count += 1;
+        *value = serde_json::Value::Bool(count != 3);
+        key == "z"
+    });
+    assert_eq!(count, 3);
+    assert_eq!(target.len(), 1);
+    assert_eq!(target["z"], serde_json::Value::Bool(false));
 }
 """)
             oracle_run = subprocess.run(
