@@ -87,6 +87,45 @@ pub fn gmk_u8_len(len: u32) -> i64 {
     gmk_u8_direct(v.into_iter())
 }
 
+pub fn gmk_u16_direct<I: Iterator<Item = u16>>(iter: I) -> i64 {
+    match iter.position_minmax_by_key(|x| x % 11u16) {
+        itertools::MinMaxResult::NoElements => -1,
+        itertools::MinMaxResult::OneElement(i) => 1000 + i as i64,
+        itertools::MinMaxResult::MinMax(a, b) => (a * 1000 + b) as i64,
+    }
+}
+
+pub fn gmk_u16_len(len: u32) -> i64 {
+    let mut v = Vec::new();
+    let mut x = 3u16;
+    for _ in 0..len {
+        x = x.wrapping_mul(97).wrapping_add(23);
+        v.push(x);
+    }
+    gmk_u16_direct(v.into_iter())
+}
+
+pub fn gmk_panic_direct<I: Iterator<Item = u64>>(iter: I) -> i64 {
+    match iter.position_minmax_by_key(|x| {
+        if x == 13 { panic!("key panic") }
+        x % 100
+    }) {
+        itertools::MinMaxResult::NoElements => -1,
+        itertools::MinMaxResult::OneElement(i) => 1000 + i as i64,
+        itertools::MinMaxResult::MinMax(a, b) => (a * 1000 + b) as i64,
+    }
+}
+
+pub fn gmk_panic_len(len: u32) -> i64 {
+    let mut v = Vec::new();
+    let mut x = 7u64;
+    for _ in 0..len {
+        x = (x * 31 + 17) % 997;
+        v.push(x);
+    }
+    gmk_panic_direct(v.into_iter())
+}
+
 pub fn gmk_even_odd(len: u32) -> i64 {
     let mut v = Vec::new();
     for i in 0..len {
@@ -120,6 +159,7 @@ fn main() {
         println!("tlv {} {}", len, fusetest::gmk_two_level_len(len));
         println!("evo {} {}", len, fusetest::gmk_even_odd(len));
         println!("uuu {} {}", len, fusetest::gmk_u8_len(len));
+        println!("u16 {} {}", len, fusetest::gmk_u16_len(len));
     }
     println!("ties 0 {}", fusetest::gmk_ties());
 }
@@ -176,11 +216,11 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
             oracle[(prefix, int(length))] = int(value)
         expected_keys = {
             (prefix, length)
-            for prefix in ("len", "tlv", "evo", "uuu")
+            for prefix in ("len", "tlv", "evo", "uuu", "u16")
             for length in (0, 1, 2, 3, 5, 8)
         } | {("ties", 0)}
         self.assertEqual(set(oracle), expected_keys)
-        self.assertEqual(len(oracle), 25)
+        self.assertEqual(len(oracle), 31)
         # Exhaustion parity and emptiness must be non-vacuous: length zero is
         # NoElements, length one is OneElement, and ties select first-min
         # last-max positions rather than any other consistent rule.
@@ -205,6 +245,8 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
         self.assertNotIn("TODO gmk_two_level", port)
         self.assertNotIn("TODO gmk_ties", port)
         self.assertNotIn("TODO gmk_even_odd", port)
+        self.assertNotIn("TODO gmk_u16_direct", port)
+        self.assertNotIn("TODO gmk_u16_len", port)
         # The key closure is applied inside the fused loop, never stored:
         # the modulo of the key appears in the emitted body.
         self.assertIn("% 100u64", port)
@@ -214,6 +256,13 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
         # emitting wrong code.
         self.assertIn("TODO gmk_noncopy_capture", port)
         self.assertIn("TODO gmk_noncopy_key", port)
+        # A key whose body can panic inlines into the generic, but the
+        # concrete seed cannot yet re-dispatch the method through the
+        # panic-carrying closure: the generic row is present while the
+        # concrete caller stays an honest TODO rather than dropping the
+        # panic or misordering the effect.
+        self.assertIn("pub fn gmk_panic_direct<", port)
+        self.assertIn("TODO gmk_panic_len", port)
         self.assertNotIn("TODO gmk_u8_direct", port)
         self.assertNotIn("TODO gmk_u8_len", port)
         # Capture closures cannot cross the fused consumption even when the
@@ -236,6 +285,10 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
                 tests.append(
                     f'test "u8 {length}" {{\n    assert gmk_u8_len({length}) == {expr}\n}}'
                 )
+            elif prefix == "u16":
+                tests.append(
+                    f'test "u16 {length}" {{\n    assert gmk_u16_len({length}) == {expr}\n}}'
+                )
             elif prefix == "evo":
                 tests.append(
                     f'test "even odd {length}" {{\n    assert gmk_even_odd({length}) == {expr}\n}}'
@@ -244,7 +297,7 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
                 tests.append(
                     f'test "ties" {{\n    assert gmk_ties() == {expr}\n}}'
                 )
-        self.assertEqual(len(tests), 25)
+        self.assertEqual(len(tests), 31)
         with open(target / "port.blood", "a") as handle:
             handle.write("\n" + "\n".join(tests) + "\n")
 
@@ -267,7 +320,7 @@ class PositionMinmaxByKeyGenericTest(unittest.TestCase):
         self.assertEqual(
             (counters["listed"], counters["picked"], counters["executed"], counters["passed"],
              counters["failed"], counters["skipped"], counters["refused"]),
-            (0, 25, 25, 25, 0, 0, 0), summary)
+            (0, 31, 31, 31, 0, 0, 0), summary)
 
 
 if __name__ == "__main__":
