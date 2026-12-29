@@ -4,6 +4,7 @@ use super::rc_dispatch::parameter;
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
+use rustc_middle::mir::{TerminatorKind as Term, UnwindAction};
 
 #[derive(PartialEq)]
 pub(crate) struct CellPath {
@@ -201,4 +202,88 @@ impl CellPath {
             .collect::<Vec<_>>()
             .join(" -> ")
     }
+}
+
+// The HIR proves there are no sibling effects. Check every normal and
+// unwinding exit of the operation using MIR locals, not block numbers.
+pub(super) fn releases_in_order(
+    tcx: TyCtxt<'_>,
+    id: DefId,
+    getter: Option<DefId>,
+    borrow: DefId,
+    method: DefId,
+) -> bool {
+    if !tcx.is_mir_available(id) {
+        return false;
+    }
+    let body = tcx.optimized_mir(id);
+    let unique_call = |callee| {
+        let mut calls = body.basic_blocks.iter().filter_map(|block| {
+            let term = block.terminator();
+            if let Term::Call {
+                func,
+                destination,
+                unwind,
+                ..
+            } = &term.kind
+                && func.const_fn_def()?.0 == callee
+            {
+                Some((term, destination.as_local()?, *unwind))
+            } else {
+                None
+            }
+        });
+        let call = calls.next()?;
+        calls.next().is_none().then_some(call)
+    };
+    let owner = match getter {
+        Some(id) => match unique_call(id) {
+            Some((_, local, _)) => Some(local),
+            None => return false,
+        },
+        None => None,
+    };
+    let Some((_, guard, borrow_unwind)) = unique_call(borrow) else {
+        return false;
+    };
+    let Some((call, _, method_unwind)) = unique_call(method) else {
+        return false;
+    };
+    // A failed borrow has no guard. Only a temporary owner needs cleanup
+    // at that point. Both method exits must first release the guard.
+    let mut exits = call.successors().map(|bb| (bb, false)).collect::<Vec<_>>();
+    if owner.is_some()
+        && let UnwindAction::Cleanup(block) = borrow_unwind
+    {
+        exits.push((block, true));
+    }
+    if exits.is_empty()
+        || owner.is_some() && matches!(borrow_unwind, UnwindAction::Continue)
+        || matches!(method_unwind, UnwindAction::Continue)
+    {
+        return false;
+    }
+    // Follow each exit until the last required drop. Shared cleanup suffixes
+    // are common, but a cycle cannot prove eventual release.
+    for (mut block, mut dropped) in exits {
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(block) {
+                return false;
+            }
+            match &body.basic_blocks[block].terminator().kind {
+                Term::Drop { place, target, .. } if place.as_local() == Some(guard) && !dropped => {
+                    if owner.is_none() {
+                        break;
+                    }
+                    dropped = true;
+                    block = *target;
+                }
+                Term::Drop { place, .. } if dropped && place.as_local() == owner => break,
+                Term::Goto { target } => block = *target,
+                _ => return false,
+            }
+        }
+    }
+    true
 }

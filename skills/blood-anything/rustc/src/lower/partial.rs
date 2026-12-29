@@ -1,4 +1,4 @@
-//! Prove a private field's omitted options are always None. The type of
+//! Prove omitted fields are empty at construction or across updates. The type of
 //! the partial view alone says nothing about values supplied by a caller.
 use super::*;
 use crate::LangItem;
@@ -302,7 +302,141 @@ impl<'tcx> intravisit::Visitor<'tcx> for SlotScan<'_, 'tcx> {
     }
 }
 
+// The empty Vec may contain type-dependent alignment constants, even
+// when its element type is generic. Preserve the types and the variant of
+// every intermediate value. Storage, moves and local numbering can differ.
+#[derive(Clone, PartialEq)]
+enum InitialValue<'tcx> {
+    Constant(mir::Const<'tcx>),
+    Transmute(Ty<'tcx>, Box<Self>),
+    Aggregate(Ty<'tcx>, rustc_abi::VariantIdx, Vec<Self>),
+}
+
+// Prove that a nullary method only builds a constant value. Compare with
+// Default without relying on a particular sentinel or field layout.
+fn constant_adt_result<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    adt: DefId,
+) -> Option<InitialValue<'tcx>> {
+    if !tcx.is_mir_available(method) {
+        return None;
+    }
+    let body = tcx.optimized_mir(method);
+    if body.arg_count != 0 || body.return_ty().ty_adt_def()?.did() != adt {
+        return None;
+    }
+    let mut known = HashMap::<mir::Local, InitialValue<'tcx>>::new();
+    let mut block = mir::BasicBlock::ZERO;
+    let mut visited = HashSet::new();
+    while visited.insert(block) {
+        let data = &body.basic_blocks[block];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                mir::StatementKind::Assign(assign) => {
+                    let (dest, rhs) = &**assign;
+                    let local = dest.as_local()?;
+                    let read = |op: &mir::Operand<'tcx>| match op {
+                        mir::Operand::Constant(c) => Some(InitialValue::Constant(c.const_)),
+                        _ => known.get(&op.place()?.as_local()?).cloned(),
+                    };
+                    let value = match rhs {
+                        mir::Rvalue::Use(source, _) => read(source)?,
+                        mir::Rvalue::Cast(mir::CastKind::Transmute, source, ty) => {
+                            InitialValue::Transmute(*ty, Box::new(read(source)?))
+                        }
+                        mir::Rvalue::Aggregate(kind, operands)
+                            if let mir::AggregateKind::Adt(_, variant, _, _, None) = **kind =>
+                        {
+                            InitialValue::Aggregate(
+                                body.local_decls[local].ty,
+                                variant,
+                                operands.iter().map(read).collect::<Option<_>>()?,
+                            )
+                        }
+                        _ => return None,
+                    };
+                    known.insert(local, value);
+                }
+                mir::StatementKind::StorageLive(local) | mir::StatementKind::StorageDead(local) => {
+                    known.remove(local);
+                }
+                mir::StatementKind::Nop => {}
+                _ => return None,
+            }
+        }
+        match data.terminator().kind {
+            mir::TerminatorKind::Return => return known.remove(&mir::RETURN_PLACE),
+            mir::TerminatorKind::Goto { target } => block = target,
+            _ => return None,
+        }
+    }
+    None
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // No allocation, element or weak count exists in a fresh Vec, None
+    // or Weak. This only proves the field at construction, never a value
+    // read from an input view (even if it has length or strong count zero).
+    pub(super) fn empty_field_constructor(&self, expr: &'tcx Expr<'tcx>) -> Option<()> {
+        let tcx = self.tcx;
+        let ty = self.check.expr_ty(expr);
+        let ty::Adt(def, params) = *ty.kind() else {
+            return None;
+        };
+        if !self.check.expr_adjustments(expr).is_empty() {
+            return None;
+        }
+        let adt = def.did();
+        if tcx.is_lang_item(adt, LangItem::Option) {
+            if let E::Path(ref path) = expr.kind
+                && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, expr.hir_id)
+                && tcx.is_lang_item(tcx.parent(ctor), LangItem::OptionNone)
+            {
+                return Some(());
+            }
+        } else if tcx.is_diagnostic_item(sym::Vec, adt) {
+            if !self.program.types.global_allocator(params) {
+                return None;
+            }
+        } else {
+            self.program.types.weak_target(ty)?;
+        }
+        let E::Call(callee, []) = expr.kind else {
+            return None;
+        };
+        let E::Path(ref path) = callee.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::AssocFn, method) = self.check.qpath_res(path, callee.hir_id) else {
+            return None;
+        };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let default = tcx.get_diagnostic_item(sym::default_fn)?;
+        let provider = ty::Instance::try_resolve(tcx, env, default, tcx.mk_args(&[ty.into()]))
+            .ok()??
+            .def_id();
+        let args = self.check.node_args(callee.hir_id);
+        let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+        if !self.check.expr_adjustments(callee).is_empty() || provider.krate != adt.krate {
+            return None;
+        }
+        let empty = constant_adt_result(tcx, provider, adt)?;
+        if method == default && instance.def_id() == provider {
+            return Some(());
+        }
+        (instance.def_id() == method
+            && tcx.trait_of_assoc(method).is_none()
+            && tcx
+                .type_of(tcx.impl_of_assoc(method)?)
+                .skip_binder()
+                .ty_adt_def()?
+                .did()
+                == adt
+            && constant_adt_result(tcx, method, adt)? == empty)
+            .then_some(())
+    }
+
     pub(super) fn empty_partial_is_inert(&self, value: Ty<'tcx>) -> bool {
         Partial::new(self, value).is_some()
     }

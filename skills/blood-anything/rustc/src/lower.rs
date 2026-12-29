@@ -1,7 +1,7 @@
 mod atomic;
 mod branch_choice;
 mod box_dispatch;
-pub(crate) use box_dispatch::BoxDispatch;
+pub(crate) use box_dispatch::{BoxDispatch, BoxReceiver};
 mod byte_cursor;
 mod byte_order;
 mod byte_search;
@@ -59,7 +59,7 @@ mod shared_read;
 pub(crate) use shared_read::SharedRead;
 mod text;
 mod thread_local;
-pub(crate) use thread_local::{ThreadLoad, ThreadOwner};
+pub(crate) use thread_local::{ThreadLoad, ThreadNotify, ThreadOnce, ThreadOwner};
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;
@@ -15226,7 +15226,10 @@ let {pair} = {value}[{at}].clone()
                 let mut entries = Vec::new();
                 for field in fields {
                     if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
-                        if !def_has_drop && self.representation_empty_expr(field.expr) {
+                        if !def_has_drop
+                            && (self.representation_empty_expr(field.expr)
+                                || self.empty_field_constructor(field.expr).is_some())
+                        {
                             continue;
                         }
                         return Err("construction of omitted partial field".into());

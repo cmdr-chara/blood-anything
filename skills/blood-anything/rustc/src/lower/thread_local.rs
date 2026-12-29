@@ -1,7 +1,10 @@
 mod access;
 mod deferred;
+mod notify;
 mod owner;
 mod record;
+pub(crate) use access::ThreadOnce;
+pub(crate) use notify::ThreadNotify;
 pub(crate) use owner::{ThreadLoad, ThreadOwner};
 
 use super::*;

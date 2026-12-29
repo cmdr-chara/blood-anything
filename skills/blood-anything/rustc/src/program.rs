@@ -193,7 +193,11 @@ pub struct Function<'tcx> {
     pub field_take: Option<crate::lower::FieldTake>,
     pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
+    pub thread_once: Option<crate::lower::ThreadOnce>,
+    pub thread_notify: Option<crate::lower::ThreadNotify>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
+    // Qualified, linear result of a dependency's proven thread-local getter.
+    pub imported_thread_ticket: Option<String>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
@@ -4110,6 +4114,11 @@ impl<'tcx> Function<'tcx> {
             self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
+        if let Some(adapter) = crate::lower::ThreadOnce::prove(tcx, key, sig) {
+            adapter.signature(self);
+            self.thread_once = Some(adapter);
+            return Ok(());
+        }
         if let [_, object] = sig.inputs()
             && crate::types::dynamic(*object).is_some()
             && let Some(operation) = virtual_input::shared_operation(types, id, body)
@@ -4521,6 +4530,9 @@ impl<'tcx> Function<'tcx> {
             None
         };
         self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
+        if sig.output().is_unit() {
+            self.thread_notify = crate::lower::ThreadNotify::prove(types, body);
+        }
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
@@ -4586,6 +4598,16 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if let Some(notify) = &self.thread_notify
+                && let Some((input, owned)) = notify.input(types, index)
+            {
+                if owned {
+                    self.owned.insert(index);
+                }
+                self.params.push((name, input));
+                self.erased_borrows = true;
+                continue;
+            }
             if let Some(projection) = &self.rc_projection
                 && let Some(input) = projection.input(types, index)
             {
@@ -4924,12 +4946,16 @@ impl<'tcx> Function<'tcx> {
                         parameter
                     }
                     ref mapped if index == 0
-                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        // Even a fully mapped receiver can contain a RefCell
+                        // whose derived Clone needs the original allocation.
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs())
+                            || sig.output().is_adt() && ty.is_ref())
                         // A validated partial view can already expose the immutable
                         // pointee. Keep that ABI for its existing callers.
                         && !(mapped.is_ok() && types.rc_target(sig.output().peel_refs()).is_some()
                             && types.snapshot_ref(sig.output()))
-                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
+                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output())
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()) || read.cloned_owner(types)) =>
                     {
                         self.erased_borrows = true;
                         self.params.push((name, read.path.input(types)));
@@ -5103,6 +5129,10 @@ impl<'tcx> Function<'tcx> {
         if let Some(field) = &self.dynamic_field {
             self.error_value = result_parts(tcx, output).is_some();
             self.output = field.output(types)?;
+            return Ok(());
+        }
+        if let Some(owner) = &self.thread_owner && owner.exchanges() {
+            self.output = self.params[owner.index].1.clone();
             return Ok(());
         }
         if let Some(load) = crate::lower::ThreadLoad::prove(types, body, output) {
@@ -7211,6 +7241,12 @@ impl<'tcx> Program<'tcx> {
             result
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
+        } else if let Some(adapter) = &self.functions[&key].thread_once {
+            lower.thread_once_body(adapter)
+        } else if let Some(notify) = &self.functions[&key].thread_notify
+            && notify.direct()
+        {
+            lower.thread_notify_body(notify)
         } else if let Some(fold) = &self.functions[&key].entry_fold {
             Ok(fold.render())
         } else if let Some(fold) = &self.functions[&key].group_fold {
@@ -8946,6 +8982,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
         imported_functions: HashSet::new(),
+        imported_boxes: HashMap::new(),
         imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),

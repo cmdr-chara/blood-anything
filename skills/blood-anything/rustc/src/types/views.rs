@@ -7,7 +7,7 @@ mod enums;
 mod payload;
 mod optional_rc;
 mod rc_cell;
-pub(crate) use rc_cell::{snapshot_field, snapshot_literal};
+pub(crate) use rc_cell::{scalar_source, snapshot_literal};
 mod rc_collection;
 mod rc_loan;
 pub(crate) use rc_loan::RcLoan;
@@ -790,20 +790,35 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, weak, hir::Mutability::Not) = *check.expr_ty_adjusted(field).kind() else {
             return None;
         };
-        let ty::Adt(def, args) = *weak.kind() else {
+        let ty::Adt(def, _) = *weak.kind() else {
             return None;
         };
-        if !self.global_allocator(args)
-            || tcx
-                .type_of(tcx.impl_of_assoc(method)?)
-                .skip_binder()
-                .ty_adt_def()?
-                != def
+        if tcx
+            .type_of(tcx.impl_of_assoc(method)?)
+            .skip_binder()
+            .ty_adt_def()?
+            != def
+            || self.weak_target(weak)? != self.rc_target(rc)?
         {
             return None;
         }
+        Some((field, weak))
+    }
+
+    // The return type of the diagnostic Rc's inherent downgrade identifies
+    // Weak even through reexports and aliases. A user allocator can have
+    // observable destruction even when the pointer has no allocation.
+    pub(crate) fn weak_target(&self, weak: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *weak.kind() else {
+            return None;
+        };
+        let rc = tcx.get_diagnostic_item(rustc_span::sym::Rc)?;
+        if def.did().krate != rc.krate || !self.global_allocator(args) {
+            return None;
+        }
         let downgrade = tcx
-            .inherent_impls(rc.ty_adt_def()?.did())
+            .inherent_impls(rc)
             .iter()
             .flat_map(|&imp| tcx.associated_items(imp).in_definition_order())
             .map(|item| item.def_id)
@@ -816,10 +831,7 @@ impl<'tcx> Types<'tcx> {
             .skip_normalization()
             .skip_binder()
             .output();
-        if output.ty_adt_def()? != def || args.type_at(0) != self.rc_target(rc)? {
-            return None;
-        }
-        Some((field, weak))
+        (output.ty_adt_def()? == def).then(|| args.type_at(0))
     }
 
     fn rc_cell(&self, ty: Ty<'tcx>) -> bool {
@@ -1341,9 +1353,20 @@ impl<'tcx> Types<'tcx> {
         // use must project the pointee without observing the allocation.
         let rc = self.rc_target(inner);
         let inner = rc.unwrap_or(inner);
-        let Some(root) = self.borrowed_root(ty) else {
+        let Some(binding_root) = self.borrowed_root(ty) else {
             return self.signature_type(ty);
         };
+        // A transparent wrapper carries the unique loan in place. Keep its
+        // identity for use checking, even if two wrappers lend the same view.
+        let loan = super::loan_wrapper_inner(self.tcx, inner)
+            .filter(|&target| rc.is_none() && self.is_partial_view(target));
+        let inner = loan.unwrap_or(inner);
+        let root = loan
+            .and_then(|ty| ty.ty_adt_def())
+            .map_or(binding_root, |def| def.did());
+        if loan.is_some() && !fixed_loan(self.tcx, body.value.hir_id.owner.def_id.to_def_id(), index) {
+            return Err("unverified partial wrapper loan".into());
+        }
         let view = self
             .views
             .get(&root)
@@ -1361,10 +1384,13 @@ impl<'tcx> Types<'tcx> {
             return self.signature_type(ty);
         }
         let pat = body.params[index].pat;
-        if self.field_summary(body).is_some() {
+        if loan.is_none() && self.field_summary(body).is_some() {
             return self.view_type(root, inner);
         }
-        if view.is_some_and(|v| !v.cells.is_empty()) && self.cell_read(body).is_some() {
+        if loan.is_none()
+            && view.is_some_and(|v| !v.cells.is_empty())
+            && self.cell_read(body).is_some()
+        {
             return self.view_type(root, inner);
         }
         match pat.kind {
@@ -1373,10 +1399,11 @@ impl<'tcx> Types<'tcx> {
                     types: self,
                     check: self.tcx.typeck_body(body.id()),
                     env,
-                    places: HashMap::from([(binding, root)]),
-                    view_tail,
+                    places: HashMap::from([(binding, binding_root)]),
+                    wrapped: loan.map(|_| (binding_root, root)),
+                    view_tail: view_tail.filter(|_| loan.is_none()),
                     complete: view.is_none().then_some(root),
-                    shared_projection: rc.is_some(),
+                    shared_projection: rc.is_some() || loan.is_some(),
                     optional_projection: false,
                     error: None,
                 };
@@ -1504,6 +1531,43 @@ impl<'tcx> Visitor<'tcx> for IdentityUses<'_, 'tcx> {
     }
 }
 
+// The wrapper disappears from the ABI. Its only field must stay fixed
+// along every edge, including cleanup. Reads of the loan itself and
+// projections through it are distinct from writes to the reference slot.
+fn fixed_loan(tcx: ty::TyCtxt<'_>, owner: DefId, index: usize) -> bool {
+    use rustc_middle::mir::{
+        self, ProjectionElem,
+        visit::{PlaceContext, Visitor},
+    };
+    struct Check {
+        arg: mir::Local,
+        fixed: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Check {
+        fn visit_place(&mut self, place: &mir::Place<'tcx>, context: PlaceContext, _: mir::Location) {
+            if place.local != self.arg || !context.is_use() {
+                return;
+            }
+            // The first dereference follows the argument, the second
+            // follows its loan. Only the latter authorizes a write.
+            let mut path = place.projection.iter();
+            self.fixed &= path.next() == Some(ProjectionElem::Deref)
+                && matches!(path.next(), Some(ProjectionElem::Field(field, _)) if field.as_usize() == 0)
+                && (!context.is_mutating_use() || path.next() == Some(ProjectionElem::Deref));
+        }
+    }
+    if !tcx.is_mir_available(owner) {
+        return false;
+    }
+    let mir = tcx.optimized_mir(owner);
+    let Some(arg) = mir.args_iter().nth(index) else {
+        return false;
+    };
+    let mut check = Check { arg, fixed: true };
+    check.visit_body(mir);
+    check.fixed
+}
+
 // Check the source HIR, including operands that a lowering shortcut might
 // elide. Only fixed reference aliases and reborrows for another checked
 // local function can use a partial place without projecting a field.
@@ -1512,6 +1576,7 @@ struct Uses<'a, 'tcx> {
     check: &'a ty::TypeckResults<'tcx>,
     env: ty::TypingEnv<'tcx>,
     places: HashMap<hir::HirId, DefId>,
+    wrapped: Option<(DefId, DefId)>,
     view_tail: Option<hir::HirId>,
     complete: Option<DefId>,
     shared_projection: bool,
@@ -1573,6 +1638,42 @@ impl<'tcx> Uses<'_, 'tcx> {
         }
         let mut child = expr.hir_id;
         let mut parents = tcx.hir_parent_iter(child);
+        if let Some((wrapper, target)) = self.wrapped
+            && current == wrapper
+        {
+            let Some((_, hir::Node::Expr(field))) = parents.next() else {
+                return Err("stored partial loan wrapper".into());
+            };
+            // Only the wrapper's own &mut field denotes this place. Never
+            // reseat the loan, replace the referent or use a custom Deref.
+            if !matches!(field.kind, E::Field(base, _) if base.hir_id == child)
+                || check.expr_ty_adjusted(expr).ty_adt_def().map(|d| d.did()) != Some(wrapper)
+                || check.field_index(field.hir_id).as_usize() != 0
+            {
+                return Err("whole use of partial loan wrapper".into());
+            }
+            self.check_adjustments(field)?;
+            // A method with &mut access to the entire referent could
+            // replace omitted fields. Lend it only as &T. Field writes
+            // go through the ordinary per-field projection proof below.
+            match tcx.parent_hir_node(field.hir_id) {
+                hir::Node::Expr(next) => match next.kind {
+                    E::Field(base, _) if base.hir_id == field.hir_id => {}
+                    E::MethodCall(_, recv, _, _)
+                        if recv.hir_id == field.hir_id
+                            && matches!(check.expr_ty_adjusted(field).kind(),
+                                ty::Ref(_, _, hir::Mutability::Not))
+                            && self.borrowed_input(next, field.hir_id) == Some(target) =>
+                    {
+                        return Ok(());
+                    }
+                    _ => return Err("unverified partial loan projection".into()),
+                },
+                _ => return Err("stored partial loan".into()),
+            }
+            current = target;
+            child = field.hir_id;
+        }
         while let Some((_, parent)) = parents.next() {
             if let hir::Node::LetStmt(local) = parent
                 && local.init.is_some_and(|init| init.hir_id == child)
@@ -1588,7 +1689,8 @@ impl<'tcx> Uses<'_, 'tcx> {
             };
             match parent.kind {
                 E::Assign(place, rhs, _)
-                    if place.hir_id == child
+                    if self.wrapped.is_none()
+                        && place.hir_id == child
                         && check.expr_ty_adjusted(place).peel_refs().ty_adt_def().map(|d| d.did())
                             == Some(current)
                         && check.expr_ty_adjusted(rhs).peel_refs().ty_adt_def().map(|d| d.did())

@@ -10,13 +10,20 @@ use crate::program::{
 use crate::types::Types;
 use hir::HirId;
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct BoxReceiver {
+    pub field: DefId,
+    pub input: String,
+}
+
 pub(crate) struct BoxDispatch<'tcx> {
-    field: DefId,
+    pub receiver: BoxReceiver,
     action: Action<'tcx>,
 }
 
 #[derive(Clone, Copy)]
 enum Action<'tcx> {
+    Imported,
     Forward(DefId, HirId),
     Present(bool),
     Clear,
@@ -177,6 +184,13 @@ fn ok_payload<'tcx>(
 }
 
 impl<'tcx> BoxDispatch<'tcx> {
+    pub(crate) fn imported(receiver: BoxReceiver) -> Self {
+        Self {
+            receiver,
+            action: Action::Imported,
+        }
+    }
+
     pub(crate) fn prove(
         types: &Types<'tcx>,
         mut body: &'tcx hir::Body<'tcx>,
@@ -189,10 +203,10 @@ impl<'tcx> BoxDispatch<'tcx> {
         let ty::Adt(def, args) = *owner.kind() else {
             return None;
         };
-        if !def.is_struct() || !def.did().is_local() || !args.is_empty() {
+        if !def.is_struct() || !args.is_empty() {
             return None;
         }
-        let view = types.views.get(&def.did())?;
+
         let mut seen = HashSet::new();
         let mut forward = None;
         while seen.insert(body.id()) {
@@ -211,6 +225,67 @@ impl<'tcx> BoxDispatch<'tcx> {
                 return None;
             }
 
+            if track_caller(tcx, first.hir_id.owner.def_id.to_def_id()) {
+                return None;
+            }
+            if let Some(tail) = direct_tail(body.value) {
+                let call = match tail.kind {
+                    E::Call(fun, [input, others @ ..]) => {
+                        let E::Path(ref path) = fun.kind else {
+                            return None;
+                        };
+                        let Res::Def(DefKind::Fn | DefKind::AssocFn, id) =
+                            check.qpath_res(path, fun.hir_id)
+                        else {
+                            return None;
+                        };
+                        Some((id, check.node_args(fun.hir_id), input, others))
+                    }
+                    E::MethodCall(_, input, others, _) => {
+                        let id = check.type_dependent_def_id(tail.hir_id)?;
+                        (!types.is_option_method(id))
+                            .then(|| (id, check.node_args(tail.hir_id), input, others))
+                    }
+                    _ => None,
+                };
+                if let Some((target, args, input, others)) = call {
+                    if tcx.trait_of_assoc(target).is_some()
+                        || track_caller(tcx, target)
+                        || parameter(body, input) != Some(0)
+                        || !builtin_reborrow(check.expr_adjustments(input))
+                        || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(input))
+                            != tcx.erase_and_anonymize_regions(receiver)
+                        || others.iter().any(|arg| {
+                            !builtin_reborrow(check.expr_adjustments(arg))
+                                || !(parameter(body, arg).is_some_and(|i| i > 0)
+                                    || matches!(arg.kind, E::Lit(_)) && scalar(check.expr_ty(arg)))
+                        })
+                    {
+                        return None;
+                    }
+                    forward.get_or_insert(Action::Forward(target, input.hir_id));
+                    if !target.is_local() {
+                        let imported = types.imported_boxes.get(&target)?;
+                        if ty::Instance::try_resolve(tcx, env, target, args)
+                            .ok()??
+                            .def_id()
+                            != target
+                            || tcx.parent(imported.field) != def.did()
+                        {
+                            return None;
+                        }
+                        return Some(Self {
+                            receiver: imported.clone(),
+                            action: forward?,
+                        });
+                    }
+                    body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
+                    continue;
+                }
+            }
+            // Only the defining crate can inspect the original live field.
+            def.did().as_local()?;
+            let view = types.views.get(&def.did())?;
             let field = |expr: &Expr<'tcx>| {
                 let E::Field(base, name) = expr.kind else {
                     return None;
@@ -234,33 +309,16 @@ impl<'tcx> BoxDispatch<'tcx> {
                     && types.global_allocator(args))
                 .then(|| (field.did, args.type_at(0)))
             };
-            let finish = |field, action| {
+            let finish = |field: DefId, action| {
                 Some(Self {
-                    field,
+                    receiver: BoxReceiver {
+                        field,
+                        input: format!("BaBoxField{}", field.index.as_u32()),
+                    },
                     action: forward.unwrap_or(action),
                 })
             };
             if let Some(tail) = direct_tail(body.value) {
-                if let E::Call(fun, [input, others @ ..]) = tail.kind {
-                    let E::Path(ref path) = fun.kind else {
-                        return None;
-                    };
-                    let Res::Def(DefKind::Fn, target) = check.qpath_res(path, fun.hir_id) else {
-                        return None;
-                    };
-                    if parameter(body, input) != Some(0)
-                        || !builtin_reborrow(check.expr_adjustments(input))
-                        || others.iter().any(|arg| {
-                            parameter(body, arg).is_none_or(|i| i == 0)
-                                || !builtin_reborrow(check.expr_adjustments(arg))
-                        })
-                    {
-                        return None;
-                    }
-                    forward.get_or_insert(Action::Forward(target, input.hir_id));
-                    body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
-                    continue;
-                }
                 if let E::MethodCall(_, place, [], _) = tail.kind {
                     let id = check.type_dependent_def_id(tail.hir_id)?;
                     if !types.is_option_method(id) {
@@ -356,7 +414,10 @@ impl<'tcx> BoxDispatch<'tcx> {
     }
 
     pub(crate) fn input(&self, types: &Types<'tcx>) -> String {
-        let name = format!("BaBoxField{}", self.field.index.as_u32());
+        let name = self.receiver.input.clone();
+        if !self.receiver.field.is_local() {
+            return name;
+        }
         types
             .witness_declarations
             .borrow_mut()
@@ -366,7 +427,7 @@ impl<'tcx> BoxDispatch<'tcx> {
     }
 
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
-        self.field == next.field
+        self.receiver == next.receiver
             && matches!(self.action, Action::Forward(target, site)
             if target == id && args.first().is_some_and(|arg| arg.hir_id == site))
     }
@@ -401,20 +462,23 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let function = &self.program.functions[&self.key];
         let (owner, input) = &function.params[0];
+        if let Action::Imported = dispatch.action {
+            return Err("imported box operations require the defining crate".into());
+        }
         if let Action::Forward(..) = dispatch.action {
             return self.expr(body.value);
         }
         if let Action::Clear = dispatch.action {
             let service = self.box_service(
                 format!("{input}Reset"),
-                dispatch.field,
+                dispatch.receiver.field,
                 "clear(token: u64) -> bool".into(),
             )?;
             return Ok(block(&[format!("assert {service}.clear({owner}.token)")]));
         }
         let state = self.box_service(
             format!("{input}State"),
-            dispatch.field,
+            dispatch.receiver.field,
             "present(token: u64) -> bool".into(),
         )?;
         let present = format!("{state}.present({owner}.token)");

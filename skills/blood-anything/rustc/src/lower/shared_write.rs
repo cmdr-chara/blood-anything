@@ -8,12 +8,20 @@ use super::dynamic_field::identity;
 use super::rc_dispatch::{parameter, scalar};
 use super::*;
 use crate::program::builtin_reborrow;
-use crate::types::Types;
+use crate::types::{Types, shared_str};
+
+#[derive(PartialEq)]
+enum Text {
+    Direct,
+    Optional,
+    Fallback(rustc_span::Symbol),
+}
 
 #[derive(PartialEq)]
 enum Input {
     Ticket(Option<DefId>),
-    Scalar,
+    Text(Text),
+    Copy,
     Flag(bool),
 }
 
@@ -41,6 +49,71 @@ pub(super) fn single<'tcx>(mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx
     Some(expr)
 }
 
+// Only str's standard ToString instance can be replaced by a UTF-8
+// snapshot. In particular, a user Display impl can reenter the cell.
+fn text_source<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    rhs: &'tcx Expr<'tcx>,
+) -> Option<Text> {
+    let tcx = types.tcx;
+    let check = tcx.typeck_body(body.id());
+    let E::MethodCall(_, receiver, args, _) = rhs.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(rhs.hir_id)?;
+    let (input, text, convert, substitutions) = match args {
+        [] if shared_str(check.expr_ty(receiver))
+            && builtin_reborrow(check.expr_adjustments(receiver)) =>
+        {
+            let (input, text) = match receiver.kind {
+                E::MethodCall(_, option, [default], _) => {
+                    let unwrap = check.type_dependent_def_id(receiver.hir_id)?;
+                    let E::Lit(lit) = default.kind else {
+                        return None;
+                    };
+                    let LitKind::Str(value, _) = lit.node else {
+                        return None;
+                    };
+                    if !types.is_option_method(unwrap)
+                        || tcx.item_name(unwrap).as_str() != "unwrap_or"
+                        || !builtin_reborrow(check.expr_adjustments(default))
+                    {
+                        return None;
+                    }
+                    (option, Text::Fallback(value))
+                }
+                _ => (receiver, Text::Direct),
+            };
+            (input, text, method, check.node_args(rhs.hir_id))
+        }
+        [callback]
+            if types.is_option_method(method)
+                && tcx.item_name(method).as_str() == "map"
+                && matches!(callback.kind, E::Path(_))
+                && check.expr_adjustments(callback).is_empty() =>
+        {
+            let ty::FnDef(id, args) = *check.expr_ty(callback).kind() else {
+                return None;
+            };
+            (receiver, Text::Optional, id, args.skip_binder())
+        }
+        _ => return None,
+    };
+    if parameter(body, input) != Some(1)
+        || text != Text::Direct
+            && (!shared_str(types.option_payload(check.expr_ty(input))?)
+                || !check.expr_adjustments(input).is_empty())
+        || !tcx.is_diagnostic_item(rustc_span::Symbol::intern("to_string_method"), convert)
+        || !substitutions.type_at(0).is_str()
+    {
+        return None;
+    }
+    let env = ty::TypingEnv::post_analysis(tcx, rhs.hir_id.owner.def_id);
+    ty::Instance::try_resolve(tcx, env, convert, substitutions).ok()??;
+    Some(text)
+}
+
 fn source<'tcx>(
     types: &Types<'tcx>,
     body: &'tcx hir::Body<'tcx>,
@@ -50,6 +123,9 @@ fn source<'tcx>(
     let check = tcx.typeck_body(body.id());
     if !unchanged(tcx, check, rhs) {
         return None;
+    }
+    if let E::MethodCall(..) = rhs.kind {
+        return text_source(types, body, rhs).map(Input::Text);
     }
     if let E::Lit(lit) = rhs.kind
         && let rustc_ast::LitKind::Bool(b) = lit.node
@@ -89,8 +165,19 @@ fn source<'tcx>(
     {
         return None;
     }
-    if scalar(input) && ctor.is_none() {
-        return Some(Input::Scalar);
+    if ctor.is_none() {
+        let env = ty::TypingEnv::post_analysis(tcx, body.value.hir_id.owner.def_id);
+        // A fieldless Copy enum already has an exact Blood value. Keep
+        // its variants available to the caller and the provider.
+        if scalar(input)
+            || matches!(*input.kind(), ty::Adt(def, args) if def.did().is_local()
+                && def.is_enum() && args.is_empty()
+                && def.variants().iter().all(|v| v.fields.is_empty())
+                && tcx.type_is_copy_modulo_regions(env, input)
+                && types.signature_type(input).is_ok())
+        {
+            return Some(Input::Copy);
+        }
     }
     if !matches!(input.kind(),ty::Adt(def,_) if !def.is_union())
         || input.has_non_region_param()
@@ -184,9 +271,8 @@ impl SharedWrite {
             let (first, rest) = body.params.split_first()?;
             let env = ty::TypingEnv::post_analysis(tcx, first.hir_id.owner.def_id);
             if erase(check.pat_ty(first.pat)) != erase(receiver)
-                || mode.is_mut()
-                    && (track_caller(tcx, first.hir_id.owner.def_id.to_def_id())
-                        || erase(check.pat_ty(rest.first()?.pat)) != erase(input?))
+                || track_caller(tcx, first.hir_id.owner.def_id.to_def_id())
+                || rest.first().map(|p| erase(check.pat_ty(p.pat))) != input.map(erase)
                 || rest.iter().skip(1).any(|param| {
                     let ty = check.pat_ty(param.pat);
                     !scalar(ty)
@@ -200,20 +286,40 @@ impl SharedWrite {
             if !check.expr_ty(expr).is_unit() || !check.expr_adjustments(expr).is_empty() {
                 return None;
             }
-            if let E::Call(fun, [base, value, others @ ..]) = expr.kind {
-                let E::Path(ref path) = fun.kind else {
-                    return None;
-                };
-                let Res::Def(DefKind::Fn, id) = check.qpath_res(path, fun.hir_id) else {
-                    return None;
-                };
+            let call = match expr.kind {
+                E::Call(fun, [base, value, others @ ..]) => {
+                    let E::Path(ref path) = fun.kind else {
+                        return None;
+                    };
+                    let Res::Def(DefKind::Fn, id) = check.qpath_res(path, fun.hir_id) else {
+                        return None;
+                    };
+                    Some((id, base, value, others))
+                }
+                E::MethodCall(_, base, [value, others @ ..], _) if !mode.is_mut() => {
+                    let id = check.type_dependent_def_id(expr.hir_id)?;
+                    if tcx.trait_of_assoc(id).is_some()
+                        || erase(check.expr_ty_adjusted(base)) != erase(receiver)
+                        || ty::Instance::try_resolve(tcx, env, id, check.node_args(expr.hir_id))
+                            .ok()??
+                            .def_id()
+                            != id
+                    {
+                        return None;
+                    }
+                    Some((id, base, value, others))
+                }
+                _ => None,
+            };
+            if let Some((id, base, value, others)) = call {
                 if parameter(body, base) != Some(0)
-                    || mode.is_mut()
-                        && (track_caller(tcx, id)
-                            || source(types, body, value)? != Input::Ticket(None))
+                    || mode.is_mut() && source(types, body, value)? != Input::Ticket(None)
                     || !builtin_reborrow(check.expr_adjustments(base))
                     || parameter(body, value) != Some(1)
-                    || !unchanged(tcx, check, value)
+                    || !(unchanged(tcx, check, value)
+                        || shared_str(check.expr_ty(value))
+                            && shared_str(check.expr_ty_adjusted(value))
+                            && builtin_reborrow(check.expr_adjustments(value)))
                     || others.iter().any(|arg| {
                         !check.expr_adjustments(arg).is_empty()
                             || !(parameter(body, arg).is_some_and(|i| i > 1)
@@ -242,10 +348,15 @@ impl SharedWrite {
                 E::Unary(hir::UnOp::Deref, g) | E::Field(g, _) => g,
                 _ => return None,
             };
-            let (path, payload) = CellPath::prove(types, body, guard, "borrow_mut")?;
+            let (path, payload) = CellPath::via(types, body, guard, "borrow_mut")?;
             let field = match lhs.kind {
                 E::Unary(..) if check.expr_ty(lhs) == payload => None,
-                E::Field(..) if check.expr_ty_adjusted(guard) == payload => {
+                E::Field(..)
+                    if check.expr_ty_adjusted(guard) == payload
+                        && matches!(check.expr_adjustments(guard), [adj] if matches!(
+                            adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(op)) if op.mutbl.is_mut()
+                        )) =>
+                {
                     let record = payload.ty_adt_def()?;
                     if !record.is_struct() || record.repr().packed() {
                         return None;
@@ -297,6 +408,9 @@ impl SharedWrite {
         if let Input::Ticket(Some(id)) = self.input {
             name.push_str(&format!("Wrap{}", identity(id)));
         }
+        if let Input::Text(_) = self.input {
+            name.push_str("Text");
+        }
         name
     }
 
@@ -330,7 +444,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = &function.params[0].0;
         let (input, value) = match proof.input {
             Input::Flag(b) => ("value: bool".to_owned(), b.to_string()),
-            Input::Scalar => (
+            Input::Text(Text::Fallback(default)) => (
+                "value: str".to_owned(),
+                format!(
+                    "{}.clone().unwrap_or({})",
+                    function.params[1].0,
+                    string_literal(default.as_str())?
+                ),
+            ),
+            Input::Text(_) | Input::Copy => (
                 format!("value: {}", function.params[1].1),
                 function.params[1].0.clone(),
             ),
@@ -370,10 +492,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let target = field
             .map(|id| self.tcx.def_path_str(id))
             .unwrap_or_else(|| "the full payload".into());
-        let wrap = if let Input::Ticket(Some(id)) = proof.input {
-            format!("Construct {} before borrowing. ", self.tcx.def_path_str(id))
-        } else {
-            String::new()
+        let wrap = match proof.input {
+            Input::Ticket(Some(id)) => {
+                format!("Construct {} before borrowing. ", self.tcx.def_path_str(id))
+            }
+            Input::Text(Text::Optional) => "Map str::to_string before borrowing. ".into(),
+            Input::Text(_) => "Copy str to String before borrowing. ".into(),
+            _ => String::new(),
         };
         let decl = format!(
             "pub linear struct {lease} {{ ticket: u64 }}\npub service {name} {{

@@ -4234,6 +4234,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if function.thread_once.is_some() {
+            return Err("thread-local FnOnce needs a proved callback transfer".into());
+        }
+        if function.imported_thread_ticket.is_some() {
+            return Err("imported thread-local owner needs a proven consumer".into());
+        }
         if let Some(load) = &function.thread_load
             && (payload.is_some()
                 || bound_args.is_some()
@@ -4399,6 +4405,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|caller| caller.forwards(field, key.id, args))
             {
                 return Err("unproved dynamic field projection".into());
+            }
+        } else if let Some(notify) = &function.thread_notify {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].thread_notify.as_ref()
+                    .is_some_and(|caller| caller.forwards(notify, key.id, args))
+            {
+                return Err("unproved thread-local notification arguments".into());
             }
         } else if let Some(dispatch) = &function.hook_dispatch {
             if bound_args.is_some() || payload.is_some()
@@ -4841,6 +4854,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
                 continue;
             }
+            if let Some(notify) = &function.thread_notify
+                && let Some(value) = notify.argument(index, &self.program.functions[&self.key].params)
+            {
+                values.push(value);
+                continue;
+            }
             if let Some(owner) = &function.thread_owner
                 && owner.index == index
             {
@@ -4851,7 +4870,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if bound_args.is_some() || payload.is_some() {
                     return Err("indirect thread-local owner transfer".into());
                 }
-                values.push(format!("move {}", caller.params[source.index].0));
+                let name = &caller.params[source.index].0;
+                values.push(if owner.exchanges() { name.clone() } else { format!("move {name}") });
                 continue;
             }
             if let Some((position, place)) = forwarded_object && position == index {
@@ -13880,6 +13900,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if args.is_empty()
+            && let Some(value) = self.thread_owner_method(e, receiver)?
+        {
+            return Ok(value);
+        }
         if let Some(call) = self.direct_hook_call(e) {
             return call;
         }
