@@ -3136,6 +3136,78 @@ pub fn repeat_inner(ctx: &mut Context) {
 pub fn repeat_outer(ctx: &mut Context) {
     repeat_inner(ctx)
 }
+pub fn save(ctx: &mut Context, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    ctx.events.borrow_mut().extend_from_slice(key.as_bytes());
+    let mut values = ctx.hooks.borrow_mut();
+    assert!(ctx.fail != 1);
+    values.push(Rc::new(f));
+    assert!(ctx.fail != values.len() as i32 + 1);
+}
+pub fn direct_hooks<T: Copy>(ctx: &mut Context, _tag: T) {
+    use self::save as install;
+    install(ctx, CLASS, lower);
+    save(ctx, "dup", change)
+}
+pub fn direct_inner(ctx: &mut Context) {
+    direct_hooks(ctx, 1u8)
+}
+pub fn direct_outer(ctx: &mut Context) {
+    direct_inner(ctx)
+}
+pub fn direct_loop(ctx: &mut Context) {
+    for key in ["x", "ø\0"] {
+        save(ctx, key, move |v| v ^ key.len() as u8);
+    }
+}
+pub fn direct_slice(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for key in names {
+        save(ctx, key, lower)
+    }
+    save(ctx, "end", change);
+}
+pub fn direct_slice_effect(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, { ctx.events.borrow_mut().push(0); "dup" }];
+    for key in names {
+        save(ctx, key, lower)
+    }
+}
+pub fn direct_slice_other(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for _key in names {
+        save(ctx, "x", lower)
+    }
+}
+pub fn direct_slice_deep(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for key in names {
+        save(ctx, key, move |v| v ^ key.len() as u8)
+    }
+}
+pub fn direct_capture(ctx: &mut Context, value: u8) {
+    save(ctx, CLASS, move |v| value ^ v);
+}
+pub fn direct_effect(ctx: &mut Context) {
+    save(ctx, { ctx.events.borrow_mut().push(2); "x" }, lower);
+}
+#[track_caller]
+pub fn traced_save(ctx: &mut Context, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    save(ctx, key, f);
+}
+pub fn direct_tracked(ctx: &mut Context) {
+    traced_save(ctx, "foo", lower);
+}
+pub fn direct_extra(ctx: &mut Context) {
+    save(ctx, "foo", lower);
+    ctx.events.borrow_mut().push(3);
+}
+pub fn save_typed<T, F: Fn(u8) -> u8 + 'static>(ctx: &mut Context, key: &str, f: F) {
+    ctx.events.borrow_mut().push(std::mem::size_of::<T>() as u8);
+    save(ctx, key, f);
+}
+pub fn direct_typed(ctx: &mut Context) {
+    save_typed::<u32, _>(ctx, "foo", lower);
+}
 pub fn replaced_key(ctx: &mut Context) {
     let b = open(ctx, "B", None);
     for key in ["x", "y"] {
@@ -3262,22 +3334,27 @@ pub fn trait_call(ctx: &mut Context) {
         report = self.translate(source)
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer",
-                     "repeated", "repeated_generic", "repeat_inner", "repeat_outer"):
+                     "repeated", "repeated_generic", "repeat_inner", "repeat_outer",
+                     "direct_hooks", "direct_inner", "direct_outer", "direct_loop", "direct_slice"):
             self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
         for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
                      "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
                      "changed_callback", "changed_receiver", "tracked_adapter",
-                     "replaced_key", "extra_capture", "computed_key", "early"):
+                     "replaced_key", "extra_capture", "computed_key", "early",
+                     "direct_capture", "direct_effect", "direct_tracked", "direct_extra", "direct_typed",
+                     "direct_slice_effect", "direct_slice_other", "direct_slice_deep"):
             self.assertTrue(functions[name]["todo"], name)
         direct, = (f for f in report["instances"] if f["rust"] == "attach" and not f["todo"])
         indirect, = (f for f in report["instances"] if f["rust"] == "adapted" and not f["todo"])
         repeat, = (f for f in report["instances"] if f["rust"] == "repeated_generic" and not f["todo"])
+        hooks, = (f for f in report["instances"] if f["rust"] == "direct_hooks" and not f["todo"])
         code = (self.port / "port.blood").read_text()
         context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
         self.assertIn("Owner::add with change", code)
         self.assertIn("Owner::seed with lower", code)
         self.assertIn("Owner::add with local::{closure#1}", code)
-        self.assertEqual(code.count("Capture the original static label0 by value."), 2)
+        self.assertEqual(code.count("Capture the original static label0 by value."), 4)
+        self.assertIn("save with direct_loop::{closure#0}", code)
         self.assertIn("via wrap_again wrapping wrap_again::{closure#0}\n"
                       "    // via wrap wrapping wrap::{closure#0}\n"
                       "    // Owner::add with flip", code)
@@ -3286,6 +3363,7 @@ namespace baport
 extern service Host {
     fn start(token: u64, flag: bool) -> u64 = "start_builder"
     fn run(ticket: u64, op: i32) -> bool = "run_builder"
+    fn save(token: u64, op: i32) -> bool = "save_hook"
 }
 """]
         registrations = [
@@ -3330,12 +3408,43 @@ layer Build{i}: {service} needs {{ Host }} {{
         Host.run(id, -1)
     }}
 }}""")
+        for i, (name, first, second) in enumerate([
+            ("direct_hooks", r'"α\u{0}Z"', '"dup"'),
+            ("direct_loop", '"x"', r'"ø\u{0}"'),
+        ]):
+            service, = functions[name]["needs"]
+            bridge.append(f"""
+layer Direct{i}: {service} needs {{ Host }} {{
+    fn install1(token: u64, label0: str) -> bool {{
+        assert label0 == {first}
+        Host.save(token, {2*i})
+    }}
+    fn install2(token: u64, label0: str) -> bool {{
+        assert label0 == {second}
+        Host.save(token, {2*i+1})
+    }}
+}}""")
+        sliced, = functions["direct_slice"]["needs"]
         bridge.append(f"""
+layer Sliced: {sliced} needs {{ Host }} {{
+    fn install1(token: u64, label0: str) -> bool {{
+        assert label0 == "α\\u{{0}}Z"
+        Host.save(token, 0)
+    }}
+    fn install2(token: u64, label0: str) -> bool {{
+        assert label0 == "dup"
+        Host.save(token, 4)
+    }}
+    fn install3(token: u64, label0: str) -> bool {{
+        assert label0 == "end"
+        Host.save(token, 5)
+    }}
+}}
 @export("build_callbacks")
 pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
     let ctx = {context} {{ token: token }}
     provide {{ Host }} {{
-        provide {{ Build0, Build1, Build2, Build3, Build4 }} {{
+        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced }} {{
             if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
             else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
             else if mode == 2 {{ inner(mut ctx) }}
@@ -3349,7 +3458,13 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
             else if mode == 10 {{ repeated_generic<u8>(mut ctx, move 1u8) }}
             else if mode == 11 {{ {repeat["name"]}(mut ctx, 1u8) }}
             else if mode == 12 {{ repeat_inner(mut ctx) }}
-            else {{ repeat_outer(mut ctx) }}
+            else if mode == 13 {{ repeat_outer(mut ctx) }}
+            else if mode == 14 {{ direct_hooks<u8>(mut ctx, move 1u8) }}
+            else if mode == 15 {{ {hooks["name"]}(mut ctx, 1u8) }}
+            else if mode == 16 {{ direct_inner(mut ctx) }}
+            else if mode == 17 {{ direct_outer(mut ctx) }}
+            else if mode == 18 {{ direct_loop(mut ctx) }}
+            else {{ direct_slice(mut ctx) }}
             assert fail == 0
             1
         }}
@@ -3357,7 +3472,7 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
 }}
 """)
         self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
-                            ["build_callbacks", "start_builder", "run_builder"])
+                            ["build_callbacks", "start_builder", "run_builder", "save_hook"])
 
     def test_weak_field_upgrade(self):
         source = r"""

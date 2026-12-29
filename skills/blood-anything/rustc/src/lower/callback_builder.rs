@@ -1,4 +1,5 @@
-//! A factory reborrows the caller's object and produces a live builder.
+//! Registrations either reborrow the caller's object directly, or use
+//! a live builder produced by a factory borrowing that object.
 //! Each callback stays with its Rust DefId, including its monomorphization.
 //! Blood threads a linear ticket through the calls in statement order.
 use super::dynamic_field::identity;
@@ -10,10 +11,16 @@ use crate::types::{Types, shared_str};
 pub(crate) struct CallbackBuilder<'tcx> {
     receiver: DefId,
     owner: DefId,
-    factory: DefId,
+    factory: Option<DefId>,
     labels: &'tcx [Expr<'tcx>],
     calls: Vec<Install<'tcx>>,
     forward: Option<(DefId, hir::HirId)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Context,
+    Builder,
 }
 
 #[derive(Clone)]
@@ -79,11 +86,12 @@ impl<'tcx> Registration<'tcx> {
         check: &Checked<'tcx>,
         owner: DefId,
         builder: Ty<'tcx>,
+        destination: Destination,
         call: &'tcx Expr<'tcx>,
     ) -> Option<Self> {
         let tcx = check.tcx;
         let (target, site, base, operands) = match call.kind {
-            E::MethodCall(_, recv, operands, _) => {
+            E::MethodCall(_, recv, operands, _) if destination == Destination::Builder => {
                 let method = check.type_dependent_def_id(call.hir_id)?;
                 if tcx.trait_of_assoc(method).is_some()
                     || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != builder
@@ -123,10 +131,14 @@ impl<'tcx> Registration<'tcx> {
             matches!(bound.self_ty().kind(),ty::Param(p) if *p == param)
                 && tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
         });
+        let borrow = match destination {
+            Destination::Builder => hir::Mutability::Not,
+            Destination::Context => hir::Mutability::Mut,
+        };
         if !callable
             || track_caller(tcx, target)
             || !builtin_reborrow(check.expr_adjustments(base))
-            || !matches!(*check.expr_ty_adjusted(base).kind(),ty::Ref(_, t, hir::Mutability::Not) if t==builder)
+            || !matches!(*check.expr_ty_adjusted(base).kind(),ty::Ref(_, t, mode) if t == builder && mode == borrow)
             || !check.expr_adjustments(call).is_empty()
             || !check.expr_adjustments(callback).is_empty()
             || args.has_non_region_param()
@@ -146,6 +158,18 @@ impl<'tcx> Registration<'tcx> {
             .skip_normalization()
             .skip_binder();
         let output = signature.output();
+        // Direct providers call the public function with a fresh &mut
+        // for each statement. Reject escaping borrows and any additional
+        // type arguments not identified by the callback itself.
+        if destination == Destination::Context
+            && (!tcx.visibility(target).is_public()
+                || !output.is_unit()
+                || args.len() != 1
+                || !matches!(*signature.inputs().first()?.kind(), ty::Ref(region, ty, hir::Mutability::Mut)
+                    if region.is_bound() && ty == builder))
+        {
+            return None;
+        }
         if signature.c_variadic()
             || signature.safety().is_unsafe()
             || !(output.is_unit()
@@ -177,7 +201,7 @@ impl<'tcx> Registration<'tcx> {
             ([statement], None) if let StmtKind::Semi(expr) = statement.kind => expr,
             _ => direct_tail(body.value)?,
         };
-        let step = Self::resolve(&check, owner, builder, next)?;
+        let step = Self::resolve(&check, owner, builder, Destination::Builder, next)?;
         if parameter(body, step.base) != Some(0)
             || step.labels.len() != self.labels.len()
             || step.labels.iter().enumerate().any(|(index, label)| {
@@ -216,22 +240,60 @@ struct LabelLoop<'tcx> {
     call: &'tcx Expr<'tcx>,
 }
 
+// Only allow a shared slice whose complete backing array is known. Its
+// initializer and destructor are inert even if registration unwinds.
+type LabelSlices<'tcx> = HashMap<hir::HirId, &'tcx [Expr<'tcx>]>;
+
+fn label_slice<'tcx>(
+    check: &TypeckResults<'tcx>,
+    local: &'tcx hir::LetStmt<'tcx>,
+) -> Option<(hir::HirId, &'tcx [Expr<'tcx>])> {
+    let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = local.pat.kind else {
+        return None;
+    };
+    let init = local.init?;
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) = init.kind else {
+        return None;
+    };
+    let E::Array(values) = array.kind else {
+        return None;
+    };
+    let ty::Ref(_, slice, hir::Mutability::Not) = *check.pat_ty(local.pat).kind() else {
+        return None;
+    };
+    if local.els.is_some()
+        || !matches!(*slice.kind(), ty::Slice(element) if shared_str(element))
+        || !matches!(*check.expr_ty(array).kind(), ty::Array(element, _) if shared_str(element))
+        || !check.expr_adjustments(array).is_empty()
+        || !check.expr_adjustments(init).iter().all(|a| {
+            matches!(
+                a.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin)
+                    | Adjust::Borrow(_)
+                    | Adjust::Pointer(ty::adjustment::PointerCoercion::Unsize)
+            )
+        })
+        || !values.iter().all(|value| text(check, value))
+    {
+        return None;
+    }
+    Some((id, values))
+}
+
 impl<'tcx> LabelLoop<'tcx> {
-    // Only rustc's for-loop desugaring over an array of constant &str.
+    // Only rustc's for-loop desugaring over an array or slice of constant &str.
     // Creating the array and dropping the unvisited suffix cannot run
     // user code, including when an installation has already unwound.
     fn prove(
         tcx: TyCtxt<'tcx>,
         check: &TypeckResults<'tcx>,
         expr: &'tcx Expr<'tcx>,
+        slices: &LabelSlices<'tcx>,
     ) -> Option<Self> {
         let E::Match(head, [arm], MatchSource::ForLoopDesugar) = expr.kind else {
             return None;
         };
         let E::Call(into_iter, [array]) = head.kind else {
-            return None;
-        };
-        let E::Array(values) = array.kind else {
             return None;
         };
         let E::Loop(block, None, LoopSource::ForLoop, _) = arm.body.kind else {
@@ -247,11 +309,26 @@ impl<'tcx> LabelLoop<'tcx> {
         let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind else {
             return None;
         };
+        let key_ty = check.pat_ty(field.pat);
+        let values = match array.kind {
+            E::Array(values)
+                if shared_str(key_ty)
+                    && matches!(check.expr_ty(array).kind(), ty::Array(element, _) if shared_str(*element)) =>
+            {
+                values
+            }
+            E::Path(ref path) if matches!(*key_ty.kind(), ty::Ref(_, element, hir::Mutability::Not) if shared_str(element)) =>
+            {
+                let Res::Local(id) = check.qpath_res(path, array.hir_id) else {
+                    return None;
+                };
+                *slices.get(&id)?
+            }
+            _ => return None,
+        };
         if !matches!(check.expr_ty(into_iter).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IntoIterIntoIter))
             || !matches!(check.expr_ty(next_fn).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IteratorNext))
             || !check.expr_adjustments(array).is_empty()
-            || !matches!(check.expr_ty(array).kind(), ty::Array(element, _) if shared_str(*element))
-            || !shared_str(check.pat_ty(field.pat))
             || values.is_empty()
             || !values.iter().all(|value| text(check, value))
         {
@@ -268,40 +345,80 @@ impl<'tcx> LabelLoop<'tcx> {
     }
 }
 
-impl<'tcx> Install<'tcx> {
-    fn prove(
+struct Registrar<'tcx> {
+    check: &'tcx TypeckResults<'tcx>,
+    owner: DefId,
+    binding: hir::HirId,
+    object: Ty<'tcx>,
+    destination: Destination,
+}
+
+impl<'tcx> Registrar<'tcx> {
+    fn sequence(
+        &self,
         tcx: TyCtxt<'tcx>,
-        check: &'tcx TypeckResults<'tcx>,
-        owner: DefId,
-        binding: hir::HirId,
-        builder: Ty<'tcx>,
+        steps: impl Iterator<Item = &'tcx hir::Stmt<'tcx>>,
+        tail: Option<&'tcx Expr<'tcx>>,
+    ) -> Option<Vec<Install<'tcx>>> {
+        let mut calls = Vec::new();
+        let mut slices = LabelSlices::new();
+        for step in steps {
+            match step.kind {
+                StmtKind::Let(local) => {
+                    let (id, values) = label_slice(self.check, local)?;
+                    slices.insert(id, values);
+                }
+                StmtKind::Semi(call) | StmtKind::Expr(call) => {
+                    self.prove(tcx, call, &slices, &mut calls)?
+                }
+                _ => return None,
+            }
+        }
+        if let Some(call) = tail {
+            self.prove(tcx, call, &slices, &mut calls)?;
+        }
+        (!calls.is_empty()).then_some(calls)
+    }
+
+    fn prove(
+        &self,
+        tcx: TyCtxt<'tcx>,
         call: &'tcx Expr<'tcx>,
-        calls: &mut Vec<Self>,
+        slices: &LabelSlices<'tcx>,
+        calls: &mut Vec<Install<'tcx>>,
     ) -> Option<()> {
+        let Self {
+            check,
+            owner,
+            binding,
+            object: builder,
+            destination,
+        } = *self;
         let mut call = call;
         while let E::DropTemps(inner) = call.kind {
             call = inner;
         }
-        let iteration = LabelLoop::prove(tcx, check, call);
+        let iteration = LabelLoop::prove(tcx, check, call, slices);
         let call = iteration.as_ref().map_or(call, |it| it.call);
         let site = Checked {
             tcx,
             raw: check,
             args: None,
         };
-        let mut step = Registration::resolve(&site, owner, builder, call)?;
-        let base = if tcx.def_kind(step.target) == DefKind::Fn {
-            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local) = step.base.kind
-            else {
-                return None;
+        let mut step = Registration::resolve(&site, owner, builder, destination, call)?;
+        let base =
+            if destination == Destination::Builder && tcx.def_kind(step.target) == DefKind::Fn {
+                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local) = step.base.kind
+                else {
+                    return None;
+                };
+                if !check.expr_adjustments(local).is_empty() {
+                    return None;
+                }
+                local
+            } else {
+                step.base
             };
-            if !check.expr_adjustments(local).is_empty() {
-                return None;
-            }
-            local
-        } else {
-            step.base
-        };
         let E::Path(ref path) = base.kind else {
             return None;
         };
@@ -312,6 +429,7 @@ impl<'tcx> Install<'tcx> {
         if let Some(it) = &iteration {
             let [label] = labels else { return None };
             if !matches!(label.kind, E::Path(ref path) if check.qpath_res(path, label.hir_id) == Res::Local(it.key))
+                || !shared_str(check.expr_ty_adjusted(label))
                 || !builtin_reborrow(check.expr_adjustments(label))
             {
                 return None;
@@ -355,7 +473,7 @@ impl<'tcx> Install<'tcx> {
             _ => return None,
         };
         let mut adapters = Vec::new();
-        while tcx.def_kind(step.target) == DefKind::Fn {
+        while destination == Destination::Builder && tcx.def_kind(step.target) == DefKind::Fn {
             if adapters.iter().any(|&(id, _)| id == step.target) {
                 return None;
             }
@@ -363,7 +481,7 @@ impl<'tcx> Install<'tcx> {
             adapters.push((step.target, wrapper));
             step = next;
         }
-        let install = Self {
+        let install = Install {
             method: step.target,
             labels,
             callback: target,
@@ -372,7 +490,7 @@ impl<'tcx> Install<'tcx> {
         };
         if let Some(it) = iteration {
             for value in it.values {
-                calls.push(Self {
+                calls.push(Install {
                     labels: std::slice::from_ref(value),
                     ..install.clone()
                 });
@@ -423,6 +541,30 @@ impl<'tcx> CallbackBuilder<'tcx> {
             let E::Block(block, None) = body.value.kind else {
                 return None;
             };
+            // Local items have no runtime evaluation or destructor.
+            let mut steps = block
+                .stmts
+                .iter()
+                .filter(|stmt| !matches!(stmt.kind, StmtKind::Item(_)));
+            if let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind
+                && let Some(calls) = (Registrar {
+                    check,
+                    owner,
+                    binding,
+                    object,
+                    destination: Destination::Context,
+                })
+                .sequence(tcx, steps.clone(), block.expr)
+            {
+                return Some(Self {
+                    receiver: record.did(),
+                    owner,
+                    factory: None,
+                    labels: &[],
+                    calls,
+                    forward,
+                });
+            }
             let tail = match (block.stmts, block.expr) {
                 ([statement], None) if let StmtKind::Semi(expr) = statement.kind => Some(expr),
                 _ => direct_tail(body.value),
@@ -449,12 +591,6 @@ impl<'tcx> CallbackBuilder<'tcx> {
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
                 continue;
             }
-            // Local items have no runtime evaluation or destructor.
-            let mut steps = block
-                .stmts
-                .iter()
-                .filter(|stmt| !matches!(stmt.kind, StmtKind::Item(_)))
-                .peekable();
             let head = steps.next()?;
             let StmtKind::Let(local) = head.kind else {
                 return None;
@@ -476,8 +612,7 @@ impl<'tcx> CallbackBuilder<'tcx> {
             let ty::Adt(def, params) = *builder.kind() else {
                 return None;
             };
-            if (steps.peek().is_none() && block.expr.is_none())
-                || local.els.is_some()
+            if local.els.is_some()
                 || !def.is_struct()
                 || !params.is_empty()
                 || !tcx.visibility(factory).is_public()
@@ -501,20 +636,18 @@ impl<'tcx> CallbackBuilder<'tcx> {
             {
                 return None;
             }
-            let mut calls = Vec::new();
-            for step in steps {
-                let (StmtKind::Semi(call) | StmtKind::Expr(call)) = step.kind else {
-                    return None;
-                };
-                Install::prove(tcx, check, owner, binding, builder, call, &mut calls)?;
+            let calls = Registrar {
+                check,
+                owner,
+                binding,
+                object: builder,
+                destination: Destination::Builder,
             }
-            if let Some(tail) = block.expr {
-                Install::prove(tcx, check, owner, binding, builder, tail, &mut calls)?;
-            }
+            .sequence(tcx, steps, block.expr)?;
             return Some(Self {
                 receiver: record.did(),
                 owner,
-                factory,
+                factory: Some(factory),
                 labels,
                 calls,
                 forward,
@@ -551,22 +684,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let service = format!("BaCallbacks{}", identity(proof.owner));
+        let prefix = if proof.factory.is_some() {
+            "BaCallbacks"
+        } else {
+            "BaContextCalls"
+        };
+        let service = format!("{prefix}{}", identity(proof.owner));
         let ticket = format!("BaBuilder{}", identity(proof.owner));
         let receiver = &self.program.functions[&self.key].params[0].0;
+        let failure = if proof.factory.is_some() {
+            "None means unwind after releasing the builder."
+        } else {
+            "Reborrow the context for each call. False means unwind."
+        };
         let mut decl = format!(
-            "pub service {service} {{\n    // {}: use original static labels and callbacks. None means unwind after releasing the builder.\n",
+            "pub service {service} {{\n    // {}: use original static labels and callbacks. {failure}\n",
             self.tcx.def_path_str(proof.owner)
         );
         let mut code = String::from("{\n");
         let mut current = format!("{receiver}.token");
         for i in 0..=proof.calls.len() {
-            let (operation, origin, labels, input) = if i == 0 {
+            let (operation, origin, labels) = if i == 0 {
+                let Some(factory) = proof.factory else {
+                    continue;
+                };
                 (
                     "create".to_owned(),
-                    self.tcx.def_path_str(proof.factory),
+                    self.tcx.def_path_str(factory),
                     proof.labels,
-                    "token: u64".to_owned(),
                 )
             } else {
                 let step = &proof.calls[i - 1];
@@ -586,11 +731,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("install{i}"),
                     format!("{method} with {callback}"),
                     step.labels,
-                    format!("move value: {ticket}"),
                 )
             };
+            let input = if i == 0 || proof.factory.is_none() {
+                "token: u64".to_owned()
+            } else {
+                format!("move value: {ticket}")
+            };
             let mut params = vec![input];
-            let mut values = vec![current];
+            let mut values = vec![current.clone()];
             for (index, label) in labels.iter().enumerate() {
                 let ty = self.program.types.blood(self.check.expr_ty(label))?;
                 params.push(format!("label{index}: {ty}"));
@@ -600,27 +749,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(local);
             }
             decl.push_str(&format!(
-                "    // {origin}\n    fn {operation}({}) -> Option<{ticket}>;\n",
+                "    // {origin}\n    fn {operation}({}) -> ",
                 params.join(", ")
             ));
-            let next = self.unique_local(format!("baBuilder{i}"));
             let args = values.join(", ");
+            if proof.factory.is_none() {
+                decl.push_str("bool;\n");
+                code.push_str(&format!("    assert {service}.{operation}({args})\n"));
+                continue;
+            }
+            decl.push_str(&format!("Option<{ticket}>;\n"));
+            let next = self.unique_local(format!("baBuilder{i}"));
             code.push_str(&format!(
                 "    let {next}: {ticket} = match move {service}.{operation}({args}) {{ .Some(v) => move v, .None => {{ assert false }} }}\n"
             ));
             current = format!("move {next}");
         }
-        decl.push_str(&format!(
-            "    fn release(move value: {ticket}) -> bool;\n}}"
-        ));
-        code.push_str(&format!("    assert {service}.release({current})\n}}"));
-        for (name, declaration) in [
-            (
+        let mut declarations = Vec::new();
+        if proof.factory.is_some() {
+            decl.push_str(&format!("    fn release(move value: {ticket}) -> bool;\n"));
+            code.push_str(&format!("    assert {service}.release({current})\n"));
+            declarations.push((
                 &ticket,
                 format!("pub linear struct {ticket} {{ ticket: u64 }}"),
-            ),
-            (&service, decl),
-        ] {
+            ));
+        }
+        decl.push('}');
+        code.push('}');
+        declarations.push((&service, decl));
+        for (name, declaration) in declarations {
             if self.unique_local(name.clone()) != *name
                 || self
                     .program

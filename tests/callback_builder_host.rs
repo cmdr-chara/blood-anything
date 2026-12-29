@@ -55,6 +55,23 @@ extern "C" fn run_builder(ticket: u64, op: i32) -> bool {
     .is_ok()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn save_hook(token: u64, op: i32) -> bool {
+    let ctx = unsafe { &mut *(token as *mut Context) };
+    catch_unwind(AssertUnwindSafe(|| match op {
+        0 => save(ctx, CLASS, lower),
+        1 => save(ctx, "dup", change),
+        2 | 3 => {
+            let key = if op == 2 { "x" } else { "ø\0" };
+            save(ctx, key, move |v| v ^ key.len() as u8);
+        }
+        4 => save(ctx, "dup", lower),
+        5 => save(ctx, "end", change),
+        _ => unreachable!(),
+    }))
+    .is_ok()
+}
+
 fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, Vec<Vec<u8>>) {
     let hooks = Rc::new(RefCell::new(Vec::<Hook>::new()));
     let events = Rc::new(RefCell::new(vec![]));
@@ -83,6 +100,11 @@ fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, V
                 10 | 11 => repeated_generic(&mut ctx, 1u8),
                 12 => repeat_inner(&mut ctx),
                 13 => repeat_outer(&mut ctx),
+                14 | 15 => direct_hooks(&mut ctx, 1u8),
+                16 => direct_inner(&mut ctx),
+                17 => direct_outer(&mut ctx),
+                18 => direct_loop(&mut ctx),
+                19 => direct_slice(&mut ctx),
                 _ => unreachable!(),
             }
             assert!(!panic_after);
@@ -113,7 +135,7 @@ fn main() {
     unsafe {
         assert_eq!(blood_thread_enter(), 0);
     }
-    for mode in 0..14 {
+    for mode in 0..20 {
         for fail in 0..6 {
             for panic_after in [true, false] {
                 let expected = run(false, mode, fail, panic_after);
