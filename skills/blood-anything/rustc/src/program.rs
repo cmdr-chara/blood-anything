@@ -12041,6 +12041,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         declared.push((method, op.declaration.clone()));
                     }
                 }
+                // Stable emission order: the collection order follows the
+                // function map, which is not part of any contract.
+                declared.sort();
                 let mut user_methods = Vec::new();
                 for (method_name, signature) in declared {
                     let signature = signature.as_str();
@@ -12056,8 +12059,28 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         // baSipWriteU32 helper uses. write_u8 degenerates to
                         // the single byte. The pinned target is
                         // little-endian, matching to_ne_bytes.
-                        let width: u32 = method_name.trim_start_matches("write_u").parse().unwrap_or(8);
+                        // Widths must be demonstrated, never guessed: the
+                        // unsigned family is fixed-size, and write_usize
+                        // follows the target pointer width — rustc reports it
+                        // for the actual compilation target. Anything else
+                        // refuses rather than picking a wrong byte count.
+                        let width: u32 = match method_name.trim_start_matches("write_u") {
+                            "8" => 8,
+                            "16" => 16,
+                            "32" => 32,
+                            "64" => 64,
+                            "128" => 128,
+                            "size" => tcx
+                                .data_layout
+                                .pointer_size().bits()
+                                .try_into()
+                                .unwrap_or(64),
+                            _ => continue,
+                        };
                         let count = width / 8;
+                        if count == 0 || count > 16 || width % 8 != 0 {
+                            continue;
+                        }
                         let write_target = bodies.get("write").unwrap();
                         let bytes: Vec<String> = if count == 1 {
                             vec!["arg1".to_string()]
