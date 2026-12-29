@@ -9325,6 +9325,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // The formatter operation can be discovered only in the
                     // dependency's blanket impl. Check the concrete receiver
                     // even when the caller reaches it through generic wrappers.
+                    // A user type reaching the core Hash witness needs its
+                    // translated impl emitted as a concrete forwarding
+                    // implementation for the SipHash support type.
+                    if tcx.get_diagnostic_item(rustc_span::sym::Hash) == Some(tr)
+                        && matches!(input.kind(), ty::Adt(def, _) if def.did().is_local())
+                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
+                    {
+                        concrete_witnesses.entry(*caller).or_default().push((tr, input));
+                    }
                     if hidden_format_traits.contains(&tr)
                         && program.functions[caller].calls.iter().any(|call| call.target == *callee)
                     {
@@ -11576,6 +11585,89 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     {write}
 }} }}"
         ));
+    }
+    // User-written Hash implementations: the impl body translates as a
+    // function generic over the Hasher witness. Emit the concrete witness
+    // forwarding to it with the hasher instantiated as the SipHash support
+    // type, plus the Hasher implementation for BaSip itself. Only methods
+    // the trait declaration carries are implemented, so the impl matches
+    // exactly.
+    if let Some(hash_trait) = tcx.get_diagnostic_item(rustc_span::sym::Hash)
+        
+    {
+        // Every local impl of the core Hash trait whose body translated is
+        // emitted as a concrete forwarding witness for the SipHash support
+        // type. Scanning the impls directly rather than the use sites keeps
+        // the witness available however the dispatch was reached.
+        let mut user_rows = Vec::new();
+        for imp in tcx.all_impls(hash_trait) {
+            if !imp.is_local() || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                continue;
+            }
+            let self_ty = tcx.type_of(imp).skip_binder();
+            if !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local()) {
+                continue;
+            }
+            user_rows.push((imp, self_ty));
+        }
+        user_rows.sort_by_key(|(imp, _)| imp.index);
+        user_rows.dedup();
+        let mut hasher_methods: Vec<String> = Vec::new();
+        for (imp, actual) in user_rows {
+            let implementor = match program.types.blood(actual) {
+                Ok(name) => name,
+                Err(_) => continue,
+            };
+            // The impl method body: a function keyed by the impl method DefId.
+            let method = tcx
+                .associated_items(imp)
+                .in_definition_order()
+                .find(|item| item.is_fn() && tcx.item_name(item.def_id).as_str() == "hash");
+            let Some(method) = method else { continue };
+            let key = Key::original(method.def_id);
+            let Some(function) = program.functions.get(&key) else { continue };
+            if function.todo.is_some() {
+                continue;
+            }
+            definitions.push(format!(
+                "impl BaTrait_std_hash_Hash for {implementor} {{ fn hash_std__hash__DefaultHasher(arg0: Self, mut arg1: BaSip) -> () {{
+    {}(arg0, mut arg1)
+}} }}",
+                function.name
+            ));
+        }
+        if definitions.iter().any(|d| d.contains("impl BaTrait_std_hash_Hash for") && !d.contains("for u") && !d.contains("for i") && !d.contains("for bool")) || !program.types.hash_scalar_impls.borrow().is_empty() {
+            // BaSip itself implements the Hasher witness trait so user impl
+            // bodies can run their writes through it. The method set covers
+            // the pinned core surface; blood accepts implementations with
+            // exactly the declared methods, and the declaration is generated
+            // from use — emit the full pinned set only when used.
+            // The impl must carry exactly the methods the trait declaration
+            // carries. Detect each candidate with a needle ending at the
+            // opening parenthesis so `write` cannot match the write_u* family.
+            let mut methods = Vec::new();
+            for (needle, signature, helper) in [
+                ("BaTrait_std_hash_Hasher.write(", "fn write(mut arg0: Self, arg1: [u8]) -> ()", "baSipWrite(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, move arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, move arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, move arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
+            ] {
+                if used_external.contains(needle) {
+                    methods.push(format!("{signature} {{
+    {helper}
+}}"));
+                }
+            }
+            if !methods.is_empty() {
+                definitions.push(format!(
+                    "impl BaTrait_std_hash_Hasher for BaSip {{
+    {}
+}}",
+                    methods.join("
+    ")
+                ));
+            }
+        }
     }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
     if display_text {
