@@ -339,6 +339,88 @@ pub fn helper_write_panic(map: &mut HashMap<u32, u64>, key: u32) {
         self.assertIsNotNone(todos["helper_write_panic"])
 
 
+    def test_eager_default_traps_on_occupied(self):
+        # std or_insert evaluates its default eagerly: a panicking default
+        # traps even when the key is occupied (Rust oracle: catch_unwind
+        # confirms the panic). Blood must reproduce the trap — the test
+        # binary failing IS the correct behavior — while a non-panicking
+        # default on the same shape passes normally.
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "eager.rs"
+        probe.write_text(
+            """
+use std::collections::HashMap;
+
+fn panicking_default() -> u64 {
+    panic!("default evaluated")
+}
+
+fn calm_default() -> u64 {
+    9
+}
+
+pub fn eager_occupied_panicking() -> u64 {
+    let mut map: HashMap<u32, u64> = HashMap::new();
+    map.insert(7, 1);
+    map.entry(7).and_modify(|d| { *d += 1; }).or_insert(panicking_default());
+    0
+}
+
+pub fn eager_occupied_calm() -> u64 {
+    let mut map: HashMap<u32, u64> = HashMap::new();
+    map.insert(7, 1);
+    map.entry(7).and_modify(|d| { *d += 1; }).or_insert(calm_default());
+    map[&7]
+}
+"""
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        rep = json.loads((out / "translation.json").read_text())
+        todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+        self.assertIsNone(todos["eager_occupied_panicking"])
+        self.assertIsNone(todos["eager_occupied_calm"])
+        (out / "panic_test.blood").write_text(
+            """
+namespace baport
+test "panicking default on occupied traps" {
+    assert eager_occupied_panicking() == 0u64
+}
+"""
+        )
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(out / "db1")],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "failed=1", run.stdout + run.stderr, (run.stdout + run.stderr)[-400:]
+        )
+        (out / "panic_test.blood").write_text(
+            """
+namespace baport
+test "calm default on occupied inserts nothing" {
+    assert eager_occupied_calm() == 2u64
+}
+"""
+        )
+        shutil.rmtree(out / "db1", ignore_errors=True)
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(out / "db2")],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-400:]
+        )
+
+
 
 if __name__ == "__main__":
     unittest.main()
