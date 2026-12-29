@@ -463,6 +463,11 @@ pub struct Lower<'a, 'tcx> {
     // struct, so reboxing and as_mut erasure are exact only for these.
     erased_boxes: HashSet<hir::HirId>,
     suppress_branch_open: bool,
+    // The rows extraction currently emitting its Some arm: the root local
+    // HirId and the blood name of the materialized node. Inside the arm the
+    // node IS the place content, so `root.take().unwrap()` in the wholesale
+    // reassignment value is exactly the node reboxed.
+    rows_extraction: Option<(hir::HirId, String)>,
     branch_loans: HashMap<hir::HirId, BranchLoan<'tcx>>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
@@ -835,6 +840,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
             erased_boxes: HashSet::new(),
+            rows_extraction: None,
             suppress_branch_open: false,
             branch_loans: HashMap::new(),
             temporary_loan_roots: HashMap::new(),
@@ -13095,6 +13101,9 @@ let {pair} = {value}[{at}].clone()
             return code;
         }
         if let Some(code) = self.branch_choice_presence(e) {
+            return code;
+        }
+        if let Some(code) = self.extraction_take_unwrap(e) {
             return code;
         }
         if let Some(code) = self.branch_choice_take_unwrap(e) {

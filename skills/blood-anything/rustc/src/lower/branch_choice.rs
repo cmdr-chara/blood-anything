@@ -540,23 +540,74 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 // place root would observe the emptied rows and is rejected.
                 struct ReadScan<'r, 't> {
                     check: &'r ty::TypeckResults<'t>,
+                    types: &'r crate::types::Types<'t>,
+                    tcx: ty::TyCtxt<'t>,
                     root: hir::HirId,
                     reads: usize,
+                    reassign_depth: usize,
+                }
+                impl<'v, 'r> ReadScan<'r, '_> {
+                    // The take+unwrap of the extraction root inside the
+                    // wholesale reassignment value is the node substitution,
+                    // not a read of the emptied place.
+                    fn exempted_take(&self, expr: &Expr<'v>) -> bool {
+                        if self.reassign_depth == 0 {
+                            return false;
+                        }
+                        let E::MethodCall(_, take_call, [], _) = expr.kind else {
+                            return false;
+                        };
+                        let real = |id: DefId, name: &str| {
+                            self.types.is_option_method(id)
+                                && self.tcx.item_name(id).as_str() == name
+                        };
+                        let Some(unwrap_id) = self.check.type_dependent_def_id(expr.hir_id) else {
+                            return false;
+                        };
+                        if !real(unwrap_id, "unwrap") {
+                            return false;
+                        }
+                        let E::MethodCall(_, receiver, [], _) = take_call.kind else {
+                            return false;
+                        };
+                        let Some(take_id) = self.check.type_dependent_def_id(take_call.hir_id) else {
+                            return false;
+                        };
+                        if !real(take_id, "take") {
+                            return false;
+                        }
+                        let inner = if let E::Unary(UnOp::Deref, inner) = receiver.kind {
+                            inner
+                        } else {
+                            receiver
+                        };
+                        matches!(inner.kind, E::Path(ref path)
+                            if self.check.qpath_res(path, inner.hir_id) == Res::Local(self.root))
+                    }
                 }
                 impl<'v, 'r> intravisit::Visitor<'v> for ReadScan<'r, 'v> {
                     fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                        if self.exempted_take(expr) {
+                            return;
+                        }
                         if let E::Assign(target, value, _) = expr.kind {
                             // the target place is written, not read: scan the
                             // value itself but skip the target's root read
-                            self.visit_expr(value);
                             let inner = if let E::Unary(UnOp::Deref, inner) = target.kind {
                                 inner
                             } else {
                                 target
                             };
-                            if !matches!(inner.kind, E::Path(ref path)
-                                if self.check.qpath_res(path, inner.hir_id) == Res::Local(self.root))
-                            {
+                            let wholesale = matches!(inner.kind, E::Path(ref path)
+                                if self.check.qpath_res(path, inner.hir_id) == Res::Local(self.root));
+                            if wholesale {
+                                self.reassign_depth += 1;
+                            }
+                            self.visit_expr(value);
+                            if wholesale {
+                                self.reassign_depth -= 1;
+                            }
+                            if !wholesale {
                                 intravisit::walk_expr(self, target);
                             }
                             return;
@@ -569,7 +620,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                         intravisit::walk_expr(self, expr);
                     }
                 }
-                let mut scan = ReadScan { check: self.check.raw, root, reads: 0 };
+                let mut scan = ReadScan { check: self.check.raw, types: &self.program.types, tcx: self.tcx, root, reads: 0, reassign_depth: 0 };
                 intravisit::walk_block(&mut scan, then_block);
                 if scan.reads > 0 {
                     return Err("branch rows place accessed during extraction".into());
@@ -579,6 +630,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let mut some_lines = vec![
             format!("let {node_name} = baBoxed.take()"),
         ];
+        let saved_extraction = self.rows_extraction.clone();
+        if writeback
+            && let Some(root) = self.place_root(init)
+        {
+            self.rows_extraction = Some((root, node_name.clone()));
+        }
         some_lines.extend(self.statement_lines(then_block).map_err(|cause| {
             format!("then statements: {cause}")
         })?);
@@ -625,6 +682,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         } else {
             some_lines.push("()".into());
         }
+        self.rows_extraction = saved_extraction;
         let mut none_lines = self.statement_lines(else_block).map_err(|cause| {
             format!("else statements: {cause}")
         })?;
@@ -685,6 +743,38 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
         let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
         Some(self.branch_take_unwrap_emission(e, receiver, selector, &pairs, None))
+    }
+
+    // `root.take().unwrap()` inside the extraction arm's wholesale
+    // reassignment value: the rows extraction emptied the place exactly like
+    // the take does in Rust, and the materialized node IS the content the
+    // take yields. Emits the node reboxed.
+    pub(super) fn extraction_take_unwrap(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let (root, node_name) = self.rows_extraction.clone()?;
+        let E::MethodCall(_, take_call, [], _) = e.kind else {
+            return None;
+        };
+        let unwrap_id = self.check.type_dependent_def_id(e.hir_id)?;
+        if !self.real_option_method(unwrap_id, "unwrap") {
+            return None;
+        }
+        let E::MethodCall(_, receiver, [], _) = take_call.kind else {
+            return None;
+        };
+        let take_id = self.check.type_dependent_def_id(take_call.hir_id)?;
+        if !self.real_option_method(take_id, "take") {
+            return None;
+        }
+        if self.place_root(receiver) != Some(root) {
+            return None;
+        }
+        let node_ty = self.check.expr_ty(e).peel_refs();
+        if !matches!(node_ty.kind(), ty::Adt(def, _) if def.is_box()) {
+            return None;
+        }
+        Some((|this: &mut Self| {
+            Ok(format!("std.Box.new({node_name})"))
+        })(self))
     }
 
     // `receiver.projection(selector).is_none()` / `.is_some()` observes the
