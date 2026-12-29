@@ -779,6 +779,35 @@ fn callable_parameter<'tcx>(
     (invoked && receiver_parameter).then_some(CallbackUse::Forwarded)
 }
 
+pub(crate) fn item_callback<'tcx>(
+    types: &Types<'tcx>,
+    target: DefId,
+    index: u32,
+    actual: Ty<'tcx>,
+) -> Option<Callable> {
+    let tcx = types.tcx;
+    let ty::FnDef(id, args) = *actual.kind() else { return None };
+    let original = normalized_signature(tcx, Key::original(target)).ok()?;
+    let body = tcx.hir_body_owned_by(target.as_local()?);
+    if callable_parameter(tcx, body, original, index)? != CallbackUse::Direct
+        || track_caller(tcx, id)
+    {
+        return None;
+    }
+    let key = Key { id, args: Some(args.skip_binder()), array_views: 0 };
+    let sig = normalized_signature(tcx, key).ok()?;
+    let [input] = sig.inputs() else { return None };
+    let scalar = |t: Ty<'tcx>| t.is_primitive() && !t.is_str() && !crate::types::wide_int(t);
+    if sig.safety().is_unsafe() || sig.c_variadic() || !scalar(*input) || !scalar(sig.output()) {
+        return None;
+    }
+    Some(Callable {
+        text: format!("({}) -> {}", types.blood(*input).ok()?, types.blood(sig.output()).ok()?),
+        snapshot_param: None,
+        moves: vec![false],
+    })
+}
+
 fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool, bool) {
     struct Scan<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
@@ -4456,6 +4485,16 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
+                ty::FnDef(..) if !ty.is_ref() => {
+                    let original = normalized_signature(tcx, Key::original(id))?;
+                    let ty::Param(p) = original.inputs()[index].kind() else {
+                        return Err("function item input".into());
+                    };
+                    let callback = item_callback(types, id, p.index, ty).ok_or("function item callback")?;
+                    let text = callback.text.clone();
+                    self.callables.insert(p.index, callback);
+                    text
+                }
                 // A borrowed symbolic array can be viewed as a slice on
                 // entry. Owned arrays instead use the Vec embedding below so
                 // storage and returned values preserve ownership; concrete

@@ -2368,6 +2368,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }) && self.program.types.opaque_error_payload(actual).is_some()
         };
         let has_slice_witness = args.iter().enumerate().any(slice_witness);
+        // Keep the function item in the Rust instance key. At the Blood
+        // boundary only a directly invoked scalar callback is reified.
+        let direct_item = |index: usize, arg: ty::GenericArg<'tcx>| {
+            let Some(actual) = arg.as_type() else { return false };
+            matches!(actual.kind(), ty::FnDef(..))
+                && !actual.has_non_region_param()
+                && !actual.has_escaping_bound_vars()
+                && self.program.functions.get(&Key::original(target))
+                    .is_some_and(|f| f.callables.contains_key(&(index as u32)))
+                && crate::program::item_callback(&self.program.types, target, index as u32, actual)
+                    .is_some()
+        };
         // A fallible helper may return an arbitrary success type supplied
         // only by its caller. Keep that parameter in the callee's binder
         // and resolve the reader's local operations on the concrete type.
@@ -2394,6 +2406,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || boxed_error(index, a)
                     || borrowed_iterator(index, a)
                     || stored_pointer(index, a)
+                    || direct_item(index, a)
                     || (has_slice_witness
                         && (slice_witness((index, a)) || a.as_type().is_some_and(|t| t.is_unit())))
                     || loan_argument(index, a)
@@ -3160,6 +3173,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(value);
         }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
+            // Looking up an item by DefId must not discard evaluation of
+            // an expression such as `{ log.push(1); transform }`.
+            if !matches!(value.kind, E::Path(_)) {
+                return Err("effectful function item argument".into());
+            }
             let mut id = id;
             let mut fn_args = generic_args.skip_binder();
             if let Some(tr) = self.tcx.trait_of_assoc(id)
@@ -6519,7 +6537,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         let explicit_deref_path = self.deref_callback(fun);
-        if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
+        if let ty::Param(param) = self.check.raw.expr_ty(fun).peel_refs().kind()
             && (matches!(fun.kind, E::Path(_)) || explicit_deref_path.is_some())
             && self.program.functions[&self.key]
                 .callables

@@ -98,7 +98,7 @@ pub fn effect() -> u32 {
 }
 """)
         items = {f["name"]: f for f in report["functions"]}
-        self.assertEqual(items["effect"]["todo"], "unsupported function callback")
+        self.assertEqual(items["effect"]["todo"], "effectful function item argument")
 
     def test_local_constructors(self):
         report = self.translate(r"""

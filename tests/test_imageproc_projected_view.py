@@ -20,9 +20,11 @@ use imageproc::{
         overlay_mut, replace, replace_mut,
     },
     drawing::{flood_fill, flood_fill_mut},
-    filter::{filter, filter_clamped, gaussian_blur_f32, horizontal_filter, separable_filter,
-             separable_filter_equal, vertical_filter},
+    filter::{filter, filter_clamped, gaussian_blur_f32, horizontal_filter, laplacian_filter,
+             separable_filter, separable_filter_equal, sharpen3x3, vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
+    gradients::{horizontal_prewitt, horizontal_scharr, horizontal_sobel,
+                vertical_prewitt, vertical_scharr, vertical_sobel},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
     kernel::Kernel,
     map::WithChannel,
@@ -31,7 +33,10 @@ use imageproc::{
 
 type Image<P> = ImageBuffer<P, Vec<u8>>;
 
-fn emit<P: Pixel<Subpixel = u8>>(name: &str, img: &Image<P>) {
+fn emit<P: Pixel>(name: &str, img: &ImageBuffer<P, Vec<P::Subpixel>>)
+where
+    P::Subpixel: std::fmt::Debug,
+{
     println!(
         "{} {} {} {:?}",
         name,
@@ -132,6 +137,14 @@ fn main() {
         emit("separable_filter", &separable_filter(&gray, &k, &v));
         emit("separable_filter_equal", &separable_filter_equal(&gray, &k));
         emit("gaussian_blur_f32", &gaussian_blur_f32(&gray, 1.0));
+        emit("sharpen3x3", &sharpen3x3(&gray));
+        emit("laplacian_filter", &laplacian_filter(&gray));
+        emit("horizontal_prewitt", &horizontal_prewitt(&gray));
+        emit("vertical_prewitt", &vertical_prewitt(&gray));
+        emit("horizontal_scharr", &horizontal_scharr(&gray));
+        emit("vertical_scharr", &vertical_scharr(&gray));
+        emit("horizontal_sobel", &horizontal_sobel(&gray));
+        emit("vertical_sobel", &vertical_sobel(&gray));
         let rgb = RgbImage::from_fn(width, height, |x, y| {
             let v = (x / 2 + 7 * y) as u8;
             Rgb([v, v + 50, v + 100])
@@ -222,6 +235,7 @@ def tests_from_rust(results):
         tests.append(f'test "{name} {pixel} {w}x{h} matches Rust" {{')
         tests.append(f"    let image = {image}")
         call = f"{name}<u8, {pixel}>"
+        channel = "u8"
         extra = ""
         base = name.removesuffix("_mut")
         if name.startswith("translate:"):
@@ -248,6 +262,11 @@ def tests_from_rust(results):
                 extra += ", v"
         elif name == "gaussian_blur_f32":
             extra = ", 1.0f32"
+        elif name == "sharpen3x3":
+            call = name
+        elif name == "laplacian_filter" or name.endswith(("_prewitt", "_scharr", "_sobel")):
+            call = name
+            channel = "i16"
         elif name in ("filter", "filter_clamped"):
             tests.extend([
                 "    let weights: Vec<f32> = [0.25f32, -0.5f32, 0.75f32, 1.0f32]",
@@ -276,10 +295,11 @@ def tests_from_rust(results):
             tests.append(f"    let original: Vec<u8> = [{u8_vec(values)}]")
             tests.append("    assert image.data == original")
             actual = "result"
+        expected = ", ".join(f"{value}{channel}" for value in json.loads(raw))
         tests.extend([
             f"    assert {actual}.width == {width}u32",
             f"    assert {actual}.height == {height}u32",
-            f"    let expected: Vec<u8> = [{u8_vec(json.loads(raw))}]",
+            f"    let expected: Vec<{channel}> = [{expected}]",
             f"    assert {actual}.data == expected",
             "}",
         ])
@@ -317,7 +337,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("listed=0 picked=288 executed=288 passed=288 failed=0 skipped=0 refused=0", native)
+            self.assertIn("listed=0 picked=336 executed=336 passed=336 failed=0 skipped=0 refused=0", native)
 
             rust = subprocess.run(
                 ["cargo", "run", "--quiet", "--", "callback"], cwd=root, text=True, capture_output=True,

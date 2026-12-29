@@ -10175,7 +10175,7 @@ let {pair} = {value}[{at}].clone()
                         .is_some_and(|view| view.consumed())
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
-                        self.check.pat_ty(param.pat).kind(),
+                        self.check.raw.pat_ty(param.pat).kind(),
                         ty::Param(param_ty)
                             if self.program.functions[&self.key]
                                 .callables

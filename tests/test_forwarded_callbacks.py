@@ -80,6 +80,58 @@ class ForwardedCallbacks(unittest.TestCase):
         self.command("blood", "check", cwd=root / "port")
         return (root / "port/port.blood").read_text()
 
+    def test_function_item_instances_preserve_dispatch_and_argument_effects(self):
+        source = """
+pub fn apply<T: Copy, F: FnMut(T) -> T>(x: T, mut f: F) -> T {
+    let a = f(x);
+    f(a)
+}
+pub fn inc(x: i32) -> i32 { x + 1 }
+pub fn dec(x: i32) -> i32 { x - 1 }
+pub fn more(x: i32) -> i32 { apply(x, inc) }
+pub fn less(x: i32) -> i32 { apply(x, dec) }
+pub fn wrap(x: i32) -> i32 { more(x) }
+pub fn effect(x: i32, n: &mut u32) -> i32 { apply(x, { *n += 1; inc }) }
+pub fn effect_wrap(x: i32, n: &mut u32) -> i32 { effect(x, n) }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.translate(root, source)
+            port = root / "port"
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            self.assertEqual(blocked, {"effect", "effect_wrap"})
+            items = [f for f in report["instances"] if f["rust"] == "apply"]
+            self.assertEqual(len(items), 2)
+            self.assertTrue(all(not f["todo"] for f in items))
+            (root / "oracle.rs").write_text(source + """
+fn main() {
+    for x in [-17, 0, 33] {
+        let mut n = 0;
+        assert_eq!(effect_wrap(x, &mut n), more(x));
+        assert_eq!(n, 1);
+        println!("{} {} {} {}", x, more(x), less(x), wrap(x));
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            expected = self.command(root / "oracle", cwd=root)
+            checks = ["namespace baport"]
+            for line in expected.splitlines():
+                x, more, less, wrap = line.split()
+                checks.append(f"""
+test "function items {x}" {{
+    let x = {x}i32
+    assert apply<i32>(move x, inc) == {more}
+    assert apply<i32>(move x, dec) == {less}
+    assert more(x) == {more}
+    assert less(x) == {less}
+    assert wrap(x) == {wrap}
+}}""")
+            (port / "items_test.blood").write_text("\n".join(checks) + "\n")
+            native = self.command("blood", "test", "--engine", "native", "--db", root / "native.db", cwd=port)
+            self.assertIn("listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", native)
+
     def test_direct_generic_rust_oracle(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
