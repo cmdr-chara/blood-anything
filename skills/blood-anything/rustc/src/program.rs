@@ -6297,6 +6297,16 @@ impl<'tcx> Program<'tcx> {
             if self.projected_integer_cmp(operation, implementor_ty).is_some() {
                 continue;
             }
+            if tcx.is_lang_item(owner, crate::LangItem::Clone)
+                && operation.name == "clone_from"
+                && !tcx
+                    .impl_item_implementor_ids(imp)
+                    .contains_key(&operation.method)
+            {
+                // The inherited default is defined in terms of the required
+                // clone operation, which this same loop validates separately.
+                continue;
+            }
             let key = self.witness_key(operation, imp, implementor_ty);
             if !self
                 .functions
@@ -10500,6 +10510,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     &trait_substitutions,
                 ) {
                     methods.push(method);
+                    continue;
+                }
+                if tcx.is_lang_item(operation.owner, crate::LangItem::Clone)
+                    && operation.name == "clone_from"
+                    && !tcx
+                        .impl_item_implementor_ids(imp)
+                        .contains_key(&operation.method)
+                {
+                    // Clone::clone_from's default body is exactly
+                    // `*self = source.clone()`. Blood's mutable slot performs
+                    // that assignment; dispatching clone_op preserves a custom
+                    // Clone implementation and its effects.
+                    methods.push(format!(
+                        "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = BaTrait_std_clone_Clone.clone_op(arg1) }}"
+                    ));
                     continue;
                 }
                 let key = resolved

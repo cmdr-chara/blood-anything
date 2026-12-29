@@ -17486,9 +17486,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => return Err("fill receiver".into()),
             };
             let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
-            if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
-                return Err("fill of a non-scalar element".into());
-            }
+            let trivial = scalar || (self.trivial_clone(elem) && self.closed_copy(elem));
+            let clone_witness = if trivial {
+                None
+            } else {
+                // The unspecialized implementation calls clone_from for every
+                // element except the last, then moves the original value into
+                // the last slot. Copy excludes Drop, so overwriting the last
+                // slot has no hidden destruction effect; Clone::clone_from
+                // itself remains observable and must stay virtual.
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                if !tcx.type_is_copy_modulo_regions(env, elem) {
+                    return Err("fill of a non-scalar element".into());
+                }
+                Some(self.clone_from_witness(elem).ok_or("Clone::clone_from witness")?)
+            };
             let mut lines = Vec::new();
             let subslice = self.subslice_dest(receiver, &mut lines)?;
             let place = if subslice.is_none() {
@@ -17509,14 +17521,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             lines.push(format!("let {at}: u64 = 0"));
             if let Some((base, start, end)) = &subslice {
-                lines.push(format!(
-                    "while {start} + {at} < {end} {{ {base}[{start} + {at}] = {held}.clone(); {at} = {at} + 1 }}"
-                ));
+                if let Some(witness) = &clone_witness {
+                    let len = self.unique_local(format!("baFillLen{suffix}"));
+                    let last = self.unique_local(format!("baFillLast{suffix}"));
+                    lines.push(format!("let {len}: u64 = {end} - {start}"));
+                    lines.push(format!(
+                        "if {len} != 0 {{ let {last}: u64 = {len} - 1; while {at} < {last} {{ {witness}.clone_from(mut {base}[{start} + {at}], {held}); {at} = {at} + 1 }}; {base}[{start} + {last}] = {held} }}"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "while {start} + {at} < {end} {{ {base}[{start} + {at}] = {held}.clone(); {at} = {at} + 1 }}"
+                    ));
+                }
             } else {
                 let place = place.unwrap();
-                lines.push(format!(
-                    "while {at} < {place}.len() {{ {place}[{at}] = {held}.clone(); {at} = {at} + 1 }}"
-                ));
+                if let Some(witness) = &clone_witness {
+                    let last = self.unique_local(format!("baFillLast{suffix}"));
+                    lines.push(format!(
+                        "if {place}.len() != 0 {{ let {last}: u64 = {place}.len() - 1; while {at} < {last} {{ {witness}.clone_from(mut {place}[{at}], {held}); {at} = {at} + 1 }}; {place}[{last}] = {held} }}"
+                    ));
+                } else {
+                    lines.push(format!(
+                        "while {at} < {place}.len() {{ {place}[{at}] = {held}.clone(); {at} = {at} + 1 }}"
+                    ));
+                }
             }
             lines.push("()".into());
             return Ok(block(&lines));
