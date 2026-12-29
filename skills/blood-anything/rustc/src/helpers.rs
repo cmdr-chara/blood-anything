@@ -1282,6 +1282,21 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
     )
 }
 
+// Increment 1 of the host-backed hash provider: gather the key view of a
+// frozen borrowed u64/u64 map through the extern service in the exact host
+// iteration order. The eager walk is indistinguishable from the lazy one
+// because the scan proved the collection read-only for the whole body.
+const HOST_KEYS_U64: &str = "priv fn baHostKeysU64(token: u64) -> Vec<u64> needs { BaHashHost } {
+    let out: Vec<u64> = []
+    let at = 0u64
+    let len = BaHashHost.map_len(token)
+    while at < len {
+        out.push(BaHashHost.map_key_at(token, at))
+        at = at + 1u64
+    }
+    out
+}";
+
 pub fn sources(name: &str) -> Vec<String> {
     match name {
         "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
@@ -1393,6 +1408,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSipNew" | "baSipWrite" | "baSipFinish" | "baSipWriteU32" | "baSipWriteU64" | "baSipWriteU8" => {
             &[include_str!("helpers/sip_hash.blood")]
         }
+        "baHostKeysU64" => &[HOST_KEYS_U64],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseWide" => &[PARSE_WIDE],
