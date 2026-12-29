@@ -248,6 +248,24 @@ pub fn drive_skip_filter() -> u64 {
     skip_filter_max(CountIt::new(vec![9, 9, 4, 3, 8]))
 }
 
+// min_by/max_by with a reversed comparator: the user closure decides,
+// so min_by must return the largest element here.
+pub fn minby_rev<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).min_by(|x, y| y.cmp(x)).unwrap_or(99)
+}
+
+pub fn maxby_rev<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().filter(|x| x % 2 == 1).max_by(|x, y| y.cmp(x)).unwrap_or(99)
+}
+
+pub fn drive_minby() -> u64 {
+    minby_rev(CountIt::new(vec![3, 1, 4]))
+}
+
+pub fn drive_maxby() -> u64 {
+    maxby_rev(CountIt::new(vec![3, 1, 4, 5]))
+}
+
 // Frontier pin: unsupported adapters in the chain stay refused — take
 // needs pre-poll control the loop shape has no representation for.
 pub fn take_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
@@ -287,6 +305,8 @@ fn main() {
     println!("drive_skip_map value {}", drive_skip_map());
     println!("drive_map_skip value {}", drive_map_skip());
     println!("drive_skip_filter value {}", drive_skip_filter());
+    println!("drive_minby value {}", drive_minby());
+    println!("drive_maxby value {}", drive_maxby());
 }
 """
 
@@ -357,6 +377,8 @@ class OpaqueMapTerminalsTest(unittest.TestCase):
         self.assertEqual(oracle.get("drive_skip_map"), 8, oracle)
         self.assertEqual(oracle.get("drive_map_skip"), 8, oracle)
         self.assertEqual(oracle.get("drive_skip_filter"), 8, oracle)
+        self.assertEqual(oracle.get("drive_minby"), 5, oracle)
+        self.assertEqual(oracle.get("drive_maxby"), 1, oracle)
 
         target = work / "out"
         result = subprocess.run(

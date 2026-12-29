@@ -8347,7 +8347,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             Ok(None)
                 if matches!(
                     name,
-                    "sum" | "product" | "fold" | "count" | "any" | "all" | "find" | "min" | "max"
+                    "sum" | "product" | "fold" | "count" | "any" | "all" | "find" | "min" | "max" | "min_by" | "max_by"
                 ) =>
             {
                 match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
