@@ -73,6 +73,7 @@ fn array_regroup<'tcx>(
         tcx,
         raw: tcx.typeck_body(body.id()),
         args: key.args,
+    mir_only: false,
     };
     let E::Block(block, _) = body.value.kind else {
         return None;
@@ -186,6 +187,7 @@ pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -
             tcx,
             raw: tcx.typeck_body(body.id()),
             args: current.args,
+        mir_only: false,
         };
         let E::Block(block, _) = body.value.kind else {
             break;

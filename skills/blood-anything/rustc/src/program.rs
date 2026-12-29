@@ -3820,6 +3820,103 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
+    // Positional signature for a demanded external MIR body. Without local
+    // HIR there are no shape proofs (identity wrappers, borrowed cursors,
+    // destructured patterns), so every parameter is a plain positional value
+    // and every trait bound of the caller becomes a witness requirement:
+    // over-requiring is sound because rustc already proved the bounds at
+    // every concrete instantiation, while under-requiring would erase the
+    // dispatch the body performs.
+    fn external_signature(
+        &mut self,
+        types: &Types<'tcx>,
+        key: Key<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Result<(), String> {
+        let tcx = types.tcx;
+        let id = key.id;
+        if key.args.is_some() {
+            return Err("external concrete instantiation".into());
+        }
+        let generics = tcx.generics_of(id);
+        let mut needed_traits: HashSet<(DefId, u32)> = HashSet::new();
+        for clause in tcx.param_env(id).caller_bounds() {
+            if let Some(bound) = clause.as_trait_clause() {
+                let tr = bound.skip_binder();
+                if let ty::Param(p) = tr.self_ty().kind() {
+                    needed_traits.insert((tr.def_id(), p.index));
+                }
+            }
+        }
+        for i in 0..generics.count() {
+            let param = generics.param_at(i, tcx);
+            match param.kind {
+                ty::GenericParamDefKind::Type { .. } => {
+                    let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && Some(tr.def_id()) == tcx.lang_items().copy_trait()
+                    });
+                    let mut bounds = String::new();
+                    if copy_bound {
+                        self.copies.insert(param.index);
+                        bounds.push_str("Copy");
+                    } else {
+                        self.copy_relaxed = true;
+                    }
+                    let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
+                    });
+                    if ordered {
+                        self.ordered.insert(param.index);
+                        if !bounds.is_empty() {
+                            bounds.push_str(" + ");
+                        }
+                        bounds.push_str("Ord + Eq");
+                    }
+                    let traits = self.projected_traits(types, id, param, sig, &needed_traits);
+                    let name = type_param_name(param.name, param.index);
+                    if bounds.is_empty() && traits.is_empty() {
+                        self.generics.push(name)
+                    } else if bounds.is_empty() {
+                        self.generics
+                            .push(format!("{name}:{}", traits.replacen(" + ", " ", 1)))
+                    } else {
+                        self.generics.push(format!("{name}: {bounds}{traits}"))
+                    }
+                }
+                ty::GenericParamDefKind::Lifetime => (),
+                ty::GenericParamDefKind::Const { .. } => {
+                    let bound = types.const_param_bound(param.def_id)?;
+                    let name = type_param_name(param.name, param.index);
+                    self.generics.push(format!("{name}: {bound}"));
+                }
+            }
+        }
+        let has_self = tcx
+            .opt_associated_item(id)
+            .is_some_and(|assoc| matches!(assoc.kind, ty::AssocKind::Fn { has_self: true, .. }));
+        for (index, input) in sig.inputs().iter().enumerate() {
+            let name = if index == 0 && has_self {
+                "this".to_string()
+            } else {
+                format!("arg{index}")
+            };
+            let rendered = types.signature_type(*input)?;
+            self.params.push((name, rendered));
+        }
+        self.output = types.signature_type(sig.output())?;
+        Ok(())
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -3895,6 +3992,9 @@ impl<'tcx> Function<'tcx> {
             }
             // Callers must uphold the synchronization contract of racy setters.
             self.effects.needs.insert("std.Unsafe".into());
+        }
+        if !id.is_local() {
+            return self.external_signature(types, key, sig);
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
         if let [_, object] = sig.inputs()
@@ -7179,6 +7279,27 @@ impl<'tcx> Program<'tcx> {
             } else {
                 Some(ty::TypingEnv::post_analysis(self.types.tcx, key.id))
             });
+        if !key.id.is_local() {
+            // External MIR-only bodies bypass the whole HIR-keyed dispatch:
+            // rendering is the positional machine evaluation of the encoded
+            // MIR, with every HIR facility rejecting explicitly.
+            // A program without any local body cannot have a caller for an
+            // external one either, so the placeholder always exists.
+            let mut lower = Lower::external_mir(self, key)
+                .expect("external body demanded without any local context");
+            let mut code = lower.external_mir_body().map(|text| lower.wrap_prologue(text));
+            self.types
+                .projection_substitutions
+                .replace(previous_substitutions);
+            self.types.nested_projections.replace(previous_nested);
+            self.types.typing_env.replace(previous_env);
+            if code.is_ok()
+                && let Some(blocked) = &lower.blocked
+            {
+                code = Err(blocked.clone());
+            }
+            return (code, lower);
+        }
         let mut lower = Lower::new(self, key);
         if components {
             lower.component_ops = Some(Vec::new());
@@ -9518,6 +9639,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let (body, lower) = lowered;
         if let Some(key) = lower.request {
+            // External bodies join the inventory on demand, so no name was
+            // minted for them upfront: derive one from the rustc path and
+            // register it for every later use.
+            if !program.types.names.contains_key(&key.id) {
+                let base = program.types.external_name(key.id);
+                let unique = unique_name(base, &mut program.global_names);
+                program.types.names.insert(key.id, unique);
+            }
             let mut stem = program.types.names[&key.id].clone();
             if let Some(args) = key.args {
                 let suffix = args

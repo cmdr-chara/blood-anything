@@ -8895,3 +8895,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 }
+
+// Top-level rendering of an external MIR-only body. The positional
+// environment maps each input local to the parameter name from the
+// generated signature; every HIR-level facility rejects explicitly
+// through Checked. Anything the machine evaluator cannot prove is a
+// conservative error, including the recursion the evaluator cannot
+// expand — its dependent callers keep their own refusal.
+impl<'tcx> Lower<'_, 'tcx> {
+    pub fn external_mir_body(&mut self) -> Result<String, String> {
+        let tcx = self.tcx;
+        let id = self.key.id;
+        if id.is_local() {
+            return Err("external body on a local method".into());
+        }
+        if !tcx.is_mir_available(id) || tcx.intrinsic(id).is_some() {
+            return Err("external MIR unavailable".into());
+        }
+        let sig = tcx
+            .fn_sig(id)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        if sig.safety().is_unsafe() || sig.c_variadic() {
+            return Err("external unsafe or variadic body".into());
+        }
+        let body = tcx.optimized_mir(id);
+        if body.basic_blocks.len() > 220 {
+            return Err("machine expansion limit".into());
+        }
+        let args = self
+            .key
+            .args
+            .unwrap_or_else(|| ty::GenericArgs::identity_for_item(tcx, id));
+        let function = &self.program.functions[&self.key];
+        let inputs = sig.inputs();
+        if inputs.len() != function.params.len() {
+            return Err("external signature arity".into());
+        }
+        let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
+        let mut aliases: HashMap<mir::Local, String> = HashMap::new();
+        for (index, (input, (name, _))) in inputs.iter().zip(&function.params).enumerate() {
+            let local = mir::Local::from_usize(index + 1);
+            let ty = ty::EarlyBinder::bind(tcx, *input)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            if matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                aliases.insert(local, name.clone());
+                continue;
+            }
+            env.insert(
+                local,
+                MirValue {
+                    text: name.clone(),
+                    ty,
+                    shape: MirShape::Plain,
+                },
+            );
+        }
+        let mut inline = MirInline {
+            lower: self,
+            body,
+            args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            alias_shapes: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: true,
+            has_bounds_check: false,
+            fmt_tail: false,
+            mutable_view_declarations: Vec::new(),
+            enum_constraints: Vec::new(),
+        };
+        for (local, target) in aliases {
+            inline.aliases.borrow_mut().insert(local, target);
+        }
+        inline.eval_machine_seeded(env, Vec::new(), None)
+    }
+}

@@ -155,6 +155,10 @@ struct Checked<'tcx> {
     raw: &'tcx TypeckResults<'tcx>,
     tcx: TyCtxt<'tcx>,
     args: Option<ty::GenericArgsRef<'tcx>>,
+    // External MIR-only bodies carry a typeck reference they never read:
+    // every HIR query is a hard error, while type instantiation through
+    // identity args never consults the results at all.
+    mir_only: bool,
 }
 
 impl<'tcx> std::ops::Deref for Checked<'tcx> {
@@ -184,15 +188,19 @@ impl<'tcx> Checked<'tcx> {
         ty
     }
     fn expr_ty(&self, expr: &Expr<'_>) -> Ty<'tcx> {
+        assert!(!self.mir_only, "HIR query on an external MIR-only body");
         self.instantiate(self.raw.expr_ty(expr))
     }
     fn expr_ty_adjusted(&self, expr: &Expr<'_>) -> Ty<'tcx> {
+        assert!(!self.mir_only, "HIR query on an external MIR-only body");
         self.instantiate(self.raw.expr_ty_adjusted(expr))
     }
     fn pat_ty(&self, pat: &Pat<'_>) -> Ty<'tcx> {
+        assert!(!self.mir_only, "HIR query on an external MIR-only body");
         self.instantiate(self.raw.pat_ty(pat))
     }
     fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
+        assert!(!self.mir_only, "HIR query on an external MIR-only body");
         self.instantiate(self.raw.node_args(site))
     }
 }
@@ -774,6 +782,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 args: key.args.or_else(|| {
                     program.functions[&key].field_slice.as_ref().map(|view| view.args)
                 }),
+                mir_only: false,
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
@@ -868,6 +877,135 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             at_subject: RefCell::new(None),
             at_prologues: RefCell::new(Vec::new()),
         }
+    }
+
+    // External MIR-only bodies have no HIR: positional state only, every
+    // HIR-keyed table empty, and a Checked that rejects HIR queries
+    // explicitly. The typeck reference is a never-read placeholder — type
+    // instantiation with identity args returns its input untouched, and the
+    // machine evaluator types everything through the method's own typing
+    // environment (lower.id), never through the results.
+    pub fn external_mir(program: &'a Program<'tcx>, key: Key<'tcx>) -> Option<Self> {
+        let id = key.id;
+        if id.is_local() {
+            return None;
+        }
+        let tcx = program.types.tcx;
+        let mut local_names = LocalNames::default();
+        for (param, _) in &program.functions[&key].params {
+            local_names
+                .used
+                .insert(param.trim_start_matches("r#").into());
+        }
+        let placeholder_owner = program
+            .functions
+            .keys()
+            .filter_map(|candidate| candidate.id.as_local())
+            .next()?;
+        Some(Self {
+            program,
+            tcx,
+            id,
+            key,
+            check: Checked {
+                raw: tcx.typeck(placeholder_owner),
+                tcx,
+                args: key.args,
+                mir_only: true,
+            },
+            effects: program.functions[&key].effects.clone(),
+            bindings: HashMap::new(),
+            expr_substitutions: HashMap::new(),
+            chain_uses: HashSet::new(),
+            decimal_buffers: HashSet::new(),
+            local_names: RefCell::new(local_names),
+            origins: HashMap::new(),
+            owned_arrays: HashMap::new(),
+            slice_owners: HashSet::new(),
+            aliases: HashMap::new(),
+            transparent_reference_places: HashSet::new(),
+            local_closures: HashMap::new(),
+            local_fn_closures: HashSet::new(),
+            default_reductions: HashSet::new(),
+            byte_buffer_casts: HashMap::new(),
+            byte_cursors: HashMap::new(),
+            byte_const_sources: HashMap::new(),
+            raw_byte_slices: HashMap::new(),
+            chunk_starts: HashMap::new(),
+            chunk_origins: HashMap::new(),
+            lazy_iterators: HashMap::new(),
+            chars_snapshots: HashSet::new(),
+            char_cursors: HashMap::new(),
+            text_splits: HashSet::new(),
+            pipeline_positions: HashMap::new(),
+            owned_move_items: HashSet::new(),
+            hash_reduce: 0,
+            sealed_positions: HashMap::new(),
+            array_chunks: HashMap::new(),
+            mutable_array_chunks: HashMap::new(),
+            mutable_slice_chunks: HashMap::new(),
+            mutable_array_views: HashMap::new(),
+            mutable_tail_views: HashMap::new(),
+            mutable_range_aliases: HashMap::new(),
+            unit_view_locals: HashSet::new(),
+            suppress_deref_adjust_error: false,
+            text_views: HashSet::new(),
+            own_text_views: false,
+            writebacks: Vec::new(),
+            payload_stores: HashMap::new(),
+            loan_receivers: HashMap::new(),
+            tree_call_fields: HashMap::new(),
+            tree_cursors: HashSet::new(),
+            temporary_loan_roots: HashMap::new(),
+            indexed_loan_arms: HashSet::new(),
+            wrapper_aliases: HashMap::new(),
+            loan_claimed: false,
+            suppress_box_copy: false,
+            calls: Vec::new(),
+            operations: Vec::new(),
+            visitor_operations: Vec::new(),
+            loan_forward: None,
+            concrete_witnesses: Vec::new(),
+            request: None,
+            fatal: false,
+            storable: Default::default(),
+            component_ops: None,
+            component_calls: Default::default(),
+            owned_slice_bounds: Default::default(),
+            fused_iterator_params: RefCell::new(BTreeSet::new()),
+            iterator_methods: Vec::new(),
+            method_witnesses: Vec::new(),
+            propagated_refs: RefCell::new(Vec::new()),
+            hidden_format_traits: HashSet::new(),
+            propagation_edges: RefCell::new(Vec::new()),
+            propagation_key_edges: RefCell::new(Vec::new()),
+            state_methods: Default::default(),
+            loan_operations: Default::default(),
+            blocked: None,
+            prologues: Vec::new(),
+            pattern_guards: RefCell::new(Vec::new()),
+            or_pattern_depth: std::cell::Cell::new(0),
+            in_closure: false,
+            closure_output: None,
+            guard_effects: 0,
+            option_snapshot: false,
+            tail_option_closure: false,
+            closure_result_value: false,
+            loop_depth: 0,
+            loop_labels: HashMap::new(),
+            while_exit: None,
+            fmt_target: None,
+            fmt_lets: Default::default(),
+            fmt_debug_builders: Default::default(),
+            fmt_enum_constraints: Default::default(),
+            forwarded_format_args: HashSet::new(),
+            terminated_blocks: HashSet::new(),
+            result_exits: HashSet::new(),
+            raw_results: HashSet::new(),
+            std_results: HashSet::new(),
+            at_subject: RefCell::new(None),
+            at_prologues: RefCell::new(Vec::new()),
+        })
     }
 
     fn ty(&self, ty: Ty<'tcx>) -> Code {
