@@ -251,8 +251,10 @@ class TypedArcSliceViews(unittest.TestCase):
             for name in ["make_local", "local_value", "local_slice", "field", "forward", "label"]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["local_count", "local_same", "local_custom", "local_drop", "local_cell",
-                         "escape", "replace", "label_count", "label_eq"]:
+                         "escape", "replace", "label_count"]:
                 self.assertIsNotNone(items[name]["todo"], name)
+            self.assertIsNone(items["label_eq"]["todo"])
+            self.assertRegex((port / "port.blood").read_text(), r"fn label_eq\(a: BaRcProjection\w+, b: BaRcProjection\w+\)")
             self.assertIsNone(items["NameTable_new"]["todo"])
             for name in ["Labels_count", "Labels_total", "Selected_index"]:
                 self.assertIsNone(items[name]["todo"], name)

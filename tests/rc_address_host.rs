@@ -40,15 +40,55 @@ fn compare(first: u64, second: u64, mode: i32, expected: Result<usize, ()>, call
     assert_eq!(LOG.take(), calls);
 }
 
+fn projections(a: &Handle, b: &Handle) {
+    let pair = |left: &Handle, right: &Handle, key| Pair {
+        left: left.0.clone(),
+        right: right.0.clone(),
+        key,
+    };
+    let rows = Rows {
+        entries: vec![pair(a, b, 0), pair(b, a, 1), pair(a, b, 2)],
+        owners: vec![b.0.clone(), a.0.clone(), b.0.clone()],
+    };
+    let missing = Handle(Rc::new(RefCell::new(17)));
+    for (token, value) in [(7, a), (13, b), (31, &missing)] {
+        let item = &value.0;
+        compare(token, 0, 7, Ok(find(&rows, item, 1u8).unwrap_or(99)), &[]);
+        compare(token, 0, 8, Ok(find(&rows, item, 1u8).unwrap_or(99)), &[]);
+        compare(token, 0, 9, Ok(first_lookup(&rows, item).unwrap_or(99)), &[]);
+        compare(token, 0, 10, Ok(second_lookup(&rows, item).unwrap_or(99)), &[]);
+        compare(token, 0, 11, Ok(contains(&rows, item) as usize), &[]);
+        if token != 31 {
+            compare(token, 0, 15, Ok(expose(&pair(value, b, 3))), &[token]);
+        }
+        for (other, handle) in [(7, a), (13, b)] {
+            let left = pair(value, b, 3);
+            let right = pair(a, handle, 3);
+            compare(token, other, 12, Ok(crossed(&left, &right) as usize), &[]);
+            for (mode, key) in [(13, 3), (14, 5)] {
+                let same = selected(&pair(a, value, 3), &pair(b, handle, key));
+                compare(token, other, mode, Ok(same as usize), &[]);
+            }
+            let distinct = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                assert!(!crossed(&left, &right));
+                0
+            }));
+            compare(token, other, 16, distinct.map_err(|_| ()), &[]);
+        }
+    }
+}
+
 fn main() {
     // SAFETY: enter and leave the Blood runtime once on this thread.
     unsafe { assert_eq!(blood_thread_enter(), 0) };
     FIRST.with(|a| {
         SECOND.with(|b| {
             let alias = Handle(a.0.clone());
+            projections(&alias, b);
             let mut held = alias.0.borrow_mut();
             *held = u32::MAX;
             let shared = b.0.borrow();
+            projections(a, b);
             for (token, handle) in [(7, a), (7, &alias), (13, b)] {
                 compare(token, 7, 0, Ok(address(handle)), &[token]);
                 for mode in [1, 2] {

@@ -289,6 +289,118 @@ test "absent opaque cause" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
                        cwd=output, check=True)
 
+    def test_display_opaque_cause_and_match_writes(self):
+        source = self.root / "failure.rs"
+        source.write_text(r'''
+use std::{fmt, error::Error};
+type Cause = Box<dyn Error + Send + Sync>;
+#[derive(Debug)]
+pub struct Failure { code: u32, cause: Option<Cause> }
+impl fmt::Display for Failure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.code {
+            0 => f.write_str("empty"),
+            n => { write!(f, "code={n}") }
+        }?;
+        if let Some(err) = &self.cause {
+            write!(f, "/{err}/{err}")?;
+        }
+        Ok(())
+    }
+}
+pub fn inner(failure: &Failure) -> String { format!("{failure}") }
+pub fn outer(failure: &Failure) -> String { inner(failure) }
+pub fn inspect(failure: &Failure) -> String { format!("{failure:?}") }
+pub struct Rejected(pub bool);
+impl fmt::Display for Rejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.0 {
+            true => f.write_str("ok"),
+            false => Err(fmt::Error),
+        }?;
+        f.write_str("tail")
+    }
+}
+pub struct Padded(pub Cause);
+impl fmt::Display for Padded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:>12}", self.0)
+    }
+}
+''')
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r'''
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[derive(Debug)]
+struct Counter(AtomicUsize);
+impl Error for Counter {}
+impl fmt::Display for Counter {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "é{}", self.0.fetch_add(1, Ordering::SeqCst))
+    }
+}
+fn main() {
+    let e = Failure { code: 37, cause: Some(Box::new(Counter(AtomicUsize::new(0)))) };
+    println!("{}", Failure { code: 0, cause: None });
+    println!("{e}");
+    println!("{}", inner(&e));
+    println!("{}", outer(&e));
+    println!("{}", inspect(&e));
+}
+''')
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2024", oracle, "-o", binary], check=True)
+        expected = subprocess.check_output([binary], text=True).splitlines()
+        port = self.root / "port"
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        subprocess.run([*CLI, source, port], env=env, check=True)
+        report = json.loads((port / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        for fn in ["Failure_fmt", "inner", "outer"]:
+            self.assertIsNone(items[fn]["todo"])
+            self.assertEqual(items[fn]["needs"], ["BaOpaqueErrorDisplay"])
+        self.assertIsNone(items["inspect"]["todo"])
+        self.assertEqual(items["inspect"]["needs"], ["BaOpaqueErrorDebug"])
+        for fn in ["Rejected_fmt", "Padded_fmt"]:
+            self.assertIsNotNone(items[fn]["todo"])
+        (port / "cause_test.blood").write_text(f'''namespace baport
+priv layer Counter: BaOpaqueErrorDisplay {{
+    let calls: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>(0u64)
+    fn render(error: BaOpaqueError) -> str {{
+        assert error.handle == 17u64
+        let text = "é".clone()
+        calls.with(|mut count| {{
+            std.text.push_u64(mut text, count)
+            count += 1u64
+        }})
+        text
+    }}
+}}
+priv layer DebugCounter: BaOpaqueErrorDebug {{
+    fn render(error: BaOpaqueError) -> str {{
+        assert error.handle == 17u64
+        "Counter(6)".clone()
+    }}
+}}
+test "each occurrence borrows the original cause" {{
+    provide {{ Counter, DebugCounter }} {{
+        let e = Failure {{ code: 37u32, cause: .Some(BaOpaqueError {{ handle: 17u64 }}) }}
+        assert Failure_fmt(Failure {{ code: 0u32, cause: .None }}) == "{expected[0]}"
+        assert Failure_fmt(e) == "{expected[1]}"
+        assert inner(e) == "{expected[2]}"
+        assert outer(e) == "{expected[3]}"
+        assert inspect(e) == "{expected[4]}"
+    }}
+}}
+''')
+        subprocess.run(["blood", "check", "--all-errors", "--db", self.root / "check"],
+                       cwd=port, env=env, check=True)
+        run = subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
+                             cwd=port, env=env, capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                      run.stdout + run.stderr)
+
     def test_concrete_boxed_error_conversion(self):
         source = self.root / "cause.rs"
         source.write_text("""

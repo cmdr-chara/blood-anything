@@ -52,6 +52,13 @@ impl Clone for CloneEffect {
 
 #[derive(Debug)]
 pub struct Interior(pub std::cell::Cell<u8>);
+
+pub struct Bytes<'a>(pub &'a [u8]);
+impl core::fmt::Debug for Bytes<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "first={}", self.0[0])
+    }
+}
 '''
 
 APP = r'''
@@ -99,6 +106,23 @@ pub fn bad_clone(x: CloneEffect) -> String {
 pub fn interior(x: Interior) -> String {
     format!("{x:?}")
 }
+
+pub struct Record<'a> { pub data: &'a [u8], pub offsets: Vec<u64> }
+struct View<'a> { record: &'a Record<'a> }
+impl core::fmt::Debug for View<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("View")
+            .field("bytes", &depfmt::Bytes(self.record.data))
+            .field("offsets", &self.record.offsets)
+            .finish()
+    }
+}
+impl core::fmt::Debug for Record<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:?}", View { record: self })
+    }
+}
+pub fn inspect(x: &Record<'_>) -> String { format!("{x:?}") }
 '''
 
 ORACLE = r'''
@@ -113,6 +137,7 @@ fn main() {
     let effect = app::effect(5);
     println!("{}|{}", effect.0, effect.1);
     println!("{}", app::literal());
+    println!("{}", app::inspect(&app::Record { data: &[255, 0], offsets: vec![1, 3] }));
 }
 '''
 
@@ -160,7 +185,7 @@ class ExternalDerivedDebug(unittest.TestCase):
             (app / "src/lib.rs").write_text(APP)
             (app / "src/main.rs").write_text(ORACLE)
             oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=app, text=True).splitlines()
-            self.assertEqual(len(oracle), 7)
+            self.assertEqual(len(oracle), 8)
 
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
@@ -170,6 +195,8 @@ class ExternalDerivedDebug(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             for name in ("manual", "bad_clone", "interior"):
                 self.assertIsNotNone(items[name]["todo"], name)
+            self.assertIsNone(items["inspect"]["todo"], items["inspect"]["todo"])
+            self.assertEqual(items["inspect"]["needs"], ["BaDebug_Ext_depfmt__Bytes"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check"], cwd=port,
@@ -184,6 +211,12 @@ class ExternalDerivedDebug(unittest.TestCase):
             (port / "behavior.blood").write_text("\n".join([
                 "namespace baport",
                 "",
+                'priv layer Render: BaDebug_Ext_depfmt__Bytes {',
+                '    fn render(value: Ext_depfmt__Bytes) -> str {',
+                '        assert value.field0 == [255u8, 0u8]',
+                '        "first=255".clone()',
+                '    }',
+                '}',
                 'test "external derived debug oracle" {',
                 '    assert named(Ext_depfmt__ExtNamed { len: 7u64, which: [true, false, true], text: "a\\n\'é" }) == ' + blood_string(oracle[0]),
                 '    assert tuple(Ext_depfmt__ExtTuple { field0: 9u64, field1: [false, true] }) == ' + blood_string(oracle[1]),
@@ -192,6 +225,9 @@ class ExternalDerivedDebug(unittest.TestCase):
                 '    assert reuse(Ext_depfmt__ExtNamed { len: 4u64, which: [true, false, false], text: "keep" }) == (4u64, ' + blood_string(reuse_text) + ')',
                 '    assert effect(5u64) == (1u64, ' + blood_string(effect_text) + ')',
                 '    assert literal() == ' + blood_string(oracle[6]),
+                '    let record = Record { data: [255u8, 0u8], offsets: [1u64, 3u64].to_vec() }',
+                '    provide { Render } { assert inspect(record) == ' + blood_string(oracle[7]) + ' }',
+                '    assert record.offsets.len() == 2u64',
                 '}',
                 '',
             ]))

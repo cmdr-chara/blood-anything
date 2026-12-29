@@ -19,6 +19,8 @@ mod field_dispatch;
 pub(crate) use field_dispatch::FieldDispatch;
 mod field_take;
 pub(crate) use field_take::FieldTake;
+mod rc_projection;
+pub(crate) use rc_projection::RcProjection;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
@@ -4251,6 +4253,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             || self.tcx.is_lang_item(id, crate::LangItem::ResultOk)
     }
 
+    // A match of writes has the same infallible result as a single write
+    // to our text buffer. A user-supplied fmt::Result can still be Err.
+    fn fmt_buffer_write(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Block(block, None) if block.stmts.is_empty() => {
+                block.expr.is_some_and(|tail| self.fmt_buffer_write(tail))
+            }
+            E::Match(_, arms, MatchSource::Normal) => {
+                !arms.is_empty() && arms.iter().all(|arm| self.fmt_buffer_write(arm.body))
+            }
+            E::MethodCall(_, receiver, [_], _) if self.fmt_param_use(receiver) => {
+                self.check.type_dependent_def_id(expr.hir_id).is_some_and(|method| {
+                    !method.is_local()
+                        && self.tcx.trait_of_assoc(method).is_none()
+                        && matches!(self.tcx.item_name(method).as_str(), "write_fmt" | "write_str")
+                })
+            }
+            _ => false,
+        }
+    }
+
     // Is this expression a use of the formatter parameter?
     fn fmt_param_use(&self, e: &Expr<'tcx>) -> bool {
         let Some((key, _)) = self.fmt_target else {
@@ -5247,6 +5270,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ));
                 Ok(())
             }
+            ty::Adt(..) if ctor == FmtCtor::Display && self.program.types.opaque_error_box(ty) => {
+                let carrier = self.program.types.opaque_error_carrier();
+                let text = self.fmt_service("BaOpaqueErrorDisplay", carrier, &value)?;
+                lines.push(format!("{buf}.push({text})"));
+                Ok(())
+            }
             ty::Param(_) | ty::Alias(..) if ctor == FmtCtor::Display => {
                 let display = self.tcx.get_diagnostic_item(sym::Display).ok_or("no Display")?;
                 if !self.trait_bound_proven(display, ty) {
@@ -5648,6 +5677,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         if matches!(ty.kind(), ty::Param(_) | ty::Alias(..) | ty::Float(_))
             || self.program.types.boxed_value(ty).is_some()
+            || self.program.types.opaque_error_box(ty)
             || self.program.types.format_arguments(ty)
             || self.unix_debug_path(ty)
             || self.program.types.slice_iter_element(ty).is_some()
@@ -5826,6 +5856,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn require_format_service(&mut self, service: &str, method: String) -> Result<(), String> {
+        if !service.is_ascii() || service.len() > 128 || self.unique_local(service.into()) != service {
+            return Err("format service name".into());
+        }
+        // Concatenating a type and a method name can produce the same
+        // identifier for two receivers. Never overwrite the first contract.
+        let declaration = format!("pub service {service} {{\n    {method}\n}}");
+        let mut declarations = self.program.types.witness_declarations.borrow_mut();
+        if declarations.get(service).is_some_and(|existing| *existing != declaration) {
+            return Err("format service name collision".into());
+        }
+        declarations.insert(service.into(), declaration);
+        self.effects.needs.insert(service.into());
+        Ok(())
+    }
+
+    // Borrow the carrier once per occurrence. The host dispatches to
+    // the original Display or Debug implementation, including its effects.
+    fn fmt_service(&mut self, service: &str, carrier: &str, value: &str) -> Code {
+        self.require_format_service(service, format!("fn render(value: {carrier}) -> str;"))?;
+        Ok(format!("{service}.render({value})"))
+    }
+
     // Type-driven Debug emission over an already-bound value: integers,
     // bool, char, local implementations and nested Option and tuple shapes.
     fn fmt_debug_push_typed(
@@ -5838,6 +5891,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
         let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
+        if self.program.types.opaque_error_box(ty) {
+            let carrier = self.program.types.opaque_error_carrier();
+            let text = self.fmt_service("BaOpaqueErrorDebug", carrier, &value)?;
+            lines.push(format!("{buf}.push({text})"));
+            return Ok(());
+        }
         // Box forwards Debug through a shared borrow. Dispatch the inner
         // formatter as a call so recursive nodes do not expand inline.
         if let Some(inner) = self.program.types.boxed_value(ty) {
@@ -6047,6 +6106,34 @@ let {pair} = {value}[{at}].clone()
         }
     }
 
+    // A foreign byte-slice wrapper may implement any escaping policy.
+    // Keep its resolved Debug implementation as an explicit host obligation.
+    fn fmt_byte_wrapper(&mut self, ty: ty::Ty<'tcx>, method: DefId, value: &str) -> Code {
+        let ty::Adt(def, args) = *ty.kind() else { return Err("fmt debug nonlocal".into()) };
+        if def.did().is_local()
+            || def.did().krate != method.krate
+            || !def.is_struct()
+            || def.has_dtor(self.tcx)
+            || args.iter().any(|arg| arg.as_region().is_none())
+            || def.non_enum_variant().ctor_kind() != Some(hir::def::CtorKind::Fn)
+        {
+            return Err("fmt debug nonlocal".into());
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return Err("fmt debug nonlocal".into());
+        };
+        let field_ty = field.ty(self.tcx, args).skip_normalization();
+        if !self.tcx.visibility(field.did).is_public()
+            || !matches!(field_ty.kind(), ty::Ref(_, slice, hir::Mutability::Not)
+                if matches!(slice.kind(), ty::Slice(item) if *item == self.tcx.types.u8))
+        {
+            return Err("fmt debug nonlocal".into());
+        }
+        let carrier = self.ty(ty)?;
+        let service = format!("BaDebug_{}", self.program.types.external_name(def.did()));
+        self.fmt_service(&service, &carrier, value)
+    }
+
     // Invoke the local Debug implementation for a type over an already-bound
     // value string.
     fn fmt_debug_invoke(&mut self, ty: ty::Ty<'tcx>, value: String) -> Result<String, String> {
@@ -6064,7 +6151,7 @@ let {pair} = {value}[{at}].clone()
             .flatten()
             .ok_or("fmt debug resolve")?;
         if !instance.def_id().is_local() {
-            return Err("fmt debug nonlocal".into());
+            return self.fmt_byte_wrapper(ty, instance.def_id(), &value);
         }
         let key = self.call_key(instance.def_id(), instance.args)?;
         self.fmt_debug_call(key, value)
@@ -6110,7 +6197,8 @@ let {pair} = {value}[{at}].clone()
             .flatten()
             .ok_or("fmt debug resolve")?;
         if !instance.def_id().is_local() {
-            return Err("fmt debug nonlocal".into());
+            let value = self.expr(arg)?;
+            return self.fmt_byte_wrapper(recv, instance.def_id(), &value);
         }
         let key = self.call_key(instance.def_id(), instance.args)?;
         self.invoke(key, &[arg], None)
@@ -11812,6 +11900,9 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if let Some(code) = self.deferred_block(b)? {
+            return Ok(code);
+        }
         let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr
             && !self.terminated_blocks.contains(&b.hir_id)
@@ -12774,6 +12865,46 @@ let {pair} = {value}[{at}].clone()
             lines.push(format!("{reference}[{index}] = {first}[{index}]"));
         }
         Ok(Some(block(&lines)))
+    }
+
+    // A record containing a slice remains a view even after a whole-record
+    // clone in Blood. For a formatter's temporary wrapper, keep the slice
+    // borrowed from the same local and snapshot only the owned fields.
+    fn fmt_record_snapshot(
+        &mut self,
+        ty: Ty<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let ty::Adt(def, args) = *ty.kind() else { return Ok(None) };
+        let types = &self.program.types;
+        if !def.did().is_local()
+            || !def.is_struct()
+            || def.non_enum_variant().ctor_kind().is_some()
+            || def.has_dtor(self.tcx)
+            || types.is_partial_view(ty)
+            || args.iter().any(|arg| arg.as_region().is_none())
+            || types.tree(ty).is_some()
+        {
+            return Ok(None);
+        }
+        let mut fields = Vec::new();
+        for field in def.non_enum_variant().fields.iter() {
+            let field_ty = field.ty(self.tcx, args).skip_normalization();
+            let slice = crate::types::shared_slice(field_ty);
+            if !slice && types.borrowed(field_ty) {
+                return Ok(None);
+            }
+            fields.push((ident(field.name), slice, types.is_copy(field_ty)));
+        }
+        if !fields.iter().any(|(_, slice, _)| *slice) {
+            return Ok(None);
+        }
+        let local = self.expr(expr)?;
+        let entries = fields.into_iter().map(|(name, slice, copy)| {
+            let suffix = if slice || copy { "" } else { ".clone()" };
+            format!("{name}: {local}.{name}{suffix}")
+        }).collect::<Vec<_>>();
+        Ok(Some(format!("{} {{ {} }}", self.ty(ty)?, entries.join(", "))))
     }
 
     // A read parameter in Blood is a view. Explicitly copy generic
@@ -15186,7 +15317,15 @@ let {pair} = {value}[{at}].clone()
                         {
                             return Err("borrowed snapshot field".into());
                         }
-                        self.value(field.expr)?
+                        if self.fmt_target.is_some()
+                            && let ty::Ref(_, inner, hir::Mutability::Not) = *adjusted.kind()
+                            && self.expr_local(field.expr).is_some()
+                            && let Some(snapshot) = self.fmt_record_snapshot(inner, field.expr)?
+                        {
+                            snapshot
+                        } else {
+                            self.value(field.expr)?
+                        }
                     };
                     let value = if let Some(tree) = edge {
                         let item = self.tree_item(ty)?;
@@ -15707,9 +15846,12 @@ let {pair} = {value}[{at}].clone()
                 let E::Call(_, [value]) = head.kind else {
                     return Err("try desugaring".into());
                 };
+                // The desugared head is Try::branch, whose return type is
+                // ControlFlow. Check the original operand of `?` instead.
                 if self.fmt_target.is_some()
+                    && self.fmt_buffer_write(value)
                     && matches!(
-                        result_parts(self.tcx, self.check.expr_ty(head)),
+                        result_parts(self.tcx, self.check.expr_ty(value)),
                         Some((_, error)) if matches!(
                             error.kind(),
                             ty::Adt(def, _) if matches!(self.tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error")

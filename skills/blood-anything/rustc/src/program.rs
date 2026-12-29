@@ -184,6 +184,7 @@ pub struct Function<'tcx> {
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
     pub callback_builder: Option<crate::lower::CallbackBuilder<'tcx>>,
     pub field_dispatch: Option<crate::lower::FieldDispatch>,
+    pub rc_projection: Option<crate::lower::RcProjection>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
@@ -4520,6 +4521,7 @@ impl<'tcx> Function<'tcx> {
             None
         };
         self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
+        self.rc_projection = crate::lower::RcProjection::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
                 Some(LoanProjection {
@@ -4584,6 +4586,13 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if let Some(projection) = &self.rc_projection
+                && let Some(input) = projection.input(types, index)
+            {
+                self.params.push((name, input));
+                self.erased_borrows = true;
+                continue;
+            }
             if let Some(dispatch) = &self.field_dispatch
                 && let Some((input, exclusive)) = dispatch.argument(types, index)
             {
@@ -7224,6 +7233,8 @@ impl<'tcx> Program<'tcx> {
             lower.rc_loan_body(body, loan)
         } else if let Some(write) = &self.functions[&key].shared_write {
             lower.shared_write_body(body, write)
+        } else if let Some(projection) = &self.functions[&key].rc_projection {
+            lower.rc_projection_body(body, projection)
         } else if let Some(builder) = &self.functions[&key].callback_builder {
             lower.callback_builder_body(body, builder)
         } else if let Some(dispatch) = &self.functions[&key].field_dispatch {

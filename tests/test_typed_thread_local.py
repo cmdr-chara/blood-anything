@@ -2951,6 +2951,118 @@ pub fn loan(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "opaque_field_host.rs",
                             ["loan", "lend_field", "release_field"])
 
+    def test_thread_local_owned_clone(self):
+        source = r"""
+use std::{cell::{Cell, RefCell}, rc::Rc};
+pub struct Payload {
+    data: Vec<u8>,
+    shared: Rc<Cell<i32>>,
+    copy: bool,
+}
+impl Clone for Payload {
+    fn clone(&self) -> Self {
+        let busy = RAW.with(|r| r.try_borrow_mut().is_err());
+        let other = MAYBE.with(|r| r.try_borrow_mut().is_err());
+        EVENTS.with_borrow_mut(|e| e.push((1, busy, other)));
+        self.shared.set(self.shared.get() + 1);
+        if FAIL.get() == 1 { panic!("clone") }
+        let mut data = self.data.clone();
+        data.push(255);
+        Self { data, shared: self.shared.clone(), copy: true }
+    }
+}
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if self.copy {
+            let busy = RAW.with(|r| r.try_borrow_mut().is_err());
+            let other = MAYBE.with(|r| r.try_borrow_mut().is_err());
+            EVENTS.with_borrow_mut(|e| e.push((2, busy, other)));
+            if FAIL.get() == 2 { panic!("drop") }
+        }
+    }
+}
+pub struct Decoy(Vec<u8>);
+impl Decoy { fn clone(&self) -> Self { panic!("decoy") } }
+thread_local! {
+    static EVENTS: RefCell<Vec<(u8,bool,bool)>> = const { RefCell::new(Vec::new()) };
+    static FAIL: Cell<i32> = const { Cell::new(0) };
+    static RAW: RefCell<Payload> = RefCell::new(Payload {
+        data: vec![0, 41], shared: Rc::new(Cell::new(0)), copy: false
+    });
+    static MAYBE: RefCell<Option<Payload>> = const { RefCell::new(None) };
+    static OTHER: RefCell<Decoy> = RefCell::new(Decoy(vec![]));
+}
+pub fn direct<T: Copy>(_tag: T) -> Payload { RAW.with(|r| r.borrow().clone()) }
+pub fn first() -> Payload { direct(1u8) }
+pub fn second() -> Payload { first() }
+pub fn optional() -> Option<Payload> { MAYBE.with(|r| r.borrow().clone()) }
+pub fn custom() -> Decoy { OTHER.with(|r| r.borrow().clone()) }
+pub fn external(p: &RefCell<Payload>) -> Payload { RAW.with(|_| p.borrow().clone()) }
+pub fn exclusive() -> Payload { RAW.with(|r| r.borrow_mut().clone()) }
+pub fn effect() -> Payload { RAW.with(|r| { FAIL.set(1); r.borrow().clone() }) }
+pub fn discarded() { drop(second()); }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("direct", "first", "second", "optional"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("custom", "exclusive", "external", "effect", "discarded"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "direct")
+        self.assertIsNone(direct["todo"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(op: i32) -> u64 = "acquire_clone"
+    fn release(token: u64) -> bool = "release_clone"
+}
+"""]
+        raw, = functions["direct"]["needs"]
+        optional, = functions["optional"]["needs"]
+        for index, service in enumerate((raw, optional)):
+            owner = service.replace("BaThreadClone", "BaOpaqueThreadOwner")
+            result = f"Option<{owner}>" if index else owner
+            wrap = f"move {owner} {{ ticket: token }}"
+            if index:
+                wrap = f"if token == 0u64 {{ .None }} else {{ .Some({wrap}) }}"
+            bridge.append(f"""
+layer Read{index}: {service} needs {{ Host }} {{
+    fn clone_owned() -> Option<{result}> {{
+        let token = Host.acquire({index})
+        if token == 1u64 {{ return .None }}
+        let v: {result} = {wrap}
+        .Some(move v)
+    }}
+    fn release(move value: {owner}) -> bool {{
+        let {owner} {{ ticket: token }} = move value
+        Host.release(token)
+    }}
+}}""")
+        bridge.append(f"""
+@export("clone_read")
+pub fn clone_read(mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Read0, Read1 }} {{
+            if mode == 4 {{
+                match move optional() {{
+                    .Some(v) => {{ assert fail == 0; assert {optional}.release(move v); 1 }},
+                    .None => 0
+                }}
+            }} else {{
+                let v = if mode == 0 {{ direct<u8>(move 1u8) }}
+                    else if mode == 1 {{ {direct["name"]}(1u8) }}
+                    else if mode == 2 {{ first() }} else {{ second() }}
+                assert fail == 0
+                assert {raw}.release(move v)
+                1
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "clone_tls_host.rs",
+                            ["clone_read", "acquire_clone", "release_clone"])
+
     def test_thread_local_weak_read(self):
         source = r"""
 use std::{cell::RefCell,rc::{Rc,Weak}};
@@ -3050,6 +3162,7 @@ pub struct Context {
 pub struct Owner {
     hooks: Rc<RefCell<Vec<Hook>>>,
     events: Rc<RefCell<Vec<u8>>>,
+    key: &'static str,
     fail: i32,
 }
 const CLASS: &str = "α\0Z";
@@ -3059,7 +3172,9 @@ pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
         ctx.events.borrow_mut().extend_from_slice(parent.as_bytes());
     }
     assert!(ctx.fail != 1);
+    assert!(ctx.fail != 6 || key != "d");
     Owner {
+        key,
         hooks: ctx.hooks.clone(),
         events: ctx.events.clone(),
         fail: ctx.fail,
@@ -3067,6 +3182,7 @@ pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
 }
 impl Owner {
     pub fn add(&self, key: &str, f: impl Fn(u8) -> u8 + 'static) -> &Self {
+        self.events.borrow_mut().push(self.key.as_bytes()[0]);
         self.events.borrow_mut().extend_from_slice(key.as_bytes());
         let mut values = self.hooks.borrow_mut();
         values.push(Rc::new(f));
@@ -3085,8 +3201,8 @@ impl Drop for Owner {
     fn drop(&mut self) {
         self.events
             .borrow_mut()
-            .extend([255, u8::from(std::thread::panicking())]);
-        assert!(self.fail != 4);
+            .extend([255, self.key.as_bytes()[0], u8::from(std::thread::panicking())]);
+        assert!(self.fail != 7 || self.key == "c");
     }
 }
 fn change(b: u8) -> u8 {
@@ -3152,6 +3268,113 @@ pub fn repeat_inner(ctx: &mut Context) {
 }
 pub fn repeat_outer(ctx: &mut Context) {
     repeat_inner(ctx)
+}
+pub fn save(ctx: &mut Context, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    ctx.events.borrow_mut().extend_from_slice(key.as_bytes());
+    let mut values = ctx.hooks.borrow_mut();
+    assert!(ctx.fail != 1);
+    values.push(Rc::new(f));
+    assert!(ctx.fail != values.len() as i32 + 1);
+}
+pub fn direct_hooks<T: Copy>(ctx: &mut Context, _tag: T) {
+    use self::save as install;
+    install(ctx, CLASS, lower);
+    save(ctx, "dup", change)
+}
+pub fn direct_inner(ctx: &mut Context) {
+    direct_hooks(ctx, 1u8)
+}
+pub fn direct_outer(ctx: &mut Context) {
+    direct_inner(ctx)
+}
+pub fn direct_loop(ctx: &mut Context) {
+    for key in ["x", "ø\0"] {
+        save(ctx, key, move |v| v ^ key.len() as u8);
+    }
+}
+pub fn direct_slice(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for key in names {
+        save(ctx, key, lower)
+    }
+    save(ctx, "end", change);
+}
+#[derive(Clone, Copy)]
+#[repr(i8)]
+pub enum Code { First = -13, Other = 45 }
+pub fn pairs(ctx: &mut Context) {
+    for (key, code) in [("dup", Code::Other), ("dup", Code::First)] {
+        save(ctx, key, move |v| v ^ code as u8);
+    }
+    for (key, flag) in [("yes", true), ("no", false)] {
+        save(ctx, key, move |v| if flag { !v } else { v });
+    }
+    for (key, n) in [("a", 1u8), ("b", 255)] {
+        save(ctx, key, move |v| v.wrapping_add(n));
+    }
+}
+pub fn pair_effect(ctx: &mut Context) {
+    for (key, n) in [("a", { ctx.events.borrow_mut().push(3); 1u8 })] {
+        save(ctx, key, move |v| v ^ n);
+    }
+}
+pub fn pair_extra(ctx: &mut Context, n: u8) {
+    for (key, k) in [("a", 1u8)] {
+        save(ctx, key, move |v| v ^ n ^ k);
+    }
+}
+pub fn pair_wrong(ctx: &mut Context) {
+    for (key, _n) in [("a", true)] {
+        save(ctx, key, move |v| v ^ key.len() as u8);
+    }
+}
+pub fn pair_owned(ctx: &mut Context) {
+    enum NotCopy { Left, Right }
+    for (key, k) in [("a", NotCopy::Left), ("b", NotCopy::Right)] {
+        save(ctx, key, move |v| if matches!(k, NotCopy::Left) { !v } else { v });
+    }
+}
+pub fn direct_slice_effect(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, { ctx.events.borrow_mut().push(0); "dup" }];
+    for key in names {
+        save(ctx, key, lower)
+    }
+}
+pub fn direct_slice_other(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for _key in names {
+        save(ctx, "x", lower)
+    }
+}
+pub fn direct_slice_deep(ctx: &mut Context) {
+    let names: &[&str] = &[CLASS, "dup"];
+    for key in names {
+        save(ctx, key, move |v| v ^ key.len() as u8)
+    }
+}
+pub fn direct_capture(ctx: &mut Context, value: u8) {
+    save(ctx, CLASS, move |v| value ^ v);
+}
+pub fn direct_effect(ctx: &mut Context) {
+    save(ctx, { ctx.events.borrow_mut().push(2); "x" }, lower);
+}
+#[track_caller]
+pub fn traced_save(ctx: &mut Context, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    save(ctx, key, f);
+}
+pub fn direct_tracked(ctx: &mut Context) {
+    traced_save(ctx, "foo", lower);
+}
+pub fn direct_extra(ctx: &mut Context) {
+    save(ctx, "foo", lower);
+    ctx.events.borrow_mut().push(3);
+}
+pub fn save_typed<T, F: Fn(u8) -> u8 + 'static>(ctx: &mut Context, key: &str, f: F) {
+    ctx.events.borrow_mut().push(std::mem::size_of::<T>() as u8);
+    save(ctx, key, f);
+}
+pub fn direct_typed(ctx: &mut Context) {
+    save_typed::<u32, _>(ctx, "foo", lower);
 }
 pub fn replaced_key(ctx: &mut Context) {
     let b = open(ctx, "B", None);
@@ -3233,6 +3456,38 @@ pub fn two(ctx: &mut Context) {
     y.seed(change);
     x.seed(lower);
 }
+pub fn mixed<T: Copy>(ctx: &mut Context, _tag: T) {
+    save(ctx, "first", flip);
+    let b = open(ctx, "c", None);
+    b.seed(change);
+    let b = open(ctx, "d", None);
+    save(ctx, "last", lower);
+    b.seed(flip);
+}
+pub fn mixed_inner(ctx: &mut Context) {
+    mixed(ctx, 1u8)
+}
+pub fn mixed_outer(ctx: &mut Context) {
+    mixed_inner(ctx)
+}
+pub fn early_drop(ctx: &mut Context) {
+    let a = open(ctx, "c", None);
+    a.seed(lower);
+    drop(a);
+    let b = open(ctx, "d", None);
+    b.seed(change);
+}
+pub fn captured_owner(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    let y = open(ctx, "d", None);
+    y.seed(move |v| { x.seed(change); v });
+}
+pub fn replaced_owner(ctx: &mut Context) {
+    let mut x = open(ctx, "c", None);
+    x.seed(change);
+    x = open(ctx, "d", None);
+    x.seed(lower);
+}
 pub fn effect(ctx: &mut Context) {
     let x = open(ctx, "c", None);
     x.add(
@@ -3279,22 +3534,32 @@ pub fn trait_call(ctx: &mut Context) {
         report = self.translate(source)
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer",
-                     "repeated", "repeated_generic", "repeat_inner", "repeat_outer"):
+                     "repeated", "repeated_generic", "repeat_inner", "repeat_outer",
+                     "direct_hooks", "direct_inner", "direct_outer", "direct_loop", "direct_slice",
+                     "two", "mixed", "mixed_inner", "mixed_outer", "pairs"):
             self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
-        for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
+        for name in ("captured", "tracked", "traced", "dependent", "effect",
+                     "early_drop", "captured_owner", "replaced_owner",
+                     "pair_effect", "pair_extra", "pair_wrong", "pair_owned",
                      "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
                      "changed_callback", "changed_receiver", "tracked_adapter",
-                     "replaced_key", "extra_capture", "computed_key", "early"):
+                     "replaced_key", "extra_capture", "computed_key", "early",
+                     "direct_capture", "direct_effect", "direct_tracked", "direct_extra", "direct_typed",
+                     "direct_slice_effect", "direct_slice_other", "direct_slice_deep"):
             self.assertTrue(functions[name]["todo"], name)
         direct, = (f for f in report["instances"] if f["rust"] == "attach" and not f["todo"])
         indirect, = (f for f in report["instances"] if f["rust"] == "adapted" and not f["todo"])
         repeat, = (f for f in report["instances"] if f["rust"] == "repeated_generic" and not f["todo"])
+        hooks, = (f for f in report["instances"] if f["rust"] == "direct_hooks" and not f["todo"])
+        mixed, = (f for f in report["instances"] if f["rust"] == "mixed" and not f["todo"])
         code = (self.port / "port.blood").read_text()
         context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
         self.assertIn("Owner::add with change", code)
         self.assertIn("Owner::seed with lower", code)
         self.assertIn("Owner::add with local::{closure#1}", code)
-        self.assertEqual(code.count("Capture the original static label0 by value."), 2)
+        self.assertEqual(code.count("Capture the original static label0 by value."), 4)
+        self.assertIn("save with direct_loop::{closure#0}", code)
+        self.assertIn("Capture Code::First by declaration index.", code)
         self.assertIn("via wrap_again wrapping wrap_again::{closure#0}\n"
                       "    // via wrap wrapping wrap::{closure#0}\n"
                       "    // Owner::add with flip", code)
@@ -3303,6 +3568,9 @@ namespace baport
 extern service Host {
     fn start(token: u64, flag: bool) -> u64 = "start_builder"
     fn run(ticket: u64, op: i32) -> bool = "run_builder"
+    fn save(token: u64, op: i32) -> bool = "save_hook"
+    fn step(id: u64, op: i32) -> u64 = "step_frame"
+    fn pair(token: u64, op: i32, data: u32) -> bool = "save_pair"
 }
 """]
         registrations = [
@@ -3347,12 +3615,92 @@ layer Build{i}: {service} needs {{ Host }} {{
         Host.run(id, -1)
     }}
 }}""")
+        for i, (name, first, second) in enumerate([
+            ("direct_hooks", r'"α\u{0}Z"', '"dup"'),
+            ("direct_loop", '"x"', r'"ø\u{0}"'),
+        ]):
+            service, = functions[name]["needs"]
+            bridge.append(f"""
+layer Direct{i}: {service} needs {{ Host }} {{
+    fn install1(token: u64, label0: str) -> bool {{
+        assert label0 == {first}
+        Host.save(token, {2*i})
+    }}
+    fn install2(token: u64, label0: str) -> bool {{
+        assert label0 == {second}
+        Host.save(token, {2*i+1})
+    }}
+}}""")
+        for name, layer, plan in [
+            ("two", "Two", [("create0", "c", 0), ("create1", "d", 1),
+                            ("install2On1", None, 2), ("install3On0", None, 3)]),
+            ("mixed", "Mixed", [("install0OnContext", "first", 4), ("create0", "c", 5),
+                                ("install2On0", None, 6), ("create1", "d", 1),
+                                ("install4OnContext", "last", 7), ("install5On1", None, 8)]),
+        ]:
+            service, = functions[name]["needs"]
+            ticket = service.replace("BaRegistrations", "BaBuilder")
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{")
+            unpack = f"let {ticket} {{ ticket: id }} = move value"
+            for index, (method, key, op) in enumerate(plan):
+                params = f"move value: {ticket}" if index else "token: u64"
+                checks = []
+                if key:
+                    params += ", label0: str"
+                    checks.append(f'assert label0 == "{key}"')
+                if method.startswith("create"):
+                    params += ", label1: Option<str>"
+                    checks.append("assert label1.is_none()")
+                bridge.append(f"""
+    fn {method}({params}) -> Option<{ticket}> {{
+        {"; ".join(checks)}
+        {unpack if index else "let id = token"}
+        let next = Host.step(id, {op})
+        if next == 0u64 {{ return .None }}
+        .Some(move {ticket} {{ ticket: next }})
+    }}""")
+            bridge.append(f"""
+    fn release(move value: {ticket}) -> bool {{
+        {unpack}
+        Host.step(id, -1) == 1u64
+    }}
+}}""")
+        paired, = functions["pairs"]["needs"]
+        bridge.append(f"layer Paired: {paired} needs {{ Host }} {{")
+        for i, (key, ty, value) in enumerate([
+            ("dup", "u32", "captured"), ("dup", "u32", "captured"),
+            ("yes", "bool", "if captured { 1u32 } else { 0u32 }"),
+            ("no", "bool", "if captured { 1u32 } else { 0u32 }"),
+            ("a", "u8", "captured.to_u32()"), ("b", "u8", "captured.to_u32()"),
+        ]):
+            bridge.append(f"""
+    fn install{i+1}(token: u64, label0: str, captured: {ty}) -> bool {{
+        assert label0 == "{key}"
+        let data: u32 = {value}
+        Host.pair(token, {i}, data)
+    }}""")
+        bridge.append("}")
+        sliced, = functions["direct_slice"]["needs"]
         bridge.append(f"""
+layer Sliced: {sliced} needs {{ Host }} {{
+    fn install1(token: u64, label0: str) -> bool {{
+        assert label0 == "α\\u{{0}}Z"
+        Host.save(token, 0)
+    }}
+    fn install2(token: u64, label0: str) -> bool {{
+        assert label0 == "dup"
+        Host.save(token, 4)
+    }}
+    fn install3(token: u64, label0: str) -> bool {{
+        assert label0 == "end"
+        Host.save(token, 5)
+    }}
+}}
 @export("build_callbacks")
 pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
     let ctx = {context} {{ token: token }}
     provide {{ Host }} {{
-        provide {{ Build0, Build1, Build2, Build3, Build4 }} {{
+        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced, Two, Mixed, Paired }} {{
             if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
             else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
             else if mode == 2 {{ inner(mut ctx) }}
@@ -3366,7 +3714,19 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
             else if mode == 10 {{ repeated_generic<u8>(mut ctx, move 1u8) }}
             else if mode == 11 {{ {repeat["name"]}(mut ctx, 1u8) }}
             else if mode == 12 {{ repeat_inner(mut ctx) }}
-            else {{ repeat_outer(mut ctx) }}
+            else if mode == 13 {{ repeat_outer(mut ctx) }}
+            else if mode == 14 {{ direct_hooks<u8>(mut ctx, move 1u8) }}
+            else if mode == 15 {{ {hooks["name"]}(mut ctx, 1u8) }}
+            else if mode == 16 {{ direct_inner(mut ctx) }}
+            else if mode == 17 {{ direct_outer(mut ctx) }}
+            else if mode == 18 {{ direct_loop(mut ctx) }}
+            else if mode == 19 {{ direct_slice(mut ctx) }}
+            else if mode == 20 {{ two(mut ctx) }}
+            else if mode == 21 {{ mixed<u8>(mut ctx, move 1u8) }}
+            else if mode == 22 {{ {mixed["name"]}(mut ctx, 1u8) }}
+            else if mode == 23 {{ mixed_inner(mut ctx) }}
+            else if mode == 24 {{ mixed_outer(mut ctx) }}
+            else {{ pairs(mut ctx) }}
             assert fail == 0
             1
         }}
@@ -3374,7 +3734,7 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
 }}
 """)
         self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
-                            ["build_callbacks", "start_builder", "run_builder"])
+                            ["build_callbacks", "start_builder", "run_builder", "save_hook", "step_frame", "save_pair"])
 
     def test_weak_field_upgrade(self):
         source = r"""
@@ -5292,11 +5652,232 @@ pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
         bridge = bridge.replace("OWNER", owner).replace("SPECIAL", instance["name"])
         self.run_owner_host(source, bridge, "rc_slots_host.rs", ["record_byte", "stream_op"])
 
+    def test_mutex_statements(self):
+        source = r"""
+#![allow(dead_code)]
+use std::sync::{Arc, Mutex};
+pub struct Recorder(Vec<i32>);
+impl Recorder {
+    pub fn put(&mut self, x: i32, point: [i32; 2], pair: (i32, bool)) {
+        self.0.extend([x, point[0], point[1], pair.0]);
+        assert!(!pair.1);
+    }
+    #[track_caller]
+    pub fn located(&mut self) { panic!() }
+}
+pub struct Mixer {
+    left: Arc<Mutex<Recorder>>,
+    right: Arc<Mutex<Recorder>>,
+}
+fn index(i: i32) -> Option<i32> {
+    if i > 0 { Some(i - 1) } else { None }
+}
+impl Mixer {
+    pub fn send(&mut self, i: i32, x: i32, first: bool, last: bool) {
+        if let Some(n) = index(i) {
+            self.left.lock().unwrap().put(n, [x, i], (7, first));
+            self.right.lock().unwrap().put(x, [i, n], (9, last));
+        }
+        assert_ne!(x, -8);
+    }
+    fn located(&self) { self.left.lock().unwrap().located(); }
+    fn computed(&self, n: i32) {
+        self.left.lock().unwrap().put(9 / n, [n, n], (n, false));
+    }
+    fn conflict(&self, n: i32) {
+        self.left.lock().unwrap().put(n, [n, n], (n, self.right.try_lock().is_ok()));
+    }
+    fn held(&self) { let mut guard = self.left.lock().unwrap(); guard.located(); }
+    fn wrapped(&self, i: i32) {
+        let _ = (self.left.lock().unwrap().put(i, [i, i], (i, false)), self.left.try_lock());
+    }
+    fn unchecked(&self, i: i32) {
+        self.left.try_lock().unwrap().put(i, [i, i], (i, false));
+    }
+    fn inspected(&self, i: i32) {
+        self.left.lock().unwrap().put(i, [i, i], (i, false));
+        assert!(Arc::strong_count(&self.left) > 1);
+    }
+}
+pub fn middle(m: &mut Mixer, i: i32, x: i32, first: bool, last: bool) {
+    m.send(i, x, first, last);
+}
+pub fn outer(m: &mut Mixer, i: i32, x: i32, first: bool, last: bool) {
+    middle(m, i, x, first, last);
+}
+struct Other(Mutex<Recorder>);
+impl Other {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Recorder>> {
+        self.0.lock()
+    }
+}
+struct Fake(Arc<Other>);
+impl Fake {
+    fn custom(&self, n: i32) {
+        self.0.lock().unwrap().put(n, [n, n], (n, false));
+    }
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("Mixer_located", "Mixer_computed", "Mixer_conflict", "Mixer_held",
+                     "Mixer_wrapped", "Mixer_unchecked", "Mixer_inspected", "Fake_custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        for name in ("Mixer_send", "middle", "outer"):
+            self.assertIsNone(functions[name]["todo"], functions[name])
+        left, right = sorted(functions["outer"]["needs"])
+        owner = left.split("At")[0]
+        self.assertTrue(owner.startswith("BaMutexMut"))
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn emit(token: u64, side: i32, x: i32, a: i32, b: i32, c: i32, fail: bool) -> bool = "emit_locked"
+}
+layer Left: LEFT needs { Host } {
+    fn run(token: u64, x: i32, p: [i32; 2], pair: (i32, bool)) -> bool {
+        Host.emit(token, 0, x, p[0], p[1], pair.0, pair.1)
+    }
+}
+layer Right: RIGHT needs { Host } {
+    fn run(token: u64, x: i32, p: [i32; 2], pair: (i32, bool)) -> bool {
+        Host.emit(token, 1, x, p[0], p[1], pair.0, pair.1)
+    }
+}
+@export("send_locked")
+pub fn send_locked(mode: i32, i: i32, x: i32, first: bool, last: bool) -> i32 {
+    provide { Host } {
+        provide { Left, Right } {
+            let m = OWNER { token: 73u64 }
+            if mode == 0 { Mixer_send(mut m, i, x, first, last) }
+            else if mode == 1 { middle(mut m, i, x, first, last) }
+            else { outer(mut m, i, x, first, last) }
+            1
+        }
+    }
+}
+"""
+        bridge = bridge.replace("LEFT", left).replace("RIGHT", right).replace("OWNER", owner)
+        self.run_owner_host(source, bridge, "mutex_host.rs", ["emit_locked", "send_locked"])
+
+    def test_mutex_callbacks(self):
+        source = r"""
+#![allow(dead_code)]
+use std::sync::{Arc, Mutex, Weak};
+pub struct Store {
+    owner: Weak<Mutex<Bank>>,
+    values: Vec<(u64, i32)>,
+}
+impl Store {
+    pub fn save(&mut self, key: u64, x: i32) {
+        let bank = self.owner.upgrade().unwrap();
+        assert!(matches!(bank.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        self.values.push((key, x));
+        assert_ne!(x, -1);
+    }
+    pub fn push(&mut self, x: i32, key: u64, pair: [i32; 2]) {
+        self.save(key, x);
+        self.save(key, pair[0]);
+        self.save(key, pair[1]);
+    }
+    #[track_caller]
+    pub fn observe(&mut self, key: u64) { panic!() }
+}
+pub struct Bank { pub left: Store, pub right: Store }
+pub struct Client(pub Arc<Mutex<Bank>>);
+impl Client {
+    fn select(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 { call(&mut self.0.lock().unwrap().left, id - 1); }
+    }
+    fn subset(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if 7 <= id { call(&mut self.0.lock().unwrap().right, id - 5); }
+    }
+    fn wrong(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id > 1 { call(&mut self.0.lock().unwrap().right, id - 3); }
+    }
+    fn after(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 { call(&mut self.0.lock().unwrap().left, id); panic!() }
+    }
+    fn before(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 {
+            let _ = std::mem::size_of_val(&call);
+            call(&mut self.0.lock().unwrap().left, id);
+        }
+    }
+    pub fn store(&mut self, id: u64, x: i32) {
+        self.select(id, |store, k| store.save(k, x));
+    }
+    pub fn append(&mut self, id: u64, x: i32, pair: [i32; 2]) {
+        self.subset(id, move |store, k| store.push(x, k, pair));
+    }
+    pub fn both(&mut self, id: u64, x: i32, pair: [i32; 2]) {
+        self.store(id, x);
+        self.append(id, x, pair);
+        assert_ne!(x, -2);
+    }
+    fn underflow(&mut self, id: u64) { self.wrong(id, |s,k| s.save(k, 1)); }
+    fn latter(&mut self, id: u64) { self.after(id, |s,k| s.save(k, 2)); }
+    fn inspect(&mut self, id: u64) { self.before(id, |s,k| s.save(k, 3)); }
+    fn located(&mut self, id: u64) { self.select(id, |s,k| s.observe(k)); }
+    fn ignored(&mut self, id: u64) { self.select(id, |s,_| s.save(id, 4)); }
+    fn computed(&mut self, id: u64, n: i32) { self.select(id, |s,k| s.save(k, 1 / n)); }
+    fn unbound(&mut self, id: u64) { self.select(id + 1, |s,k| s.save(k, 7)); }
+    fn twice(&mut self, id: u64) {
+        self.select(id, |s,k| { s.save(k, 0); s.save(k, 1); });
+    }
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("underflow", "latter", "inspect", "located", "ignored", "computed",
+                     "unbound", "twice"):
+            self.assertTrue(functions["Client_" + name]["todo"], name)
+        for name in ("Client_store", "Client_append", "Client_both"):
+            self.assertIsNone(functions[name]["todo"], functions[name])
+        left, = functions["Client_store"]["needs"]
+        right, = functions["Client_append"]["needs"]
+        self.assertEqual(set(functions["Client_both"]["needs"]), {left, right})
+        owner = left.split("At")[0]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn store(token: u64, right: bool, id: u64, x: i32, a: i32, b: i32) -> bool = "store_locked"
+}
+layer First: LEFT needs { Host } {
+    fn run(token: u64, id: u64, x: i32) -> bool {
+        Host.store(token, false, id, x, 0, 0)
+    }
+}
+layer Second: RIGHT needs { Host } {
+    fn run(token: u64, x: i32, id: u64, pair: [i32; 2]) -> bool {
+        Host.store(token, true, id, x, pair[0], pair[1])
+    }
+}
+@export("call_locked")
+pub fn call_locked(mode: i32, id: u64, x: i32, a: i32, b: i32) -> bool {
+    provide { Host } {
+        provide { First, Second } {
+            let client = OWNER { token: 41u64 }
+            if mode == 0 { Client_store(mut client, id, x) }
+            else if mode == 1 { Client_append(mut client, id, x, [a, b]) }
+            else { Client_both(mut client, id, x, [a, b]) }
+            true
+        }
+    }
+}
+"""
+        bridge = bridge.replace("LEFT", left).replace("RIGHT", right).replace("OWNER", owner)
+        self.run_owner_host(source, bridge, "mutex_callback_host.rs", ["store_locked", "call_locked"])
+
     def test_deferred_virtual_methods(self):
         source = r"""
 #![allow(dead_code)]
 use std::cell::{Cell, RefCell};
 pub trait Target {
+    fn send(&mut self, name: &str, n: i32, data: &[u8]) -> Result<(), u8>;
+    fn change(&mut self, data: &mut [u8]) -> Result<i32, u8>;
+    fn fixed(&mut self, data: &[u8; 3]) -> Result<i32, u8>;
+    fn bytes(&mut self, data: &[u8]);
+    fn close(&mut self);
     fn put(&mut self, key: i32, value: u8) -> Result<(), u8>;
     fn mark(&mut self, key: i32) -> Result<i32, u8>;
 }
@@ -5407,12 +5988,89 @@ fn prepend(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Resul
 pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
     prepend(move |t| t.put(n, v))
 }
+
+pub fn send(name: &str, n: i32, data: &[u8]) -> Result<(), u8> {
+    let (name, data) = (name.to_string(), data.to_vec());
+    enqueue(move |t| t.send(&name, n, &data))
+}
+pub fn change(data: &mut [u8]) -> Result<i32, u8> {
+    let mut data = data.to_vec();
+    wrap(move |t| t.change(&mut data))
+}
+pub fn fixed(data: &[u8; 3]) -> Result<i32, u8> {
+    let data = *data;
+    wrap(move |t| t.fixed(&data))
+}
+pub fn bytes(data: &[u8]) {
+    let data = data.to_vec();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn close() {
+    let _ = enqueue(|t| { t.close(); Ok(()) });
+}
+
+pub fn borrowed_view(data: &'static [u8]) {
+    let _ = enqueue(move |t| { t.bytes(data); Ok(()) });
+}
+pub fn edited(data: &[u8]) {
+    let mut data = data.to_vec();
+    data.reverse();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn reversed_order(data: &[u8], text: &str, n: i32) -> Result<(), u8> {
+    let data = data.to_vec();
+    let text = text.to_string();
+    enqueue(move |t| t.send(&text, n, &data))
+}
+pub fn observed(data: &[u8]) {
+    let data = { FAIL.set(true); data.to_vec() };
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub struct Source(Vec<u8>);
+impl Source {
+    fn to_vec(&self) -> Vec<u8> { self.0.iter().rev().copied().collect() }
+}
+pub fn custom(source: &Source) {
+    let data = source.to_vec();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn trailing() {
+    let _ = enqueue(|t| { t.close(); FAIL.set(true); Ok(()) });
+}
+pub fn computed_ok() {
+    let _ = enqueue(|t| { t.close(); ({ FAIL.set(true); Ok })(()) });
+}
+fn conditional(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            if !FAIL.get() { let _ = f(t); }
+        }))
+    });
+    Ok(())
+}
+pub fn sometimes(n: i32, byte: u8) -> Result<(), u8> {
+    conditional(move |t| t.put(n, byte))
+}
+fn twice(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + Copy + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            if f(t).is_ok() { let _ = f(t); }
+        }))
+    });
+    Ok(())
+}
+pub fn multiple(n: i32, byte: u8) -> Result<(), u8> {
+    twice(move |t| t.put(n, byte))
+}
 """
         report = self.translate(source)
         functions = {f["name"]: f for f in report["functions"]}
         for name in ("schedule", "inner", "outer", "mark", "checked"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
+        for name in ("send", "change", "fixed", "bytes", "close"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("multiple", "sometimes", "computed_ok", "borrowed_view", "edited", "reversed_order", "observed", "custom", "trailing",
+                     "arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
             self.assertTrue(functions[name]["todo"], name)
         instance, = [f for f in report["instances"] if f["rust"] == "schedule"]
         self.assertIsNone(instance["todo"])
@@ -5429,6 +6087,7 @@ pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
 namespace baport
 extern service Host {
     fn send(mode: i32, key: i32, data: u8) -> bool = "submit_job"
+    fn copy(mode: i32, key: i32, a: u8, b: u8, c: u8) -> bool = "submit_copy"
 }
 layer Put: PUT_SERVICE needs { Host } {
     fn enqueue(arg0: i32, arg1: u8) -> bool { Host.send(0, arg0, arg1) }
@@ -5436,10 +6095,30 @@ layer Put: PUT_SERVICE needs { Host } {
 layer Mark: MARK_SERVICE needs { Host } {
     fn enqueue(arg0: i32) -> bool { Host.send(1, arg0, 0u8) }
 }
+layer SendJob: SEND_SERVICE needs { Host } {
+    fn enqueue(arg0: str, arg1: i32, arg2: [u8]) -> bool {
+        assert arg0 == "界\u{0}é"
+        assert arg2.len() == 3
+        Host.copy(6, arg1, arg2[0], arg2[1], arg2[2])
+    }
+}
+layer ChangeJob: CHANGE_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8]) -> bool { Host.copy(7, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer FixedJob: FIXED_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8; 3]) -> bool { Host.copy(8, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer BytesJob: BYTES_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8]) -> bool { Host.copy(9, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer CloseJob: CLOSE_SERVICE needs { Host } {
+    fn enqueue() -> bool { Host.copy(10, 0, 0u8, 0u8, 0u8) }
+}
 @export("queue_job")
 pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
     provide { Host } {
-        provide { Put, Mark } {
+        provide { Put, Mark, SendJob, ChangeJob, FixedJob, BytesJob, CloseJob } {
+            let data: [u8; 3] = [17u8, 0u8, 235u8]
             let result: i32 = if mode == 0 {
                 schedule<u8>(255u8, n, move 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
                 0
@@ -5454,9 +6133,24 @@ pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
                 0
             } else if mode == 4 {
                 mark(n) catch { BaError0 { value: e } => e.to_i32() }
-            } else {
+            } else if mode == 5 {
                 checked(n) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 6 {
+                send("界\u{0}é", n, data) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 7 {
+                change(mut data) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 8 {
+                fixed(data) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 9 {
+                bytes(data)
+                0
+            } else {
+                close()
+                0
             }
+            assert data[0] == 17u8
+            data[0] = 99u8
             assert fail == 0i32
             result
         }
@@ -5465,7 +6159,10 @@ pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
 """
         bridge = bridge.replace("PUT_SERVICE", put).replace("MARK_SERVICE", mark)
         bridge = bridge.replace("SPECIAL", instance["name"])
-        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job"])
+        for name in ("send", "change", "fixed", "bytes", "close"):
+            service, = functions[name]["needs"]
+            bridge = bridge.replace(name.upper() + "_SERVICE", service)
+        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job", "submit_copy"])
 
     def test_one_shot_thread_adapters(self):
         source = r"""

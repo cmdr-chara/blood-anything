@@ -356,6 +356,16 @@ pub fn nested_array_view<'tcx>(
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            // In `&**slot` the path itself retains the mutable type.
+            // Both dereferences are built in for this parameter shape.
+            if let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) = expr.kind
+                && let hir::ExprKind::Unary(hir::UnOp::Deref, reference) = array.kind
+                && let hir::ExprKind::Unary(hir::UnOp::Deref, slot) = reference.kind
+                && let hir::ExprKind::Path(ref path) = slot.kind
+                && self.check.qpath_res(path, slot.hir_id) == hir::def::Res::Local(self.binding)
+            {
+                return;
+            }
             if matches!(expr.kind, hir::ExprKind::Closure(_)) {
                 self.shared = false;
             }
@@ -4073,6 +4083,11 @@ impl<'tcx> Types<'tcx> {
         Some(format!("pub enum BaOpaqueError {{ {} }}", variants.join(", ")))
     }
 
+    pub fn opaque_error_carrier(&self) -> &'static str {
+        self.opaque_error_payloads.borrow_mut().get_or_insert_default();
+        "BaOpaqueError"
+    }
+
     // A carrier may retain a caller-supplied token or a proven owned error.
     // Keep the trait object unavailable in ordinary signatures.
     fn field_type(&self, ty: Ty<'tcx>) -> Code {
@@ -4084,8 +4099,7 @@ impl<'tcx> Types<'tcx> {
             return Ok(format!("Option<{}>", self.field_type(args.type_at(0))?));
         }
         if self.opaque_error_box(ty) {
-            self.opaque_error_payloads.borrow_mut().get_or_insert_default();
-            return Ok("BaOpaqueError".into());
+            return Ok(self.opaque_error_carrier().into());
         }
         self.blood(ty)
     }

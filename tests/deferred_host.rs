@@ -22,9 +22,75 @@ extern "C" fn submit_job(mode: i32, n: i32, byte: u8) -> bool {
     .is_ok()
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn submit_copy(mode: i32, n: i32, a: u8, b: u8, c: u8) -> bool {
+    catch_unwind(|| {
+        let mut input = [a, b, c];
+        match mode {
+            6 => {
+                let name = "界\0é".to_string();
+                let data = input.to_vec();
+                enqueue(move |t| t.send(&name, n, &data)).unwrap();
+            }
+            7 => {
+                let mut data = input.to_vec();
+                wrap(move |t| t.change(&mut data)).unwrap();
+            }
+            8 => {
+                let data = input;
+                wrap(move |t| t.fixed(&data)).unwrap();
+            }
+            9 => {
+                let data = input.to_vec();
+                enqueue(move |t| {
+                    t.bytes(&data);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            10 => enqueue(|t| {
+                t.close();
+                Ok(())
+            })
+            .unwrap(),
+            _ => unreachable!(),
+        }
+        input.fill(99);
+    })
+    .is_ok()
+}
+
 struct Device(Rc<RefCell<Vec<(i32, u8)>>>);
 
 impl Target for Device {
+    fn send(&mut self, name: &str, key: i32, data: &[u8]) -> Result<(), u8> {
+        self.bytes(name.as_bytes());
+        self.bytes(data);
+        self.put(key, 6)
+    }
+
+    fn change(&mut self, data: &mut [u8]) -> Result<i32, u8> {
+        self.bytes(data);
+        data.reverse();
+        self.bytes(data);
+        Err(203)
+    }
+
+    fn fixed(&mut self, data: &[u8; 3]) -> Result<i32, u8> {
+        self.bytes(data);
+        Ok(42)
+    }
+
+    fn bytes(&mut self, data: &[u8]) {
+        self.0
+            .borrow_mut()
+            .extend(data.iter().map(|&byte| (9, byte)));
+    }
+
+    fn close(&mut self) {
+        self.0.borrow_mut().push((10, 0));
+    }
+
     fn put(&mut self, key: i32, value: u8) -> Result<(), u8> {
         self.0.borrow_mut().push((key, value));
         assert_ne!(key, -2);
@@ -57,14 +123,28 @@ fn run(port: bool, mode: i32, n: i32, failure: i32) -> Observation {
             }
         } else {
             catch_unwind(|| {
+                let mut data = [17u8, 0, 235];
                 let result = match mode {
                     0 | 1 => schedule(255, n, 1u8).map(|_| 0),
                     2 => inner(n).map(|_| 0),
                     3 => outer(n).map(|_| 0),
                     4 => mark(n),
                     5 => checked(n),
+                    6 => send("界\0é", n, &data).map(|_| 0),
+                    7 => change(&mut data),
+                    8 => fixed(&data),
+                    9 => Ok({
+                        bytes(&data);
+                        0
+                    }),
+                    10 => Ok({
+                        close();
+                        0
+                    }),
                     _ => unreachable!(),
                 };
+                assert_eq!(data, [17, 0, 235]);
+                data.fill(99);
                 assert_ne!(failure, 3);
                 result.unwrap_or_else(i32::from)
             })
@@ -105,7 +185,7 @@ fn run(port: bool, mode: i32, n: i32, failure: i32) -> Observation {
 
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
-    for mode in 0..6 {
+    for mode in 0..11 {
         for n in [0, -1, -2, 11, i32::MIN, i32::MAX] {
             for failure in 0..5 {
                 let expected = std::thread::spawn(move || run(false, mode, n, failure))

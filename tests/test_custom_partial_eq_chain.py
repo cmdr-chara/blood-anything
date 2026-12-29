@@ -188,7 +188,7 @@ fn main() {
             subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
             self.assertEqual(subprocess.check_output([binary], text=True), "true false\ntrue false true\n")
 
-    def test_panicking_custom_equality_stays_unsupported(self):
+    def test_derived_enum_equality_only_calls_reachable_payload_comparisons(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "input.rs"
@@ -205,14 +205,63 @@ impl Eq for PanicEq {}
 #[derive(Clone, PartialEq, Eq)]
 pub enum Rec { Item(PanicEq), List(Vec<Rec>) }
 pub fn compare(left: &Rec, right: &Rec) -> bool { left == right }
+pub fn outer(left: &Rec, right: &Rec) -> bool { compare(left, right) }
 """)
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertEqual(items["compare"]["todo"], "blocked by Rec_eq_derived")
+            self.assertIsNone(items["compare"]["todo"])
+            self.assertIsNone(items["outer"]["todo"])
             derived = {item["name"]: item for item in report["derived"]}
-            self.assertEqual(derived["Rec_eq_derived"]["todo"], "call to std::intrinsics::unreachable")
+            self.assertIsNone(derived["Rec_eq_derived"]["todo"])
+            self.assertIn("PanicEq_eq", derived["Rec_eq_derived"]["calls"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    let item = |value| Rec::Item(PanicEq { value });
+    let list = |first| Rec::List(vec![item(first), item(10)]);
+    assert!(outer(&item(2), &item(2)));
+    assert!(!outer(&item(10), &list(1)));
+    assert!(!outer(&list(1), &list(2)));
+    assert!(!outer(&list(1), &Rec::List(vec![item(10)])));
+    assert!(std::panic::catch_unwind(|| outer(&list(1), &list(1))).is_err());
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition", "2024", oracle, "-o", binary], check=True)
+            subprocess.run([binary], check=True, capture_output=True)
+            (port / "eq_test.blood").write_text("""namespace baport
+
+priv fn item(value: u64) -> Rec { Rec.Item(PanicEq { value: value }) }
+priv fn pair(first: u64) -> Rec { Rec.List([item(first), item(10)]) }
+
+test "skip unreachable payloads" {
+    assert outer(item(2), item(2))
+    assert !outer(item(10), pair(1))
+    assert !outer(pair(1), pair(2))
+    assert !outer(pair(1), Rec.List([item(10)]))
+}
+test "reach panicking payload" {
+    let result = outer(pair(1), pair(1))
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, env=env, check=True)
+            for case, passed in [("skip unreachable", 1), ("reach panicking", 0)]:
+                run = subprocess.run(
+                    ["blood", "test", "-k", case, "--engine", "native", "--db", root / f"db-{passed}"],
+                    cwd=port, env=env, capture_output=True, text=True,
+                )
+                output = run.stdout + run.stderr
+                self.assertEqual(run.returncode == 0, bool(passed), output)
+                self.assertIn(
+                    f"listed=0 picked=1 executed=1 passed={passed} failed={1 - passed} skipped=0 refused=0",
+                    output,
+                )
+                if not passed:
+                    self.assertIn("assertion_failed in baport:baport.PanicEq_eq", output)
 
     def test_recursive_equality_reads_without_element_copies_and_generic_witness(self):
         with tempfile.TemporaryDirectory() as temporary:

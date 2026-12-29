@@ -9,10 +9,13 @@ use crate::types::Types;
 use hir::HirId;
 use hir::intravisit::Visitor;
 
+mod locked;
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Rc,
     Cells,
+    Mutex(hir::Mutability),
     Collections(hir::Mutability),
 }
 
@@ -31,11 +34,12 @@ pub(super) struct Slot<'tcx> {
 }
 
 enum Location {
-    Rc(usize),
+    Direct(usize),
     Path(CellPath),
 }
 
 enum Action<'tcx> {
+    Locked(Box<locked::Call<'tcx>>),
     Get,
     Set(&'tcx Expr<'tcx>),
     Len,
@@ -219,6 +223,9 @@ impl<'tcx> Proof<'_, 'tcx> {
     fn operation(&mut self, mut field: &'tcx Expr<'tcx>) -> Option<()> {
         let tcx = self.types.tcx;
         let check = self.check;
+        if matches!(self.slots.mode, Mode::Mutex(_)) {
+            return self.locked(field);
+        }
         let (location, inner) = if self.slots.mode != Mode::Rc {
             while let hir::Node::Expr(next) = tcx.parent_hir_node(field.hir_id)
                 && matches!(next.kind, E::Field(..))
@@ -233,7 +240,7 @@ impl<'tcx> Proof<'_, 'tcx> {
         } else {
             let index = check.field_index(field.hir_id).as_usize();
             (
-                Location::Rc(index),
+                Location::Direct(index),
                 self.types.rc_target(check.expr_ty(field))?,
             )
         };
@@ -351,6 +358,13 @@ impl<'tcx> Proof<'_, 'tcx> {
         };
         let callee = match parent.kind {
             E::Field(..) => return self.operation(parent),
+            E::MethodCall(_, receiver, [key, callback], _)
+                if receiver.hir_id == expr.hir_id
+                    && matches!(self.slots.mode, Mode::Mutex(_))
+                    && matches!(callback.kind, E::Closure(_)) =>
+            {
+                return self.locked_adapter(parent, key, callback);
+            }
             E::MethodCall(_, receiver, _, _) if receiver.hir_id == expr.hir_id => {
                 self.check.type_dependent_def_id(parent.hir_id)?
             }
@@ -460,19 +474,13 @@ impl<'tcx> RcSlots<'tcx> {
         if !def.did().is_local() || !def.is_struct() || !args.is_empty() {
             return None;
         }
+        let scan = |mode| Self::scan(types, body, def.did(), mode, &mut HashSet::new());
         if !root.is_mut()
-            && let Some(slots) =
-                Self::scan(types, body, def.did(), Mode::Cells, &mut HashSet::new())
+            && let Some(slots) = scan(Mode::Cells)
         {
             return Some(slots);
         }
-        Self::scan(
-            types,
-            body,
-            def.did(),
-            Mode::Collections(root),
-            &mut HashSet::new(),
-        )
+        scan(Mode::Collections(root)).or_else(|| scan(Mode::Mutex(root)))
     }
 
     fn scan(
@@ -491,7 +499,7 @@ impl<'tcx> RcSlots<'tcx> {
         let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind else {
             return None;
         };
-        if let Mode::Collections(root) = mode
+        if let Mode::Collections(root) | Mode::Mutex(root) = mode
             && (mutability != root
                 || track_caller(types.tcx, first.hir_id.owner.def_id.to_def_id()))
         {
@@ -559,6 +567,8 @@ impl<'tcx> RcSlots<'tcx> {
         let prefix = match self.mode {
             Mode::Rc => "BaRcSlots",
             Mode::Cells => "BaCellSlots",
+            Mode::Mutex(hir::Mutability::Not) => "BaMutexSlots",
+            Mode::Mutex(hir::Mutability::Mut) => "BaMutexMut",
             Mode::Collections(hir::Mutability::Not) => "BaCollectionSlots",
             Mode::Collections(hir::Mutability::Mut) => "BaCollectionMut",
         };
@@ -578,6 +588,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let token = format!("{}.token", function.params[0].0);
         let ty = self.ty(slot.ty)?;
         let (tag, params, output) = match slot.action {
+            Action::Locked(ref op) => {
+                let mut params = String::new();
+                for (i, arg) in op.args.iter().enumerate() {
+                    let input = self.ty(self.check.expr_ty(arg))?;
+                    params.push_str(&format!(", arg{i}: {input}"));
+                }
+                ("Locked", params, " -> bool".into())
+            }
             Action::Get => ("Get", String::new(), format!(" -> {ty}")),
             Action::Set(_) => ("Set", format!(", value: {ty}"), String::new()),
             Action::Clear => ("Clear", String::new(), " -> bool".into()),
@@ -587,11 +605,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             Action::Snapshot => ("Snapshot", String::new(), format!(" -> Option<{ty}>")),
             Action::Push(_) => ("Push", format!(", value: {ty}"), " -> bool".into()),
         };
-        let (suffix, description) = match &slot.field {
-            Location::Rc(index) => (index.to_string(), String::new()),
+        let (suffix, mut description) = match &slot.field {
+            Location::Direct(index) => (index.to_string(), String::new()),
             Location::Path(path) => (path.name(), format!("    // {}\n", path.describe(self.tcx))),
         };
-        let service = format!("{}At{suffix}{tag}", function.params[0].1);
+        let mut service = format!("{}At{suffix}{tag}", function.params[0].1);
+        if let Action::Locked(ref op) = slot.action {
+            description = op.describe(self.tcx, &mut service);
+        }
         if self.unique_local(service.clone()) != service {
             return Err("shadowed Rc field service".into());
         }
@@ -612,6 +633,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.effects.needs.insert(service.clone());
         let call = format!("{service}.run({token}");
         Ok(match slot.action {
+            Action::Locked(ref op) => op.invoke(self, call)?,
             // The provider catches unwind around the real clear (including
             // element destructors). Abort the caller before its next operation.
             Action::Clear => format!("{{ assert {call}) }}"),

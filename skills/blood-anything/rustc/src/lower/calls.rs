@@ -3462,16 +3462,18 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn rc_address(&mut self, binding: hir::HirId) -> Code {
+        let name = self.rc_identity_token(binding)?.to_owned();
+        self.expose_rc_address(&name)
+    }
+
+    pub(super) fn expose_rc_address(&mut self, name: &str) -> Code {
         // The provider must expose the real Rc data address on this call.
         // Identity tokens alone are only meaningful under equality.
         let service = "BaRcAddress";
         if self.unique_local(service.into()) != service {
             return Err("shadowed Rc address provider".into());
         }
-        let code = format!(
-            "{service}.expose({}.token)",
-            self.rc_identity_token(binding)?
-        );
+        let code = format!("{service}.expose({name}.token)");
         self.program
             .types
             .witness_declarations
@@ -4349,6 +4351,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved shared cell assignment".into());
             }
+        } else if let Some(projection) = &function.rc_projection {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].rc_projection.as_ref()
+                    .is_some_and(|caller| caller.forwards(projection, key.id, args))
+            {
+                return Err("unproved Rc identity projection".into());
+            }
         } else if let Some(builder) = &function.callback_builder {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].callback_builder.as_ref()
@@ -4908,6 +4917,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // callee. The provider needs the wrapper, not just its Rc id.
             if index == 0 && function.indexed_read.is_some() {
                 values.push(self.program.functions[&self.key].params[0].0.clone());
+                continue;
+            }
+            // RcProjection::forwards checked the exact fields and argument order.
+            if function.rc_projection.as_ref().is_some_and(|p| index < p.arity()) {
+                values.push(self.program.functions[&self.key].params[index].0.clone());
                 continue;
             }
             // The same Rust input may lower to a snapshot or an identity.
@@ -8232,12 +8246,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(search) = self.byte_search(e, fun, args, false)? {
             return Ok(search);
         }
+        // Built-in derives such as PartialEq use the intrinsic directly
+        // for impossible variant pairs after comparing discriminants.
         if args.is_empty()
-            && tcx.lang_items().sized_trait().is_some_and(|sized| sized.krate == id.krate)
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "core::hint::unreachable_unchecked" | "std::hint::unreachable_unchecked"
-            )
+            && (tcx.is_intrinsic(id, sym::unreachable)
+                || (tcx.lang_items().sized_trait().is_some_and(|sized| sized.krate == id.krate)
+                    && matches!(
+                        tcx.def_path_str(id).as_str(),
+                        "core::hint::unreachable_unchecked" | "std::hint::unreachable_unchecked"
+                    )))
         {
             // The caller's unsafe contract says this point cannot be reached.
             // If the contract is violated the Rust program has undefined
@@ -13789,6 +13806,74 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(copy)
     }
 
+    // A dependency can expose a formatter over two borrowed inputs and
+    // a caller-owned output buffer. Its provider must run the resolved
+    // method on that buffer, including any writes before a panic.
+    fn external_buffer_writer(
+        &mut self,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let [receiver, left, right, dst] = args else { return Ok(None) };
+        let tcx = self.tcx;
+        if !tcx.visibility(method).is_public()
+            || tcx.trait_of_assoc(method).is_some()
+            || tcx.generics_of(method).count() != 0
+            || track_caller(tcx, method)
+            || !args.iter().all(|arg| crate::program::builtin_reborrow(self.check.expr_adjustments(arg)))
+            || !self.local_field_place(receiver)
+            || !matches!(left.kind, E::Field(base, _) if self.local_field_place(base)
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(base)))
+            || !self.fixed_local(right)
+            || !self.fixed_local(dst)
+            || self.origin(dst).is_none()
+        {
+            return Ok(None);
+        }
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        let [owner, first, second, output] = sig.inputs() else { return Ok(None) };
+        let ty::Ref(_, record, hir::Mutability::Not) = *owner.kind() else { return Ok(None) };
+        let ty::Adt(def, _) = *record.kind() else { return Ok(None) };
+        let ty::Ref(_, input, hir::Mutability::Not) = *first.kind() else { return Ok(None) };
+        let ty::Ref(_, buffer, hir::Mutability::Mut) = *output.kind() else { return Ok(None) };
+        let types = &self.program.types;
+        if sig.safety().is_unsafe()
+            || !sig.output().is_unit()
+            || !sig.inputs().iter().all(|arg| {
+                matches!(arg.kind(), ty::Ref(region, ..) if matches!(region.kind(), ty::ReBound(..)))
+            })
+            || def.did().krate != method.krate
+            || !def.is_struct()
+            || !record.is_freeze(tcx, ty::TypingEnv::fully_monomorphized())
+            || types.is_partial_view(record)
+            || !matches!(second.kind(), ty::Ref(_, other, hir::Mutability::Not) if *other == input)
+        {
+            return Ok(None);
+        }
+        let ty::Adt(container, params) = *buffer.kind() else { return Ok(None) };
+        let bytes = matches!(input.kind(), ty::Slice(byte) if *byte == tcx.types.u8)
+            && tcx.is_diagnostic_item(sym::Vec, container.did())
+            && types.global_allocator(params)
+            && params.type_at(0) == tcx.types.u8;
+        let text = input.is_str() && tcx.is_lang_item(container.did(), LangItem::String);
+        if !bytes && !text {
+            return Ok(None);
+        }
+        let service = format!("BaWrite_{}_{}", types.external_name(def.did()), tcx.item_name(method));
+        let carrier = self.ty(record)?;
+        let data = self.ty(*first)?;
+        let dest = self.ty(buffer)?;
+        let owner = self.expr(receiver)?;
+        let first = self.expr(left)?;
+        let second = self.expr(right)?;
+        let out = self.expr(dst)?;
+        self.require_format_service(
+            &service,
+            format!("fn write(receiver: {carrier}, first: {data}, second: {data}, mut dst: {dest});"),
+        )?;
+        Ok(Some(format!("{service}.write({owner}, {first}, {second}, mut {out})")))
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -18984,6 +19069,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(code);
                 }
                 if let Some(code) = self.external_mir_mut_call(target, types, e, &all)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.external_buffer_writer(target, &all)? {
                     return Ok(code);
                 }
             }

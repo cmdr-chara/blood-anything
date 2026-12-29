@@ -21,13 +21,19 @@ pub fn inspect<T: AsRef<[u8]>>(src: &T) -> u32 {
     if bytes.is_empty() { 0 } else { bytes[0] as u32 + bytes.len() as u32 }
 }
 pub fn nested<const N: usize>(a: &mut &[u8; N]) -> u32 { inspect(a) }
+pub fn explicit<const N: usize>(a: &mut &[u8; N]) -> u32 { inspect(&**a) }
+pub fn mixed<'a, const N: usize>(a: &mut &'a [u8; N], b: &'a [u8; N]) -> u32 {
+    let value = inspect(&**a);
+    *a = b;
+    value
+}
 pub fn plain<const N: usize>(a: &mut [u8; N]) -> u32 { inspect(a) }
 pub fn shared<const N: usize>(a: &&[u8; N]) -> u32 { N as u32 + a.len() as u32 }
 pub fn probe(x: u32) -> u32 {
     let mut count = 0;
     let a = [{ count += 1; x as u8 }, 2, 3];
     let mut b = [x as u8; 2];
-    nested(&mut &a) + shared(&&a) + plain(&mut b) + count
+    nested(&mut &a) + explicit(&mut &a) + shared(&&a) + plain(&mut b) + count
 }
 pub fn rebind<'a, const N: usize>(a: &mut &'a [u8; N], b: &'a [u8; N]) { *a = b; }
 pub fn writable<const N: usize>(a: &mut &mut [u8; N]) { a[0] = 9; }
@@ -42,9 +48,9 @@ pub fn observes_layout<const N: usize>(a: &[u8; N]) -> usize { layout(a) }
             self.assertEqual(report["verified_symbols"], ["probe"])
             self.assertEqual(report["verified_samples"], 32)
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("nested", "plain", "shared", "inspect"):
+            for name in ("nested", "explicit", "plain", "shared", "inspect"):
                 self.assertIsNone(todos[name], name)
-            for name in ("rebind", "writable"):
+            for name in ("rebind", "writable", "mixed"):
                 self.assertEqual(todos[name], "unevaluated array length")
             self.assertIsNone(todos["storage"])
             self.assertEqual(todos["observes_layout"], "unresolved trait argument")
@@ -59,6 +65,7 @@ test "generic const array views" {
     let a: [u8; 3] = [41, 2, 3]
     assert inspect<Packet>(Packet { bytes: a }) == 44
     assert nested<Three>(mut a) == 44
+    assert explicit<Three>(mut a) == 44
     assert plain<Three>(mut a) == 44
     assert shared<Three>(a) == 6
     assert a[0] == 41
@@ -68,7 +75,13 @@ test "generic const array views" {
     assert stored[2] == 1
 }
 """)
-            subprocess.run(["blood", "test"], cwd=port, check=True)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native"],
+                cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+                text=True, capture_output=True, check=True,
+            )
+            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+                          result.stdout + result.stderr)
 
     def test_owned_const_array_consumption(self):
         with tempfile.TemporaryDirectory() as tmp:

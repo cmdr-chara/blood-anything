@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -137,6 +138,74 @@ pub fn resolve(first: u64, second: u64, mode: i32) -> u64 {
 }
 """
 
+PROJECTED = """
+struct Pair {
+    left: Slot<u32>,
+    right: Slot<u32>,
+    key: usize,
+}
+struct Rows { entries: Vec<Pair>, owners: Vec<Slot<u32>> }
+fn crossed(a: &Pair, b: &Pair) -> bool { Rc::ptr_eq(&a.left, &b.right) }
+fn selected(a: &Pair, b: &Pair) -> bool {
+    Rc::ptr_eq(&a.right, &b.right) && a.key == b.key
+}
+fn expose(a: &Pair) -> usize { Rc::as_ptr(&a.left) as usize }
+fn find<T: Copy>(rows: &Rows, target: &Slot<u32>, _tag: T) -> Option<usize> {
+    rows.entries.iter().position(|entry| Rc::ptr_eq(&entry.right, target))
+}
+fn first_lookup(rows: &Rows, target: &Slot<u32>) -> Option<usize> { find(rows, target, 1u8) }
+fn second_lookup(rows: &Rows, target: &Slot<u32>) -> Option<usize> { first_lookup(rows, target) }
+fn contains(rows: &Rows, target: &Slot<u32>) -> bool {
+    rows.owners.iter().any(|item| Rc::ptr_eq(item, target))
+}
+fn bad_predicate(rows: &Rows, target: &Slot<u32>) -> bool {
+    rows.owners.iter().any(|item| { *item.borrow_mut() += 1; Rc::ptr_eq(item, target) })
+}
+fn bad_capture(rows: &Rows, target: &Slot<u32>, n: usize) -> bool {
+    rows.entries.iter().any(|item| Rc::ptr_eq(&item.left, target) && item.key == n)
+}
+fn wrong_base(rows: &Rows, _target: &Slot<u32>) -> bool {
+    rows.entries.iter().any(|entry| Rc::ptr_eq(&entry.left, &entry.right))
+}
+struct Via(Pair);
+impl std::ops::Deref for Via {
+    type Target = Pair;
+    fn deref(&self) -> &Pair { panic!() }
+}
+fn through_deref(a: &Via, b: &Pair) -> bool { Rc::ptr_eq(&a.left, &b.left) }
+fn through_effect(a: &Pair, b: &Pair) -> bool {
+    Rc::ptr_eq(&a.left, &{ *b.right.borrow_mut() += 1; b }.right)
+}
+fn indirect_pair(a: &Pair, b: &Pair) -> bool { crossed(b, a) }
+struct Fake;
+impl Fake {
+    fn ptr_eq(_: &Slot<u32>, _: &Slot<u32>) -> bool { panic!() }
+}
+fn fake_pair(a: &Pair, b: &Pair) -> bool { Fake::ptr_eq(&a.left, &b.right) }
+"""
+
+PROJECTION_BRIDGE = r"""
+    let xs: [u64; 3] = [13, 7, 13]
+    let rows = ENTRIES { tokens: xs }
+    let needle = BaOpaqueRcIdentity { token: first }
+    if mode == 7 { return find<u8>(rows, needle, 1u8).unwrap_or(99u64) }
+    if mode == 8 { return find__u8(rows, needle, 1u8).unwrap_or(99u64) }
+    if mode == 9 { return first_lookup(rows, needle).unwrap_or(99u64) }
+    if mode == 10 { return second_lookup(rows, needle).unwrap_or(99u64) }
+    if mode == 11 { return if contains(OWNERS { tokens: xs }, needle) { 1u64 } else { 0u64 } }
+    let left = LEFT { token: first }
+    if mode == 12 { return if crossed(left, RIGHT { token: second }) { 1u64 } else { 0u64 } }
+    if mode == 13 || mode == 14 {
+        let index: u64 = if mode == 13 { 3u64 } else { 5u64 }
+        return if selected(KEYED { token: first, key: 3 }, KEYED { token: second, key: index }) { 1u64 } else { 0u64 }
+    }
+    if mode == 15 { provide { Host } { provide { Address } { return expose(left) } } }
+    if mode == 16 {
+        assert !crossed(left, RIGHT { token: second })
+        return 0u64
+    }
+"""
+
 REJECTED = """
 fn raw(a: &Handle) -> *const RefCell<u32> { Rc::as_ptr(&a.0) }
 fn truncated(a: &Handle) -> u8 { Rc::as_ptr(&a.0) as u8 }
@@ -231,6 +300,31 @@ class RcIdentity(unittest.TestCase):
         report = json.loads((self.port / "translation.json").read_text())
         return {f["name"]: f["todo"] for f in report["functions"]}
 
+    def test_expose_address(self):
+        todos = self.translate(PROJECTED + ADDRESS)
+        for name in ("address", "address_of", "wide", "proxy", "further", "checked", "require_distinct"):
+            self.assertIsNone(todos[name], name)
+        for name in ("crossed", "selected", "expose", "find", "first_lookup", "second_lookup", "contains"):
+            self.assertIsNone(todos[name], (name, todos[name]))
+        for name in ("bad_predicate", "bad_capture", "wrong_base", "through_deref",
+                     "through_effect", "indirect_pair", "fake_pair"):
+            self.assertTrue(todos[name], name)
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("fn find__u8", code)
+        left, right = re.search(r"fn crossed\(a: (\w+), b: (\w+)", code).groups()
+        self.assertNotEqual(left, right)
+        substitutions = {
+            "LEFT": left,
+            "RIGHT": right,
+            "KEYED": re.search(r"fn selected\(a: (\w+)", code)[1],
+            "ENTRIES": re.search(r"fn find__u8\(rows: (\w+)", code)[1],
+            "OWNERS": re.search(r"fn contains\(rows: (\w+)", code)[1],
+        }
+        bridge = PROJECTION_BRIDGE
+        for label, name in substitutions.items():
+            bridge = bridge.replace(label, name)
+        self.run_host(ADDRESS_BRIDGE.replace("    let a =", bridge + "    let a ="))
+
     def test_borrowed_identity(self):
         todos = self.translate()
         for name in (
@@ -246,19 +340,16 @@ class RcIdentity(unittest.TestCase):
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
                        cwd=self.port, check=True)
 
-    def test_expose_address(self):
-        todos = self.translate(ADDRESS)
-        for name in ("address", "address_of", "wide", "proxy", "further", "checked", "require_distinct"):
-            self.assertIsNone(todos[name], name)
+    def run_host(self, bridge):
         package = self.port / "package.blood"
         package.write_text(package.read_text().replace(
             "\n}", '\n    ffi: Ffi { symbols: ["lookup", "resolve"] }\n}'))
-        (self.port / "bridge.blood").write_text(ADDRESS_BRIDGE)
+        (self.port / "bridge.blood").write_text(bridge)
         subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
                         "--emit", "staticlib", "-o", self.root / "libaddress.a"],
                        cwd=self.port, check=True)
         oracle = self.root / "oracle.rs"
-        oracle.write_text(SOURCE + ADDRESS + Path(__file__).with_name("rc_address_host.rs").read_text())
+        oracle.write_text(SOURCE + ADDRESS + PROJECTED + Path(__file__).with_name("rc_address_host.rs").read_text())
         binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
                         "-L", self.root, "-o", binary], check=True)

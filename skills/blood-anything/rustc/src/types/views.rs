@@ -976,7 +976,7 @@ impl<'tcx> Types<'tcx> {
         Some((id, index, binding))
     }
 
-    fn rc_inherent(
+    pub(crate) fn rc_inherent(
         &self,
         check: &ty::TypeckResults<'tcx>,
         fun: &'tcx hir::Expr<'tcx>,
@@ -1009,6 +1009,17 @@ impl<'tcx> Types<'tcx> {
         check: &ty::TypeckResults<'tcx>,
         expr: &'tcx hir::Expr<'tcx>,
     ) -> Option<hir::HirId> {
+        let handle = self.rc_address_handle(check, expr)?;
+        let binding = self.rc_identity_binding(check, handle)?;
+        // A captured token could outlive the allocation.
+        (self.tcx.hir_enclosing_body_owner(expr.hir_id) == binding.owner.def_id).then_some(binding)
+    }
+
+    pub(crate) fn rc_address_handle(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<&'tcx hir::Expr<'tcx>> {
         let E::Cast(mut pointer, _) = expr.kind else {
             return None;
         };
@@ -1020,10 +1031,7 @@ impl<'tcx> Types<'tcx> {
                 E::Cast(inner, _) => pointer = inner,
                 E::Call(fun, [handle]) => {
                     self.rc_inherent(check, fun, "as_ptr")?;
-                    let binding = self.rc_identity_binding(check, handle)?;
-                    // A captured token could outlive the allocation.
-                    return (self.tcx.hir_enclosing_body_owner(expr.hir_id) == binding.owner.def_id)
-                        .then_some(binding);
+                    return Some(handle);
                 }
                 _ => break,
             }
