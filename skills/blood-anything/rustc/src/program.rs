@@ -5342,6 +5342,50 @@ impl<'tcx> Function<'tcx> {
     // A local bound like R: Transform<I::Item> can reuse the earlier
     // witness for I. Match the rustc parameter and associated item, since
     // unrelated traits can both declare a type with the same name.
+    fn structural_trait_type_argument(&self, types: &Types<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Str
+            | ty::Param(_) => true,
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.structural_trait_type_argument(types, *inner)
+            }
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.structural_trait_type_argument(types, field)),
+            ty::Adt(def, args) => {
+                // Cow has an explicit owned/borrowed Blood representation,
+                // so its lifetime is representation detail rather than an
+                // unmodeled field hidden behind type erasure. Other ADTs may
+                // hide references or const-generic layout behind arguments
+                // that Blood cannot encode.
+                let cow = types.tcx.is_diagnostic_item(rustc_span::sym::Cow, def.did());
+                (cow
+                    || args
+                        .iter()
+                        .all(|argument| matches!(argument.kind(), ty::GenericArgKind::Type(_))))
+                    && args
+                        .types()
+                        .all(|inner| self.structural_trait_type_argument(types, inner))
+            }
+            ty::Alias(_, _) => self.blood_with_current_projections(types, ty).is_ok(),
+            _ => false,
+        }
+    }
+
+    fn encodable_trait_type_argument(
+        &self,
+        types: &Types<'tcx>,
+        argument: ty::Ty<'tcx>,
+    ) -> bool {
+        self.structural_trait_type_argument(types, argument)
+            && self.blood_with_current_projections(types, argument).is_ok()
+    }
+
     fn projected_trait_argument(
         &self,
         types: &Types<'tcx>,
@@ -5708,10 +5752,10 @@ impl<'tcx> Function<'tcx> {
                     .skip(1)
                     .any(|arg| match arg.as_type() {
                         Some(ty) => {
-                            ty.has_non_region_param()
-                                && !matches!(ty.kind(), ty::Param(_))
+                            !matches!(ty.kind(), ty::Param(_))
                                 && !iterator_item(ty)
                                 && self.projected_trait_argument(types, owner, ty).is_none()
+                                && !self.encodable_trait_type_argument(types, ty)
                         }
                         None => arg.as_region().is_none(),
                     })
@@ -8771,8 +8815,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
                 let concrete_local_deref = tcx.lang_items().deref_trait() == Some(tr.def_id)
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
-                if (tr.def_id.is_local() || concrete_local_iterator || concrete_local_deref)
-                    && tr.args.types().count() == 1
+                let concrete_local_as_ref = tcx.is_diagnostic_item(rustc_span::sym::AsRef, tr.def_id)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    && tr.args.types().count() == 2;
+                if (tr.def_id.is_local()
+                    || concrete_local_iterator
+                    || concrete_local_deref
+                    || concrete_local_as_ref)
+                    && (concrete_local_as_ref || tr.args.types().count() == 1)
                     && !tr.self_ty().has_non_region_param()
                 {
                     types

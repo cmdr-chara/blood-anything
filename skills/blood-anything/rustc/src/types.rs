@@ -904,26 +904,44 @@ fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
 }
 
 pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
-    // An external conversion can return a trait parameter directly. Keep
-    // that parameter in the witness so distinct outputs stay distinct.
+    // AsRef returns its conversion target through a shared reference. Keep
+    // that target in the witness so distinct slice outputs stay distinct.
+    // Other borrowed-parameter traits remain per-instance until their mutable
+    // and shared witness shapes are supported without regressions.
     let returns_trait_parameter = || {
         let generics = tcx.generics_of(tr);
         generics.count() > 1 && tcx.associated_items(tr).in_definition_order().any(|item| {
-            item.is_fn() && matches!(
-                tcx.fn_sig(item.def_id).instantiate_identity().skip_binder().output().kind(),
-                ty::Param(param) if param.index != 0 && (param.index as usize) < generics.count()
-            )
+            if !item.is_fn() {
+                return false;
+            }
+            let output = tcx.fn_sig(item.def_id).instantiate_identity().skip_binder().output();
+            let parameter = |ty: Ty<'_>| {
+                matches!(
+                    ty.kind(),
+                    ty::Param(param) if param.index != 0 && (param.index as usize) < generics.count()
+                )
+            };
+            if parameter(output) {
+                return true;
+            }
+            // AsRef's conversion target is carried behind the contractual
+            // shared reference. Other borrowed-parameter traits stay
+            // per-instance until their witness provenance is supported.
+            tcx.is_diagnostic_item(rustc_span::sym::AsRef, tr)
+                && parameter(output.peel_refs())
         })
     };
+    let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
+    // Concrete conversion targets can keep one flattened operation per
+    // target. Parameterization is needed once a caller's target is itself
+    // generic, as in AsRef<[T]>.
+    let parameter_conversion = returns_trait_parameter() && parametric;
     (tr.is_local()
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
         || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
-        || returns_trait_parameter())
+        || parameter_conversion)
         // With only Self there is exactly one (empty) argument tuple.
-        && (tcx.generics_of(tr).count() == 1 || {
-            let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
-            !multi_instance || parametric
-        })
+        && (tcx.generics_of(tr).count() == 1 || !multi_instance || parametric)
 }
 
 fn opaque_trait_return(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
