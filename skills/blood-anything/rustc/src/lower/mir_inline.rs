@@ -1793,6 +1793,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(format!("{}.clone()", value.text))
     }
 
+    // Const-generic array fields share one Vec embedding across instances.
+    // A concrete MIR operand is still the fixed array Rust produced; convert
+    // it only when it crosses into that shared field representation.
+    fn const_array_vec_field(&self, field: &ty::FieldDef, value: &MirValue<'tcx>) -> bool {
+        let declared = self
+            .tcx()
+            .type_of(field.did)
+            .instantiate_identity()
+            .skip_normalization();
+        matches!(
+            declared.kind(),
+            ty::Array(_, declared_len)
+                if matches!(declared_len.kind(), ty::ConstKind::Param(_))
+        ) && matches!(
+            value.ty.kind(),
+            ty::Array(_, actual_len)
+                if !matches!(actual_len.kind(), ty::ConstKind::Param(_))
+        ) && self.tcx().type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+            value.ty,
+        )
+    }
+
     fn eval_rvalue(
         &mut self,
         value: &mir::Rvalue<'tcx>,
@@ -1808,20 +1831,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if !element.is_primitive() || wide_int(element) {
                     return Err("machine repeat element".into());
                 }
-                let rvalue_ty = value.ty(&self.body.local_decls, self.tcx());
                 let value = self.eval_operand(operand, env)?;
-                // The representation choice belongs to the type as written
-                // in the generic source, not the instance substitution: a
-                // const-generic array field is Vec-represented in the shared
-                // struct, so instance bodies must emit the Vec form too —
-                // with the count resolved through the substitution. Genuinely
-                // fixed arrays keep their literal shape.
-                let original = rvalue_ty;
-                let generic_param_size = matches!(
-                    original.kind(),
-                    ty::Array(_, original_size)
-                        if matches!(original_size.kind(), ty::ConstKind::Param(_))
-                );
                 let text = if let ty::ConstKind::Param(length) = size.kind() {
                     let name = type_param_name(length.name, length.index);
                     format!("Vec.filled(BaConst_usize.value<{name}>(), {})", value.text)
@@ -1830,11 +1840,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .try_to_target_usize(self.tcx())
                         .filter(|&n| n <= 64)
                         .ok_or("machine repeat length")?;
-                    if generic_param_size {
-                        format!("Vec.filled({count}u64, {})", value.text)
-                    } else {
-                        format!("[{}]", vec![value.text; count as usize].join(", "))
-                    }
+                    format!("[{}]", vec![value.text; count as usize].join(", "))
                 };
                 Ok(self.value(text, dest_ty))
             }
@@ -2712,8 +2718,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         } else if def.is_struct() {
                             if tuple_struct {
                                 let mut fields = Vec::new();
-                                for value in &values {
-                                    fields.push(self.machine_duplicated_text(value)?);
+                                for (field, value) in variant_def.fields.iter().zip(&values) {
+                                    let text = self.machine_duplicated_text(value)?;
+                                    let text = if self.const_array_vec_field(field, value) {
+                                        format!("({text}).to_vec()")
+                                    } else {
+                                        text
+                                    };
+                                    fields.push(text);
                                 }
                                 format!("({})", fields.join(", "))
                             } else {
@@ -2729,6 +2741,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     .zip(&values)
                                 {
                                     let text = self.machine_duplicated_text(value)?;
+                                    let text = if self.const_array_vec_field(field, value) {
+                                        format!("({text}).to_vec()")
+                                    } else {
+                                        text
+                                    };
                                     fields.push(format!("{}: {}", ident(field.name), text));
                                 }
                                 format!("{type_name} {{ {} }}", fields.join(", "))
@@ -2750,6 +2767,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     .zip(&values)
                                 {
                                     let text = self.machine_duplicated_text(value)?;
+                                    let text = if self.const_array_vec_field(field, value) {
+                                        format!("({text}).to_vec()")
+                                    } else {
+                                        text
+                                    };
                                     fields.push(format!("{}: {}", ident(field.name), text));
                                 }
                                 format!("{type_name}.{variant_name} {{ {} }}", fields.join(", "))

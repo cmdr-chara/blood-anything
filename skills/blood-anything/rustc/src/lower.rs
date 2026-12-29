@@ -14658,6 +14658,11 @@ let {pair} = {value}[{at}].clone()
                     self.expr(x)?
                 };
                 let value = self.value(y)?;
+                let value = if self.const_array_vec_assignment_conversion(x, y) {
+                    format!("({value}).to_vec()")
+                } else {
+                    value
+                };
                 let replaced = self.check.expr_ty(x);
                 if self.program.types.is_partial_view(replaced)
                     && replaced.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
@@ -15529,6 +15534,11 @@ let {pair} = {value}[{at}].clone()
                             self.value(field.expr)?
                         }
                     };
+                    let value = if self.const_array_vec_field_conversion(e, field) {
+                        format!("({value}).to_vec()")
+                    } else {
+                        value
+                    };
                     let value = if let Some(tree) = edge {
                         let item = self.tree_item(ty)?;
                         format!("{}<{item}>(move {value})", tree.pack)
@@ -15986,6 +15996,87 @@ let {pair} = {value}[{at}].clone()
         }
     }
 
+    // An ADT declaration is shared by every const-generic instance. Its
+    // const-length array field is therefore embedded as a Vec even when the
+    // instance count is concrete; the local value itself remains a genuine
+    // fixed array. Convert only at the representation boundary, after the
+    // Rust value has been evaluated exactly once.
+    fn const_array_vec_field_conversion(
+        &self,
+        owner: &'tcx Expr<'tcx>,
+        field: &hir::ExprField<'tcx>,
+    ) -> bool {
+        let ty::Adt(def, _) = self.check.raw.expr_ty(owner).kind() else {
+            return false;
+        };
+        let variant = if def.is_struct() {
+            Some(def.variant(rustc_abi::VariantIdx::ZERO))
+        } else if let E::Struct(path, ..) = owner.kind
+            && let Res::Def(DefKind::Variant, variant_id) =
+                self.check.qpath_res(path, owner.hir_id)
+        {
+            def.variants()
+                .iter()
+                .find(|variant| variant.def_id == variant_id)
+        } else {
+            None
+        };
+        let Some(field_def) = variant.and_then(|variant| {
+            variant
+                .fields
+                .iter()
+                .find(|item| item.name == field.ident.name)
+        }) else {
+            return false;
+        };
+        self.const_array_vec_field_type(field_def, self.check.expr_ty(field.expr).peel_refs())
+    }
+
+    fn const_array_vec_field_type(&self, field_def: &ty::FieldDef, actual: Ty<'tcx>) -> bool {
+        let declared = self
+            .tcx
+            .type_of(field_def.did)
+            .instantiate_identity()
+            .skip_normalization();
+        matches!(
+            declared.kind(),
+            ty::Array(_, declared_len)
+                if matches!(declared_len.kind(), ty::ConstKind::Param(_))
+        ) && matches!(
+            actual.kind(),
+            ty::Array(_, actual_len)
+                if !matches!(actual_len.kind(), ty::ConstKind::Param(_))
+        ) && self.tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            actual,
+        )
+    }
+
+    fn const_array_vec_assignment_conversion(
+        &self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> bool {
+        let E::Field(base, field) = place.kind else {
+            return false;
+        };
+        let ty::Adt(def, _) = self.check.raw.expr_ty(base).peel_refs().kind() else {
+            return false;
+        };
+        if !def.is_struct() {
+            return false;
+        }
+        let Some(field_def) = def
+            .variant(rustc_abi::VariantIdx::ZERO)
+            .fields
+            .iter()
+            .find(|item| item.name == field.name)
+        else {
+            return false;
+        };
+        self.const_array_vec_field_type(field_def, self.check.expr_ty(value).peel_refs())
+    }
+
     fn array_repeat(&mut self, e: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
         let ty::Array(item, len) = *self.check.expr_ty(e).kind() else {
             return Err("array repeat type".into());
@@ -15995,16 +16086,6 @@ let {pair} = {value}[{at}].clone()
         } else {
             None
         };
-        // The representation choice belongs to the type as written in the
-        // generic source: a const-generic array field is Vec-represented in
-        // the shared struct, so instance bodies — where the substitution
-        // makes the count concrete — must keep the Vec form with the count
-        // resolved through the substitution. The raw typeck type predates
-        // the instance substitution.
-        let raw_param_len = matches!(
-            self.check.raw.expr_ty(e).kind(),
-            ty::Array(_, raw_len) if matches!(raw_len.kind(), ty::ConstKind::Param(_))
-        );
         let len = crate::types::array_len(self.tcx, len);
         if len.is_none() && symbolic_len.is_none() {
             return Err("array repeat length".into());
@@ -16026,9 +16107,6 @@ let {pair} = {value}[{at}].clone()
         // still evaluates the operand once for a zero-length array.
         let array = if let Some(length) = symbolic_len {
             format!("Vec.filled(BaConst_usize.value<{length}>(), {name})")
-        } else if raw_param_len {
-            let count = len.expect("instance array length");
-            format!("Vec.filled({count}u64, {name})")
         } else if len == Some(0) {
             "[]".into()
         } else if self.program.types.contains_static_text(item) {
