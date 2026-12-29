@@ -2590,7 +2590,7 @@ pub fn image() {
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
         println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({subpixel}) -> {subpixel}, g: (move {subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, {{ (x: {subpixel}) -> {subpixel} => g(move x) }}) }}");
-        crate::typed_traits::print_pixel_map_with_alpha(pixel, subpixel);
+        crate::typed_traits::print_pixel_methods(pixel, subpixel);
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
         println!("    fn from_slice(data: [{subpixel}]) -> Self {{ color__{name}_T__from_slice<{subpixel}>(data) }}");
@@ -2816,7 +2816,7 @@ pub fn image() {
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
-    crate::typed_traits::print_pixel_map_with_alpha("DefaultAlphaNoPixel", "u8");
+    crate::typed_traits::print_pixel_methods("DefaultAlphaNoPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
@@ -2831,7 +2831,7 @@ pub fn image() {
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(move p.field0[1]) }}");
-    crate::typed_traits::print_pixel_map_with_alpha("DefaultAlphaYesPixel", "u8");
+    crate::typed_traits::print_pixel_methods("DefaultAlphaYesPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");

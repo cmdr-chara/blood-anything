@@ -1792,7 +1792,16 @@ pub fn json_direct_generic_option_from() {
     println!("}}");
 }
 
-pub fn print_pixel_map_with_alpha(pixel: &str, channel: &str) {
+pub fn print_pixel_methods(pixel: &str, channel: &str) {
+    println!("    fn alpha(p: Self) -> {channel} {{");
+    println!("        if BaTrait_traits_Pixel.HAS_ALPHA<{pixel}>() {{");
+    println!("            let data = BaTrait_traits_Pixel.channels(p)");
+    println!("            data[data.len() - 1]");
+    println!("        }} else {{ BaTrait_traits_Pixel.subpixel_DEFAULT_MAX_VALUE<{pixel}>() }}");
+    println!("    }}");
+    // These fixture types have no borrowed channel-to-pixel cast in Blood.
+    // Fail the test if a new caller starts requiring one.
+    println!("    fn pixels_from_channels(data: [{channel}]) -> [Self] {{ assert false }}");
     println!("    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(p: Self, f: ({channel}) -> {channel}, g: (move {channel}) -> {channel}) -> Self {{");
     println!("        map_with_alpha<{channel}, {pixel}>(move p, f, {{ (x: {channel}) -> {channel} => g(move x) }})");
     println!("    }}");
@@ -1806,7 +1815,7 @@ pub fn image() {
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
     println!("    fn channels(p: Self) -> [u8] {{ p.sample[..] }}");
-    crate::typed_traits::print_pixel_map_with_alpha("TestPixel", "u8");
+    crate::typed_traits::print_pixel_methods("TestPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: [bytes[0]] }} }}");

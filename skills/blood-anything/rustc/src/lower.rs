@@ -63,7 +63,7 @@ pub(crate) use thread_local::{ThreadLoad, ThreadNotify, ThreadOnce, ThreadOwner}
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;
-pub(crate) use transparent::returns_regrouped_slice;
+pub(crate) use transparent::{returns_regrouped_slice, virtual_slice_conversion};
 mod vector_tree;
 mod wide;
 mod wide_division;
@@ -5007,6 +5007,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
@@ -8164,6 +8165,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -8258,6 +8260,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -12514,10 +12517,13 @@ let {pair} = {value}[{at}].clone()
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
-        if self.program.functions[&self.key].snapshot_borrows
-            && let Some(result) = self.regrouped_slice_return(expr)?
-        {
-            return Ok(result);
+        if self.program.functions[&self.key].snapshot_borrows {
+            if let Some(result) = self.regrouped_slice_return(expr)? {
+                return Ok(result);
+            }
+            if let Some(result) = self.virtual_slice_conversion_return(expr)? {
+                return Ok(result);
+            }
         }
         if self.optional_snapshot_arms(expr) {
             return self.direct_value(expr);

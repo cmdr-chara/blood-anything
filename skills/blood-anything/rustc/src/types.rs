@@ -913,6 +913,46 @@ fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
     (multi_instance, parametric)
 }
 
+pub const ASREF_SLICE_WITNESS: &str = "BaTrait_std_convert_AsRefSlice";
+
+// Generic slice-valued AsRef targets cannot share the flattened
+// concrete-target witness: the element type is itself a caller parameter.
+// They use a separate witness parameterized by the whole target slice,
+// while concrete targets keep the historical flattened rows. The element
+// shape is inspected with rustc data so lifetimes, const arguments and
+// unsupported composites never collapse distinct Rust types into one row.
+pub fn structural_slice_element(ty: Ty<'_>) -> bool {
+    match ty.kind() {
+        ty::Bool
+        | ty::Char
+        | ty::Int(_)
+        | ty::Uint(_)
+        | ty::Float(_)
+        | ty::Str
+        | ty::Param(_) => true,
+        ty::Array(inner, _) | ty::Slice(inner) => structural_slice_element(*inner),
+        ty::Tuple(fields) => fields.iter().all(|field| structural_slice_element(field)),
+        ty::Adt(_, args) => {
+            args.iter().all(|argument| matches!(argument.kind(), ty::GenericArgKind::Type(_)))
+                && args.types().all(|inner| structural_slice_element(inner))
+        }
+        _ => false,
+    }
+}
+
+pub fn asref_slice_target<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Option<Ty<'tcx>> {
+    if !tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner) {
+        return None;
+    }
+    let target = args.get(1)?.as_type()?;
+    matches!(target.kind(), ty::Slice(element) if structural_slice_element(*element))
+        .then_some(target)
+}
+
 pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
     // An external conversion can return a trait parameter directly. Keep
     // that parameter in the witness so distinct outputs stay distinct.
@@ -1261,41 +1301,43 @@ impl<'tcx> Types<'tcx> {
     // of them are scalar values, copying the parameter is bitwise and has no
     // implementation-specific behavior. This is a rustc coherence proof, not
     // a syntactic check for a trait or type name.
-    pub fn sealed_scalar_param(&self, id: DefId, index: u32) -> bool {
+    pub fn sealed_scalar_trait(&self, owner: DefId) -> bool {
         let tcx = self.tcx;
         let scalar = |ty: Ty<'_>| {
             (ty.is_numeric() || ty.is_bool()) && !crate::types::wide_int(ty)
         };
-        let sealed_trait = |owner: DefId| {
-            let mut traits = vec![owner];
-            traits.extend(tcx.supertrait_def_ids(owner));
-            traits.into_iter().any(|seal| {
-                if !seal.is_local()
-                    || tcx
-                        .effective_visibilities(())
-                        .is_exported(seal.expect_local())
-                {
-                    return false;
-                }
-                let Some(impls) = self.all_trait_impls.get(&seal) else {
-                    return false;
-                };
-                !impls.is_empty()
-                    && impls.iter().all(|&imp| {
-                        if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
-                            || tcx.generics_of(imp).count() != 0
-                        {
-                            return false;
-                        }
-                        let implementor = tcx
-                            .impl_trait_ref(imp)
-                            .instantiate_identity()
-                            .skip_normalization()
-                            .self_ty();
-                        !implementor.has_non_region_param() && scalar(implementor)
-                    })
-            })
-        };
+        let mut traits = vec![owner];
+        traits.extend(tcx.supertrait_def_ids(owner));
+        traits.into_iter().any(|seal| {
+            if !seal.is_local()
+                || tcx
+                    .effective_visibilities(())
+                    .is_exported(seal.expect_local())
+            {
+                return false;
+            }
+            let Some(impls) = self.all_trait_impls.get(&seal) else {
+                return false;
+            };
+            !impls.is_empty()
+                && impls.iter().all(|&imp| {
+                    if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                        || tcx.generics_of(imp).count() != 0
+                    {
+                        return false;
+                    }
+                    let implementor = tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .self_ty();
+                    !implementor.has_non_region_param() && scalar(implementor)
+                })
+        })
+    }
+
+    pub fn sealed_scalar_param(&self, id: DefId, index: u32) -> bool {
+        let tcx = self.tcx;
         tcx.param_env(id).caller_bounds().any(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
                 return false;
@@ -1303,8 +1345,36 @@ impl<'tcx> Types<'tcx> {
             let tr = bound.skip_binder();
             matches!(tr.self_ty().kind(), ty::Param(param) if param.index == index)
                 && tr.def_id().is_local()
-                && sealed_trait(tr.def_id())
+                && self.sealed_scalar_trait(tr.def_id())
         })
+    }
+
+    // A projection can inherit a closed scalar bound from the associated
+    // type declaration itself (`type Subpixel: SealedPrimitive`). Inspect
+    // that rustc clause instead of trusting an open Copy bound.
+    pub fn sealed_scalar_type(&self, ty: Ty<'tcx>) -> bool {
+        let scalar = |ty: Ty<'_>| {
+            (ty.is_numeric() || ty.is_bool()) && !crate::types::wide_int(ty)
+        };
+        if scalar(ty) {
+            return true;
+        }
+        let ty::Alias(_, alias) = ty.kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return false;
+        };
+        self.tcx
+            .explicit_item_bounds(assoc)
+            .iter_instantiated_copied(self.tcx, alias.args)
+            .any(|clause| {
+                clause
+                    .skip_norm_wip()
+                    .0
+                    .as_trait_clause()
+                    .is_some_and(|bound| self.sealed_scalar_trait(bound.skip_binder().def_id()))
+            })
     }
 
     // Every concrete implementation of a local trait whose associated type is

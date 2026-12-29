@@ -313,7 +313,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.60% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,231 bodies (18.40%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.66% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,227 bodies (18.34%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -327,9 +327,9 @@ All ten packages passed `blood check`. The checker ignores TODO comments. The ma
 | regex | 311 | 226 | 85 | 72.67% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 931 | 78 | 92.27% | 621 |
-| image | 1,441 | 917 | 524 | 63.64% | 229 |
+| image | 1,441 | 921 | 520 | 63.91% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,461** | **1,231** | **81.60%** | **2,603** |
+| **Total** | **6,692** | **5,465** | **1,227** | **81.66%** | **2,603** |
 
 The two new `image` bodies are `GifEncoder::new` and `GifEncoder::new_with_speed`. Twenty Rust and Blood ABI comparisons covered the writer token, speed bounds and initial repeat state.
 
@@ -340,6 +340,8 @@ The [mutable slice tests](../tests/test_witness_error_bridge.py) split the first
 The [mutable chunk tests](../tests/test_mutable_exact_chunk_pass.py) cover the iterator used to write indexed BMP pixels. The four 1-, 2-, 4- and 8-bit routines passed 4,354 assertions in 120 Rust comparisons on output bytes, cursor position and return value. Twelve short-pixel and palette-boundary cases panicked in both languages. The generated `Iterator` implementation for `Fuse<I>` carries the trait bound.
 
 The driver forwards the reduction callback to the iterator implementation in both `concat_impl::concat` and `Itertools::concat`. In 120 comparisons with Rust, the generic functions preserved the empty collection default, extension count and element order. A test iterator overrides `reduce` and traps on any call to `next`. The [regression test](../tests/test_iterator_reduce.py) also checks two levels of callers.
+
+The [image buffer tests](../tests/test_image_field_slice_views.py) exercise pixel snapshots, enumeration and copying flat samples through generic slice conversions. The [slice cast tests](../tests/test_transparent_slice_casts.py) cover transparent representations and the [trait tests](../tests/test_trait_output_type_parameter.py) check the target type of each slice witness.
 
 The [row tests](../tests/test_image_row_counts.py) compare the length and size hint of both row iterators with Rust at 21 positions, including empty images. The fixture consumes rows from both ends and compares the returned pixels with Rust. It also checks pixel coordinates, values and counts through exhaustion. The debug text matches Rust at 38 iterator positions. The histogram tests compare both equalization methods with Rust on six images. Rayon slice traversal runs sequentially when the callback uses only checked, independent scalar operations. The matrix formatter compares nested arrays against Rust for rectangular, square and empty shapes. Three generic folds match Rust in 94 cases, including early termination. The tests compare row coordinates and advance a cloned pixel iterator independently. The [chunk tests](../tests/test_sequence_cursors.py) check the incomplete tail and a zero-width panic. Row construction covers the generic body and four LumaA and Rgba specializations. The [reversed iterator tests](../tests/test_rev_peeking_next.py) check rejection, restoration through a custom clone, repeated calls and exhaustion.
 

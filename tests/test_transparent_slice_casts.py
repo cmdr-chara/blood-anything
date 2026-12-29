@@ -685,5 +685,251 @@ class TransparentLenProvenance(unittest.TestCase):
 
 
 
+
+VIRTUAL_SLICE_SOURCE = r'''
+pub trait SliceConvert: Copy {
+    fn convert<'a>(slice: &'a [u8]) -> &'a [Self];
+}
+
+impl SliceConvert for u8 {
+    fn convert(slice: &[u8]) -> &[u8] {
+        if slice.first() == Some(&88) {
+            panic!("conversion guard");
+        }
+        slice
+    }
+}
+
+#[repr(transparent)]
+#[derive(Clone, Copy)]
+pub struct Wrap(pub [u8; 1]);
+impl SliceConvert for Wrap {
+    fn convert(slice: &[u8]) -> &[Wrap] {
+        assert!(slice.len() == 1);
+        unsafe { std::slice::from_ref(&*(slice.as_ptr() as *const Wrap)) }
+    }
+}
+
+pub fn values<T: SliceConvert>(slice: &[u8]) -> &[T] {
+    <T as SliceConvert>::convert(slice)
+}
+pub fn caller<T: SliceConvert>(slice: &[u8]) -> &[T] {
+    values(slice)
+}
+pub fn outer<T: SliceConvert>(slice: &[u8]) -> &[T] {
+    caller(slice)
+}
+
+pub trait CellConvert: Copy {
+    fn convert<'a>(slice: &'a [std::cell::Cell<u8>]) -> &'a [Self];
+}
+pub fn cell_values<T: CellConvert>(slice: &[std::cell::Cell<u8>]) -> &[T] {
+    <T as CellConvert>::convert(slice)
+}
+'''
+
+VIRTUAL_SLICE_MAIN = r'''
+fn emit(call: &str, vals: &[u8]) {
+    let result: &[u8] = match call {
+        "values" => values::<u8>(vals),
+        "caller" => caller::<u8>(vals),
+        _ => outer::<u8>(vals),
+    };
+    let literal = vals.iter().map(|value| format!("{}u8", value)).collect::<Vec<_>>().join(", ");
+    println!("    assert {}<u8>([{}]).len() == {}", call, literal, result.len());
+    for (index, value) in result.iter().enumerate() {
+        println!("    assert {}<u8>([{}])[{}] == {}u8", call, literal, index, value);
+    }
+}
+fn main() {
+    println!("namespace baport");
+    println!("test \"virtual slice conversion generic dispatch\" {{");
+    println!("    let empty: [u8] = []");
+    println!("    assert values<u8>(empty).len() == 0");
+    println!("    assert caller<u8>(empty).len() == 0");
+    println!("    assert outer<u8>(empty).len() == 0");
+    for vals in [&[7u8][..], &[3u8, 1, 2][..], &[9u8, 8][..]] {
+        for call in ["values", "caller", "outer"] {
+            emit(call, vals);
+        }
+    }
+    println!("}}");
+}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class VirtualSliceConversion(unittest.TestCase):
+    def test_copy_snapshot_of_virtual_slice_conversion(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.rs"
+            port = root / "port"
+            source.write_text(VIRTUAL_SLICE_SOURCE)
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {f["rust"]: f["todo"] for f in report["functions"]}
+            for name in ["values", "caller", "outer"]:
+                self.assertIsNone(todos[name])
+            self.assertEqual(todos["cell_values"], "unstable snapshot input [std::cell::Cell<u8>]")
+            generated = (port / "port.blood").read_text()
+            self.assertIn("BaTrait_SliceConvert.convert<T>(slice)", generated)
+            self.assertIn("BaTrait_std_marker_Copy.copy_value", generated)
+            self.assertIn("impl BaTrait_SliceConvert for u8", generated)
+            self.assertNotIn("impl BaTrait_SliceConvert for Wrap", generated)
+            self.assertIn("pub fn caller<T: Copy + BaTrait_SliceConvert + BaTrait_std_marker_Copy>(slice: [u8]) -> Vec<T>", generated)
+
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            verdict = json.loads(check.stdout)
+            self.assertEqual(verdict["diagnostics"], [])
+
+            source.write_text(VIRTUAL_SLICE_SOURCE + VIRTUAL_SLICE_MAIN)
+            oracle = subprocess.run(["rustc", source, "-o", root / "oracle"], capture_output=True, text=True)
+            self.assertEqual(oracle.returncode, 0, oracle.stderr)
+            oracle_run = subprocess.run([root / "oracle"], capture_output=True, text=True)
+            self.assertEqual(oracle_run.returncode, 0, oracle_run.stderr)
+            (port / "virtual_slice_test.blood").write_text(oracle_run.stdout)
+            native = subprocess.run(
+                ["blood", "test", "virtual_slice_test.blood", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+            (port / "virtual_slice_panic_test.blood").write_text('''namespace baport
+test "virtual slice conversion panic" {
+    let _ = values<u8>([88u8])
+}
+''')
+            trapped = subprocess.run(
+                ["blood", "test", "virtual_slice_panic_test.blood", "--engine", "native", "--db", root / "panic.db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            panic_output = trapped.stdout + trapped.stderr
+            self.assertNotEqual(trapped.returncode, 0, panic_output)
+            self.assertIn("blood trap:", panic_output)
+            self.assertIn("u8_convert", panic_output)
+
+
+SEALED_PROJECTION_SOURCE = r'''
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+}
+pub trait ClosedScalar: sealed::Sealed {}
+impl ClosedScalar for u8 {}
+impl ClosedScalar for u16 {}
+
+pub trait PixelLike: Copy {
+    type Subpixel: ClosedScalar;
+    fn convert<'a>(slice: &'a [Self::Subpixel]) -> &'a [Self];
+}
+impl PixelLike for u8 {
+    type Subpixel = u8;
+    fn convert(slice: &[u8]) -> &[u8] {
+        if slice.first() == Some(&88) { panic!("guard") }
+        slice
+    }
+}
+pub fn pixels<P: PixelLike>(slice: &[P::Subpixel]) -> &[P] {
+    <P as PixelLike>::convert(slice)
+}
+pub fn caller<P: PixelLike>(slice: &[P::Subpixel]) -> &[P] { pixels(slice) }
+pub fn outer<P: PixelLike>(slice: &[P::Subpixel]) -> &[P] { caller(slice) }
+
+pub trait OpenScalar {}
+impl OpenScalar for u8 {}
+pub trait OpenPixel: Copy {
+    type Subpixel: OpenScalar;
+    fn convert<'a>(slice: &'a [Self::Subpixel]) -> &'a [Self];
+}
+pub fn open_pixels<P: OpenPixel>(slice: &[P::Subpixel]) -> &[P] {
+    <P as OpenPixel>::convert(slice)
+}
+
+pub trait DirectConvert<T>: Copy {
+    fn convert<'a>(slice: &'a [T]) -> &'a [Self];
+}
+impl DirectConvert<u8> for u8 {
+    fn convert(slice: &[u8]) -> &[u8] { slice }
+}
+pub fn direct_pixels<T: ClosedScalar, P: DirectConvert<T>>(slice: &[T]) -> &[P] {
+    <P as DirectConvert<T>>::convert(slice)
+}
+'''
+
+SEALED_PROJECTION_MAIN = r'''
+fn main() {
+    println!("namespace baport");
+    println!("test \"sealed projection virtual conversion\" {{");
+    println!("    let empty: [u8] = []");
+    println!("    assert pixels<u8, u8>(empty).len() == 0");
+    for vals in [&[7u8][..], &[3u8, 1, 2][..]] {
+        for call in ["pixels", "caller", "outer"] {
+            let result: &[u8] = match call {
+                "pixels" => pixels::<u8>(vals),
+                "caller" => caller::<u8>(vals),
+                _ => outer::<u8>(vals),
+            };
+            let literal = vals.iter().map(|value| format!("{}u8", value)).collect::<Vec<_>>().join(", ");
+            println!("    assert {}<u8, u8>([{}]).len() == {}", call, literal, result.len());
+            for (index, value) in result.iter().enumerate() {
+                println!("    assert {}<u8, u8>([{}])[{}] == {}u8", call, literal, index, value);
+            }
+        }
+    }
+    println!("}}");
+}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class SealedProjectionSliceConversion(unittest.TestCase):
+    def test_closed_associated_input_snapshot(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "input.rs"
+            port = root / "port"
+            source.write_text(SEALED_PROJECTION_SOURCE)
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {f["rust"]: f["todo"] for f in report["functions"]}
+            for name in ["pixels", "caller", "outer", "open_pixels", "direct_pixels"]:
+                self.assertIsNone(todos[name])
+            generated = (port / "port.blood").read_text()
+            self.assertIn("pub fn pixels<P_Subpixel: BaTrait_ClosedScalar, P: Copy + BaTrait_PixelLike<P_Subpixel> + BaTrait_std_marker_Copy>(slice: [P_Subpixel]) -> Vec<P>", generated)
+            self.assertIn("pub fn open_pixels<P_Subpixel: BaTrait_OpenScalar, P: Copy + BaTrait_OpenPixel<P_Subpixel>>(slice: [P_Subpixel]) -> [P] from { slice }", generated)
+            open_body = generated.split("pub fn open_pixels", 1)[1].split("\npub fn", 1)[0]
+            self.assertNotIn("copy_value", open_body)
+
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+            source.write_text(SEALED_PROJECTION_SOURCE + SEALED_PROJECTION_MAIN)
+            oracle = subprocess.run(["rustc", source, "-o", root / "oracle"], capture_output=True, text=True)
+            self.assertEqual(oracle.returncode, 0, oracle.stderr)
+            oracle_run = subprocess.run([root / "oracle"], capture_output=True, text=True)
+            self.assertEqual(oracle_run.returncode, 0, oracle_run.stderr)
+            (port / "sealed_projection_test.blood").write_text(oracle_run.stdout)
+            native = subprocess.run(
+                ["blood", "test", "sealed_projection_test.blood", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
 if __name__ == "__main__":
     unittest.main()
