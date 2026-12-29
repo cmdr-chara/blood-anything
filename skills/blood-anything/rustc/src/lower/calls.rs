@@ -4200,7 +4200,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if function.erased_borrows && !(
+        let forwarded_object = if let [arg] = args
+            && !function.mutable_virtual_calls.is_empty()
+            && function.generics.len() == 1
+            && payload.is_none() && bound_args.is_none()
+            && self.key.is_original()
+            && let Some((owner, param, place)) = crate::program::mutable_object_argument(&self.check, arg)
+            && function.mutable_virtual_calls.values().all(|&tr| tr == owner)
+            && self.program.functions[&self.key].traits.contains(&(owner, param.index))
+        {
+            Some(place)
+        } else {
+            None
+        };
+        if function.erased_borrows && forwarded_object.is_none() && !(
             matches!(args, [receiver] if self.program.functions[&self.key].forwarded_getter
                 == Some((key.id, receiver.hir_id)))
             && !function.getter_transforms.is_empty()
@@ -4598,6 +4611,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if let Some(place) = forwarded_object {
+                values.push(format!("mut {}", self.direct_value(place)?));
+                continue;
+            }
             if function.byte_cursor_input == Some(index) {
                 if let Some(source) = self.byte_raw_pointer_source(arg, hir::Mutability::Mut) {
                     if payload.is_some() || bound_args.is_some() {
@@ -4937,7 +4954,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let mut name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
-        if key.args.is_none() && let Some(view) = &function.field_slice {
+        if let Some(place) = forwarded_object {
+            generic_suffix = format!("<{}>", self.ty(self.check.expr_ty(place))?);
+        } else if key.args.is_none() && let Some(view) = &function.field_slice {
             if view.consumed() {
                 let site = instantiation.ok_or("missing holder substitution")?;
                 let storage = self.tcx.try_normalize_erasing_regions(

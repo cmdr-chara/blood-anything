@@ -24,7 +24,7 @@ mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod virtual_input;
-pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, object_reborrow};
+pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, object_reborrow};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -2022,6 +2022,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    if method.is_local()
+                        && let [arg] = call_args
+                        && let Some((owner, param, _)) = mutable_object_argument(self.check, arg)
+                    {
+                        self.uses.insert((owner, param.index));
+                    }
                     // The desugared head of a for loop calls
                     // IntoIterator::into_iter without method syntax. Shared
                     // ordered-map iteration still has ascending-key semantics,

@@ -362,6 +362,10 @@ class ReborrowWitnessTest(unittest.TestCase):
         self.assertIn("fill_array", names)
         self.assertIn("fill_slice", names)
         self.assertIn("read_twice", names)
+        self.assertIn("read_byte", names)
+        self.assertIn("read_owned", names)
+        self.assertIn("forward_owned", names)
+        self.assertNotIn("read_projected", names)
         self.assertNotIn("capture_reader", names)
         self.assertNotIn("return_reader", names)
         self.assertIn("read_prefix", names)
@@ -387,6 +391,17 @@ impl BaTrait_std_io_Read for Feed {
         arg0.pos = arg0.pos + n
         std.Result<(), BaIoError>.Ok(())
     }
+}
+test "the owned reader retains its position after virtual dispatch" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 1 }
+    let one = try read_owned<Feed>(move f)
+    assert match one { .Ok(v) => v.0 == 8 && v.1.pos == 2, _ => false }
+    let g = Feed { bytes: [7, 8, 9, 10], pos: 3 }
+    let two = try forward_owned<Feed>(move g)
+    assert match two { .Ok(v) => v.0 == 10 && v.1.pos == 4, _ => false }
+    let h = Feed { bytes: [7, 8, 9, 10], pos: 4 }
+    let failure = try forward_owned<Feed>(move h)
+    assert match failure { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
 }
 test "virtual reads share one exclusive receiver and propagate the second error" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
@@ -443,10 +458,25 @@ test "reborrow read_exact fills place and short read fails" {
             cwd=out, capture_output=True,
         )
         output = r.stdout + r.stderr
-        self.assertIn(b"picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", output, output[-1000:])
+        self.assertIn(b"picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", output, output[-1000:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
+pub fn read_byte(r: &mut dyn Read) -> io::Result<u8> {
+    let mut buf = [0u8; 1];
+    r.read_exact(&mut buf)?;
+    Ok(buf[0])
+}
+pub fn read_owned<R: Read>(mut r: R) -> io::Result<(u8, R)> {
+    let byte = read_byte(&mut r)?;
+    Ok((byte, r))
+}
+pub fn forward_owned<R: Read>(r: R) -> io::Result<(u8, R)> {
+    read_owned(r)
+}
+pub fn read_projected<R: Read>(d: &mut Decoder<R>) -> io::Result<u8> {
+    read_byte(&mut d.reader)
+}
 pub fn read_twice(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<()> {
     r.read_exact(buf)?;
     r.read_exact(buf)

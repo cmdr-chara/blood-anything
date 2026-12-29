@@ -616,6 +616,26 @@ fn inspect_uses<'a, 'tcx>(
     (!uses.invalid && !uses.sites.is_empty()).then_some(uses)
 }
 
+// Only an explicit exclusive borrow of a local T can be passed as the
+// same Blood place. Deref coercions through user code may change storage.
+pub(crate) fn mutable_object_argument<'tcx>(
+    check: &TypeckResults<'tcx>,
+    arg: &'tcx hir::Expr<'tcx>,
+) -> Option<(DefId, ty::ParamTy, &'tcx hir::Expr<'tcx>)> {
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+        return None;
+    };
+    loan_path_local(check, place)?;
+    let ty::Param(param) = *check.expr_ty(place).kind() else {
+        return None;
+    };
+    if !check.expr_adjustments(place).is_empty() || !object_reborrow(check.expr_adjustments(arg)) {
+        return None;
+    }
+    let owner = mutable_object_trait(check.expr_ty_adjusted(arg))?;
+    Some((owner, param, place))
+}
+
 // A callback cannot take an exclusive slice. Keep the object itself as a
 // mutable trait witness when all uses dispatch through its principal vtable.
 pub(super) fn mutable_witness<'tcx>(
@@ -624,6 +644,12 @@ pub(super) fn mutable_witness<'tcx>(
     index: usize,
     input: Ty<'tcx>,
 ) -> Option<(DefId, Vec<hir::HirId>)> {
+    let owner = mutable_object_trait(input)?;
+    let uses = inspect_uses(types, body, index, Dispatch::MutableWitness)?;
+    Some((owner, uses.sites))
+}
+
+fn mutable_object_trait(input: Ty<'_>) -> Option<DefId> {
     let ty::Ref(_, object, hir::Mutability::Mut) = *input.kind() else {
         return None;
     };
@@ -634,8 +660,7 @@ pub(super) fn mutable_witness<'tcx>(
     if predicates.len() != 1 || !principal.args.is_empty() || principal.def_id.is_local() {
         return None;
     }
-    let uses = inspect_uses(types, body, index, Dispatch::MutableWitness)?;
-    Some((principal.def_id, uses.sites))
+    Some(principal.def_id)
 }
 
 // A local alias with no other uses of its receiver can forward the bound
