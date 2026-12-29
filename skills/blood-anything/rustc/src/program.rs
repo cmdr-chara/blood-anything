@@ -5073,6 +5073,10 @@ impl<'tcx> Function<'tcx> {
             self.output = field.output(types)?;
             return Ok(());
         }
+        if let Some(owner) = &self.thread_owner && owner.exchanges() {
+            self.output = self.params[owner.index].1.clone();
+            return Ok(());
+        }
         if let Some(load) = crate::lower::ThreadLoad::prove(types, body, output) {
             self.output = load.output(types);
             self.thread_load = Some(load);

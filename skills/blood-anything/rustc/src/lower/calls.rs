@@ -4752,7 +4752,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if bound_args.is_some() || payload.is_some() {
                     return Err("indirect thread-local owner transfer".into());
                 }
-                values.push(format!("move {}", caller.params[source.index].0));
+                let name = &caller.params[source.index].0;
+                values.push(if owner.exchanges() { name.clone() } else { format!("move {name}") });
                 continue;
             }
             if function.byte_cursor_input == Some(index) {

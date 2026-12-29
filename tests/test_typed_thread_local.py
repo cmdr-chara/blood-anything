@@ -836,6 +836,101 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
                         "-L", self.root, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 
+    def test_thread_callback_exchange(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::Cell;
+pub struct Event<'a>(pub &'a str);
+pub type Hook = for<'a> fn(Event<'a>) -> usize;
+type Slot = Option<Hook>;
+#[derive(Clone, Copy)]
+pub struct Hooks { pre: Hook, post: Hook }
+thread_local! {
+    static A: Cell<Slot> = const { Cell::new(None) };
+    static B: Cell<Slot> = const { Cell::new(None) };
+    static BAD: Cell<Slot> = panic!("initializing");
+    static BOTH: Cell<Option<Hooks>> = const { Cell::new(None) };
+}
+pub fn swap(x: Slot) -> Slot { A.with(move |slot| slot.replace(x)) }
+pub fn second(x: Slot) -> Slot { B.with(|b| { Cell::replace(b, x) }) }
+pub fn lazy(x: Slot) -> Slot { BAD.with(|b| b.replace(x)) }
+pub fn pair(x: Option<Hooks>) -> Option<Hooks> { BOTH.with(|b| b.replace(x)) }
+pub fn tagged<T: Copy>(_tag: T, x: Slot) -> Slot { swap(x) }
+pub fn relay(x: Slot, n: u8) -> Slot { tagged(n, x) }
+pub fn again(x: Slot) -> Slot { relay(x, 4) }
+#[track_caller]
+pub fn tracked(x: Slot) -> Slot { swap(x) }
+pub fn transformed(x: Slot) -> Slot { swap(x).or(x) }
+pub fn wrong(x: Slot) -> Slot { A.with(|_| B.with(|b| b.replace(x))) }
+pub fn effect(x: Slot) -> Slot { A.with(|a| { second(None); a.replace(x) }) }
+pub fn discarded(x: Slot) -> Slot { swap(x); None }
+pub fn indirect(x: Slot) -> Slot { let k = &A; k.with(|a| a.replace(x)) }
+pub fn cycle(x: Slot, t: bool) -> Slot { if t { swap(x) } else { second(x) } }
+struct Fake(Cell<Slot>);
+impl Fake {
+    fn replace(&self, x: Slot) -> Slot { self.0.replace(x); x }
+}
+thread_local! { static FAKE: Fake = const { Fake(Cell::new(None)) }; }
+pub fn fake(x: Slot) -> Slot { FAKE.with(|s| s.replace(x)) }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("swap", "second", "lazy", "tagged", "relay", "again", "pair"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+        for name in ("tracked", "transformed", "wrong", "effect", "discarded", "indirect", "cycle", "fake"):
+            self.assertTrue(funcs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        for f in (instance, funcs["tagged"], funcs["relay"], funcs["again"]):
+            self.assertIsNone(f["todo"])
+            self.assertEqual(f["needs"], funcs["swap"]["needs"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn swapSlot(key: i32, value: u64) -> u64 = "exchange_slot"
+}
+"""]
+        handles = []
+        for i, name in enumerate(("swap", "second", "lazy", "pair")):
+            service, = funcs[name]["needs"]
+            handle = service.replace("BaThreadExchange", "BaThreadCallback")
+            handles.append(handle)
+            bridge.append(f"""
+layer Exchange{i}: {service} needs {{ Host }} {{
+    fn replace(value: Option<{handle}>) -> Option<{handle}> {{
+        let ticket = match value {{ .Some(h) => h.ticket, .None => 0u64 }}
+        let old = Host.swapSlot({i}, ticket)
+        assert old < 3u64
+        if old == 0u64 {{ .None }} else {{ .Some({handle} {{ ticket: old }}) }}
+    }}
+}}
+""")
+        self.assertEqual(len(set(handles)), 4)
+        cases = []
+        for mode, (index, call) in enumerate([
+            (0, "swap(x)"), (0, "tagged<u8>(move 4u8, x)"),
+            (0, f"{instance['name']}(4u8, x)"), (0, "relay(x, 4u8)"),
+            (0, "again(x)"), (1, "second(x)"), (2, "lazy(x)"), (3, "pair(x)")
+        ]):
+            handle = handles[index]
+            cases.append(f"""if mode == {mode} {{
+                let x: Option<{handle}> = if ticket == 0u64 {{ .None }}
+                    else {{ .Some({handle} {{ ticket: ticket }}) }}
+                match {call} {{ .Some(old) => old.ticket, .None => 0u64 }}
+            }}""")
+        bridge.append(f"""
+@export("exchange")
+pub fn exchange(mode: i32, ticket: u64, fail: i32) -> u64 {{
+    provide {{ Host }} {{
+        provide {{ Exchange0, Exchange1, Exchange2, Exchange3 }} {{
+            let old = {' else '.join(cases)} else {{ 99u64 }}
+            assert fail == 0
+            old
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "".join(bridge), "tls_exchange_host.rs", ["exchange_slot", "exchange"])
+
     def test_owned_thread_slots(self):
         source = r"""
 #![allow(dead_code)]

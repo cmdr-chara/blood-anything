@@ -1,15 +1,21 @@
-//! A linear ticket carries one owned Rust value. Only admit an unconditional
-//! move from a parameter to a real thread-local slot. The host retains the
-//! allocation, vtable and Drop glue, including when TLS initialization fails.
+//! Transfer a parameter to a real thread-local slot. Linear tickets retain
+//! the allocation, vtable and Drop glue. Copyable function pointers instead
+//! use a stable handle so the previous callback can be returned intact.
 use super::*;
 use crate::lower::cell_path::unchanged;
+use crate::program::builtin_reborrow;
 use crate::types::Types;
+
+enum Transfer {
+    Assign { wrap: bool },
+    Exchange,
+}
 
 pub(crate) struct ThreadOwner {
     pub index: usize,
     key: DefId,
     optional: bool,
-    wrap: bool,
+    transfer: Transfer,
     site: hir::HirId,
 }
 
@@ -45,6 +51,31 @@ fn inert(check: &TypeckResults<'_>, arg: &Expr<'_>) -> bool {
         }
 }
 
+fn callback_value<'tcx>(tcx: TyCtxt<'tcx>, inner: Ty<'tcx>) -> bool {
+    match *inner.kind() {
+        ty::FnPtr(..) => true,
+        ty::Adt(def, args) if def.is_struct() && args.is_empty() => {
+            let fields = &def.non_enum_variant().fields;
+            !fields.is_empty()
+                && fields.iter().all(|field| {
+                    matches!(tcx.type_of(field.did).skip_binder().kind(), ty::FnPtr(..))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn resolves<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    site: hir::HirId,
+    id: DefId,
+) -> bool {
+    let env = ty::TypingEnv::post_analysis(tcx, site.owner.def_id);
+    ty::Instance::try_resolve(tcx, env, id, check.node_args(site))
+        .is_ok_and(|instance| instance.is_some_and(|item| item.def_id() == id))
+}
+
 impl ThreadOwner {
     pub(crate) fn prove<'tcx>(
         types: &Types<'tcx>,
@@ -55,13 +86,16 @@ impl ThreadOwner {
         let optional = types.option_payload(input);
         let tcx = types.tcx;
         let inner = optional.unwrap_or(input);
-        if !matches!(inner.kind(), ty::Adt(def, _) if !def.is_union())
-            || input.has_non_region_param()
-            || input.has_escaping_bound_vars()
-            || !input.needs_drop(
-                tcx,
-                ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id),
-            )
+        if input.has_non_region_param() || input.has_escaping_bound_vars() {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
+        let exchange = optional.is_some()
+            && callback_value(tcx, inner)
+            && tcx.type_is_copy_modulo_regions(env, input);
+        if !exchange
+            && (!matches!(inner.kind(), ty::Adt(def, _) if !def.is_union())
+                || !input.needs_drop(tcx, env))
         {
             return None;
         }
@@ -110,7 +144,19 @@ impl ThreadOwner {
             {
                 return None;
             }
-            let expr = first(body.value)?;
+            let expr = if exchange {
+                // Unlike assignment, the old value must flow out of each
+                // wrapper unchanged. Reject discarded or transformed results.
+                let tail = access::tail(check, body.value)?;
+                if !unchanged(tcx, check, tail)
+                    || tcx.erase_and_anonymize_regions(check.expr_ty(tail)) != erased
+                {
+                    return None;
+                }
+                tail
+            } else {
+                first(body.value)?
+            };
             // Follow direct local calls with inert arguments only. The regular
             // call lowering also requires the callee to carry the same proof.
             if let E::Call(callee, args) = expr.kind {
@@ -120,6 +166,9 @@ impl ThreadOwner {
                 let Res::Def(DefKind::Fn, id) = check.qpath_res(path, callee.hir_id) else {
                     return None;
                 };
+                if exchange && !resolves(tcx, check, callee.hir_id, id) {
+                    return None;
+                }
                 position = args
                     .iter()
                     .position(|arg| local(tcx, check, arg, binding))?;
@@ -127,7 +176,7 @@ impl ThreadOwner {
                     if i == position {
                         continue;
                     }
-                    if !inert(check, arg) {
+                    if !inert(check, arg) || exchange && access::local(arg, binding) {
                         return None;
                     }
                 }
@@ -144,24 +193,99 @@ impl ThreadOwner {
             if tcx.item_name(method).as_str() != "with" {
                 return None;
             }
-            let wrap = assignment(types, check, args.type_at(0), callback, binding, erased)?;
+            let transfer = if exchange {
+                if !builtin_reborrow(check.expr_adjustments(receiver))
+                    || !resolves(tcx, check, expr.hir_id, method)
+                {
+                    return None;
+                }
+                exchange_slot(tcx, check, args.type_at(0), callback, binding, erased)?;
+                Transfer::Exchange
+            } else {
+                let wrap = assignment(types, check, args.type_at(0), callback, binding, erased)?;
+                Transfer::Assign { wrap }
+            };
             return Some(Self {
                 index,
                 key,
                 optional: optional.is_some(),
-                wrap,
+                transfer,
                 site: forwarded.unwrap_or(callback.hir_id),
             });
         }
     }
 
     pub(crate) fn input(&self, types: &Types<'_>) -> String {
+        if self.exchanges() {
+            let handle = format!("BaThreadCallback{}", self.key.index.as_u32());
+            types
+                .witness_declarations
+                .borrow_mut()
+                .entry(handle.clone())
+                .or_insert_with(|| format!("pub struct {handle} {{ ticket: u64 }}"));
+            return format!("Option<{handle}>");
+        }
         owner_type(types, self.key, self.optional)
     }
 
-    pub(crate) fn forwards(&self, next: &Self, arg: hir::HirId) -> bool {
-        self.site == arg && self.key == next.key && self.optional == next.optional
+    pub(crate) fn exchanges(&self) -> bool {
+        matches!(self.transfer, Transfer::Exchange)
     }
+
+    pub(crate) fn forwards(&self, next: &Self, arg: hir::HirId) -> bool {
+        self.site == arg
+            && self.key == next.key
+            && self.optional == next.optional
+            && self.exchanges() == next.exchanges()
+    }
+}
+
+fn exchange_slot<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    state: Ty<'tcx>,
+    callback: &Expr<'tcx>,
+    binding: hir::HirId,
+    input: Ty<'tcx>,
+) -> Option<()> {
+    let ty::Adt(cell, contents) = *state.kind() else {
+        return None;
+    };
+    let E::Closure(closure) = callback.kind else {
+        return None;
+    };
+    let body = tcx.hir_body(closure.body);
+    let call = access::tail(check, body.value)?;
+    let (method, site, target, value) = match call.kind {
+        E::MethodCall(_, target, [value], _) => (
+            check.type_dependent_def_id(call.hir_id)?,
+            call.hir_id,
+            target,
+            value,
+        ),
+        E::Call(callee, [target, value]) if let E::Path(ref path) = callee.kind => {
+            let Res::Def(DefKind::AssocFn, method) = check.qpath_res(path, callee.hir_id) else {
+                return None;
+            };
+            (method, callee.hir_id, target, value)
+        }
+        _ => return None,
+    };
+    (tcx.is_diagnostic_item(sym::Cell, cell.did())
+        && tcx.erase_and_anonymize_regions(contents.type_at(0)) == input
+        && access::local(target, access::binding(body)?)
+        && builtin_reborrow(check.expr_adjustments(target))
+        && local(tcx, check, value, binding)
+        && unchanged(tcx, check, call)
+        && tcx.trait_of_assoc(method).is_none()
+        && tcx
+            .type_of(tcx.impl_of_assoc(method)?)
+            .skip_binder()
+            .ty_adt_def()?
+            == cell
+        && tcx.item_name(method).as_str() == "replace"
+        && resolves(tcx, check, site, method))
+    .then_some(())
 }
 
 fn owner_type(types: &Types<'_>, key: DefId, optional: bool) -> String {
@@ -203,20 +327,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let (param, ty) = &function.params[owner.index];
-        let service = format!("BaThreadStore{}", key.index.as_u32());
+        let kind = if owner.exchanges() {
+            "Exchange"
+        } else {
+            "Store"
+        };
+        let service = format!("BaThread{kind}{}", key.index.as_u32());
         if self.unique_local(service.clone()) != service {
             return Err("thread-local service name collision".into());
         }
-        let (payload, value) = if owner.wrap {
-            (format!("Option<{ty}>"), format!(".Some(move {param})"))
-        } else {
-            (ty.clone(), param.clone())
+        let (signature, value) = match owner.transfer {
+            // The host exchanges actual pointers in the current thread's
+            // Cell. Returning a handle neither invokes nor consumes it.
+            Transfer::Exchange => (format!("fn replace(value: {ty}) -> {ty}"), param.clone()),
+            Transfer::Assign { wrap } => {
+                // Consume before entering LocalKey::with. Assign under the
+                // guard so the old value drops before the borrow ends.
+                let (payload, value) = if wrap {
+                    (format!("Option<{ty}>"), format!(".Some(move {param})"))
+                } else {
+                    (ty.clone(), param.clone())
+                };
+                (
+                    format!("fn replace(move value: {payload})"),
+                    format!("move {value}"),
+                )
+            }
         };
-        // The provider consumes a ticket before entering LocalKey::with.
-        // It assigns under borrow_mut(), dropping the old value under that
-        // guard. On a conflict the incoming owner drops during unwinding.
-        let declaration =
-            format!("pub service {service} {{\n    fn replace(move value: {payload});\n}}");
+        let declaration = format!("pub service {service} {{\n    {signature};\n}}");
         let mut declarations = self.program.types.witness_declarations.borrow_mut();
         if declarations
             .entry(service.clone())
@@ -226,7 +364,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("incompatible thread-local owner".into());
         }
         self.effects.needs.insert(service.clone());
-        Ok(Some(format!("{service}.replace(move {value})")))
+        Ok(Some(format!("{service}.replace({value})")))
     }
 }
 

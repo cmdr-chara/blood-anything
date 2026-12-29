@@ -282,6 +282,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.cell_setter.is_none()
         && f.any_type_id.is_none()
         && f.static_object.is_none()
+        && !f.thread_owner.as_ref().is_some_and(|owner| owner.exchanges())
         && (!f.erased_borrows || f.box_dispatch.is_some())
         && !f.display_fmt
         && f.fmt_param.is_none()
