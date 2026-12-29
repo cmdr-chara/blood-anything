@@ -774,18 +774,53 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         call: &Expr<'tcx>,
         method: DefId,
-    ) -> Option<ty::Instance<'tcx>> {
+    ) -> bool {
         let tcx = self.tcx;
-        tcx.trait_of_assoc(method)?;
-        let instance = ty::Instance::try_resolve(
+        if tcx.trait_of_assoc(method).is_none() {
+            return false;
+        }
+        let resolved_instance = ty::Instance::try_resolve(
             tcx,
             ty::TypingEnv::post_analysis(tcx, self.id),
             method,
             self.check.node_args(call.hir_id),
         )
         .ok()
-        .flatten()?;
-        (instance.def_id() == method && tcx.is_mir_available(method)).then_some(instance)
+        .flatten();
+        if let Some(instance) = resolved_instance {
+            return instance.def_id() == method && tcx.is_mir_available(method);
+        }
+        // Trait selection cannot resolve an instance for a type-parameter
+        // receiver: no static impl exists. The dispatch is still exact when
+        // coherence leaves exactly one possible implementation — a single
+        // blanket impl over a type parameter, which downstream crates cannot
+        // overlap — and that blanket does not reimplement the method, so the
+        // trait default body is what every receiver executes.
+        let Some(owner) = tcx.trait_of_assoc(method) else {
+            return false;
+        };
+        if !tcx.is_mir_available(method) {
+            return false;
+        }
+        let mut impls = tcx.all_impls(owner);
+        let Some(only) = impls.next() else {
+            return false;
+        };
+        if impls.next().is_some() {
+            return false;
+        }
+        let blanket = tcx.impl_trait_ref(only).instantiate_identity().skip_normalization();
+        if !matches!(blanket.self_ty().kind(), ty::Param(_)) {
+            return false;
+        }
+        if tcx
+            .associated_items(only)
+            .in_definition_order()
+            .any(|item| item.def_id == method)
+        {
+            return false;
+        }
+        true
     }
 
     // Require the default method itself, not an implementation override,
@@ -15211,7 +15246,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let inline_rescue = match &operation_result {
             Some(Err(_)) => {
                 let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
-                if self.resolved_default_instance(e, target).is_some() {
+                if self.resolved_default_instance(e, target) {
                     let mut all: Vec<&Expr<'tcx>> = vec![receiver];
                     all.extend(args.iter());
                     match self.inline_mir_call(target, types, e, &all) {
