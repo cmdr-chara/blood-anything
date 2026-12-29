@@ -4598,6 +4598,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if let Some(owner) = &function.thread_owner
+                && owner.index == index
+            {
+                let caller = &self.program.functions[&self.key];
+                let source = caller.thread_owner.as_ref()
+                    .filter(|input| input.forwards(owner, arg.hir_id))
+                    .ok_or("unproven thread-local owner transfer")?;
+                if bound_args.is_some() || payload.is_some() {
+                    return Err("indirect thread-local owner transfer".into());
+                }
+                values.push(format!("move {}", caller.params[source.index].0));
+                continue;
+            }
             if function.byte_cursor_input == Some(index) {
                 if let Some(source) = self.byte_raw_pointer_source(arg, hir::Mutability::Mut) {
                     if payload.is_some() || bound_args.is_some() {

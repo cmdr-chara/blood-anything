@@ -174,6 +174,7 @@ pub struct Function<'tcx> {
     pub forwarded_getter: Option<(DefId, hir::HirId)>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
+    pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
@@ -4723,6 +4724,11 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
+                    Err(_) if let Some(owner) = crate::lower::ThreadOwner::prove(types, body, index, ty) => {
+                        let mapped = owner.input(types);
+                        self.thread_owner = Some(owner);
+                        mapped
+                    }
                     Err(_) if index == 0 && key.is_original()
                         && let Some((mapped, site)) = virtual_input::boxed_receiver(types, body, sig) =>
                     {

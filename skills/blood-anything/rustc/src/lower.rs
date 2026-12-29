@@ -31,6 +31,7 @@ pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod text;
 mod thread_local;
+pub(crate) use thread_local::ThreadOwner;
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;

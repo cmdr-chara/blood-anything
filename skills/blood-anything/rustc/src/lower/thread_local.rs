@@ -1,4 +1,6 @@
+mod owner;
 mod record;
+pub(crate) use owner::ThreadOwner;
 
 use super::*;
 use hir::def::DefKind;
@@ -72,6 +74,42 @@ enum GuardOp<'tcx> {
     InsertText(&'tcx Expr<'tcx>),
 }
 
+fn thread_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    method: DefId,
+    receiver: &Expr<'tcx>,
+    receiver_ty: Ty<'tcx>,
+) -> Result<Option<(DefId, ty::GenericArgsRef<'tcx>, &'tcx Expr<'tcx>)>, String> {
+    let ty::Adt(def, args) = *receiver_ty.kind() else {
+        return Ok(None);
+    };
+    if method.is_local()
+        || method.krate != def.did().krate
+        || tcx.crate_name(method.krate).as_str() != "std"
+        || tcx.trait_of_assoc(method).is_some()
+        || tcx.def_path_str(def.did()) != "std::thread::LocalKey"
+    {
+        return Ok(None);
+    }
+    let E::Path(ref path) = receiver.kind else {
+        return Err("indirect thread-local key".into());
+    };
+    let Res::Def(DefKind::Const, key) = check.qpath_res(path, receiver.hir_id) else {
+        return Err("indirect thread-local key".into());
+    };
+    let local = key.as_local().ok_or("external thread-local key")?;
+    let body = tcx.hir_body_owned_by(local).value;
+    let expansion = body.span.ctxt().outer_expn_data();
+    let Some(mac) = expansion.macro_def_id else {
+        return Err("unknown thread-local key".into());
+    };
+    if mac.is_local() || tcx.def_path_str(mac) != "std::thread::local_impl::thread_local_inner" {
+        return Err("unproven thread-local initializer".into());
+    }
+    Ok(Some((key, args, body)))
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // Constant folding requires the eager expansion. For service calls the
     // provider accesses the real key, including any lazy initialization.
@@ -82,32 +120,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         operands: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
-        let ty::Adt(def, args) = *self.check.expr_ty(receiver).kind() else {
+        let Some((key, args, body)) =
+            thread_key(tcx, &self.check, method, receiver, self.check.expr_ty(receiver))?
+        else {
             return Ok(None);
         };
-        if method.is_local()
-            || method.krate != def.did().krate
-            || tcx.crate_name(method.krate).as_str() != "std"
-            || tcx.trait_of_assoc(method).is_some()
-            || tcx.def_path_str(def.did()) != "std::thread::LocalKey"
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(code) = self.transfer_owner(key, callback)?
         {
-            return Ok(None);
-        }
-        let E::Path(ref path) = receiver.kind else {
-            return Err("indirect thread-local key".into());
-        };
-        let Res::Def(DefKind::Const, key) = self.check.qpath_res(path, receiver.hir_id) else {
-            return Err("indirect thread-local key".into());
-        };
-        let local = key.as_local().ok_or("external thread-local key")?;
-        let body = tcx.hir_body_owned_by(local).value;
-        let expansion = body.span.ctxt().outer_expn_data();
-        let Some(mac) = expansion.macro_def_id else {
-            return Err("unknown thread-local key".into());
-        };
-        if mac.is_local() || tcx.def_path_str(mac) != "std::thread::local_impl::thread_local_inner"
-        {
-            return Err("unproven thread-local initializer".into());
+            return Ok(Some(code));
         }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
