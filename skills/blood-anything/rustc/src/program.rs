@@ -12349,9 +12349,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             _ => continue,
         };
         definitions.push(format!(
-            "impl BaTrait_std_hash_Hash for {scalar} {{ fn hash_std__hash__DefaultHasher(arg0: Self, mut arg1: BaSip) -> () {{
-    {write}
-}} }}"
+            "impl BaTrait_std_hash_Hash for {scalar} {{\n    fn hash_std__hash__DefaultHasher(arg0: Self, mut arg1: BaSip) -> () {{\n        {write}\n    }}\n}}"
         ));
     }
     // User-written Hash implementations: the impl body translates as a
