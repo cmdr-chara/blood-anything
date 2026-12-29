@@ -6158,6 +6158,9 @@ pub struct Program<'tcx> {
     // in the implementor type itself. Emission renders exactly these rows
     // and validation accepts exactly what emission can render.
     pub parametric_rows: std::cell::RefCell<Vec<(DefId, Ty<'tcx>, Key<'tcx>)>>,
+    // External implementor methods demanded by admitted parametric rows,
+    // drained by the worklist with the same creation path as requests.
+    pub demand_queue: std::cell::RefCell<Vec<Key<'tcx>>>,
     // Bounds a body must carry in its signature because a parametric row it
     // uses requires them on the implementor's parameters: (dependent, blood
     // parameter name, blood bound). Recorded during validation, applied to
@@ -9790,6 +9793,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         cross_impls: std::cell::RefCell::new(Vec::new()),
         operation_identities: std::cell::RefCell::new(HashMap::new()),
         parametric_rows: std::cell::RefCell::new(Vec::new()),
+        demand_queue: std::cell::RefCell::new(Vec::new()),
         parametric_row_bounds: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -9838,6 +9842,29 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
     while cursor < ids.len() {
+        // Implementor methods demanded by admitted parametric rows join the
+        // inventory one per round, through the same creation path as
+        // requests; a body that never completes leaves its row unemittable.
+        if let Some(key) = program.demand_queue.borrow_mut().pop()
+            && !program.functions.contains_key(&key)
+        {
+            if !program.types.names.contains_key(&key.id) {
+                let base = program.types.external_name(key.id);
+                let unique = unique_name(base, &mut program.global_names);
+                program.types.names.insert(key.id, unique);
+            }
+            let stem = program.types.names[&key.id].clone();
+            let mut f = Function {
+                name: unique_name(stem, &mut program.global_names),
+                ..Function::default()
+            };
+            f.todo = f
+                .signature(&program.types, key, &mut errors, required_traits(key.id))
+                .err();
+            program.functions.insert(key, f);
+            depths.push(0);
+            ids.push(key);
+        }
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
             cursor += 1;
