@@ -17910,6 +17910,51 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.handwritten_clone(element) {
                 return Err("clone of a type with a handwritten Clone impl".into());
             }
+            let as_ref_owner = match receiver.kind {
+                E::MethodCall(_, owner, [], _)
+                    if self
+                        .check
+                        .type_dependent_def_id(receiver.hir_id)
+                        .and_then(|method| tcx.trait_of_assoc(method))
+                        .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr)) =>
+                {
+                    Some(owner)
+                }
+                E::Call(fun, [owner])
+                    if matches!(fun.kind, E::Path(ref path)
+                        if self.check.qpath_res(path, fun.hir_id).opt_def_id()
+                            .and_then(|method| tcx.trait_of_assoc(method))
+                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr))) =>
+                {
+                    Some(match owner.kind {
+                        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, owner) => owner,
+                        _ => owner,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(owner) = as_ref_owner
+                && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Slice(_))
+                && match self.check.expr_ty(owner).peel_refs().kind() {
+                    ty::Array(..) => true,
+                    ty::Adt(def, _) => tcx.is_diagnostic_item(sym::Vec, def.did()),
+                    _ => false,
+                }
+            {
+                // Blood does not autoderef a Vec or array for a slice-only
+                // method. AsRef is still a shared view, not a copy, so make
+                // that view conversion explicit at the same evaluation point.
+                let view = self.unique_local(format!(
+                    "baAsRefSlice{}",
+                    receiver.hir_id.local_id.as_u32()
+                ));
+                let owner = self.expr(owner)?;
+                let view_ty = self.ty(self.check.expr_ty(receiver).peel_refs())?;
+                return Ok(block(&[
+                    format!("let {view}: {view_ty} = {owner}"),
+                    format!("({view}).{method}()"),
+                ]));
+            }
             let source = match receiver.kind {
                 E::Index(base, index, _) if self.range_full(index) => {
                     self.partial_slice(base, index)?
