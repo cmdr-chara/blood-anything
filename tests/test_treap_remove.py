@@ -135,5 +135,51 @@ class TreapRemove(unittest.TestCase):
         )
 
 
+
+    def test_extraction_take_counterproofs(self):
+        # Shapes the take+unwrap substitution must NOT recognize: the node
+        # substitution is only proven for a single take inside the wholesale
+        # reassignment value, never inside closures nor repeated.
+        with open(self.crate / "src/treap.rs", "a") as extra:
+            extra.write(
+                "\npub fn take_conditional(tree: &mut Option<Box<TreapNode<u32>>>) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        if node.value > 0 {\n"
+                "            *tree = Some(tree.take().unwrap());\n"
+                "        }\n"
+                "        return true;\n"
+                "    }\n"
+                "    false\n"
+                "}\n"
+                "\npub fn take_twice(tree: &mut Option<Box<TreapNode<u32>>>) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        *tree = match (tree.take().unwrap(), tree.take().unwrap()) {\n"
+                "            (first, _second) => Some(first),\n"
+                "        };\n"
+                "        return true;\n"
+                "    }\n"
+                "    false\n"
+                "}\n"
+                "\npub fn take_outside_reassign(tree: &mut Option<Box<TreapNode<u32>>>) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        let _extracted = tree.take().unwrap();\n"
+                "        *tree = None;\n"
+                "        return true;\n"
+                "    }\n"
+                "    false\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ("take_conditional", "take_twice", "take_outside_reassign"):
+            entry = items.get(f"treap::{name}")
+            self.assertIsNotNone(entry, f"{name} must be listed")
+            self.assertIsNotNone(
+                entry["todo"],
+                f"{name}: unproven take shape must be conservatively rejected",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

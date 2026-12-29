@@ -545,13 +545,15 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                     root: hir::HirId,
                     reads: usize,
                     reassign_depth: usize,
+                    closure_depth: usize,
+                    exemptions: usize,
                 }
                 impl<'v, 'r> ReadScan<'r, '_> {
                     // The take+unwrap of the extraction root inside the
                     // wholesale reassignment value is the node substitution,
                     // not a read of the emptied place.
                     fn exempted_take(&self, expr: &Expr<'v>) -> bool {
-                        if self.reassign_depth == 0 {
+                        if self.reassign_depth == 0 || self.closure_depth > 0 {
                             return false;
                         }
                         let E::MethodCall(_, take_call, [], _) = expr.kind else {
@@ -587,7 +589,14 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 }
                 impl<'v, 'r> intravisit::Visitor<'v> for ReadScan<'r, 'v> {
                     fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                        if matches!(expr.kind, E::Closure(_)) {
+                            self.closure_depth += 1;
+                            intravisit::walk_expr(self, expr);
+                            self.closure_depth -= 1;
+                            return;
+                        }
                         if self.exempted_take(expr) {
+                            self.exemptions += 1;
                             return;
                         }
                         if let E::Assign(target, value, _) = expr.kind {
@@ -620,9 +629,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                         intravisit::walk_expr(self, expr);
                     }
                 }
-                let mut scan = ReadScan { check: self.check.raw, types: &self.program.types, tcx: self.tcx, root, reads: 0, reassign_depth: 0 };
+                let mut scan = ReadScan { check: self.check.raw, types: &self.program.types, tcx: self.tcx, root, reads: 0, reassign_depth: 0, closure_depth: 0, exemptions: 0 };
                 intravisit::walk_block(&mut scan, then_block);
-                if scan.reads > 0 {
+                if scan.reads > 0 || scan.exemptions > 1 {
                     return Err("branch rows place accessed during extraction".into());
                 }
             }
