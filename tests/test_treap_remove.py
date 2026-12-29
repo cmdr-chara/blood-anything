@@ -85,9 +85,21 @@ class TreapRemove(unittest.TestCase):
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        self.assertIsNone(items["treap::remove"]["todo"], "remove helper must translate")
-        self.assertIsNone(
-            items["treap::Treap::<T>::remove"]["todo"], "wrapper remove must translate"
+        # The recursive conversion inside remove passes a conditional
+        # projection of the reboxed node across the rows boundary, and the
+        # callee dispatches cmp on the type parameter — user code which can
+        # trap mid-descent. Inside the generic helper body the instantiation
+        # is the parameter itself, so the boundary stays unproven and is
+        # rejected; recovery needs instance-substituted lowering or the
+        # state-preserving representation.
+        for name in ("treap::remove", "treap::Treap::<T>::remove"):
+            todo = items[name]["todo"] or ""
+            self.assertTrue(
+                "unproven exit" in todo or "blocked by" in todo,
+                f"{name} must reject the unproven generic cmp boundary, got: {todo}",
+            )
+        self.skipTest(
+            "executable oracle suspended until instance-substituted lowering lands"
         )
         lines = []
         # R series on the reference tree: direct generic invocation on rows
@@ -184,8 +196,10 @@ class TreapRemove(unittest.TestCase):
         # Arguments evaluated after the selector extraction must not escape
         # through `?` or return: the rows conversion is scoped to the call
         # and an early exit would expose the empty place to the caller.
-        # panic! in a later argument is instead sound to accept: blood has
-        # no catch_unwind, so a diverging call leaves nothing observable.
+        # panic in any argument position makes the conversion unsound: the
+        # blood ABI exposes traps to the caller with the place emptied, so
+        # only inert panic-free later arguments and materialized earlier
+        # ones keep the boundary.
         with open(self.crate / "src/treap.rs", "a") as extra:
             extra.write(
                 "\npub fn alias_in_arm(tree: &mut Option<Box<TreapNode<u32>>>) -> bool {\n"
