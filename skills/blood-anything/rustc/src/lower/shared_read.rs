@@ -20,6 +20,12 @@ enum Access {
     Field(DefId),
     Method(DefId),
     Clone,
+    Guarded {
+        field: Option<DefId>,
+        method: DefId,
+        exclusive: bool,
+        ticket: bool,
+    },
     Projection {
         field: DefId,
         method: DefId,
@@ -99,7 +105,11 @@ impl<'tcx> SharedRead<'tcx> {
                     forward,
                 });
             }
-            let tail = direct_tail(body.value)?;
+            let tail = if result.is_unit() {
+                super::shared_write::single(body.value)?
+            } else {
+                direct_tail(body.value)?
+            };
             tied &= transfer::tied(tcx, body);
             if tied_field
                 && let Some((path, handle)) = field::Handle::prove_loan(types, body, tail, result)
@@ -183,6 +193,15 @@ impl<'tcx> SharedRead<'tcx> {
                 || types.rc_collection(body).is_some()
             {
                 return None;
+            }
+            if let Some((path, access)) = projection::guarded(types, body, tail, result) {
+                return Some(Self {
+                    path,
+                    access,
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
             }
             if let E::Field(base, _) = guard.kind
                 && let E::MethodCall(_, _, [], _) = tail.kind
@@ -286,6 +305,19 @@ impl<'tcx> SharedRead<'tcx> {
             Access::Handle(ref handle) => return handle.output(types, &self.path),
             Access::Scope(_) => return types.blood(self.result),
             Access::Transfer(ref guard) => return guard.output(types, &self.path),
+            Access::Guarded {
+                field,
+                method,
+                ticket: true,
+                ..
+            } => {
+                let suffix = field.map_or_else(String::new, |f| format!("At{}", identity(f)));
+                format!(
+                    "BaGuardResult{}{suffix}Via{}",
+                    self.path.name(),
+                    identity(method)
+                )
+            }
             Access::Projection {
                 field,
                 ticket: true,
@@ -323,6 +355,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             Access::Handle(ref handle) => return handle.lower(self, &proof.path),
             Access::Scope(ref scope) => return scope.lower(self, body, &proof.path),
             Access::Transfer(ref guard) => return Ok(guard.acquire(self, &proof.path)?.1),
+            Access::Guarded { field, method, .. } => {
+                let suffix = field.map_or_else(String::new, |f| format!("At{}", identity(f)));
+                let place = field.map_or_else(|| "payload".into(), |f| self.tcx.def_path_str(f));
+                (
+                    format!("BaGuardCall{path_id}{suffix}Via{}", identity(method)),
+                    format!("{} on {place}", self.tcx.def_path_str(method)),
+                )
+            }
             Access::Projection { field, method, .. } => (
                 format!(
                     "BaGuardField{path_id}At{}Via{}",
@@ -360,12 +400,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             params.push_str(&format!(", arg{i}: {ty}"));
             args.push_str(&format!(", {arg}"));
         }
+        let (borrow, conflict, operation) = if matches!(
+            proof.access,
+            Access::Guarded {
+                exclusive: true,
+                ..
+            }
+        ) {
+            ("borrowMut", "already borrowed", "invoke")
+        } else {
+            ("borrow", "exclusively borrowed", "read")
+        };
         let decl = format!(
             "pub linear struct {lease} {{ ticket: u64 }}\npub service {name} {{
-    // {path}. None means the cell is exclusively borrowed.
-    fn borrow(token: u64) -> Option<{lease}>;
+    // {path}. None means the cell is {conflict}.
+    fn {borrow}(token: u64) -> Option<{lease}>;
     // {description}. Release the live guard on return or unwind.
-    fn read({params}) -> {result};
+    fn {operation}({params}) -> {result};
 }}"
         );
         if self
@@ -381,9 +432,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         self.effects.needs.insert(name.clone());
         Ok(format!(
-            "{{ match move {name}.borrow({}.token) {{
+            "{{ match move {name}.{borrow}({}.token) {{
     .None => {{ assert false }},
-    .Some({guard}) => {name}.read({args})
+    .Some({guard}) => {name}.{operation}({args})
 }} }}",
             function.params[0].0
         ))

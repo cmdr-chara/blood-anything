@@ -4074,6 +4074,141 @@ pub fn transfer(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "guard_transfer_host.rs",
                             ["transfer", "acquire_guard", "finish_guard"])
 
+    def test_guarded_calls(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::{RefCell, RefMut}, rc::{Rc, Weak}};
+type Events = Rc<RefCell<Vec<Rc<Item>>>>;
+type Log = Rc<RefCell<Vec<(u8, bool)>>>;
+pub struct Item {
+    id: u8,
+    owner: Weak<RefCell<Vec<Rc<Item>>>>,
+    log: Log,
+    fail: bool,
+}
+impl Drop for Item {
+    fn drop(&mut self) {
+        let locked = self.owner.upgrade().is_some_and(|c| c.try_borrow().is_err());
+        self.log.borrow_mut().push((self.id, locked));
+        assert!(!self.fail);
+    }
+}
+#[derive(Clone)]
+pub struct Pair(Rc<Item>, Rc<dyn std::any::Any>);
+pub struct Queue(Vec<Pair>);
+impl Queue {
+    fn snapshot(&self) -> Vec<Pair> { self.0.clone() }
+    fn reset(&mut self) { self.0.clear() }
+    #[track_caller]
+    fn tracked(&mut self) { self.0.clear() }
+}
+pub struct State { queue: Queue }
+pub struct Store {
+    events: Events,
+    other: Events,
+    state: RefCell<State>,
+}
+impl Store {
+    fn edit(&self) -> RefMut<'_, State> { self.state.borrow_mut() }
+    fn noisy(&self) -> RefMut<'_, State> {
+        self.events.borrow_mut().clear();
+        self.state.borrow_mut()
+    }
+}
+pub fn purge<T: Copy>(s: &Store, _v: T) { s.events.borrow_mut().clear(); }
+pub fn clear(s: &Store) { purge(s, 1u8) }
+pub fn forward(s: &Store) { clear(s) }
+pub fn alternate(s: &Store) { s.other.borrow_mut().clear() }
+pub fn count(s: &Store) -> usize { s.events.borrow().len() }
+pub fn copies(s: &Store) -> Vec<Rc<Item>> { s.events.borrow().clone() }
+pub fn snapshot(s: &Store) -> Vec<Pair> { s.state.borrow().queue.snapshot() }
+pub fn reset(s: &Store) { s.edit().queue.reset(); }
+pub fn tracked(s: &Store) { s.edit().queue.tracked() }
+pub fn noisy(s: &Store) { s.noisy().queue.reset() }
+pub fn side(s: &Store) { s.events.borrow_mut().clear(); println!("side"); }
+pub fn wrong(s: &Store) -> usize { s.events.borrow_mut().len() }
+pub fn leak(s: &Store) -> *const Rc<Item> { s.events.borrow().as_ptr() }
+pub struct Proxy(Queue);
+impl std::ops::Deref for Proxy {
+    type Target = Queue;
+    fn deref(&self) -> &Queue { panic!("proxy") }
+}
+pub struct Wrapper(RefCell<Proxy>);
+pub fn proxy(s: &Wrapper) -> Vec<Pair> { s.0.borrow().snapshot() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tracked", "noisy", "side", "wrong", "leak", "proxy"):
+            self.assertTrue(functions[name]["todo"], name)
+        for name in ("clear", "forward", "count"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertFalse(functions["count"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "purge"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn clear\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, op: i32) -> bool = "acquire"
+    fn consume(token: u64, op: i32) -> i32 = "consume"
+}
+"""]
+        layers = []
+        results = {}
+        for op, name in enumerate(("purge", "alternate", "reset", "copies", "snapshot")):
+            self.assertIsNone(functions[name]["todo"], name)
+            service, = functions[name]["needs"]
+            self.assertTrue(service.startswith("BaGuardCall"), name)
+            lease = service + "Lease"
+            layer = f"GuardLayer{op}"
+            layers.append(layer)
+            borrow, invoke = ("borrowMut", "invoke") if op < 3 else ("borrow", "read")
+            result, transfer = "()", ""
+            if op >= 3:
+                result = re.search(r"fn " + name + r"\(s: \w+\) -> (\w+)", code)[1]
+                results[name] = result
+                transfer = f"{result} {{ ticket: id.to_u64() }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn {borrow}(token: u64) -> Option<{lease}> {{
+        if Host.acquire(token, {op}) {{ .Some(move {lease} {{ ticket: token }}) }} else {{ .None }}
+    }}
+    fn {invoke}(move guard: {lease}) -> {result} {{
+        let {lease} {{ ticket: token }} = move guard
+        let id = Host.consume(token, {op})
+        assert id > 0
+        {transfer}
+    }}
+}}""")
+        bridge.append(f"""
+@export("guarded")
+pub fn guarded(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            if mode == 6 {{
+                let {results["copies"]} {{ ticket: id }} = move copies(s)
+                id.to_i32()
+            }} else if mode == 7 {{
+                let {results["snapshot"]} {{ ticket: id }} = move snapshot(s)
+                id.to_i32()
+            }} else {{
+                if mode == 0 {{ purge<u8>(s, move 1u8) }}
+                else if mode == 1 {{ {instance["name"]}(s, 1u8) }}
+                else if mode == 2 {{ clear(s) }}
+                else if mode == 3 {{ forward(s) }}
+                else if mode == 4 {{ alternate(s) }}
+                else {{ reset(s) }}
+                1
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guarded_call_host.rs",
+                            ["guarded", "acquire", "consume"])
+
     def test_shared_read(self):
         source = r"""
 #![allow(dead_code)]
