@@ -1303,6 +1303,12 @@ pub fn dispatch(mode: i32, n: i32) -> i32 {
                             ["dispatch", "acquire_guard", "execute", "release_guard"])
 
     def test_optional_box_dispatch(self):
+        self.check_box_dispatch(workspace=False)
+
+    def test_workspace_box_dispatch(self):
+        self.check_box_dispatch(workspace=True)
+
+    def check_box_dispatch(self, workspace):
         source = r"""
 #![allow(dead_code)]
 use std::{cell::RefCell, rc::Rc};
@@ -1411,20 +1417,42 @@ pub fn via_trait(w: &mut Machine) -> i32 {
     e.alternate()
 }
 """
-        report = self.translate(source)
+        if workspace:
+            report = self.box_workspace(source)
+            names = ["ba_mid.relay", "ba_top.outer", "ba_mid.concrete"]
+            rejected = ["ba_mid.side", "ba_mid.alternate", "ba_mid.tracked", "ba_mid.substitute"]
+            generic = "relay"
+            prefix = "ba_low."
+        else:
+            report = self.translate(source)
+            names = ["tagged", "middle", "outer"]
+            rejected = []
+            generic = "tagged"
+            prefix = ""
         functions = {f["name"]: f for f in report["functions"]}
-        for name in ("present", "reset", "tagged", "middle", "outer", "load", "process", "fallback"):
-            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("present", "reset", "load", "process", "fallback"):
+            self.assertIsNone(functions[prefix + name]["todo"], name)
         for name in ("reference", "generic", "tracked", "fake", "effect", "via_trait",
                      "alias", "blocked", "wrong", "indirect"):
+            self.assertTrue(functions[prefix + name]["todo"], name)
+        for name in rejected:
             self.assertTrue(functions[name]["todo"], name)
-        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        instance, = [f for f in report["instances"] if f["rust"] == generic]
         self.assertIsNone(instance["todo"])
-        state, = functions["present"]["needs"]
+        state, = functions[prefix + "present"]["needs"]
         field = state.removesuffix("State")
-        operation, = set(functions["tagged"]["needs"]) - {state}
-        for name in ("middle", "outer", "fallback"):
-            self.assertEqual(set(functions[name]["needs"]), {state, operation})
+        operation, = set(functions[prefix + "tagged"]["needs"]) - {state}
+        for name in names + [prefix + "fallback"]:
+            self.assertIsNone(functions[name]["todo"], name)
+            qualifier = "" if name.startswith(prefix) else prefix
+            self.assertEqual(set(functions[name]["needs"]), {qualifier + state, qualifier + operation})
+        if workspace:
+            field = prefix + field
+            operation = prefix + operation
+            method, = [f for f in report["functions"] if f["rust"].endswith("::submit")]
+            self.assertIsNone(method["todo"], method)
+            self.assertIn("ba_low.Machine_apply", method["calls"])
+            self.assertIn("ba_mid.concrete", functions["ba_top.outer"]["calls"])
         bridge = r"""
 namespace baport
 extern service Host {
@@ -1452,19 +1480,16 @@ pub fn boxed(token: u64, mode: i32, n: i32) -> i32 {
     let bytes: [u8; 2] = [128u8, 0u8]
     provide { Host } {
         provide { CheckBox, ClearBox, StepBox } {
-            if mode == 4 { if present(w) { 1 } else { 0 } }
-            else if mode == 5 { reset(mut w); 0 }
+            if mode == 4 { if PRESENT(w) { 1 } else { 0 } }
+            else if mode == 5 { RESET(mut w); 0 }
             else {
                 let value: i32 = try {
-                    if mode == 0 { tagged<u8>(mut w, n, mut bytes, move 9u8)? }
+                    if mode == 0 { GENERIC<u8>(mut w, n, mut bytes, move 9u8)? }
                     else if mode == 1 { SPECIAL(mut w, n, mut bytes, 9u8)? }
-                    else if mode == 2 { outer(mut w, n, mut bytes, 9u8)? }
-                    else { fallback(mut w, n, mut bytes) }
+                    else if mode == 2 { OUTER(mut w, n, mut bytes, 9u8)? }
+                    else { FALLBACK(mut w, n, mut bytes) }
                 } catch {
-                    BaError0 { value: problem } => match problem {
-                        .Absent { field0: text } => { assert text == "missing"; -8 },
-                        _ => { assert false }
-                    }
+                    HANDLERS
                 }
                 assert bytes[1] == 0u8
                 value * 256 + bytes[0].to_i32()
@@ -1473,9 +1498,88 @@ pub fn boxed(token: u64, mode: i32, n: i32) -> i32 {
     }
 }
 """
-        bridge = bridge.replace("FIELD", field).replace("OPERATION", operation).replace("SPECIAL", instance["name"])
+        handler = r"""ERROR { value: problem } => match problem {
+                        .Absent { field0: text } => { assert text == "missing"; -8 },
+                        _ => { assert false }
+                    }"""
+        errors = ["ba_mid.BaError0", "ba_top.BaError0"] if workspace else ["BaError0"]
+        symbols = {
+            "FIELD": field,
+            "OPERATION": operation,
+            "SPECIAL": instance["name"],
+            "GENERIC": names[0],
+            "OUTER": "ba_top.outer" if workspace else "outer",
+            "FALLBACK": method["name"] if workspace else "fallback",
+            "PRESENT": "ba_top.present" if workspace else "present",
+            "RESET": "ba_mid.reset" if workspace else "reset",
+            "HANDLERS": "\n".join(handler.replace("ERROR", name) for name in errors),
+        }
+        for placeholder, value in symbols.items():
+            bridge = bridge.replace(placeholder, value)
         self.run_owner_host(source, bridge, "box_dispatch_host.rs",
                             ["boxed", "has_engine", "clear_engine", "step_engine"])
+
+    def box_workspace(self, source):
+        low = source + r"""
+impl Machine {
+    pub fn apply(&mut self, n: i32, buf: &mut [u8]) -> i32 {
+        fallback(self, n, buf)
+    }
+    pub fn checked(&mut self, n: i32, buf: &mut [u8]) -> Result<i32, Problem> {
+        middle(self, n, buf, 9u8)
+    }
+}
+"""
+        mid = r"""
+pub use renamed::{Machine, Problem};
+pub trait Control { fn submit(&mut self, n: i32, buf: &mut [u8]) -> i32; }
+impl Control for Machine {
+    fn submit(&mut self, n: i32, buf: &mut [u8]) -> i32 {
+        Machine::apply(self, n, buf)
+    }
+}
+pub fn relay<T: Copy>(w: &mut Machine, n: i32, buf: &mut [u8], _tag: T) -> Result<i32, Problem> {
+    w.checked(n, buf)
+}
+pub fn concrete(w: &mut Machine, n: i32, buf: &mut [u8], tag: u8) -> Result<i32, Problem> {
+    relay(w, n, buf, tag)
+}
+pub fn present(w: &Machine) -> bool { renamed::present(w) }
+pub fn reset(w: &mut Machine) { renamed::reset(w) }
+pub fn side(w: &mut Machine, b: &mut [u8]) -> i32 { w.apply({println!("side"); 1}, b) }
+pub fn alternate(w: &mut Machine, n: i32, b: &mut [u8]) -> i32 { w.submit(n, b) }
+#[track_caller]
+pub fn tracked(w: &mut Machine, n: i32, b: &mut [u8]) -> i32 { w.apply(n, b) }
+pub fn substitute(_: &mut Machine, other: &mut Machine, b: &mut [u8]) -> i32 { other.apply(1, b) }
+"""
+        top = r"""
+use mid::{Machine, Problem};
+pub fn outer(w: &mut Machine, n: i32, buf: &mut [u8], tag: u8) -> Result<i32, Problem> {
+    mid::concrete(w, n, buf, tag)
+}
+pub fn present(w: &Machine) -> bool { mid::present(w) }
+"""
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('[workspace]\nmembers = ["low", "mid", "top"]\nresolver = "2"\n')
+        for name, code, dependency in [
+            ("low", low, ""),
+            ("mid", mid, 'renamed = { path = "../low", package = "low" }'),
+            ("top", top, 'mid = { path = "../mid" }'),
+        ]:
+            package = self.root / name
+            (package / "src").mkdir(parents=True)
+            (package / "Cargo.toml").write_text(
+                f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2024"\n'
+                f'[dependencies]\n{dependency}\n'
+            )
+            (package / "src/lib.rs").write_text(code)
+        subprocess.run([*CLI, "--workspace", manifest, self.port], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=self.port, check=True)
+        return json.loads((self.port / "translation.json").read_text())
 
     def test_optional_virtual_dispatch(self):
         source = r"""

@@ -1142,6 +1142,7 @@ pub struct Types<'tcx> {
     pub enum_views: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
+    pub imported_boxes: HashMap<DefId, crate::lower::BoxReceiver>,
     pub imported_variants: HashMap<DefId, String>,
     pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
     pub io_error_used: std::cell::Cell<bool>,

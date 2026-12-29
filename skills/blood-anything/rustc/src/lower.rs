@@ -1,7 +1,7 @@
 mod atomic;
 mod branch_choice;
 mod box_dispatch;
-pub(crate) use box_dispatch::BoxDispatch;
+pub(crate) use box_dispatch::{BoxDispatch, BoxReceiver};
 mod byte_cursor;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;

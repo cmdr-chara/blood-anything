@@ -8914,6 +8914,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
         imported_functions: HashSet::new(),
+        imported_boxes: HashMap::new(),
         imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
