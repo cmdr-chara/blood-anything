@@ -181,6 +181,7 @@ pub struct Function<'tcx> {
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
+    pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
@@ -4598,6 +4599,14 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some(field) = crate::lower::DynamicField::prove(types, body, sig.output())
+            {
+                self.params.push((name, field.input(types)));
+                self.erased_borrows = true;
+                self.dynamic_field = Some(field);
+                continue;
+            }
+            if index == 0
                 && let Some(read) = crate::lower::IndexedRead::prove(types, body, ty)
             {
                 self.params.push((name, read.input(types)));
@@ -4926,6 +4935,10 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if let Some(field) = &self.dynamic_field {
+            self.output = field.output(types)?;
+            return Ok(());
+        }
         if let Some(load) = crate::lower::ThreadLoad::prove(types, body, output) {
             self.output = load.output(types);
             self.thread_load = Some(load);
@@ -7050,6 +7063,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(field) = &self.functions[&key].dynamic_field {
+            lower.dynamic_field_body(body, field)
         } else if let Some(hook) = &self.functions[&key].hook_dispatch {
             lower.hook_dispatch_body(body, hook)
         } else if let Some(dispatch) = &self.functions[&key].box_dispatch {

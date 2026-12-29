@@ -1486,6 +1486,171 @@ pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
             for name in ("tagged", "middle", "outer", "Node_show"):
                 self.assertTrue(functions[name]["todo"], name)
 
+    def test_dynamic_field(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any,cell::RefCell,rc::Rc};
+pub trait Dynamic: Any {
+    fn inspect(&self) -> &dyn Any;
+    #[track_caller] fn tracked(&self) -> &dyn Any;
+}
+pub enum Atom {
+    Empty,
+    Code(i32),
+    Object(Rc<dyn Dynamic>),
+}
+pub struct Frame {
+    pub count: usize,
+    pub make: fn() -> Atom,
+    pub values: Vec<Atom>,
+}
+pub struct Target(pub Rc<RefCell<Vec<u8>>>, pub i32);
+impl Frame {
+    pub fn get(&self, i: usize) -> Atom {
+        if i == 4 { return (self.make)(); }
+        match &self.values[i] {
+            Atom::Object(o) => Atom::Object(o.clone()),
+            _ => Atom::Empty
+        }
+    }
+}
+pub type Handle = Rc<RefCell<Vec<u8>>>;
+pub fn direct(atom: &Atom) -> Option<Handle> {
+    match atom {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|t| t.0.clone()),
+        _ => None,
+    }
+}
+pub fn direct_alt(atom: &Atom) -> Option<Handle> {
+    let Atom::Object(o) = atom else {return None;};
+    o.inspect().downcast_ref::<Target>().map(|t| t.0.clone())
+}
+pub fn code(atom: &Atom) -> Option<i32> {
+    match atom {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|t| t.1),
+        _ => None,
+    }
+}
+pub fn lookup<T: Copy>(frame: &Frame, i: usize, _tag:T) -> Option<Handle> {
+    match frame.get(i) {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|t| t.0.clone()),
+        _ => None,
+    }
+}
+pub fn middle(frame: &Frame, i: usize) -> Option<Handle> { lookup(frame,i,2u8) }
+pub fn outer(frame: &Frame, i: usize) -> Option<Handle> { middle(frame,i) }
+pub fn tracked(atom: &Atom) -> Option<Handle> {
+    match atom {
+        Atom::Object(o) => o.tracked().downcast_ref::<Target>().map(|t| t.0.clone()),
+        _ => None,
+    }
+}
+pub fn wrong(_frame: &Frame, other: &Frame, i: usize) -> Option<Handle> { outer(other,i) }
+pub fn effect(atom: &Atom) -> Option<Handle> {
+    match atom {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|t| { t.0.borrow_mut().push(1); t.0.clone() }),
+        _ => None,
+    }
+}
+pub fn escape(atom: &Atom) -> Option<&Handle> {
+    match atom {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|t| &t.0),
+        _ => None,
+    }
+}
+pub fn lost(frame: &Frame, i: usize) { outer(frame, i); }
+pub fn captured(atom: &Atom, other: &Handle) -> Option<Handle> {
+    match atom {
+        Atom::Object(o) => o.inspect().downcast_ref::<Target>().map(|_| other.clone()),
+        _ => None,
+    }
+}
+pub fn guarded(atom: &Atom, flag: bool) -> Option<Handle> {
+    match atom {
+        Atom::Object(o) if flag => o.inspect().downcast_ref::<Target>().map(|t| t.0.clone()),
+        _ => None,
+    }
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("lookup", "middle", "outer", "direct", "direct_alt", "code"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("tracked", "wrong", "effect", "escape", "lost", "guarded", "captured"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "lookup"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        owner, = re.findall(r"pub linear struct (BaDynamicOwner\w+)", code)
+        atom = re.search(r"fn direct\(atom: (\w+)", code)[1]
+        frame = re.search(r"fn outer\(frame: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select_atom(token: u64, indexed: i32, index: u64) -> i32 = "select_atom"
+    fn cast_atom(token: u64) -> i32 = "cast_atom"
+    fn finish_atom(token: u64, scalar: i32) -> u64 = "finish_atom"
+}
+"""]
+        for name, layer in (("lookup", "Frame"), ("direct", "Atom"), ("code", "Code")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            params, args = (", index: u64", "1, index") if name == "lookup" else ("", "0, 0")
+            bridge.append(f"""
+layer {layer}Layer: {service} needs {{ Host }} {{
+    fn select(token: u64{params}) -> Option<{lease}> {{
+        let status = Host.select_atom(token, {args})
+        assert status >= 0
+        if status == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}
+    fn downcast(move object: {lease}) -> Option<{lease}> {{
+        let {lease} {{ ticket: token }} = move object
+        let status = Host.cast_atom(token)
+        assert status >= 0
+        if status == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}""")
+            if name == "code":
+                bridge.append(f"""
+    fn read(move object: {lease}) -> i32 {{
+        let {lease} {{ ticket: token }} = move object
+        Host.finish_atom(token, 1).to_i32()
+    }}
+}}""")
+            else:
+                bridge.append(f"""
+    fn retain(move object: {lease}) -> {owner} {{
+        let {lease} {{ ticket: token }} = move object
+        let id = Host.finish_atom(token, 0)
+        assert id != 0u64
+        {owner} {{ ticket: id }}
+    }}
+}}""")
+        bridge.append(f"""
+fn ticket(move value: Option<{owner}>) -> u64 {{
+    match move value {{
+        .None => 0u64,
+        .Some(v) => {{ let {owner} {{ ticket: id }} = move v; id }}
+    }}
+}}
+@export("project")
+pub fn project(token: u64, mode: i32, index: u64) -> u64 {{
+    provide {{ Host }} {{
+        provide {{ FrameLayer, AtomLayer, CodeLayer }} {{
+            let atom = {atom} {{ token: token }}
+            let frame = {frame} {{ token: token }}
+            if mode == 0 {{ ticket(move direct(atom)) }}
+            else if mode == 1 {{ ticket(move direct_alt(atom)) }}
+            else if mode == 2 {{ code(atom).unwrap_or(0).to_u64() }}
+            else if mode == 3 {{ ticket(move lookup<u8>(frame, index, move 2u8)) }}
+            else if mode == 4 {{ ticket(move {instance["name"]}(frame, index, 2u8)) }}
+            else {{ ticket(move outer(frame, index)) }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "dynamic_field_host.rs",
+                            ["project", "select_atom", "cast_atom", "finish_atom"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]

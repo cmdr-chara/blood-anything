@@ -17,6 +17,8 @@ pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod decimal;
 mod derived_debug;
+mod dynamic_field;
+pub(crate) use dynamic_field::DynamicField;
 mod integer;
 mod indexed_read;
 pub(crate) use indexed_read::IndexedRead;

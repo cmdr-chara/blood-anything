@@ -36,7 +36,7 @@ fn binding(pat: &Pat<'_>) -> Option<HirId> {
     }
 }
 
-fn returned<'tcx>(block: &'tcx hir::Block<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+pub(super) fn returned<'tcx>(block: &'tcx hir::Block<'tcx>) -> Option<&'tcx Expr<'tcx>> {
     let expr = match (block.stmts, block.expr) {
         ([], Some(expr)) => expr,
         ([stmt], None) if let StmtKind::Semi(expr) = stmt.kind => expr,
