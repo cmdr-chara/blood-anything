@@ -13,7 +13,7 @@ use hir::intravisit::Visitor;
 enum Mode {
     Rc,
     Cells,
-    Collections,
+    Collections(hir::Mutability),
 }
 
 pub(crate) struct RcSlots<'tcx> {
@@ -39,6 +39,7 @@ enum Action<'tcx> {
     Get,
     Set(&'tcx Expr<'tcx>),
     Len,
+    Clear,
     Size { empty: bool },
     Presence { inverted: bool },
     Cloned(&'tcx Expr<'tcx>),
@@ -144,9 +145,9 @@ impl<'tcx> Proof<'_, 'tcx> {
         Some(())
     }
 
-    // Query only the standard container metadata. Keep the collection
-    // and its elements on the host even if a later read is short-circuited.
-    fn metadata(&mut self, field: &'tcx Expr<'tcx>) -> Option<()> {
+    // Resolve inherent operations on the original collection. Only clear
+    // accepts a mutable field borrow and only under an exclusive root.
+    fn collection(&mut self, root: hir::Mutability, field: &'tcx Expr<'tcx>) -> Option<()> {
         let tcx = self.types.tcx;
         let check = self.check;
         let (site, []) = parent_method(tcx, field)? else {
@@ -155,14 +156,17 @@ impl<'tcx> Proof<'_, 'tcx> {
         let method = check.type_dependent_def_id(site.hir_id)?;
         let ty = check.expr_ty(field);
         let def = ty.ty_adt_def()?;
-        if tcx.trait_of_assoc(method).is_some()
+        let ty::Ref(_, target, borrow) = *check.expr_ty_adjusted(field).kind() else {
+            return None;
+        };
+        if target != ty
+            || tcx.trait_of_assoc(method).is_some()
             || tcx
                 .type_of(tcx.impl_of_assoc(method)?)
                 .skip_binder()
                 .ty_adt_def()
                 != Some(def)
             || !builtin_reborrow(check.expr_adjustments(field))
-            || !matches!(*check.expr_ty_adjusted(field).kind(), ty::Ref(_, t, hir::Mutability::Not) if t == ty)
             || !check.expr_adjustments(site).is_empty()
         {
             return None;
@@ -188,14 +192,19 @@ impl<'tcx> Proof<'_, 'tcx> {
             {
                 return None;
             }
-            let empty = match name.as_str() {
-                "len" => false,
-                "is_empty" => true,
+            match name.as_str() {
+                "len" => (Action::Size { empty: false }, tcx.types.usize),
+                "is_empty" => (Action::Size { empty: true }, tcx.types.usize),
+                "clear" if root.is_mut() && check.expr_ty(site).is_unit() => {
+                    (Action::Clear, tcx.types.unit)
+                }
                 _ => return None,
-            };
-            (Action::Size { empty }, tcx.types.usize)
+            }
         };
-        let path = CellPath::field(self.types, self.body, field)?;
+        if borrow.is_mut() != matches!(action, Action::Clear) {
+            return None;
+        }
+        let path = CellPath::project(self.types, self.body, field, root)?;
         self.slots.operations.insert(
             site.hir_id,
             Slot {
@@ -216,8 +225,8 @@ impl<'tcx> Proof<'_, 'tcx> {
             {
                 field = next;
             }
-            if self.slots.mode == Mode::Collections {
-                return self.metadata(field);
+            if let Mode::Collections(root) = self.slots.mode {
+                return self.collection(root, field);
             }
             let (path, cell) = CellPath::resolve(self.types, self.body, field)?;
             (Location::Path(path), cell)
@@ -435,14 +444,14 @@ impl<'tcx> RcSlots<'tcx> {
         Self::scan(types, body, def.did(), Mode::Rc, &mut HashSet::new())
     }
 
-    // A partial view can omit live Cell fields. Allow mixed records here
-    // only if every use is a proven Cell operation or forwards this holder.
-    pub(crate) fn prove_cells(
+    // Partial views can omit live Cell and collection fields. Require
+    // every receiver use to follow the same protocol, including callees.
+    pub(crate) fn prove_fields(
         types: &Types<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         receiver: Ty<'tcx>,
     ) -> Option<Self> {
-        let ty::Ref(_, owner, hir::Mutability::Not) = *receiver.kind() else {
+        let ty::Ref(_, owner, root) = *receiver.kind() else {
             return None;
         };
         let ty::Adt(def, args) = *owner.kind() else {
@@ -451,15 +460,19 @@ impl<'tcx> RcSlots<'tcx> {
         if !def.did().is_local() || !def.is_struct() || !args.is_empty() {
             return None;
         }
-        Self::scan(types, body, def.did(), Mode::Cells, &mut HashSet::new()).or_else(|| {
-            Self::scan(
-                types,
-                body,
-                def.did(),
-                Mode::Collections,
-                &mut HashSet::new(),
-            )
-        })
+        if !root.is_mut()
+            && let Some(slots) =
+                Self::scan(types, body, def.did(), Mode::Cells, &mut HashSet::new())
+        {
+            return Some(slots);
+        }
+        Self::scan(
+            types,
+            body,
+            def.did(),
+            Mode::Collections(root),
+            &mut HashSet::new(),
+        )
     }
 
     fn scan(
@@ -478,8 +491,8 @@ impl<'tcx> RcSlots<'tcx> {
         let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind else {
             return None;
         };
-        if mode == Mode::Collections
-            && (mutability.is_mut()
+        if let Mode::Collections(root) = mode
+            && (mutability != root
                 || track_caller(types.tcx, first.hir_id.owner.def_id.to_def_id()))
         {
             return None;
@@ -516,9 +529,14 @@ impl<'tcx> RcSlots<'tcx> {
         }
         // Existing snapshots and field summaries take priority. Forwarders
         // only reach this point when each callee needed a live projection.
-        if mode == Mode::Collections
+        if let Mode::Collections(root) = mode
             && slots.forwards.is_empty()
-            && types.input_type(body, 0, receiver, None).is_ok()
+            && (types.input_type(body, 0, receiver, None).is_ok()
+                || root.is_mut()
+                    && !slots
+                        .operations
+                        .values()
+                        .any(|op| matches!(op.action, Action::Clear)))
         {
             return None;
         }
@@ -541,7 +559,8 @@ impl<'tcx> RcSlots<'tcx> {
         let prefix = match self.mode {
             Mode::Rc => "BaRcSlots",
             Mode::Cells => "BaCellSlots",
-            Mode::Collections => "BaCollectionSlots",
+            Mode::Collections(hir::Mutability::Not) => "BaCollectionSlots",
+            Mode::Collections(hir::Mutability::Mut) => "BaCollectionMut",
         };
         let name = format!("{prefix}{}", self.owner.index.as_u32());
         types
@@ -561,6 +580,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (tag, params, output) = match slot.action {
             Action::Get => ("Get", String::new(), format!(" -> {ty}")),
             Action::Set(_) => ("Set", format!(", value: {ty}"), String::new()),
+            Action::Clear => ("Clear", String::new(), " -> bool".into()),
             Action::Presence { .. } => ("Present", String::new(), format!(" -> {ty}")),
             Action::Size { .. } | Action::Len => ("Len", String::new(), format!(" -> {ty}")),
             Action::Cloned(_) => ("Cloned", ", index: u64".into(), format!(" -> {ty}")),
@@ -592,6 +612,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.effects.needs.insert(service.clone());
         let call = format!("{service}.run({token}");
         Ok(match slot.action {
+            // The provider catches unwind around the real clear (including
+            // element destructors). Abort the caller before its next operation.
+            Action::Clear => format!("{{ assert {call}) }}"),
             Action::Size { empty: true } => format!("({call}) == 0u64)"),
             Action::Presence { inverted: true } => format!("(!{call}))"),
             Action::Get | Action::Len | Action::Size { .. } | Action::Presence { .. } => {

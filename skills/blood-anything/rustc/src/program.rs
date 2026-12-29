@@ -4899,8 +4899,11 @@ impl<'tcx> Function<'tcx> {
                     }
                     ref mapped if index == 0
                         && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
-                        && let Some(slots) = crate::lower::RcSlots::prove_cells(types, body, ty) =>
+                        && let Some(slots) = crate::lower::RcSlots::prove_fields(types, body, ty) =>
                     {
+                        if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                            self.effects.mutable.insert(index);
+                        }
                         self.erased_borrows = true;
                         self.params.push((name, slots.input(types)));
                         self.rc_slots = Some(slots);

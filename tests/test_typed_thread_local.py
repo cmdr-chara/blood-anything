@@ -3551,6 +3551,159 @@ pub fn read_item(token: u64, mode: i32, i: u64) -> i32 {
         self.run_owner_host(source, bridge.replace("SPECIAL", instance["name"]),
                             "indexed_read_host.rs", ["indexed_load", "read_item"])
 
+    def test_clear_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
+type Bytes = Rc<RefCell<Vec<u8>>>;
+pub struct Item {
+    id: u8,
+    bytes: Bytes,
+    panic_at: u8,
+}
+impl Drop for Item {
+    fn drop(&mut self) {
+        self.bytes.borrow_mut().push(self.id);
+        assert_ne!(self.id, self.panic_at);
+    }
+}
+pub struct Bin {
+    first: Vec<Item>,
+    queue: VecDeque<Item>,
+    table: HashMap<u8, Item>,
+    keys: HashSet<u8>,
+}
+pub struct Record {
+    bin: Bin,
+    other: Bytes,
+}
+pub fn empty<T: Copy>(s: &mut Record, n: i32, _arg: T) -> Result<usize, i32> {
+    let count = s.bin.first.len();
+    if n == 5 {
+        return Err(n);
+    }
+    s.bin.first.clear();
+    assert!(n != 9);
+    if !s.bin.queue.is_empty() {
+        s.bin.queue.clear();
+    }
+    s.bin.table.clear();
+    s.bin.keys.clear();
+    Ok(count + s.bin.first.len())
+}
+pub fn inner(s: &mut Record, n: i32) -> Result<usize, i32> {
+    empty(s, n, 3u8)
+}
+pub fn outer(s: &mut Record, n: i32) -> Result<usize, i32> {
+    inner(s, n)
+}
+pub fn one(s: &mut Record) {
+    s.bin.first.clear();
+}
+pub fn alias(s: &mut Record) {
+    let b = &mut s.bin;
+    b.first.clear();
+}
+pub fn change(_s: &mut Record, t: &mut Record) {
+    one(t);
+}
+pub struct Mock(Bytes);
+impl Mock {
+    fn clear(&mut self) {
+        panic!("not a collection")
+    }
+}
+pub struct Other {
+    bin: Mock,
+}
+pub fn fake(s: &mut Other) {
+    s.bin.clear();
+}
+pub struct Wrapper(Bin);
+impl std::ops::Deref for Wrapper {
+    type Target = Bin;
+    fn deref(&self) -> &Bin {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Wrapper {
+    fn deref_mut(&mut self) -> &mut Bin {
+        panic!("effect")
+    }
+}
+pub struct Custom {
+    wrapper: Wrapper,
+}
+pub fn hidden(s: &mut Custom) {
+    s.wrapper.first.clear();
+}
+#[track_caller]
+pub fn tracked(s: &mut Record) {
+    s.bin.queue.clear();
+}
+pub struct Simple {
+    bytes: Vec<u8>,
+}
+pub fn visible(s: &mut Simple) {
+    s.bytes.clear();
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("empty", "inner", "outer", "one", "visible"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("alias", "change", "fake", "hidden", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(functions["visible"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "empty"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"fn one\(mut s: (BaCollectionMut\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn access(token: u64, kind: i32) -> u64 = "clear_op"
+}
+"""]
+        layers = []
+        operations = [("first", "Len"), ("first", "Clear"), ("queue", "Len"),
+                      ("queue", "Clear"), ("table", "Clear"), ("keys", "Clear")]
+        for i, (field, action) in enumerate(operations):
+            path = f"Record::bin -> Bin::{field}"
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Access{i}"
+            layers.append(layer)
+            output = "bool" if action == "Clear" else "u64"
+            test = " != 0u64" if action == "Clear" else ""
+            bridge.append(f"""layer {layer}: {service} needs {{ Host }} {{
+                fn run(token: u64) -> {output} {{ Host.access(token, {i}){test} }}
+            }}""")
+        bridge.append(f"""
+@export("reset_fields")
+pub fn reset_fields(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            try {{
+                let value = if mode == 0 {{ empty<u8>(mut s, n, move 3u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(mut s, n, 3u8)? }}
+                    else if mode == 2 {{ inner(mut s, n)? }}
+                    else {{ outer(mut s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "clear_fields_host.rs",
+                            ["reset_fields", "clear_op"])
+
     def test_collection_fields(self):
         source = r"""
 #![allow(dead_code)]
