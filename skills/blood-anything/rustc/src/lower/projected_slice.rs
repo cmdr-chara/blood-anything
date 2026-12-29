@@ -85,6 +85,73 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Keep both calls on the original allocation. The inner method's
     // MIR supplies the checked range. The outer method must project that
     // range through a transparent field or an explicit trait requirement.
+    // A named intermediate reborrow has no separate storage. Both bindings
+    // must be adjacent, and the only use of the first must be the projection.
+    pub(super) fn projected_slice_pair(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        index: usize,
+        local: &'tcx hir::LetStmt<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some(view) = local.init else { return Ok(false) };
+        let PatKind::Binding(hir::BindingMode::NONE, first, _, None) = local.pat.kind else {
+            return Ok(false);
+        };
+        let Some(StmtKind::Let(next)) = block.stmts.get(index + 1).map(|s| s.kind) else {
+            return Ok(false);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = next.pat.kind else {
+            return Ok(false);
+        };
+        let Some(init) = next.init else { return Ok(false) };
+        let E::MethodCall(_, receiver, [], _) = init.kind else { return Ok(false) };
+        if self.expr_local(receiver) != Some(first) || local.els.is_some() || next.els.is_some()
+            || !matches!(self.check.expr_ty(view).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            || self.check.expr_ty(view) != self.check.pat_ty(local.pat)
+            || self.check.expr_ty(init) != self.check.pat_ty(next.pat)
+            || self.check.expr_adjustments(receiver).iter().any(|adj| !matches!(
+                adj.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            ))
+            || !self.single_local_use(block, first)
+            || !self.indexed_write_loop(block, index + 2, key)
+        {
+            return Ok(false);
+        }
+        let Some((base, start, end)) = self.reborrow_slice(view, init, key, lines)? else {
+            return Ok(false);
+        };
+        self.mutable_range_aliases.insert(key, MutableRangeAlias { base, start, end });
+        Ok(true)
+    }
+
+    fn indexed_write_loop(&self, block: &'tcx hir::Block<'tcx>, index: usize, key: hir::HirId) -> bool {
+        let expr = match block.stmts.get(index).map(|s| s.kind) {
+            Some(StmtKind::Expr(e) | StmtKind::Semi(e)) => e,
+            None if let Some(e) = block.expr => e,
+            _ => return false,
+        };
+        let expr = match expr.kind { E::DropTemps(e) => e, _ => expr };
+        let E::Match(head, [outer], MatchSource::ForLoopDesugar) = expr.kind else { return false };
+        let E::Call(_, [range]) = head.kind else { return false };
+        let E::Struct(_, fields, _) = range.kind else { return false };
+        let E::Loop(body, _, LoopSource::ForLoop, _) = outer.body.kind else { return false };
+        let Ok((_, some)) = Self::for_loop_step(body) else { return false };
+        let E::Block(body, None) = some.body.kind else { return false };
+        let [stmt] = body.stmts else { return false };
+        let StmtKind::Semi(assign) = stmt.kind else { return false };
+        let E::Assign(place, _, _) = assign.kind else { return false };
+        let E::Unary(UnOp::Deref, getter) = place.kind else { return false };
+        self.unchecked_slice_method(getter, true).is_some_and(|(base, at)| {
+            self.expr_local(base) == Some(key) && self.check.expr_ty(at) == self.tcx.types.usize
+        }) && fields.iter().any(|field| {
+            matches!(field.expr.kind, E::MethodCall(_, base, [], _)
+                if self.expr_local(base) == Some(key)
+                    && self.check.type_dependent_def_id(field.expr.hir_id)
+                        .is_some_and(|method| self.inherent_slice_method(method, &["len"])))
+        }) && self.local_use_count(block, key) == 2
+    }
+
     pub(super) fn projected_slice_alias(
         &mut self,
         block: &'tcx hir::Block<'tcx>,
@@ -94,27 +161,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         statements: &mut Vec<String>,
     ) -> Result<Option<(String, String, String)>, String> {
         let E::MethodCall(_, view, [], _) = init.kind else { return Ok(None) };
-        let E::MethodCall(_, source, params, _) = view.kind else { return Ok(None) };
-        let ty::Ref(_, wrapper, hir::Mutability::Mut) = *self.check.expr_ty(view).kind() else {
-            return Ok(None);
-        };
-        let ty::Ref(_, out, hir::Mutability::Mut) = *self.check.expr_ty(init).kind() else {
-            return Ok(None);
-        };
-        let ty::Slice(element) = *out.kind() else { return Ok(None) };
-        if self.check.expr_ty_adjusted(view) != self.check.expr_ty(view)
-            || self.check.expr_adjustments(view).iter().any(|a| !matches!(
-                a.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
-            ))
-            || self.expr_local(source).is_none()
-            || self.check.expr_ty(source).is_ref()
-            || self.check.expr_adjustments(source).iter().any(|a| !matches!(a.kind, Adjust::Borrow(_)))
-        {
-            return Ok(None);
-        }
         // The short-lived projection can be loaned to one local consumer.
         // Do not allow storage, capture, rebinding or a borrowed result.
-        let Some(root) = self.place_root(source) else { return Ok(None) };
         let next = match block.stmts.get(index + 1).map(|stmt| stmt.kind) {
             Some(StmtKind::Semi(call) | StmtKind::Expr(call)) => call,
             None if let Some(tail) = block.expr => tail,
@@ -142,6 +190,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !consumed || !self.check.expr_ty(next).is_unit() || !self.single_local_use(block, key) {
             return Ok(None);
         }
+        self.reborrow_slice(view, init, key, statements)
+    }
+
+    fn reborrow_slice(
+        &mut self,
+        view: &'tcx Expr<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        statements: &mut Vec<String>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let E::MethodCall(_, source, params, _) = view.kind else { return Ok(None) };
+        let ty::Ref(_, wrapper, hir::Mutability::Mut) = *self.check.expr_ty(view).kind() else {
+            return Ok(None);
+        };
+        let ty::Ref(_, out, hir::Mutability::Mut) = *self.check.expr_ty(init).kind() else {
+            return Ok(None);
+        };
+        let ty::Slice(element) = *out.kind() else { return Ok(None) };
+        if self.check.expr_ty_adjusted(view) != self.check.expr_ty(view)
+            || [view, source].iter().any(|expr| self.check.expr_adjustments(expr).iter().any(|a| !matches!(
+                a.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            )))
+            || self.expr_local(source).is_none()
+            || self.check.expr_ty(source).is_ref() && !self.fixed_local(source)
+        {
+            return Ok(None);
+        }
+        let Some(root) = self.place_root(source) else { return Ok(None) };
         let resolve = |expr: &Expr<'tcx>| {
             let method = self.check.type_dependent_def_id(expr.hir_id)?;
             let args = self.check.node_args(expr.hir_id);

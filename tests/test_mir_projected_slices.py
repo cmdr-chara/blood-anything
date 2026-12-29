@@ -120,6 +120,36 @@ pub fn zipped(mut b: Buffer, i: usize, mut src: Vec<u8>) -> Buffer {
     }
     b
 }
+pub fn indexed(b: &mut Buffer, i: usize) {
+    unsafe {
+        let pixel = b.at(i);
+        let values = pixel.values();
+        for j in 0..values.len() {
+            *values.get_unchecked_mut(j) = (j as u8) + 17;
+        }
+    }
+}
+pub fn indexed_again(b: &mut Buffer, i: usize) {
+    unsafe {
+        let pixel = b.at(i);
+        let values = pixel.values();
+        for j in 0..values.len() {
+            *values.get_unchecked_mut(j) = j as u8;
+        }
+        values[0] = 31;
+    }
+}
+pub fn indexed_capture(b: &mut Buffer, i: usize) {
+    unsafe {
+        let pixel = b.at(i);
+        let values = pixel.values();
+        for j in 0..values.len() {
+            *values.get_unchecked_mut(j) = j as u8;
+        }
+        let mut change = || values[0] = 31;
+        change();
+    }
+}
 pub fn save_item(mut b: Buffer, i: usize, mut src: Vec<u8>) -> Buffer {
     let mut saved = None;
     let a = b.at(i).values();
@@ -164,7 +194,8 @@ pub fn capture(mut b: Buffer, i: usize, v: u8) -> Buffer {
 """
         self.assertCountEqual(
             self.translate(dependency, app),
-            ["twice", "delayed", "shift", "capture", "save_item", "capture_item"],
+            ["twice", "delayed", "shift", "capture", "save_item", "capture_item",
+             "indexed_again", "indexed_capture"],
         )
         (self.app / "src/main.rs").write_text("""
 fn main() {
@@ -173,15 +204,18 @@ fn main() {
         println!("{:?}", viewapp::update(b, i, 40).data);
         let b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
         println!("{:?}", viewapp::zipped(b, i, vec![42; i+1]).data);
+        let mut b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
+        viewapp::indexed(&mut b, i);
+        println!("{:?}", b.data);
     }
 }
 """)
         results = subprocess.check_output(
             ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app, text=True,
         ).splitlines()
-        self.assertEqual(len(results), 6)
+        self.assertEqual(len(results), 9)
         tests = ["namespace baport"]
-        for i, (expected, zipped) in enumerate(zip(results[::2], results[1::2])):
+        for i, (expected, zipped, indexed) in enumerate(zip(results[::3], results[1::3], results[2::3])):
             tests.append(f"""
 test "array at offset {i}" {{
     let b = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
@@ -193,6 +227,10 @@ test "array at offset {i}" {{
     let written = zipped(move owner, {i}, move src)
     let wanted: Vec<u8> = {zipped}
     assert written.data == wanted
+    let buf = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
+    indexed(mut buf, {i})
+    let assigned: Vec<u8> = {indexed}
+    assert buf.data == assigned
 }}""")
         (self.port / "array_test.blood").write_text("\n".join(tests))
         native = subprocess.check_output(

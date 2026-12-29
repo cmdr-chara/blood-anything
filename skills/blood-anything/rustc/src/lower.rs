@@ -10197,6 +10197,10 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if self.projected_slice_pair(b, statement_index, local, &mut lines)? {
+                        statements.next();
+                        continue;
+                    }
                     if let Some(call) = self.scoped_view_call(b, statement_index, local)? {
                         lines.extend(call);
                         statements.next();
@@ -13747,6 +13751,25 @@ let {pair} = {value}[{at}].clone()
                 }
                 if let Some(code) = self.projected_slice_index(x, Some(y))? {
                     return Ok(code);
+                }
+                if let E::Unary(UnOp::Deref, getter) = x.kind
+                    && let Some((base, index)) = self.unchecked_slice_method(getter, true)
+                    && matches!(base.kind, E::Path(_))
+                    && let Some(alias) = self.mutable_range_alias(base)
+                    && self.check.expr_ty(index) == self.tcx.types.usize
+                    && self.plain_copy_data(self.check.expr_ty(x))
+                {
+                    // Rust evaluates the value before borrowing the destination.
+                    let suffix = e.hir_id.local_id.as_u32();
+                    let rhs = self.unique_local(format!("baAssigned{suffix}"));
+                    let at = self.unique_local(format!("baAt{suffix}"));
+                    let ty = self.ty(self.check.expr_ty(x))?;
+                    return Ok(block(&[
+                        format!("let {rhs}: {ty} = {}", self.value(y)?),
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {}", alias.length()),
+                        format!("{}[{} + {at}] = {rhs}", alias.base, alias.start),
+                    ]));
                 }
                 if let Some(code) = self.byte_cursor_assignment(x, y)? {
                     return Ok(code);

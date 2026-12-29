@@ -8135,7 +8135,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }) = machine.alias_shapes.borrow_mut().remove(&mir::RETURN_PLACE) else {
                 return Err("unproven mutable slice owner".into());
             };
-            let ty::Adt(def, params) = *receiver_ty.kind() else {
+            let ty::Adt(def, params) = *expected_receiver.kind() else {
                 return Err("mutable slice receiver".into());
             };
             // Only an owned Vec field of the receiver can carry the range

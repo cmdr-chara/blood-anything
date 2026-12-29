@@ -426,6 +426,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Count paths before lowering. Some discarded expressions never reach
     // expr(), and a capture in a closure is also a use of the local.
     pub(super) fn single_local_use(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        self.local_use_count(block, key) == 1
+    }
+
+    pub(super) fn local_use_count(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> usize {
         struct Uses<'a, 'tcx> {
             tcx: TyCtxt<'tcx>,
             check: &'a ty::TypeckResults<'tcx>,
@@ -447,7 +451,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let mut uses = Uses { tcx: self.tcx, check: &self.check, key, count: 0 };
         hir::intravisit::walk_block(&mut uses, block);
-        uses.count == 1
+        uses.count
     }
 
     // Prove the raw-pointer chain `slice.as_mut_ptr().cast::<P>()`, where

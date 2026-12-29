@@ -21,7 +21,7 @@ use imageproc::{
     },
     drawing::{flood_fill, flood_fill_mut},
     filter::{filter, filter_clamped, gaussian_blur_f32, horizontal_filter, laplacian_filter,
-             separable_filter, separable_filter_equal, sharpen3x3, vertical_filter},
+             median_filter, separable_filter, separable_filter_equal, sharpen3x3, vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     gradients::{horizontal_prewitt, horizontal_scharr, horizontal_sobel,
                 vertical_prewitt, vertical_scharr, vertical_sobel},
@@ -61,6 +61,7 @@ where
     emit("filter", &filtered);
     let clamped: Image<P> = filter_clamped::<P, f32, u8>(img, Kernel::new(&weights, 2, 2));
     emit("filter_clamped", &clamped);
+    emit("median_filter", &median_filter(img, 2, 1));
     emit("patch", patch);
     let (width, height) = img.dimensions();
     let (x, y) = (width / 2, height / 2);
@@ -264,6 +265,9 @@ def tests_from_rust(results):
             extra = ", 1.0f32"
         elif name == "sharpen3x3":
             call = name
+        elif name == "median_filter":
+            call = f"median_filter<{pixel}>"
+            extra = ", 2u32, 1u32"
         elif name == "laplacian_filter" or name.endswith(("_prewitt", "_scharr", "_sobel")):
             call = name
             channel = "i16"
@@ -337,7 +341,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("listed=0 picked=336 executed=336 passed=336 failed=0 skipped=0 refused=0", native)
+            self.assertIn("listed=0 picked=348 executed=348 passed=348 failed=0 skipped=0 refused=0", native)
 
             rust = subprocess.run(
                 ["cargo", "run", "--quiet", "--", "callback"], cwd=root, text=True, capture_output=True,
