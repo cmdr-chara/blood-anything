@@ -2544,11 +2544,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if !scalar(left.ty) || left.ty != right.ty {
                         return Err("mir cmp operator type".into());
                     }
+                    // The operands are bound once in the enclosing block:
+                    // the comparison mentions each twice, and duplicating
+                    // the text would duplicate whatever evaluation produced
+                    // it. NaN and floats never reach here — the gate above
+                    // accepts only exact scalar types.
                     let ordering = self.lower.ty(dest_ty)?;
+                    let left_name = self.lower.unique_local("baMirCmpL".into());
+                    let right_name = self.lower.unique_local("baMirCmpR".into());
                     return Ok(self.value(
                         format!(
-                            "(if {} < {} {{ {ordering}.Less }} else {{ (if {} == {} {{ {ordering}.Equal }} else {{ {ordering}.Greater }}) }})",
-                            left.text, right.text, left.text, right.text
+                            "{{ let {left_name} = {}; let {right_name} = {}; if {left_name} < {right_name} {{ {ordering}.Less }} else {{ (if {left_name} == {right_name} {{ {ordering}.Equal }} else {{ {ordering}.Greater }}) }} }}",
+                            left.text, right.text
                         ),
                         dest_ty,
                     ));
@@ -7284,7 +7291,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 // one. Deallocation-only destruction (Vec and
                                 // the adapters) is invisible in Blood, so only
                                 // a real Drop impl disqualifies.
-                                && !matches!(data.kind(), ty::Adt(def, _) if def.has_dtor(self.tcx()))
+                                && !self.lower.program.types.has_observable_drop(
+                                    input.ty,
+                                    ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                                )
                                 && self.machine_local_invariant(place.local)
                                 && env.get(&place.local).is_some_and(|slot| {
                                     // Only an actual machine slot is invariant:
