@@ -1,5 +1,4 @@
-//! Reading the original key creates a fresh strong reference. Only the
-//! caller that returns it directly can currently consume this result.
+//! Reading the original key creates a fresh strong reference.
 use super::*;
 use crate::program::direct_tail;
 
@@ -8,7 +7,13 @@ enum Access {
     Direct,
     Shared,
     Optional,
-    InsertDefault,
+    Insert(Initializer),
+}
+
+#[derive(PartialEq)]
+enum Initializer {
+    Default,
+    Constructor { method: DefId, cell: bool },
 }
 
 pub(crate) struct ThreadLoad {
@@ -161,8 +166,8 @@ fn prove_clone<'tcx>(
         };
         (source, access, "borrow")
     } else if types.option_payload(stored) == Some(output) {
-        let guard = default_slot(types, check, source, output)?;
-        (guard, Access::InsertDefault, "borrow_mut")
+        let (guard, init) = lazy_slot(types, check, source, output)?;
+        (guard, Access::Insert(init), "borrow_mut")
     } else {
         return None;
     };
@@ -205,15 +210,15 @@ fn clone_item<'tcx>(
         && check.expr_adjustments(callback).is_empty()
 }
 
-// Only a resolved Default::default function item has no captures, no
-// observable construction and no drop on a hit. On a miss the provider
-// must run this exact Default implementation while holding the RefMut.
-fn default_slot<'tcx>(
+// Evaluation of the initializer argument itself must be inert, including
+// on a hit. On a miss the provider must run the selected construction
+// under the same RefMut and leave the slot empty on unwind.
+fn lazy_slot<'tcx>(
     types: &Types<'tcx>,
     check: &TypeckResults<'tcx>,
     source: &'tcx Expr<'tcx>,
     output: Ty<'tcx>,
-) -> Option<&'tcx Expr<'tcx>> {
+) -> Option<(&'tcx Expr<'tcx>, Initializer)> {
     let tcx = types.tcx;
     let E::MethodCall(_, slot, args, _) = source.kind else {
         return None;
@@ -223,7 +228,7 @@ fn default_slot<'tcx>(
         return None;
     }
     match (tcx.item_name(method).as_str(), args) {
-        ("get_or_insert_default", []) => Some(slot),
+        ("get_or_insert_default", []) => Some((slot, Initializer::Default)),
         ("get_or_insert_with", [init]) if matches!(init.kind, E::Path(_)) => {
             let ty::FnDef(id, args) = *check.expr_ty(init).kind() else {
                 return None;
@@ -231,13 +236,170 @@ fn default_slot<'tcx>(
             (tcx.is_diagnostic_item(sym::default_fn, id)
                 && tcx.erase_and_anonymize_regions(args.skip_binder().type_at(0)) == output
                 && check.expr_adjustments(init).is_empty())
-            .then_some(slot)
+            .then_some((slot, Initializer::Default))
+        }
+        ("get_or_insert_with", [init]) if let E::Closure(closure) = init.kind => {
+            let body = tcx.hir_body(closure.body);
+            if !body.params.is_empty() || !check.expr_adjustments(init).is_empty() {
+                return None;
+            }
+            let mut value = body.value;
+            while let E::Block(_, None) = value.kind {
+                value = direct_tail(value)?;
+            }
+            let inner = unwrap_new(tcx, check, value, sym::Rc)?;
+            let payload = types.rc_target(output)?;
+            let cell = payload
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_diagnostic_item(sym::RefCell, def.did()));
+            let contents = if cell {
+                unwrap_new(tcx, check, inner, sym::RefCell)?
+            } else {
+                inner
+            };
+            let E::Call(factory, []) = contents.kind else {
+                return None;
+            };
+            let E::Path(ref path) = factory.kind else {
+                return None;
+            };
+            let Res::Def(DefKind::AssocFn, method) = check.qpath_res(path, factory.hir_id) else {
+                return None;
+            };
+            let result = check.expr_ty(contents);
+            if !check.expr_adjustments(contents).is_empty() || track_caller(tcx, method) {
+                return None;
+            }
+            // A concrete inherent fn returning Self is determined by the
+            // key's payload type and the method. Exclude generic arguments
+            // that could select a different implementation for the same key.
+            if !tcx.is_diagnostic_item(sym::default_fn, method)
+                && (tcx.trait_of_assoc(method).is_some()
+                    || tcx.generics_of(method).count() != 0
+                    || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != result)
+            {
+                return None;
+            }
+            Some((slot, Initializer::Constructor { method, cell }))
         }
         _ => None,
     }
 }
 
+fn unwrap_new<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+    item: rustc_span::Symbol,
+) -> Option<&'tcx Expr<'tcx>> {
+    let E::Call(ctor, [value]) = expr.kind else {
+        return None;
+    };
+    let E::Path(ref path) = ctor.kind else {
+        return None;
+    };
+    let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, ctor.hir_id) else {
+        return None;
+    };
+    let owner = tcx
+        .type_of(tcx.impl_of_assoc(id)?)
+        .skip_binder()
+        .ty_adt_def()?;
+    (tcx.is_diagnostic_item(item, owner.did())
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.item_name(id).as_str() == "new"
+        && check.expr_adjustments(expr).is_empty())
+    .then_some(value)
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // The temporary Rc lives to the end of the full expression. Only
+    // inert scalar operations may intervene between copying the field
+    // and dropping first the Ref, then the strong owner.
+    pub(in crate::lower) fn thread_owner_field(
+        &mut self,
+        field: &'tcx Expr<'tcx>,
+        guard: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, handle, [], _) = guard.kind else {
+            return Ok(None);
+        };
+        let E::Call(callee, []) = handle.kind else {
+            return Ok(None);
+        };
+        let E::Path(ref path) = callee.kind else {
+            return Ok(None);
+        };
+        let Res::Def(DefKind::Fn, id) = self.check.qpath_res(path, callee.hir_id) else {
+            return Ok(None);
+        };
+        let key = Key::original(id);
+        let Some(function) = self.program.functions.get(&key) else {
+            return Ok(None);
+        };
+        let Some(load) = &function.thread_load else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let types = &self.program.types;
+        let value = self.check.expr_ty(field);
+        let body = tcx.hir_body_owned_by(self.id.expect_local());
+        let read = direct_tail(body.value)
+            .and_then(|e| crate::types::views::snapshot_field(tcx, self.check.raw, e));
+        let payload =
+            types.rc_guard_payload(self.check.raw, guard, self.check.expr_ty(handle), "borrow");
+        if read.is_none_or(|e| e.hir_id != field.hir_id)
+            || payload != Some(self.check.expr_ty_adjusted(guard))
+            || !payload
+                .and_then(|ty| ty.ty_adt_def())
+                .is_some_and(|def| def.is_struct())
+            || !(scalar(value) || value.is_floating_point())
+            || !self.check.expr_adjustments(field).is_empty()
+            || !function.params.is_empty()
+            || tcx.generics_of(id).count() != 0
+            || track_caller(tcx, id)
+            || load.access == Access::Optional
+        {
+            return Err("unproved temporary thread-local owner projection".into());
+        }
+        let index = self.check.field_index(field.hir_id);
+        let service = format!(
+            "BaThreadField{}Key{}",
+            index.as_usize(),
+            load.key.index.as_u32()
+        );
+        if self.unique_local(service.clone()) != service {
+            return Err("thread-local projection service name collision".into());
+        }
+        let E::Field(_, name) = field.kind else {
+            unreachable!()
+        };
+        let method = format!("read_{}", name.name);
+        let owner = load.output(types);
+        let result = self.ty(value)?;
+        // The provider takes ownership even on conflict. It borrows the
+        // pointee of this ticket, never consulting the key a second time.
+        let decl = format!(
+            "pub service {service} {{\n    fn {method}(move owner: {owner}) -> Option<{result}>;\n}}"
+        );
+        types
+            .witness_declarations
+            .borrow_mut()
+            .entry(service.clone())
+            .or_insert(decl);
+        self.effects.needs.insert(service.clone());
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![],
+        });
+        let projected = self.unique_local("baProjected".into());
+        Ok(Some(format!(
+            "match {service}.{method}(move {}()) {{ .Some({projected}) => {projected}, .None => {{ assert false }} }}",
+            function.name
+        )))
+    }
+
     pub(in crate::lower::thread_local) fn load_owner(
         &mut self,
         key: DefId,
@@ -250,10 +412,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
-        let prefix = match proof.access {
-            Access::Direct => "BaThreadRetain",
-            Access::InsertDefault => "BaThreadDefault",
-            _ => "BaThreadLoad",
+        let (prefix, insert) = match proof.access {
+            Access::Direct => ("BaThreadRetain".into(), None),
+            Access::Insert(Initializer::Default) => {
+                ("BaThreadDefault".into(), Some("insert_default".into()))
+            }
+            Access::Insert(Initializer::Constructor { method, cell }) => {
+                let factory = self.tcx.item_name(method);
+                let wrapper = if cell { "rc_cell" } else { "rc" };
+                let prefix = format!(
+                    "BaThreadInit{}_{}_Key",
+                    method.krate.as_u32(),
+                    method.index.as_u32()
+                );
+                (prefix, Some(format!("insert_{wrapper}_{factory}")))
+            }
+            _ => ("BaThreadLoad".into(), None),
         };
         let service = format!("{prefix}{}", key.index.as_u32());
         if self.unique_local(service.clone()) != service {
@@ -262,13 +436,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = owner_type(&self.program.types, key, false);
         // A conflict traps in borrow before a guard is installed. For
         // optional slots false means a successfully borrowed empty slot.
-        let acquire = match proof.access {
-            Access::Direct => None,
-            Access::Shared => Some("fn borrow();"),
-            Access::Optional => Some("fn borrow() -> bool;"),
-            Access::InsertDefault => {
-                Some("fn borrow_mut() -> bool;\n    fn insert_default() -> bool;")
-            }
+        let acquire = match &insert {
+            Some(method) => Some(format!(
+                "fn borrow_mut() -> bool;\n    fn {method}() -> bool;"
+            )),
+            None if proof.access == Access::Direct => None,
+            None if proof.access == Access::Optional => Some("fn borrow() -> bool;".to_owned()),
+            None => Some("fn borrow();".to_owned()),
         };
         let retain = format!("fn retain() -> {owner};");
         let methods = match acquire {
@@ -297,12 +471,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 release,
                 format!("if {present} {{ .Some(move {service}.retain()) }} else {{ .None }}"),
             ]
-        } else if proof.access == Access::InsertDefault {
+        } else if let Some(method) = insert {
             // Report an initializer panic after releasing the guard. Blood
             // traps do not guarantee execution of deferred statements.
             let ready = self.unique_local("baReady".into());
             return Ok(Some(block(&[
-                format!("let {ready} = {service}.borrow_mut() || {service}.insert_default()"),
+                format!("let {ready} = {service}.borrow_mut() || {service}.{method}()"),
                 format!("if !{ready} {{ {service}.release() }}"),
                 format!("assert {ready}"),
                 release,

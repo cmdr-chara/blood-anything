@@ -40,7 +40,7 @@ pub(crate) fn snapshot_literal<'tcx>(
 // Follow one unconditional read through built-in scalar operations. A literal
 // on either side cannot observe the borrow. Leave the surrounding expression
 // to normal lowering so the snapshot check stays at the field access.
-fn snapshot_field<'tcx>(
+pub(crate) fn snapshot_field<'tcx>(
     tcx: ty::TyCtxt<'tcx>,
     check: &ty::TypeckResults<'tcx>,
     mut expr: &'tcx hir::Expr<'tcx>,
@@ -183,7 +183,7 @@ impl<'tcx> Types<'tcx> {
         Some((receiver, payload))
     }
 
-    pub(super) fn rc_guard_payload(
+    pub(crate) fn rc_guard_payload(
         &self,
         check: &ty::TypeckResults<'tcx>,
         guard: &'tcx hir::Expr<'tcx>,

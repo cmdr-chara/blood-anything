@@ -904,6 +904,138 @@ pub fn fetch(mode: i32) -> u64 {
         self.run_owner_host(source, bridge.replace("KEY", key).replace("GETTER", getter["name"]),
                             "rc_direct_host.rs", ["fetch", "retain_one"])
 
+    def test_temporary_rc_field(self):
+        source = r"""
+use std::{cell::{Cell, RefCell}, rc::Rc};
+type Handle = Rc<RefCell<State>>;
+#[derive(Default)]
+pub struct State { age: i32, debug: bool, bytes: Vec<u8> }
+impl State {
+    fn seeded() -> Self {
+        SLOT.with(|s| assert!(s.try_borrow().is_err()));
+        COUNT.set(COUNT.get() + 1);
+        if FAIL.get() { panic!("seed failed") }
+        Self { age: -742, debug: true, bytes: vec![0,255,COUNT.get()] }
+    }
+    #[track_caller]
+    fn located() -> Self { State::seeded() }
+    fn generic<const N: u8>() -> Self { State::seeded() }
+}
+thread_local! {
+    static SLOT: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    static COUNT: Cell<u8> = const { Cell::new(0) };
+    static FAIL: Cell<bool> = const { Cell::new(false) };
+}
+pub fn acquire() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| Rc::new(RefCell::new(State::seeded()))).clone())
+}
+pub fn alternate() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| { Rc::new(RefCell::new(State::default())) }).clone())
+}
+pub fn years() -> i32 { acquire().borrow().age }
+pub fn other() -> i32 { alternate().borrow().age }
+pub fn flag() -> bool { !acquire().borrow().debug }
+pub fn numeric() -> f32 { acquire().borrow().age as f32 }
+pub fn tagged<T: Copy>(_value: T) -> i32 { acquire().borrow().age }
+pub fn inner(n: u8) -> i32 { tagged(n) }
+pub fn outer(n: u8) -> i32 { inner(n) }
+pub fn checked(n: u8) -> Result<i32, u8> {
+    if n == 0 { return Err(55) }
+    Ok(outer(n))
+}
+struct Decoy;
+impl Decoy { fn new(state: State) -> RefCell<State> { COUNT.set(0); RefCell::new(state) } }
+pub fn impostor() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| Rc::new(Decoy::new(State::seeded()))).clone())
+}
+pub fn location() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| Rc::new(RefCell::new(State::located()))).clone())
+}
+pub fn generic_factory() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| Rc::new(RefCell::new(State::generic::<9>()))).clone())
+}
+pub fn sibling() -> Handle {
+    SLOT.with(|s| s.borrow_mut().get_or_insert_with(|| {
+        COUNT.set(0);
+        Rc::new(RefCell::new(State::seeded()))
+    }).clone())
+}
+pub fn writable() -> i32 { acquire().borrow_mut().age }
+pub fn ignored() { acquire(); }
+pub fn intervening() -> bool { acquire().borrow().age == years() }
+pub fn owned() -> Vec<u8> { acquire().borrow().bytes.clone() }
+pub fn two_fields() -> bool { acquire().borrow().age == alternate().borrow().age }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("acquire", "alternate", "years", "other", "flag", "numeric",
+                     "tagged", "inner", "outer", "checked"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("impostor", "location", "generic_factory", "sibling", "writable",
+                     "ignored", "intervening", "owned", "two_fields"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        seeded, = functions["acquire"]["needs"]
+        alternate, = functions["alternate"]["needs"]
+        self.assertNotEqual(seeded, alternate)
+        key = re.fullmatch(r"BaThreadInit\d+_\d+_Key(\d+)", seeded)[1]
+        self.assertTrue(alternate.endswith("Key" + key))
+        bridge = r"""
+namespace baport
+extern service Host { fn op(mode: i32, ticket: u64) -> i64 = "op" }
+layer Age: BaThreadField0KeyKEY needs { Host } {
+    fn read_age(move owner: BaOpaqueThreadOwnerKEY) -> Option<i32> {
+        let BaOpaqueThreadOwnerKEY { ticket: id } = move owner
+        let result = Host.op(5, id)
+        if result == 4294967296i64 { .None } else { .Some(result.to_i32()) }
+    }
+}
+layer DebugFlag: BaThreadField1KeyKEY needs { Host } {
+    fn read_debug(move owner: BaOpaqueThreadOwnerKEY) -> Option<bool> {
+        let BaOpaqueThreadOwnerKEY { ticket: id } = move owner
+        let result = Host.op(6, id)
+        if result == 4294967296i64 { .None } else { .Some(result != 0i64) }
+    }
+}
+"""
+        for service, method, op in [(seeded, "seeded", 1), (alternate, "default", 2)]:
+            bridge += f"""
+layer Init{op}: {service} needs {{ Host }} {{
+    fn borrow_mut() -> bool {{
+        let result = Host.op(0, 0u64)
+        assert result >= 0i64
+        result == 1i64
+    }}
+    fn insert_rc_cell_{method}() -> bool {{ Host.op({op}, 0u64) == 1i64 }}
+    fn retain() -> BaOpaqueThreadOwnerKEY {{
+        BaOpaqueThreadOwnerKEY {{ ticket: Host.op(3, 0u64).to_u64() }}
+    }}
+    fn release() {{ assert Host.op(4, 0u64) == 0i64 }}
+}}
+"""
+        bridge += r"""
+@export("project")
+pub fn project(mode: i32) -> i32 {
+    provide { Host } {
+        provide { Age, DebugFlag, Init1, Init2 } {
+            if mode == 0 { return years() }
+            if mode == 1 { return other() }
+            if mode == 2 { return if flag() { 1 } else { 0 } }
+            if mode == 3 { return numeric().to_i32() }
+            if mode == 4 { return tagged<u8>(move 255u8) }
+            if mode == 5 { return SPECIAL(255u8) }
+            if mode == 6 { return outer(255u8) }
+            checked(if mode == 7 { 0u8 } else { 1u8 }) catch {
+                BaError0 { value: error } => error.to_i32()
+            }
+        }
+    }
+}
+"""
+        self.run_owner_host(source, bridge.replace("KEY", key).replace("SPECIAL", instance["name"]),
+                            "rc_field_host.rs", ["project", "op"])
+
     def test_thread_local_vector_transfer(self):
         source = r"""
 use std::cell::RefCell;
