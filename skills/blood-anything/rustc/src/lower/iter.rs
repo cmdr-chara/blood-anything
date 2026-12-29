@@ -9947,6 +9947,41 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
 
             // The right-hand iterator is constructed after the mutable
             // chunks. Both exact iterators discard their own remainder.
+            if let Some((target, input, right)) = zipped_chunks {
+                let reversed = self.iterator_method(right, "rev");
+                let chunks = match right.kind {
+                    E::MethodCall(_, inner, [], _) if reversed => inner,
+                    _ => right,
+                };
+                if let Some((other_base, other_width, _)) = self.direct_mutable_exact_chunks_parts(chunks) {
+                    let PatKind::Binding(hir::BindingMode::NONE, left_key, _, None) = target.kind else {
+                        return Err("mutable chunk zip binding".into());
+                    };
+                    let PatKind::Binding(hir::BindingMode::NONE, right_key, _, None) = input.kind else {
+                        return Err("mutable chunk zip binding".into());
+                    };
+                    let (right_chunk, count, _) = self.mutable_chunk_setup(
+                        other_base, other_width, false, chunks.hir_id.local_id.as_u32(), &mut setup,
+                    )?.ok_or("mutable chunk zip payload")?;
+                    // Rust proves the loans disjoint. Only use offsets from
+                    // checked windows, so neither owner is borrowed twice.
+                    if chunk.window.is_none() || right_chunk.window.is_none() {
+                        return Err("mutable chunk zip windows".into());
+                    }
+                    let limit = self.zip_length(source, &total, &count, None, &mut setup)?;
+                    // Reverse from the original right count, before zip truncation.
+                    let index = if reversed { format!("{count} - 1 - {current}") } else { current.clone() };
+                    steps.push(format!("let {}: u64 = {index}", right_chunk.at));
+                    self.mutable_range_aliases.insert(left_key, chunk.exact_window());
+                    self.mutable_range_aliases.insert(right_key, right_chunk.exact_window());
+                    let body = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                    self.mutable_range_aliases.remove(&left_key);
+                    self.mutable_range_aliases.remove(&right_key);
+                    steps.push(body?);
+                    setup.push(format!("while {at} < {limit} {}", block(&steps)));
+                    return Ok(block(&setup));
+                }
+            }
             let (index_pat, chunk_pat) = if let Some((target, input, right)) = zipped_chunks {
                 let mut right_steps = Vec::new();
                 let mut right_item = current.clone();

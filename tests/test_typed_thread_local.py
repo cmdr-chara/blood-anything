@@ -601,6 +601,122 @@ test "separate Copy cells" {
                                           self.root / "native"], cwd=self.port, text=True)
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_move_thread_local_rc(self):
+        source = r"""
+use std::{cell::RefCell, rc::Rc};
+pub struct Payload(Vec<u8>);
+type Handle = Rc<RefCell<Payload>>;
+type Callback = Rc<dyn Fn(u8) -> u8>;
+thread_local! {
+    static SLOT: RefCell<Option<Handle>> = const { RefCell::new(None) };
+    static RAW: RefCell<Handle> = RefCell::new(Rc::new(RefCell::new(Payload(vec![]))));
+    static CALLBACK: RefCell<Option<Callback>> = const { RefCell::new(None) };
+}
+pub fn register(cb: Callback) { CALLBACK.with(|slot| *slot.borrow_mut() = Some(cb)); }
+pub fn convert(cb: Rc<fn(u8) -> u8>) { CALLBACK.with(|slot| *slot.borrow_mut() = Some(cb)); }
+pub fn install(value: Handle) { SLOT.with(|slot| *slot.borrow_mut() = Some(value)); }
+pub fn set(next: Option<Handle>) { SLOT.with(move |cell| { *cell.borrow_mut() = next; }) }
+pub fn raw(value: Handle) { RAW.with(|s| *s.borrow_mut() = value) }
+pub fn tagged<T: Copy>(h: Handle, tag: T) -> T { install(h); tag }
+pub fn call(h: Handle, tag: u8) -> u8 { tagged(h, tag) }
+pub fn relay(h: Handle, tag: u8) -> u8 { call(h, tag) }
+pub fn checked(h: Handle, tag: u8) -> Result<u8,u8> {
+    install(h);
+    if tag == 0 { Err(tag) } else { Ok(tag) }
+}
+pub fn conditional(h: Handle, flag: bool) { if flag { install(h); } }
+pub fn effect(h: Handle) { SLOT.with(|s| { set(None); *s.borrow_mut() = Some(h) }); }
+pub fn indirect(h: Handle) { let k = &SLOT; k.with(|s| *s.borrow_mut() = Some(h)); }
+pub fn cloned(h: Handle) { SLOT.with(|s| *s.borrow_mut() = Some(h.clone())); }
+pub fn before(h: Handle) { set(None); install(h) }
+pub fn argument(h: Handle) { call(h, { set(None); 5 }); }
+pub fn custom(h: Handle) { SLOT.with(|s| *s.borrow_mut() = wrap(h)) }
+fn wrap(_: Handle) -> Option<Handle> { None }
+pub fn extra(h: Handle, other: Handle) { install(h); drop(other) }
+#[allow(unconditional_recursion)]
+pub fn recursion(h: Handle) { recursion(h) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("install", "set", "raw", "tagged", "call", "relay", "checked", "register"):
+            self.assertIsNone(functions[name], name)
+        for name in ("conditional", "effect", "indirect", "cloned", "before", "argument",
+                     "custom", "extra", "recursion", "convert"):
+            self.assertTrue(functions[name], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        stores = dict(re.findall(r"fn (\w+)\(.*?needs \{ BaThreadStore(\d+) \}", code))
+        self.assertNotEqual(stores["raw"], stores["install"])
+        for name in ("set", instance["name"], "call", "relay", "checked"):
+            self.assertEqual(stores[name], stores["install"])
+
+        # Only a ticket and scalar results cross the ABI. The provider uses
+        # the same Rust keys as the original calls and consumes each ticket.
+        package = self.port / "package.blood"
+        package.write_text(package.read_text().replace(
+            "\n}", '\n    ffi: Ffi { symbols: ["transfer", "put"] }\n}'))
+        bridge = r"""
+namespace baport
+extern service Host { fn put(key: i32, value: u64) -> i32 = "put" }
+layer Slot: BaThreadStoreSLOT needs { Host } {
+    fn replace(move value: Option<BaOpaqueThreadOwnerSLOT>) {
+        let id: u64 = match value { .None => 0u64, .Some(v) => v.ticket }
+        assert Host.put(0, id) == 1
+    }
+}
+layer Raw: BaThreadStoreRAW needs { Host } {
+    fn replace(move value: BaOpaqueThreadOwnerRAW) {
+        assert Host.put(1, value.ticket) == 1
+    }
+}
+layer CallbackSlot: BaThreadStoreCALLBACK needs { Host } {
+    fn replace(move value: Option<BaOpaqueThreadOwnerCALLBACK>) {
+        let id: u64 = match value { .None => 0u64, .Some(v) => v.ticket }
+        assert Host.put(2, id) == 1
+    }
+}
+@export("transfer")
+pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
+    provide { Host } {
+        provide { Slot, Raw, CallbackSlot } {
+            if mode == 0 {
+                set(move .None)
+            } else if mode == 1 {
+                set(move .Some(move BaOpaqueThreadOwnerSLOT { ticket: id }))
+            } else if mode == 2 {
+                raw(move BaOpaqueThreadOwnerRAW { ticket: id })
+            } else if mode == 8 {
+                register(move BaOpaqueThreadOwnerCALLBACK { ticket: id })
+            } else {
+                let h = BaOpaqueThreadOwnerSLOT { ticket: id }
+                if mode == 3 { return tagged<u8>(move h, move tag).to_i32() }
+                if mode == 4 { return SPECIALIZED(move h, tag).to_i32() }
+                if mode == 5 { return relay(move h, tag).to_i32() }
+                if mode == 6 {
+                    let v = checked(move h, tag) catch { _ => 253u8 }
+                    return v.to_i32()
+                }
+                install(move h)
+            }
+        }
+    }
+    1
+}
+"""
+        (self.port / "bridge.blood").write_text(
+            bridge.replace("SLOT", stores["install"]).replace("RAW", stores["raw"])
+            .replace("CALLBACK", stores["register"]).replace("SPECIALIZED", instance["name"]))
+        subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
+                        "--emit", "staticlib", "-o", self.root / "libowner.a"],
+                       cwd=self.port, check=True)
+        oracle = self.root / "host.rs"
+        oracle.write_text(source + Path(__file__).with_name("rc_thread_host.rs").read_text())
+        exe = self.root / "host"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-L", self.root, "-o", exe], check=True)
+        subprocess.run([exe], check=True)
+
     def test_thread_local_vector_transfer(self):
         source = r"""
 use std::cell::RefCell;

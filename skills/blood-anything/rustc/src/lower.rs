@@ -31,6 +31,7 @@ pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod text;
 mod thread_local;
+pub(crate) use thread_local::ThreadOwner;
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;
@@ -262,6 +263,15 @@ pub(super) struct MutableSliceChunk {
 }
 
 impl MutableSliceChunk {
+    fn exact_window(&self) -> MutableRangeAlias {
+        let start = format!("({})", self.start());
+        MutableRangeAlias {
+            base: self.source.clone(),
+            end: format!("({start} + {})", self.width),
+            start,
+        }
+    }
+
     pub(super) fn start(&self) -> String {
         let start = format!("{} * {}", self.at, self.width);
         if let Some((offset, _)) = &self.window {
@@ -2076,6 +2086,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let window = if let Some(alias) = self.mutable_range_alias(receiver) {
             alias
+        } else if let Some(chunk) = self.mutable_slice_chunk(receiver) {
+            chunk.exact_window()
         } else {
             let mut setup = Vec::new();
             let Some(base) = self.exclusive_place(receiver, &mut setup)? else {

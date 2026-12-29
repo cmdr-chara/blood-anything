@@ -50,6 +50,28 @@ fn mark(log: &mut [u32], at: usize, value: u32) -> usize {
     value as usize
 }
 
+pub fn swap_rows(buf: &mut [u8], stride: usize, mid: usize, log: &mut [u32]) {
+    for row in buf.chunks_exact_mut(stride) {
+        let (left, right) = row.split_at_mut(mid);
+        for (a, b) in left.chunks_exact_mut(mark(log, 0, 3))
+            .zip(right.chunks_exact_mut(mark(log, 1, 2)).rev())
+        {
+            for (x, y) in a.iter_mut().zip(b.iter_mut()) {
+                std::mem::swap(x, y);
+            }
+        }
+    }
+}
+
+pub fn swap_forward(buf: &mut [u8], mid: usize) {
+    let (left, right) = buf.split_at_mut(mid);
+    for (a, b) in left.chunks_exact_mut(2).zip(right.chunks_exact_mut(2)) {
+        for (x, y) in a.iter_mut().zip(b.iter_mut()) {
+            std::mem::swap(y, x);
+        }
+    }
+}
+
 pub fn order_left(dst: &mut [u8], src: &[u8], log: &mut [u32]) {
     for (target, source) in dst
         .chunks_exact_mut(mark(log, 0, 3))
@@ -115,6 +137,14 @@ fn main() {
     order_right(&mut right_dst, &order_src, &mut right_log);
     println!("right={:?}", right_dst);
     println!("rightlog={:?}", right_log);
+
+    let mut pixels = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21];
+    let mut log = [0u32; 3];
+    swap_rows(&mut pixels, 10, 3, &mut log);
+    println!("reversed={:?}", pixels);
+    println!("widths={:?}", log);
+    swap_forward(&mut pixels, 13);
+    println!("forward={:?}", pixels);
 }
 '''
 
@@ -156,6 +186,8 @@ class MutableExactChunkZip(unittest.TestCase):
                 "take_copy",
                 "order_left",
                 "order_right",
+                "swap_rows",
+                "swap_forward",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
 
@@ -200,6 +232,13 @@ test "mutable exact chunk zip" {{
     order_right(mut right_dst, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8], mut right_log)
     assert right_dst == {u8("right")}
     assert right_log == {u32("rightlog")}
+    let pixels = [{", ".join(f"{i}u8" for i in range(1, 22))}]
+    let widths = [0u32, 0u32, 0u32]
+    swap_rows(mut pixels, 10u64, 3u64, mut widths)
+    assert pixels == {u8("reversed")}
+    assert widths == {u32("widths")}
+    swap_forward(mut pixels, 13u64)
+    assert pixels == {u8("forward")}
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
