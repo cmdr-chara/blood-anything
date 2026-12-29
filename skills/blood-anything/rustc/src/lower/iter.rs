@@ -4861,10 +4861,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             && (left_normal.is_integral() && !crate::types::wide_int(left_normal)
                 || left_normal.is_bool()
                 || left_normal.is_char());
-        if !primitive_items {
+        // Parametric items stay projections after normalization: the cross
+        // witness is generic and the signature carries the synthetic Item
+        // parameters it needs. Concrete user types have no representation
+        // for the demand, so they stay an honest TODO.
+        let parametric_items = left_normal == left_item && right_normal == right_item;
+        if !primitive_items && !parametric_items {
             return Err("eq item witness".into());
         }
-        let _ = witness_args;
+        if parametric_items && !primitive_items {
+            self.method_witnesses.push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness_args));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "BaCrossPartialEq".into(),
+                "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
+            );
+        }
         // Witness demand: the conversion needs IntoIterator on each input,
         // the polls need Iterator on each projection. Without propagation the
         // signature emitter never declares the symbolic IntoIter generics.
@@ -4905,11 +4916,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let _ = (left_poll_some, right_poll_some);
         // opaque_iterator_state returns the poll template embedding the
         // cursor local; use it directly.
+        let comparison = if parametric_items && !primitive_items {
+            format!("(BaCrossPartialEq.eq({x}, {y})) == false")
+        } else {
+            format!("{x} != {y}")
+        };
         let body = format!(
-            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {x} != {y} {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
+            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {comparison} {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
             setup = setup.join("\n    ") + "\n    ",
             left_poll = left_poll,
             right_poll = right_poll,
+            comparison = comparison,
         );
         Ok(Some(body))
     }
