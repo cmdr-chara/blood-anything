@@ -462,6 +462,7 @@ pub struct Lower<'a, 'tcx> {
     // take+unwrap: their Rust type is a Box but the blood value is the bare
     // struct, so reboxing and as_mut erasure are exact only for these.
     erased_boxes: HashSet<hir::HirId>,
+    suppress_branch_open: bool,
     branch_loans: HashMap<hir::HirId, BranchLoan<'tcx>>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
@@ -834,6 +835,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
             erased_boxes: HashSet::new(),
+            suppress_branch_open: false,
             branch_loans: HashMap::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
@@ -13157,6 +13159,21 @@ let {pair} = {value}[{at}].clone()
                 }
                 return self.expr(arg);
             }
+            // A `Some(node)` over a proven erased local rebuilds the box the
+            // materialization removed: the blood option stores real boxes.
+            if self.check.expr_ty(arg).is_box()
+                && let E::Path(ref arg_path) = arg.kind
+                && matches!(
+                    self.check.qpath_res(arg_path, arg.hir_id),
+                    Res::Local(key) if self.erased_boxes.contains(&key)
+                )
+                && self.tcx.is_lang_item(
+                    self.tcx.parent(_ctor),
+                    crate::LangItem::OptionSome,
+                )
+            {
+                return Ok(format!("{}.Some(std.Box.new({}))", self.ty(self.check.expr_ty(e).peel_refs())?, self.expr(arg)?));
+            }
         }
         let erased_path = matches!(e.kind, E::Path(ref path)
             if matches!(self.check.qpath_res(path, e.hir_id), Res::Local(key)
@@ -13953,7 +13970,34 @@ let {pair} = {value}[{at}].clone()
                         let pack = &tree.pack;
                         let item_text = self.ty(item)?;
                         let place = self.expr(inner_place)?;
-                        let value = self.expr(y)?;
+                        // A `Some(node)` construction over a proven erased
+                        // local rebuilds the box wrapper exactly here: the
+                        // materialized representation is the bare struct.
+                        let value = if let E::Call(fun, [arg]) = y.kind
+                            && self.check.expr_ty(arg).is_box()
+                            && let E::Path(ref path) = fun.kind
+                            && matches!(
+                                self.check.qpath_res(path, fun.hir_id),
+                                Res::Def(hir::def::DefKind::Ctor(..), _)
+                            )
+                            && let E::Path(ref arg_path) = arg.kind
+                            && matches!(
+                                self.check.qpath_res(arg_path, arg.hir_id),
+                                Res::Local(key) if self.erased_boxes.contains(&key)
+                            )
+                        {
+                            let node_ty = self.check.expr_ty(arg);
+                            let ty::Adt(_, box_args) = node_ty.kind() else {
+                                return Err("branch rows rebox type".into());
+                            };
+                            format!(
+                                "Option<std.Box<{}>>.Some(std.Box.new({}))",
+                                self.ty(box_args.type_at(0))?,
+                                self.expr(arg)?,
+                            )
+                        } else {
+                            self.expr(y)?
+                        };
                         return Ok(format!(
                             "{place} = {pack}<{item_text}>(move {value})"
                         ));
@@ -14407,6 +14451,7 @@ let {pair} = {value}[{at}].clone()
                 let node = self.check.expr_ty_adjusted(x).peel_refs();
                 if let Some(tree) = self.program.types.binary_edge(node, field.name)
                     && !self.rows_param_borrow(e)
+                    && !self.suppress_branch_open
                 {
                     let item = self.tree_item(node)?;
                     let rows = self.unique_local(format!("baBranch{}", e.hir_id.local_id.as_u32()));

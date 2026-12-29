@@ -16731,6 +16731,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             simple
         } {
+            // A take on rows empties the packed vector exactly as the option
+            // take empties its place. The value is materialized through the
+            // open helper so consumers keep the ordinary option shape.
+            if self.rows_represented_place(receiver)
+                && let Some((tree, item)) =
+                    self.program.types.branch_rows(self.check.expr_ty(receiver))
+                && self.inert_place(receiver)
+            {
+                let previous = std::mem::replace(&mut self.suppress_branch_open, true);
+                let rows_place = self.expr(receiver);
+                self.suppress_branch_open = previous;
+                let rows_place = rows_place?;
+                let item_text = self.ty(item)?;
+                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
+                let open = &tree.open;
+                return Ok(block(&[
+                    format!("let {rows} = std.mem.replace(mut {rows_place}, [])"),
+                    format!("{open}<{item_text}>(mut {rows})"),
+                ]));
+            }
             let place = self.expr(receiver)?;
             return self.take_option_place(e.hir_id.local_id.as_u32(), ty, &place);
         }
