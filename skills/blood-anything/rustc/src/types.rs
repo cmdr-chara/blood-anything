@@ -2913,12 +2913,25 @@ impl<'tcx> Types<'tcx> {
                 };
                 if args.types().next().is_some() || args.consts().next().is_some() {
                     let mut params = Vec::new();
+                    let map_adapter = std_iter_adaptor(tcx, ty) == Some("map");
+                    let mut type_index = 0usize;
                     for arg in args {
                         if let Some(value) = arg.as_const() {
                             params.push(self.const_argument(value)?);
                             continue;
                         }
                         let Some(arg) = arg.as_type() else { continue };
+                        type_index += 1;
+                        // std::iter::Map's closure parameter: a blood impl target
+                        // can never mention a function type, so the witness rows
+                        // need the fn pointer wrapped in a nominal struct. The
+                        // construction sites wrap the value in the same struct.
+                        if map_adapter && type_index == 2 && matches!(arg.kind(), ty::FnPtr(..)) {
+                            if let Some(wrapper) = self.map_fnptr_wrapper(arg) {
+                                params.push(wrapper);
+                                continue;
+                            }
+                        }
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
                             if self.slice_iter_element(arg).is_some() {
                                 params.push(self.blood(arg)?);
@@ -3090,6 +3103,46 @@ impl<'tcx> Types<'tcx> {
             }
             _ => Err(format!("unsupported type {ty}")),
         }
+    }
+
+    // The blood rendering of `Map<I, fn(A) -> B>` uses a nominal wrapper
+    // struct for the fn pointer: impl targets can never mention a function
+    // type, so the Iterator witness row for the map type needs a named
+    // struct in the parameter position. The wrapper is only well-formed for
+    // a single Copy input and a Copy output: extracting the fn value and
+    // calling it inside the witness typechecks exactly when nothing affine
+    // can escape through the call. Anything else stays a plain fn type and
+    // the witness synthesis refuses it honestly downstream.
+    pub fn map_fnptr_wrapper(&self, ty: Ty<'tcx>) -> Option<String> {
+        let ty::FnPtr(sig_tys, _) = ty.kind() else {
+            return None;
+        };
+        let sig = sig_tys.skip_binder();
+        let [input] = sig.inputs() else {
+            return None;
+        };
+        if input.is_ref() || sig.output().is_ref() {
+            return None;
+        }
+        if !self.is_copy(*input) || !self.is_copy(sig.output()) {
+            return None;
+        }
+        let input_text = self.blood(*input).ok()?;
+        let output_text = self.blood(sig.output()).ok()?;
+        let sanitize = |text: &str| {
+            text.chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        };
+        let name = format!("BaMapFp_{}_{}", sanitize(&input_text), sanitize(&output_text));
+        let declaration = format!(
+            "@derive(Copy)\npub struct {name} {{ f: fn({input_text}) -> {output_text} }}"
+        );
+        self.witness_declarations
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert(declaration);
+        Some(name)
     }
 
     // Follow stored fields, not arbitrary type arguments (e.g. PhantomData).
