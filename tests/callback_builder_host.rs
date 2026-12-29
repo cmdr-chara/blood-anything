@@ -112,6 +112,31 @@ extern "C" fn step_frame(id: u64, op: i32) -> u64 {
     .unwrap_or(0)
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn save_pair(token: u64, op: i32, data: u32) -> bool {
+    let ctx = unsafe { &mut *(token as *mut Context) };
+    catch_unwind(AssertUnwindSafe(|| match op {
+        0 | 1 => {
+            let code = [Code::First, Code::Other][data as usize];
+            save(ctx, "dup", move |v| v ^ code as u8);
+        }
+        2 | 3 => {
+            let flag = data == 1;
+            save(ctx, if op == 2 { "yes" } else { "no" }, move |v| {
+                if flag { !v } else { v }
+            });
+        }
+        4 | 5 => {
+            let n = u8::try_from(data).unwrap();
+            save(ctx, if op == 4 { "a" } else { "b" }, move |v| {
+                v.wrapping_add(n)
+            });
+        }
+        _ => unreachable!(),
+    }))
+    .is_ok()
+}
+
 fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, Vec<Vec<u8>>) {
     let hooks = Rc::new(RefCell::new(Vec::<Hook>::new()));
     let events = Rc::new(RefCell::new(vec![]));
@@ -149,6 +174,7 @@ fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, V
                 21 | 22 => mixed(&mut ctx, 1u8),
                 23 => mixed_inner(&mut ctx),
                 24 => mixed_outer(&mut ctx),
+                25 => pairs(&mut ctx),
                 _ => unreachable!(),
             }
             assert!(!panic_after);
@@ -179,7 +205,7 @@ fn main() {
     unsafe {
         assert_eq!(blood_thread_enter(), 0);
     }
-    for mode in 0..25 {
+    for mode in 0..26 {
         for fail in 0..8 {
             for panic_after in [true, false] {
                 let expected = run(false, mode, fail, panic_after);

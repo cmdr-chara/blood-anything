@@ -3170,6 +3170,41 @@ pub fn direct_slice(ctx: &mut Context) {
     }
     save(ctx, "end", change);
 }
+#[derive(Clone, Copy)]
+#[repr(i8)]
+pub enum Code { First = -13, Other = 45 }
+pub fn pairs(ctx: &mut Context) {
+    for (key, code) in [("dup", Code::Other), ("dup", Code::First)] {
+        save(ctx, key, move |v| v ^ code as u8);
+    }
+    for (key, flag) in [("yes", true), ("no", false)] {
+        save(ctx, key, move |v| if flag { !v } else { v });
+    }
+    for (key, n) in [("a", 1u8), ("b", 255)] {
+        save(ctx, key, move |v| v.wrapping_add(n));
+    }
+}
+pub fn pair_effect(ctx: &mut Context) {
+    for (key, n) in [("a", { ctx.events.borrow_mut().push(3); 1u8 })] {
+        save(ctx, key, move |v| v ^ n);
+    }
+}
+pub fn pair_extra(ctx: &mut Context, n: u8) {
+    for (key, k) in [("a", 1u8)] {
+        save(ctx, key, move |v| v ^ n ^ k);
+    }
+}
+pub fn pair_wrong(ctx: &mut Context) {
+    for (key, _n) in [("a", true)] {
+        save(ctx, key, move |v| v ^ key.len() as u8);
+    }
+}
+pub fn pair_owned(ctx: &mut Context) {
+    enum NotCopy { Left, Right }
+    for (key, k) in [("a", NotCopy::Left), ("b", NotCopy::Right)] {
+        save(ctx, key, move |v| if matches!(k, NotCopy::Left) { !v } else { v });
+    }
+}
 pub fn direct_slice_effect(ctx: &mut Context) {
     let names: &[&str] = &[CLASS, { ctx.events.borrow_mut().push(0); "dup" }];
     for key in names {
@@ -3372,10 +3407,11 @@ pub fn trait_call(ctx: &mut Context) {
         for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer",
                      "repeated", "repeated_generic", "repeat_inner", "repeat_outer",
                      "direct_hooks", "direct_inner", "direct_outer", "direct_loop", "direct_slice",
-                     "two", "mixed", "mixed_inner", "mixed_outer"):
+                     "two", "mixed", "mixed_inner", "mixed_outer", "pairs"):
             self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
         for name in ("captured", "tracked", "traced", "dependent", "effect",
                      "early_drop", "captured_owner", "replaced_owner",
+                     "pair_effect", "pair_extra", "pair_wrong", "pair_owned",
                      "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
                      "changed_callback", "changed_receiver", "tracked_adapter",
                      "replaced_key", "extra_capture", "computed_key", "early",
@@ -3394,6 +3430,7 @@ pub fn trait_call(ctx: &mut Context) {
         self.assertIn("Owner::add with local::{closure#1}", code)
         self.assertEqual(code.count("Capture the original static label0 by value."), 4)
         self.assertIn("save with direct_loop::{closure#0}", code)
+        self.assertIn("Capture Code::First by declaration index.", code)
         self.assertIn("via wrap_again wrapping wrap_again::{closure#0}\n"
                       "    // via wrap wrapping wrap::{closure#0}\n"
                       "    // Owner::add with flip", code)
@@ -3404,6 +3441,7 @@ extern service Host {
     fn run(ticket: u64, op: i32) -> bool = "run_builder"
     fn save(token: u64, op: i32) -> bool = "save_hook"
     fn step(id: u64, op: i32) -> u64 = "step_frame"
+    fn pair(token: u64, op: i32, data: u32) -> bool = "save_pair"
 }
 """]
         registrations = [
@@ -3498,6 +3536,21 @@ layer Direct{i}: {service} needs {{ Host }} {{
         Host.step(id, -1) == 1u64
     }}
 }}""")
+        paired, = functions["pairs"]["needs"]
+        bridge.append(f"layer Paired: {paired} needs {{ Host }} {{")
+        for i, (key, ty, value) in enumerate([
+            ("dup", "u32", "captured"), ("dup", "u32", "captured"),
+            ("yes", "bool", "if captured { 1u32 } else { 0u32 }"),
+            ("no", "bool", "if captured { 1u32 } else { 0u32 }"),
+            ("a", "u8", "captured.to_u32()"), ("b", "u8", "captured.to_u32()"),
+        ]):
+            bridge.append(f"""
+    fn install{i+1}(token: u64, label0: str, captured: {ty}) -> bool {{
+        assert label0 == "{key}"
+        let data: u32 = {value}
+        Host.pair(token, {i}, data)
+    }}""")
+        bridge.append("}")
         sliced, = functions["direct_slice"]["needs"]
         bridge.append(f"""
 layer Sliced: {sliced} needs {{ Host }} {{
@@ -3518,7 +3571,7 @@ layer Sliced: {sliced} needs {{ Host }} {{
 pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
     let ctx = {context} {{ token: token }}
     provide {{ Host }} {{
-        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced, Two, Mixed }} {{
+        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced, Two, Mixed, Paired }} {{
             if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
             else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
             else if mode == 2 {{ inner(mut ctx) }}
@@ -3543,7 +3596,8 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
             else if mode == 21 {{ mixed<u8>(mut ctx, move 1u8) }}
             else if mode == 22 {{ {mixed["name"]}(mut ctx, 1u8) }}
             else if mode == 23 {{ mixed_inner(mut ctx) }}
-            else {{ mixed_outer(mut ctx) }}
+            else if mode == 24 {{ mixed_outer(mut ctx) }}
+            else {{ pairs(mut ctx) }}
             assert fail == 0
             1
         }}
@@ -3551,7 +3605,7 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
 }}
 """)
         self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
-                            ["build_callbacks", "start_builder", "run_builder", "save_hook", "step_frame"])
+                            ["build_callbacks", "start_builder", "run_builder", "save_hook", "step_frame", "save_pair"])
 
     def test_weak_field_upgrade(self):
         source = r"""

@@ -40,6 +40,7 @@ struct Install<'tcx> {
     labels: &'tcx [Expr<'tcx>],
     callback: DefId,
     captures_label: bool,
+    capture: Option<LoopValue<'tcx>>,
     adapters: Vec<(DefId, DefId)>,
 }
 
@@ -245,9 +246,51 @@ impl<'tcx> Registration<'tcx> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum LoopValue<'tcx> {
+    Literal(&'tcx Expr<'tcx>),
+    Variant(DefId, usize),
+}
+
+impl<'tcx> LoopValue<'tcx> {
+    fn prove(
+        tcx: TyCtxt<'tcx>,
+        check: &TypeckResults<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Option<Self> {
+        let ty = check.expr_ty(value);
+        if !check.expr_adjustments(value).is_empty() {
+            return None;
+        }
+        match value.kind {
+            E::Lit(_) if scalar(ty) && (ty.is_bool() || ty.is_integral()) => {
+                Some(Self::Literal(value))
+            }
+            E::Path(ref path) => {
+                let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, value.hir_id) else {
+                    return None;
+                };
+                let ty::Adt(def, args) = *ty.kind() else {
+                    return None;
+                };
+                if !def.is_enum() || !args.is_empty() {
+                    return None;
+                }
+                let index = def
+                    .variants()
+                    .iter()
+                    .position(|v| v.ctor_def_id() == Some(ctor) && v.fields.is_empty())?;
+                Some(Self::Variant(tcx.parent(ctor), index))
+            }
+            _ => None,
+        }
+    }
+}
+
 struct LabelLoop<'tcx> {
     key: hir::HirId,
-    values: &'tcx [Expr<'tcx>],
+    captured: Option<hir::HirId>,
+    values: Vec<(&'tcx Expr<'tcx>, Option<LoopValue<'tcx>>)>,
     call: &'tcx Expr<'tcx>,
 }
 
@@ -317,31 +360,9 @@ impl<'tcx> LabelLoop<'tcx> {
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return None;
         };
-        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind else {
-            return None;
-        };
-        let key_ty = check.pat_ty(field.pat);
-        let values = match array.kind {
-            E::Array(values)
-                if shared_str(key_ty)
-                    && matches!(check.expr_ty(array).kind(), ty::Array(element, _) if shared_str(*element)) =>
-            {
-                values
-            }
-            E::Path(ref path) if matches!(*key_ty.kind(), ty::Ref(_, element, hir::Mutability::Not) if shared_str(element)) =>
-            {
-                let Res::Local(id) = check.qpath_res(path, array.hir_id) else {
-                    return None;
-                };
-                *slices.get(&id)?
-            }
-            _ => return None,
-        };
         if !matches!(check.expr_ty(into_iter).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IntoIterIntoIter))
             || !matches!(check.expr_ty(next_fn).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IteratorNext))
             || !check.expr_adjustments(array).is_empty()
-            || values.is_empty()
-            || !values.iter().all(|value| text(check, value))
         {
             return None;
         }
@@ -352,7 +373,62 @@ impl<'tcx> LabelLoop<'tcx> {
             ([statement], None) if let StmtKind::Semi(expr) = statement.kind => expr,
             _ => direct_tail(some.body)?,
         };
-        Some(Self { key, values, call })
+        let (key, captured) = match field.pat.kind {
+            PatKind::Tuple([name, data], dots) if dots.as_opt_usize().is_none() => {
+                let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = data.kind else {
+                    return None;
+                };
+                let env = ty::TypingEnv::post_analysis(tcx, expr.hir_id.owner.def_id);
+                if !shared_str(check.pat_ty(name))
+                    || !tcx.type_is_copy_modulo_regions(env, check.pat_ty(data))
+                {
+                    return None;
+                }
+                (name, Some(id))
+            }
+            _ => (field.pat, None),
+        };
+        let key_ty = check.pat_ty(key);
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = key.kind else {
+            return None;
+        };
+        let items = match array.kind {
+            E::Array(items) if shared_str(key_ty) => items,
+            E::Path(ref path)
+                if captured.is_none()
+                    && matches!(*key_ty.kind(), ty::Ref(_, element, hir::Mutability::Not) if shared_str(element)) =>
+            {
+                let Res::Local(id) = check.qpath_res(path, array.hir_id) else {
+                    return None;
+                };
+                *slices.get(&id)?
+            }
+            _ => return None,
+        };
+        let mut values = Vec::new();
+        for item in items {
+            let (name, data) = if captured.is_some() {
+                let E::Tup([name, data]) = item.kind else {
+                    return None;
+                };
+                if !check.expr_adjustments(item).is_empty() {
+                    return None;
+                }
+                (name, Some(LoopValue::prove(tcx, check, data)?))
+            } else {
+                (item, None)
+            };
+            if !text(check, name) {
+                return None;
+            }
+            values.push((name, data));
+        }
+        (!values.is_empty()).then_some(Self {
+            key,
+            captured,
+            values,
+            call,
+        })
     }
 }
 
@@ -524,16 +600,22 @@ impl<'tcx> Registrar<'tcx> {
         // type parameters. Only a concrete function item is reusable
         // across different instantiations of a generic parent.
         let mut captures_label = false;
+        let captured = iteration.as_ref().and_then(|it| it.captured);
         let target = match (callback.kind, *check.expr_ty(callback).kind()) {
             (E::Closure(c), ty::Closure(target, _))
                 if tcx.generics_of(owner).count() == 0 && !track_caller(tcx, target) =>
             {
                 match tcx.closure_captures(c.def_id) {
-                    [] => {}
+                    [] if captured.is_none() => {}
                     [capture]
-                        if iteration
-                            .as_ref()
-                            .is_some_and(|it| it.key == capture.get_root_variable())
+                        if Some(capture.get_root_variable()) == captured
+                            && capture.place.projections.is_empty()
+                            && matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue) => {}
+                    [capture]
+                        if captured.is_none()
+                            && iteration
+                                .as_ref()
+                                .is_some_and(|it| it.key == capture.get_root_variable())
                             && capture.place.projections.is_empty()
                             && shared_str(capture.place.base_ty)
                             && matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue) =>
@@ -545,7 +627,8 @@ impl<'tcx> Registrar<'tcx> {
                 target
             }
             (E::Path(_), ty::FnDef(target, args))
-                if matches!(tcx.def_kind(target), DefKind::Fn | DefKind::AssocFn)
+                if captured.is_none()
+                    && matches!(tcx.def_kind(target), DefKind::Fn | DefKind::AssocFn)
                     && tcx.trait_of_assoc(target).is_none()
                     && args.skip_binder().is_empty()
                     && !track_caller(tcx, target) =>
@@ -569,12 +652,14 @@ impl<'tcx> Registrar<'tcx> {
             labels,
             callback: target,
             captures_label,
+            capture: None,
             adapters,
         };
         if let Some(it) = iteration {
-            for value in it.values {
+            for (value, capture) in it.values {
                 self.calls.push(Operation::Install(Install {
                     labels: std::slice::from_ref(value),
+                    capture,
                     ..install.clone()
                 }));
             }
@@ -711,7 +796,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .calls
                     .iter()
                     .any(|op| matches!(op, Operation::Install(step) if step.slot.is_none())));
-        let prefix = if mixed {
+        let paired = proof
+            .calls
+            .iter()
+            .any(|op| matches!(op, Operation::Install(step) if step.capture.is_some()));
+        let prefix = if paired {
+            "BaPairedCallbacks"
+        } else if mixed {
             "BaRegistrations"
         } else if direct {
             "BaContextCalls"
@@ -786,6 +877,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let value = self.expr(label)?;
                 let local = self.unique_local(format!("baLabel{i}_{index}"));
                 code.push_str(&format!("    let {local}: {ty} = {value}\n"));
+                values.push(local);
+            }
+            if let Operation::Install(step) = op
+                && let Some(data) = step.capture
+            {
+                let (ty, value) = match data {
+                    LoopValue::Literal(expr) => (
+                        self.program.types.blood(self.check.expr_ty(expr))?,
+                        self.expr(expr)?,
+                    ),
+                    LoopValue::Variant(id, index) => {
+                        decl.push_str(&format!(
+                            "    // Capture {} by declaration index.\n",
+                            self.tcx.def_path_str(id)
+                        ));
+                        ("u32".to_owned(), format!("{index}u32"))
+                    }
+                };
+                let local = self.unique_local(format!("baCapture{i}"));
+                code.push_str(&format!("    let {local}: {ty} = {value}\n"));
+                params.push(format!("captured: {ty}"));
                 values.push(local);
             }
             decl.push_str(&format!(
