@@ -398,6 +398,21 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             if early_exit || closure_escape {
                 return Err("branch rows extraction with unproven exit".into());
             }
+            // The original place is emptied for the whole arm and restored
+            // only at the end. Rust's NLL still allows reassigning or reading
+            // it once the node borrow dies, but the writeback would overwrite
+            // the reassignment and a read would observe the empty rows:
+            // every access to the place root inside the arm is rejected
+            // unless an exact proof is implemented.
+            if let Some(root) = self.place_root(init) {
+                // Only the Some arm borrows the node: the None arm observes
+                // the empty rows exactly as Rust observes the none place,
+                // and reassigning it wholesale is the same shape in both.
+                let (root_uses, _, _) = self.scan_local_block(root, then_block);
+                if root_uses > 0 {
+                    return Err("branch rows place accessed during extraction".into());
+                }
+            }
         }
         let mut some_lines = vec![
             format!("let {node_name} = baBoxed.take()"),

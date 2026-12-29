@@ -194,6 +194,43 @@ class AvlInsert(unittest.TestCase):
                 "rows", entry["todo"], "a refusal must not be rows-specific mishandling"
             )
 
+    def test_place_access_during_extraction_rejected(self):
+        # Rust NLL permits reassigning or reading the original place once the
+        # node borrow dies, but the writeback would overwrite the
+        # reassignment and a read would see the emptied rows: both shapes
+        # must be conservatively rejected, never miscompiled.
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(
+                "\npub fn nll_write(tree: &mut Option<Box<AVLNode<u32>>>, value: u32) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        if value == node.value {\n"
+                "            *tree = None;\n"
+                "            return true;\n"
+                "        }\n"
+                "        false\n"
+                "    } else {\n"
+                "        false\n"
+                "    }\n"
+                "}\n"
+                "\npub fn nll_read(tree: &mut Option<Box<AVLNode<u32>>>, value: u32) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        if value == node.value {\n"
+                "            return tree.is_some();\n"
+                "        }\n"
+                "        false\n"
+                "    } else {\n"
+                "        false\n"
+                "    }\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ("avl_tree::nll_write", "avl_tree::nll_read"):
+            entry = items.get(name)
+            self.assertIsNotNone(entry, f"{name} must be listed")
+            self.assertIsNotNone(entry["todo"], f"{name} must be conservatively rejected")
+
 
 if __name__ == "__main__":
     unittest.main()
