@@ -15485,6 +15485,12 @@ let {pair} = {value}[{at}].clone()
     // Keep the match lowering temporaries off the recursive expression
     // stack for long operator chains in unoptimized compiler builds.
     fn match_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = &read.keyed
+            && op.site == e.hir_id
+        {
+            return self.keyed_read(op);
+        }
         match e.kind {
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {

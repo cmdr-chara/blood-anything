@@ -4791,6 +4791,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("mut {temporary}"));
                 continue;
             }
+            // IndexedRead::forwards has verified this exact argument and
+            // callee. The provider needs the wrapper, not just its Rc id.
+            if index == 0 && function.indexed_read.is_some() {
+                values.push(self.program.functions[&self.key].params[0].0.clone());
+                continue;
+            }
             // The same Rust input may lower to a snapshot or an identity.
             // Forward only the original token to its exact local parameter.
             let token = function

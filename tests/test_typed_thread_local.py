@@ -3963,6 +3963,166 @@ pub fn invoke_text(token: u64, mode: i32, i: u64) -> i32 {
         self.run_owner_host(source, bridge, "indexed_text_host.rs",
                             ["text_get", "text_byte", "text_emit", "invoke_text"])
 
+    def test_keyed_variant_reads(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell,rc::Rc};
+thread_local! { static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+fn log(n: u8) { LOG.with_borrow_mut(|v| v.push(n)); }
+pub struct Probe(u8, Option<Rc<RefCell<Vec<u8>>>>);
+impl Drop for Probe {
+    fn drop(&mut self) {
+        log(self.0);
+        log(std::thread::panicking() as u8);
+        if self.0 == 13 { panic!("drop"); }
+    }
+}
+pub enum Entry { Key(Probe), Number(f64), Flag(bool), Other(Probe), Word(Rc<str>) }
+impl Entry {
+    pub fn key(s: &str) -> Entry {
+        log(1);
+        let [code, ..] = s.as_bytes() else { panic!("key") };
+        Entry::Key(Probe(*code, None))
+    }
+}
+pub struct Store(Rc<RefCell<Vec<u8>>>);
+impl Store {
+    pub fn fetch(&self, k: &Entry) -> Entry {
+        log(2);
+        let Entry::Key(p) = k else { panic!("key") };
+        self.0.borrow_mut().push(p.0);
+        match p.0 {
+            4 => panic!("getter"),
+            5 | 6 => Entry::Other(Probe(p.0 + 7, Some(self.0.clone()))),
+            7 => Entry::Flag(true),
+            8 => Entry::Word(Rc::from("Δ\0")),
+            9 => Entry::Number(f64::NAN),
+            10 => Entry::Number(f64::INFINITY),
+            _ => Entry::Number(p.0 as f64 - 77.75),
+        }
+    }
+    pub fn plain(&self, key: &str) -> Entry { self.fetch(&Entry::key(key)) }
+    #[track_caller]
+    pub fn tracked(&self, key: &str) -> Entry { self.plain(key) }
+}
+pub fn number<T: Copy>(s: &Store, key: &str, _x: T) -> i32 {
+    match s.fetch(&Entry::key(key)) { Entry::Number(x) => x as i32, _ => -1 }
+}
+pub fn middle(s: &Store, key: &str) -> i32 { number(s, key, 9u8) }
+pub fn outer(s: &Store, key: &str) -> i32 { middle(s, key) }
+pub fn flag(s: &Store, key: &str) -> bool { matches!(s.plain(key), Entry::Flag(true)) }
+pub fn word(s: &Store, key: &str) -> Option<String> {
+    match s.fetch(&Entry::key(key)) { Entry::Word(w) => Some(w.to_string()), _ => None }
+}
+pub fn plain(s: &Store, key: &str) -> f32 {
+    match s.plain(key) { Entry::Number(x) => x as f32, _ => -1. }
+}
+pub fn guarded(s: &Store, key: &str) -> i32 {
+    match s.plain(key) { Entry::Number(x) if x > 9. => x as i32, _ => -1 }
+}
+pub fn caller(s: &Store, key: &str) -> bool { matches!(s.tracked(key), Entry::Flag(true)) }
+pub fn effect(s: &Store, key: &str) -> i32 {
+    match s.plain(key) { Entry::Number(x) => x as i32, _ => { log(21); -1 } }
+}
+pub fn alias(s: &Store, key: &str) -> bool {
+    let t = s;
+    matches!(t.plain(key), Entry::Flag(true))
+}
+trait Lookup { fn lookup(&self, k: &str) -> Entry; }
+impl Lookup for Store { fn lookup(&self, k: &str) -> Entry { self.plain(k) } }
+pub fn via_trait(s: &Store, k: &str) -> bool { matches!(s.lookup(k), Entry::Flag(true)) }
+pub fn converted(s: &Store, k: &String) -> bool { matches!(s.plain(k), Entry::Flag(true)) }
+#[track_caller]
+pub fn tracked(k: &str) -> Entry { Entry::key(k) }
+pub fn wrong_key(s: &Store, k: &str) -> bool {
+    matches!(s.plain(if k.is_empty() { "alt" } else { k }), Entry::Flag(true))
+}
+pub fn borrowed(s: &Store, k: &str) -> Option<Rc<str>> {
+    match s.plain(k) { Entry::Word(w) => Some(w), _ => None }
+}
+pub fn two(s: &Store, k: &str) -> bool {
+    match s.plain(k) { Entry::Number(x) => x > 0., Entry::Flag(x) => x, _ => false }
+}
+#[track_caller]
+pub fn tracked_forward(s: &Store, k: &str) -> i32 { outer(s, k) }
+pub fn tracked_key(s: &Store, k: &str) -> bool {
+    matches!(s.fetch(&tracked(k)), Entry::Flag(true))
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("number", "middle", "outer", "plain", "flag", "word"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("caller", "guarded", "effect", "alias", "via_trait", "converted",
+                     "tracked_key", "tracked_forward", "wrong_key", "borrowed", "two"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "number"]
+        self.assertIsNone(instance["todo"])
+        for f in (instance, functions["middle"], functions["outer"]):
+            self.assertEqual(f["needs"], functions["number"]["needs"])
+        bridge = [r"""
+namespace baport
+extern service Host {
+    fn emit(token: u64, byte: u8) = "key_byte"
+    fn fetch(token: u64, mode: i32) -> f64 = "keyed_read"
+    fn byte(token: u64, index: u64) -> u8 = "word_byte"
+}
+fn readWord(token: u64, len: u64) -> str needs { Host } {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    while bytes.len() < len { bytes.push(Host.byte(token, bytes.len())) }
+    std.text.from_utf8_lossy(bytes[..])
+}
+"""]
+        services = set()
+        for i, (name, typ, present) in enumerate((
+            ("number", "f64", "n"), ("flag", "bool", "n == 1.0f64"),
+            ("word", "str", "readWord(token, n.to_u64())"), ("plain", "f64", "n"),
+        )):
+            service, = functions[name]["needs"]
+            services.add(service)
+            bridge.append(f"""
+layer Read{i}: {service} needs {{ Host }} {{
+    fn read(token: u64, key: str) -> Option<Option<{typ}>> {{
+        let bytes: [u8] = key
+        for b in bytes {{ Host.emit(token, b) }}
+        let n = Host.fetch(token, {i})
+        if n == -4000.0f64 {{ return .None }}
+        let found: Option<{typ}> = if n == -3000.0f64 {{ .None }} else {{ .Some({present}) }}
+        .Some(move found)
+    }}
+}}""")
+        self.assertEqual(len(services), 4)
+        owner = service.split("Get")[0]
+        bridge.append(r"""
+@export("keyed_call")
+pub fn keyed_call(token: u64, mode: i32, code: i32) -> i32 {
+    provide { Host } {
+        provide { Read0, Read1, Read2, Read3 } {
+            let s = OWNER { token: token }
+            let buf: [u8; 4] = [code.to_u8(), 0u8, 206u8, 148u8]
+            let key = if code == 0 { "" } else { std.text.from_utf8_lossy(buf[..]) }
+            if mode == 0 { return number<u8>(s, key, move 9u8) }
+            if mode == 1 { return SPECIAL(s, key, 9u8) }
+            if mode == 2 { return middle(s, key) }
+            if mode == 3 { return outer(s, key) }
+            if mode == 4 { return if flag(s, key) { 1 } else { 0 } }
+            if mode == 5 {
+                return match move word(s, key) {
+                    .Some(v) => { assert v == "Δ\u{0}"; 3 },
+                    .None => -1,
+                }
+            }
+            if mode == 6 { return plain(s, key).to_i32() }
+            let result = outer(s, key)
+            assert result != -76
+            result
+        }
+    }
+}
+""".replace("OWNER", owner).replace("SPECIAL", instance["name"]))
+        self.run_owner_host(source, "\n".join(bridge), "keyed_read_host.rs",
+                            ["key_byte", "keyed_read", "keyed_call", "word_byte"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]
