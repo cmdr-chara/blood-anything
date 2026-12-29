@@ -86,11 +86,11 @@ fn operation<'tcx>(
     Some((expr, Outcome::Return))
 }
 
-fn scalar(ty: Ty<'_>) -> bool {
+pub(super) fn scalar(ty: Ty<'_>) -> bool {
     (ty.is_numeric() || ty.is_bool() || ty.is_char()) && !wide_int(ty)
 }
 
-fn supported_argument(ty: Ty<'_>) -> bool {
+pub(super) fn supported_argument(ty: Ty<'_>) -> bool {
     match *ty.kind() {
         ty::Ref(_, inner, mutability) => match *inner.kind() {
             ty::Str => mutability == hir::Mutability::Not,
@@ -101,7 +101,7 @@ fn supported_argument(ty: Ty<'_>) -> bool {
     }
 }
 
-fn parameter(body: &hir::Body<'_>, expr: &Expr<'_>) -> Option<usize> {
+pub(super) fn parameter(body: &hir::Body<'_>, expr: &Expr<'_>) -> Option<usize> {
     let E::Path(hir::QPath::Resolved(_, path)) = expr.kind else {
         return None;
     };

@@ -4240,7 +4240,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if let Some(read) = &function.indexed_read {
+        if let Some(dispatch) = &function.box_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].box_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(dispatch, key.id, args))
+            {
+                return Err("unproved optional box receiver".into());
+            }
+        } else if let Some(read) = &function.indexed_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].indexed_read.as_ref()
                     .is_some_and(|caller| caller.forwards(read, key.id, args))

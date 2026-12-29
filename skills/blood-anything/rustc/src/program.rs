@@ -19,6 +19,7 @@ mod field_slice;
 pub(crate) use field_slice::inert_debug as inert_debug_format;
 mod entry_fold;
 mod group_fold;
+pub(crate) use group_fold::some_binding;
 mod reference_field;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
@@ -178,6 +179,7 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
+    pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
@@ -4577,6 +4579,17 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some(dispatch) = crate::lower::BoxDispatch::prove(types, body, ty)
+            {
+                self.params.push((name, dispatch.input(types)));
+                if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    self.effects.mutable.insert(index);
+                }
+                self.erased_borrows = true;
+                self.box_dispatch = Some(dispatch);
+                continue;
+            }
+            if index == 0
                 && let Some(read) = crate::lower::IndexedRead::prove(types, body, ty)
             {
                 self.params.push((name, read.input(types)));
@@ -7029,6 +7042,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(dispatch) = &self.functions[&key].box_dispatch {
+            lower.box_dispatch_body(body, dispatch)
         } else if let Some(dispatch) = &self.functions[&key].rc_dispatch
             && dispatch.direct()
         {

@@ -1168,6 +1168,181 @@ pub fn dispatch(mode: i32, n: i32) -> i32 {
         self.run_owner_host(source, bridge, "rc_dispatch_host.rs",
                             ["dispatch", "acquire_guard", "execute", "release_guard"])
 
+    def test_optional_box_dispatch(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+pub struct Machine { pub inner: Option<Box<Engine>>, pub index: i32 }
+pub struct Engine { log: Rc<RefCell<Vec<i32>>>, count: i32 }
+pub enum Problem { Absent(&'static str), Bad(i32) }
+impl Engine {
+    pub fn step(&mut self, n: i32, buf: &mut [u8]) -> i32 {
+        self.count += n;
+        buf[0] = self.count as u8;
+        self.log.borrow_mut().push(n);
+        if n == 13 { panic!("step"); }
+        self.count
+    }
+    pub fn add(&mut self, n: i32) { self.count += n; }
+    pub fn process(&mut self, count: i32, data: &[u8]) { self.count += count + data[0] as i32; }
+    #[track_caller] pub fn location(&mut self) -> u32 { std::panic::Location::caller().line() }
+    pub fn generic<const N: i32>(&mut self) -> i32 { self.count + N }
+    pub fn bytes(&mut self) -> &mut i32 { &mut self.count }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(200 + self.count);
+        if self.count == 77 { panic!("drop") }
+    }
+}
+pub fn present(w: &Machine) -> bool { w.inner.is_some() }
+pub fn reset(w: &mut Machine) { w.inner = None; }
+pub fn tagged<T: Copy>(w: &mut Machine, n: i32, buf: &mut [u8], _tag: T) -> Result<i32, Problem> {
+    let e = match w.inner.as_deref_mut() {
+        Some(ptr) => ptr,
+        None => return Err(Problem::Absent("missing")),
+    };
+    Ok(e.step(n, buf))
+}
+pub fn middle(w: &mut Machine, n: i32, buf: &mut [u8], tag: u8) -> Result<i32, Problem> {
+    tagged(w, n, buf, tag)
+}
+pub fn outer(w: &mut Machine, n: i32, buf: &mut [u8], tag: u8) -> Result<i32, Problem> {
+    middle(w, n, buf, tag)
+}
+pub fn load(w: &mut Machine, n: i32) -> Result<(), Problem> {
+    let Some(x) = w.inner.as_deref_mut() else { return Err(Problem::Bad(n)) };
+    x.add(n);
+    Ok(())
+}
+pub fn process(w: &mut Machine, bytes: &[u8]) {
+    if let Some(p) = w.inner.as_deref_mut() { p.process((bytes.len() / 3) as i32, bytes); }
+}
+pub fn fallback(w: &mut Machine, n: i32, buf: &mut [u8]) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return -7; };
+    e.step(n, buf)
+}
+pub fn reference(w: &mut Machine) -> &mut i32 {
+    let Some(e) = w.inner.as_deref_mut() else { panic!() };
+    e.bytes()
+}
+pub fn generic(w: &mut Machine) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    e.generic::<9>()
+}
+pub fn tracked(w: &mut Machine) -> u32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    e.location()
+}
+pub fn fake(w: &mut Machine, flag: bool, buf: &mut [u8]) -> i32 {
+    let e = match w.inner.as_deref_mut() {
+        Some(ptr) if flag => ptr,
+        _ => return 0,
+    };
+    e.step(1, buf)
+}
+pub fn effect(w: &mut Machine, data: &mut [u8]) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    e.step({w.index += 3; 9}, data)
+}
+pub fn alias(w: &mut Machine, data: &mut [u8]) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    let other = e;
+    other.step(2, data)
+}
+pub fn blocked(w: &mut Machine, data: &mut [u8]) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { w.index += 1; return 0 };
+    e.step(2, data)
+}
+pub fn wrong(w: &mut Machine, other: &mut Machine, data: &mut [u8]) -> i32 {
+    if w.index < 0 { fallback(other, 3, data) } else { fallback(w, 4, data) }
+}
+pub struct Proxy(Engine);
+impl std::ops::Deref for Proxy {
+    type Target = Engine;
+    fn deref(&self) -> &Engine { &self.0 }
+}
+impl std::ops::DerefMut for Proxy {
+    fn deref_mut(&mut self) -> &mut Engine { self.0.add(13); &mut self.0 }
+}
+pub struct Wrapped { pub inner: Option<Box<Proxy>>, pub id: i32 }
+pub fn indirect(w: &mut Wrapped, data: &mut [u8]) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    e.step(2, data)
+}
+pub trait Fake { fn alternate(&mut self) -> i32; }
+impl Fake for Engine { fn alternate(&mut self) -> i32 { 10 } }
+pub fn via_trait(w: &mut Machine) -> i32 {
+    let Some(e) = w.inner.as_deref_mut() else { return 0 };
+    e.alternate()
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("present", "reset", "tagged", "middle", "outer", "load", "process", "fallback"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("reference", "generic", "tracked", "fake", "effect", "via_trait",
+                     "alias", "blocked", "wrong", "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        state, = functions["present"]["needs"]
+        field = state.removesuffix("State")
+        operation, = set(functions["tagged"]["needs"]) - {state}
+        for name in ("middle", "outer", "fallback"):
+            self.assertEqual(set(functions[name]["needs"]), {state, operation})
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn check_slot(token: u64) -> i32 = "has_engine"
+    fn clear_slot(token: u64) -> i32 = "clear_engine"
+    fn invoke(token: u64, n: i32, a: u8, b: u8) -> i64 = "step_engine"
+}
+layer CheckBox: FIELDState needs { Host } {
+    fn present(token: u64) -> bool { Host.check_slot(token) == 1 }
+}
+layer ClearBox: FIELDReset needs { Host } {
+    fn clear(token: u64) -> bool { Host.clear_slot(token) == 1 }
+}
+layer StepBox: OPERATION needs { Host } {
+    fn run(token: u64, n: i32, mut bytes: [u8]) -> Option<i32> {
+        let result = Host.invoke(token, n, bytes[0], bytes[1])
+        bytes[0] = (result % 256i64).to_u8()
+        let value = (result / 256i64).to_i32()
+        if value == 9999 { .None } else { .Some(value) }
+    }
+}
+@export("boxed")
+pub fn boxed(token: u64, mode: i32, n: i32) -> i32 {
+    let w = FIELD { token: token }
+    let bytes: [u8; 2] = [128u8, 0u8]
+    provide { Host } {
+        provide { CheckBox, ClearBox, StepBox } {
+            if mode == 4 { if present(w) { 1 } else { 0 } }
+            else if mode == 5 { reset(mut w); 0 }
+            else {
+                let value: i32 = try {
+                    if mode == 0 { tagged<u8>(mut w, n, mut bytes, move 9u8)? }
+                    else if mode == 1 { SPECIAL(mut w, n, mut bytes, 9u8)? }
+                    else if mode == 2 { outer(mut w, n, mut bytes, 9u8)? }
+                    else { fallback(mut w, n, mut bytes) }
+                } catch {
+                    BaError0 { value: problem } => match problem {
+                        .Absent { field0: text } => { assert text == "missing"; -8 },
+                        _ => { assert false }
+                    }
+                }
+                assert bytes[1] == 0u8
+                value * 256 + bytes[0].to_i32()
+            }
+        }
+    }
+}
+"""
+        bridge = bridge.replace("FIELD", field).replace("OPERATION", operation).replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "box_dispatch_host.rs",
+                            ["boxed", "has_engine", "clear_engine", "step_engine"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]
