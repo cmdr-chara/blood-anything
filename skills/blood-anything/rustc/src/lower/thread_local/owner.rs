@@ -1,6 +1,6 @@
-//! A linear host ticket carries exactly one strong reference. Only admit an
-//! unconditional move from a parameter to a real thread-local slot. No Rc
-//! contents or reference counts are reconstructed in Blood.
+//! A linear ticket carries one owned Rust value. Only admit an unconditional
+//! move from a parameter to a real thread-local slot. The host retains the
+//! allocation, vtable and Drop glue, including when TLS initialization fails.
 use super::*;
 use crate::lower::cell_path::unchanged;
 use crate::types::Types;
@@ -53,11 +53,18 @@ impl ThreadOwner {
         input: Ty<'tcx>,
     ) -> Option<Self> {
         let optional = types.option_payload(input);
-        types.rc_target(optional.unwrap_or(input))?;
-        if input.has_non_region_param() {
+        let tcx = types.tcx;
+        let inner = optional.unwrap_or(input);
+        if !matches!(inner.kind(), ty::Adt(def, _) if !def.is_union())
+            || input.has_non_region_param()
+            || input.has_escaping_bound_vars()
+            || !input.needs_drop(
+                tcx,
+                ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id),
+            )
+        {
             return None;
         }
-        let tcx = types.tcx;
         let erased = tcx.erase_and_anonymize_regions(input);
         let mut seen = HashSet::new();
         let mut position = index;
@@ -72,7 +79,27 @@ impl ThreadOwner {
                 return None;
             };
             let env = ty::TypingEnv::post_analysis(tcx, binding.owner.def_id);
-            if tcx.erase_and_anonymize_regions(check.pat_ty(param.pat)) != erased
+            // Check the declaration too. HIR expression types may erase
+            // regions, while higher-ranked arguments inside dyn Fn remain
+            // valid as long as the owner has no escaping lifetime.
+            let id = binding.owner.def_id.to_def_id();
+            if !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+                return None;
+            }
+            let declared = *tcx
+                .fn_sig(id)
+                .instantiate_identity()
+                .skip_binder()
+                .inputs()
+                .get(position)?;
+            if track_caller(tcx, id)
+                || declared.has_non_region_param()
+                || declared.has_escaping_bound_vars()
+                || declared.walk().any(|arg| {
+                    arg.as_region()
+                        .is_some_and(|region| matches!(region.kind(), ty::ReEarlyParam(_)))
+                })
+                || tcx.erase_and_anonymize_regions(check.pat_ty(param.pat)) != erased
                 || body.params.iter().enumerate().any(|(i, p)| {
                     i != position
                         && (!matches!(

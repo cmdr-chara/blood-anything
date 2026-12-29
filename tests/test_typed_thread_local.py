@@ -836,6 +836,140 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
                         "-L", self.root, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 
+    def test_owned_thread_slots(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::RefCell;
+pub type Hook = Box<dyn Fn(&str) -> usize>;
+pub struct Registry {
+    bytes: Vec<u8>,
+    handler: Hook,
+}
+thread_local! {
+    static EVENTS:RefCell<Option<Hook>>=const{RefCell::new(None)};
+    static OTHER:RefCell<Option<Hook>>=const{RefCell::new(None)};
+    static HOST:RefCell<Registry>=RefCell::new(init());
+    static BUFFER:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
+}
+fn init() -> Registry {
+    panic!("requires host")
+}
+pub fn set(hook: Option<Hook>) {
+    EVENTS.with(|v| *v.borrow_mut() = hook)
+}
+pub fn alternate(hook: Option<Hook>) {
+    OTHER.with(|v| *v.borrow_mut() = hook)
+}
+pub fn tagged<T: Copy>(tag: T, hook: Hook) -> T {
+    EVENTS.with(|v| *v.borrow_mut() = Some(hook));
+    tag
+}
+pub fn inner(hook: Hook, x: u8) -> u8 {
+    tagged(x, hook)
+}
+pub fn outer(hook: Hook) -> u8 {
+    inner(hook, 42)
+}
+pub fn install(r: Registry) {
+    HOST.with(|v| *v.borrow_mut() = r)
+}
+pub fn buffer(buf: Vec<String>) {
+    BUFFER.with(|v| *v.borrow_mut() = buf)
+}
+pub fn effect(hook: Hook) {
+    EVENTS.with(|v| {
+        let _previous = v.borrow_mut().take();
+        *v.borrow_mut() = Some(hook)
+    });
+}
+pub fn branch(hook: Hook, b: bool) {
+    if b {
+        tagged(1u8, hook);
+    }
+}
+pub fn indirect(hook: Hook) {
+    let key = &EVENTS;
+    key.with(|v| *v.borrow_mut() = Some(hook))
+}
+pub fn unsize(hook: Box<fn(&str) -> usize>) {
+    EVENTS.with(|v| *v.borrow_mut() = Some(hook))
+}
+pub fn wrong(hook: Hook, other: Hook) {
+    EVENTS.with(|v| *v.borrow_mut() = Some(other));
+    drop(hook);
+}
+#[track_caller]
+pub fn tracked(hook: Option<Hook>) {
+    EVENTS.with(|v| *v.borrow_mut() = hook)
+}
+pub fn converted(hook: Hook) {
+    EVENTS.with(|v| *v.borrow_mut() = convert(hook))
+}
+fn convert(_: Hook) -> Option<Hook> {
+    None
+}
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("set", "tagged", "inner", "outer", "install", "buffer", "alternate"):
+            self.assertIsNone(funcs[name]["todo"], name)
+        for name in ("effect", "branch", "indirect", "unsize", "wrong", "tracked", "converted"):
+            self.assertTrue(funcs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        for f in (instance, funcs["inner"], funcs["outer"]):
+            self.assertEqual(f["needs"], funcs["set"]["needs"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn store(ticket: u64, key: i32) -> i32 = "replace_owned"
+}
+"""]
+        owners = []
+        for i, name in enumerate(("set", "alternate", "install", "buffer")):
+            service, = funcs[name]["needs"]
+            owner = service.replace("BaThreadStore", "BaOpaqueThreadOwner")
+            owners.append(owner)
+            if i < 2:
+                body = f"""let id: u64 = match move value {{
+            .Some(v) => {{ let {owner} {{ ticket: t }} = move v; t }},
+            .None => 0u64,
+        }}"""
+                ty = f"Option<{owner}>"
+            else:
+                body = f"let {owner} {{ ticket: id }} = move value"
+                ty = owner
+            bridge.append(f"""
+layer Store{i}: {service} needs {{ Host }} {{
+    fn replace(move value: {ty}) {{
+        {body}
+        assert Host.store(id, {i}) == 1
+    }}
+}}""")
+        self.assertEqual(len(set(owners)), 4)
+        bridge.append(f"""
+@export("change")
+pub fn change(ticket: u64, mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Store0, Store1, Store2, Store3 }} {{
+            let tag = if mode == 0 {{ set(move .None); 42u8 }}
+            else if mode == 1 {{ set(move .Some(move {owners[0]} {{ ticket: ticket }})); 42u8 }}
+            else if mode == 2 {{ tagged<u8>(move 42u8, move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 3 {{ {instance['name']}(42u8, move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 4 {{ inner(move {owners[0]} {{ ticket: ticket }}, 42u8) }}
+            else if mode == 5 {{ outer(move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 6 {{ alternate(move .Some(move {owners[1]} {{ ticket: ticket }})); 42u8 }}
+            else if mode == 7 {{ install(move {owners[2]} {{ ticket: ticket }}); 42u8 }}
+            else {{ buffer(move {owners[3]} {{ ticket: ticket }}); 42u8 }}
+            assert fail == 0
+            assert tag == 42u8
+            42
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "tls_owned_host.rs", ["change", "replace_owned"])
+
     def test_direct_thread_local_rc(self):
         source = r"""
 use std::{cell::{Cell, RefCell}, rc::Rc};

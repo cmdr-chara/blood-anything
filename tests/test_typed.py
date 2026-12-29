@@ -506,7 +506,12 @@ impl Owner {
 }
 """)
         _, items = self.translate(source, output)
-        for name in ("st", "hidden", "effect", "changed", "changed_label", "exclusive",
+        for name, mode in (("st", "Shared"), ("loan", "Mut")):
+            getter = items["Owner_" + name]
+            self.assertIsNone(getter["todo"])
+            service, = getter["needs"]
+            self.assertRegex(service, rf"^BaGetCellGuard{mode}\w+$")
+        for name in ("hidden", "effect", "changed", "changed_label", "exclusive",
                      "forward", "indirect", "side_effect", "overflow"):
             self.assertTrue(items["Owner_" + name]["todo"])
         runner = self.root / "oracle.rs"

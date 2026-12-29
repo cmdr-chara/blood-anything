@@ -4833,7 +4833,7 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
-                    Err(_) if let Some(owner) = crate::lower::ThreadOwner::prove(types, body, index, ty) => {
+                    _ if let Some(owner) = crate::lower::ThreadOwner::prove(types, body, index, ty) => {
                         let mapped = owner.input(types);
                         self.thread_owner = Some(owner);
                         mapped
