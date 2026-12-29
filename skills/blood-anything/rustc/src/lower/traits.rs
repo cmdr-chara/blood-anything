@@ -2499,7 +2499,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
-        let tr = self.bound_trait(method, receiver_ty).or_else(|| {
+        let witness = self.program.functions[&self.key].mutable_virtual_calls.get(&e.hir_id);
+        let tr = witness.copied().or_else(|| self.bound_trait(method, receiver_ty)).or_else(|| {
             let tr = self.tcx.trait_of_assoc(method)?;
             let parents = self.tcx.generics_of(tr).count();
             let has_receiver = self.tcx

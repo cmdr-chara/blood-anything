@@ -254,6 +254,13 @@ pub(crate) struct GetterTransform<'tcx> {
     pub steps: Vec<(DefId, ty::GenericArgsRef<'tcx>, Ty<'tcx>)>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Dispatch {
+    Forwarded,
+    Callback,
+    MutableWitness,
+}
+
 struct Uses<'a, 'tcx> {
     types: &'a Types<'tcx>,
     check: &'tcx TypeckResults<'tcx>,
@@ -262,7 +269,7 @@ struct Uses<'a, 'tcx> {
     method: Option<(Option<rustc_span::Symbol>, DefId, String)>,
     sites: Vec<hir::HirId>,
     transform: Option<GetterTransform<'tcx>>,
-    forwarded_only: bool,
+    dispatch: Dispatch,
     invalid: bool,
 }
 
@@ -280,8 +287,11 @@ impl<'tcx> Uses<'_, 'tcx> {
         let hir::Node::Expr(parent) = tcx.parent_hir_node(base.hir_id) else {
             return None;
         };
+        if self.dispatch == Dispatch::MutableWitness && !matches!(parent.kind, E::MethodCall(..)) {
+            return None;
+        }
         if let E::Call(fun, args) = parent.kind {
-            if self.forwarded_only || fun.hir_id != base.hir_id {
+            if self.dispatch != Dispatch::Callback || fun.hir_id != base.hir_id {
                 return None;
             }
             return self.callable_object(fun, parent, args);
@@ -345,7 +355,7 @@ impl<'tcx> Uses<'_, 'tcx> {
             let signature = format!("() -> {}", self.types.blood(record).ok()?);
             return self.record(call, name, method, signature);
         }
-        if self.forwarded_only {
+        if self.dispatch == Dispatch::Forwarded {
             return None;
         }
         let object = match *stored.kind() {
@@ -381,6 +391,23 @@ impl<'tcx> Uses<'_, 'tcx> {
             || !matches!(*sig.inputs()[0].kind(), ty::Ref(_, _, m) if m == access)
         {
             return None;
+        }
+        if self.dispatch == Dispatch::MutableWitness {
+            if access != hir::Mutability::Mut
+                || substitutions.len() != 1
+                || substitutions.type_at(0) != object
+                || self.types.borrowed(sig.output())
+                || !self.check.expr_adjustments(receiver).iter().all(|adjustment| {
+                    matches!(
+                        adjustment.kind,
+                        Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                    )
+                })
+            {
+                return None;
+            }
+            self.sites.push(call.hir_id);
+            return Some(());
         }
         let inputs = sig.inputs()[1..]
             .iter()
@@ -555,6 +582,21 @@ pub(super) fn callback<'tcx>(
     if crate::types::dynamic(owner).is_none() && !owner.ty_adt_def()?.is_struct() {
         return None;
     }
+    let dispatch = if forwarded_only {
+        Dispatch::Forwarded
+    } else {
+        Dispatch::Callback
+    };
+    let uses = inspect_uses(types, body, index, dispatch)?;
+    Some((uses.method?.2, uses.sites, uses.transform))
+}
+
+fn inspect_uses<'a, 'tcx>(
+    types: &'a Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    index: usize,
+    dispatch: Dispatch,
+) -> Option<Uses<'a, 'tcx>> {
     let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = body.params[index].pat.kind
     else {
         return None;
@@ -567,14 +609,33 @@ pub(super) fn callback<'tcx>(
         method: None,
         sites: Vec::new(),
         transform: None,
-        forwarded_only,
+        dispatch,
         invalid: false,
     };
     uses.visit_expr(body.value);
-    if uses.invalid {
+    (!uses.invalid && !uses.sites.is_empty()).then_some(uses)
+}
+
+// A callback cannot take an exclusive slice. Keep the object itself as a
+// mutable trait witness when all uses dispatch through its principal vtable.
+pub(super) fn mutable_witness<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    index: usize,
+    input: Ty<'tcx>,
+) -> Option<(DefId, Vec<hir::HirId>)> {
+    let ty::Ref(_, object, hir::Mutability::Mut) = *input.kind() else {
+        return None;
+    };
+    let ty::Dynamic(predicates, _) = *object.kind() else {
+        return None;
+    };
+    let principal = predicates.principal()?.skip_binder();
+    if predicates.len() != 1 || !principal.args.is_empty() || principal.def_id.is_local() {
         return None;
     }
-    Some((uses.method?.2, uses.sites, uses.transform))
+    let uses = inspect_uses(types, body, index, Dispatch::MutableWitness)?;
+    Some((principal.def_id, uses.sites))
 }
 
 // A local alias with no other uses of its receiver can forward the bound

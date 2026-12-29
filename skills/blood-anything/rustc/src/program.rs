@@ -169,6 +169,7 @@ pub struct Function<'tcx> {
     pub erased_borrows: bool,
     pub format_object: Option<FormatObject>,
     pub virtual_calls: HashMap<hir::HirId, usize>,
+    pub mutable_virtual_calls: HashMap<hir::HirId, DefId>,
     pub shared_operation: Option<virtual_input::SharedOperation>,
     pub getter_transforms: HashMap<hir::HirId, GetterTransform<'tcx>>,
     pub forwarded_getter: Option<(DefId, hir::HirId)>,
@@ -4759,6 +4760,18 @@ impl<'tcx> Function<'tcx> {
                         self.forwarded_getter = Some((target, receiver));
                         self.params.push((name, signature));
                         continue;
+                    }
+                    Err(_) if key.is_original() && !self.copy_relaxed
+                        && let Some((owner, sites)) = virtual_input::mutable_witness(types, body, index, ty) =>
+                    {
+                        let parameter = format!("BaObject{index}");
+                        if self.generics.iter().any(|decl| decl.split(':').next() == Some(&parameter)) {
+                            return Err("mutable object type parameter collision".into());
+                        }
+                        self.generics.push(format!("{parameter}: {}", trait_name(tcx, owner)));
+                        self.mutable_virtual_calls.extend(sites.into_iter().map(|site| (site, owner)));
+                        self.erased_borrows = true;
+                        parameter
                     }
                     Ok(mapped) => mapped,
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {

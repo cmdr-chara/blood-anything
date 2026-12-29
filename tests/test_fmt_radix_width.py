@@ -42,6 +42,10 @@ pub fn other(n: i8) -> String { format!("{n:04X}|{n:05o}|{n:03b}") }
 pub fn debug_hex(n: i8, width: usize) -> String {
     format!("{n:#04X?}|{n:#0width$x?}|{n:05X?}|{n:03x?}|{n:#01x?}")
 }
+pub fn hex_list(bytes: &[u8], signed: [i16; 2], width: usize) -> String {
+    format!("{bytes:02x?}|{signed:0width$X?}")
+}
+pub fn pretty(bytes: &[u8]) -> String { format!("{bytes:#02x?}") }
 pub fn write_ref(n: u8) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
@@ -65,6 +69,9 @@ pub fn probe(x: u64) -> u64 {
     for b in debug_hex(x as i8, width).bytes() {
         digest = digest.wrapping_mul(257).wrapping_add(b as u64);
     }
+    for b in hex_list(&[x as u8, 0, 255], [x as i16, -1], width).bytes() {
+        digest = digest.wrapping_mul(257).wrapping_add(b as u64);
+    }
     for b in write_ref(x as u8).bytes() {
         digest = digest.wrapping_mul(257).wrapping_add(b as u64);
     }
@@ -73,7 +80,7 @@ pub fn probe(x: u64) -> u64 {
 pub fn alternate(x: u32) -> String { format!("{x:#08x}") }
 pub fn signed(x: u32) -> String { format!("{x:+08x}") }
 pub fn nested(x: Option<u8>) -> String { format!("{x:#04X?}") }
-""", ["alternate", "signed", "write_nonlocal", "nested"])
+""", ["alternate", "signed", "write_nonlocal", "nested", "pretty"])
         (port / "width_test.blood").write_text("""namespace baport
 test "padded radix" {
     assert padded(0, 0, 0) == "0x0.0p+0"
@@ -83,6 +90,8 @@ test "padded radix" {
     assert other(-1) == "00FF|00377|11111111"
     assert debug_hex(-1, 2) == "0xFF|0xff|000FF|0ff|0xff"
     assert debug_hex(11, 5) == "0x0B|0x00b|0000B|00b|0xb"
+    let empty: Vec<u8> = []
+    assert hex_list(empty[..], [-1, 11], 3) == "[]|[FFFF, 00B]"
     assert write_ref(0) == "0000|00000"
     assert write_ref(10) == "000a|00012"
     assert write_ref(255) == "00ff|00377"

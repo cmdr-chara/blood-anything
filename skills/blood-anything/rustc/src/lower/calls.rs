@@ -15311,7 +15311,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let iter = self.expr(receiver)?;
             return Ok(format!("{output} {{ iter: {iter}, count: 0u64 }}"));
         }
-        if let Some(tr) = dynamic(ty) {
+        if let Some(tr) = dynamic(ty)
+            && !self.program.functions[&self.key].mutable_virtual_calls.contains_key(&e.hir_id)
+        {
             return self.dispatch(tr, id, &all, false);
         }
         let extend = args.len() == 1 && crate::types::extend_method(tcx, id);

@@ -361,6 +361,9 @@ class ReborrowWitnessTest(unittest.TestCase):
         self.assertIn("Decoder_R__read_header", names)
         self.assertIn("fill_array", names)
         self.assertIn("fill_slice", names)
+        self.assertIn("read_twice", names)
+        self.assertNotIn("capture_reader", names)
+        self.assertNotIn("return_reader", names)
         self.assertIn("read_prefix", names)
         self.assertIn("read_suffix", names)
         self.assertNotIn("escape_last", names)
@@ -384,6 +387,17 @@ impl BaTrait_std_io_Read for Feed {
         arg0.pos = arg0.pos + n
         std.Result<(), BaIoError>.Ok(())
     }
+}
+test "virtual reads share one exclusive receiver and propagate the second error" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
+    let buf: [u8; 2] = [0, 0]
+    let first = try read_twice<Feed>(mut f, mut buf)
+    assert match first { .Ok(_) => true, .Err(_) => false }
+    assert f.pos == 4 && buf[0] == 9 && buf[1] == 10
+    f.pos = 1
+    let second = try read_twice<Feed>(mut f, mut buf)
+    assert match second { .Ok(_) => false, .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof }
+    assert f.pos == 3 && buf[0] == 8 && buf[1] == 9
 }
 test "full slices write into the original array and caller slice" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
@@ -429,10 +443,22 @@ test "reborrow read_exact fills place and short read fails" {
             cwd=out, capture_output=True,
         )
         output = r.stdout + r.stderr
-        self.assertIn(b"picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", output, output[-1000:])
+        self.assertIn(b"picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", output, output[-1000:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
+pub fn read_twice(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<()> {
+    r.read_exact(buf)?;
+    r.read_exact(buf)
+}
+pub fn capture_reader(r: &mut dyn Read, buf: &mut [u8]) -> io::Result<()> {
+    let mut read = || r.read_exact(buf);
+    read()
+}
+pub fn return_reader<'a>(r: &'a mut dyn Read, buf: &mut [u8]) -> io::Result<&'a mut dyn Read> {
+    r.read_exact(buf)?;
+    Ok(r)
+}
 pub fn read_prefix<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
     let Some((last, head)) = buf.split_last_mut() else { return Ok(()) };
     r.read_exact(head)?;

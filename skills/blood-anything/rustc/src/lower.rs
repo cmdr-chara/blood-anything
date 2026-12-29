@@ -4907,7 +4907,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             FmtCtor::Debug => {
                 let hex = spec.and_then(|s| s.debug_hex_upper);
                 if hex.is_some() && radix_bits(ty, &value).is_none() {
-                    return Err("fmt debug hex type".into());
+                    // The standard list formatter passes the same width and
+                    // radix to each element. Alternate lists use indentation.
+                    let element = self.fmt_debug_sequence_element(ty)
+                        .filter(|&element| radix_bits(element, "").is_some())
+                        .ok_or("fmt debug hex type")?;
+                    if spec.is_some_and(|s| s.alternate) {
+                        return Err("fmt alternate debug sequence".into());
+                    }
+                    let at = self.unique_local("baFmtSeqAt".into());
+                    let mut inner = Vec::new();
+                    self.fmt_push_typed(
+                        buf, element, format!("{value}[{at}]"), arg, spec, ctor, ctors, bound,
+                        &mut inner,
+                    )?;
+                    lines.push(debug_sequence(buf, &value, &at, &inner.join("\n")));
+                    return Ok(());
                 }
                 hex.map(|upper| (16, upper))
             }
