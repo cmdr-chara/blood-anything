@@ -979,6 +979,104 @@ impl<P: Pix> Store<P> {
     }
 }
 
+pub struct EnumPx<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+}
+pub struct EnumPxForEach<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPxForEach<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+    fn for_each<F: FnMut(Self::Item)>(self, mut f: F) {
+        let mut this = self;
+        let _ = this.next();
+        while let Some(item) = this.next() { f(item); }
+    }
+}
+pub struct EnumPxFold<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPxFold<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, init: B, mut f: F) -> B {
+        let mut acc = init;
+        let _ = self.next();
+        while let Some(item) = self.next() { acc = f(acc, item); }
+        acc
+    }
+}
+pub struct EnumStore<P: Pix> {
+    pub data: Vec<P::Sub>,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+}
+impl<P: Pix> EnumStore<P> {
+    pub fn pixels_mut(&mut self) -> Px<'_, P> {
+        Px { chunks: self.data.chunks_exact_mut(P::WIDTH as usize) }
+    }
+    pub fn enum_pixels_mut(&mut self) -> EnumPx<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPx { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_override_for_each(&mut self) -> EnumPxForEach<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPxForEach { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_override_fold(&mut self) -> EnumPxFold<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPxFold { pixels: self.pixels_mut(), x, y, width }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct RefPix {
@@ -997,13 +1095,35 @@ impl Pix for RefPix {
 '''
 
 MPF_APP_RS = r'''
-use dep::{Pair, Pix, Store};
+use dep::{EnumStore, Pair, Pix, Store};
 
 pub fn map<P: Pix<Sub = u8>, F: FnMut(P) -> P>(store: &mut Store<P>, mut f: F) {
     store.pixels_mut().for_each(|pixel| *pixel = f(*pixel));
 }
 pub fn map_caller<P: Pix<Sub = u8>, F: FnMut(P) -> P>(store: &mut Store<P>, f: F) {
     map(store, f);
+}
+
+pub fn map_enum<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, mut f: F) {
+    store.enum_pixels_mut().for_each(|(x, y, pixel)| *pixel = f(x, y, *pixel));
+}
+pub fn map_enum_caller<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, f: F) {
+    map_enum(store, f);
+}
+pub fn map_enum_outer<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, f: F) {
+    map_enum_caller(store, f);
+}
+pub fn map_enum_override_for_each(store: &mut EnumStore<u8>) {
+    store.enum_override_for_each().for_each(|(_, _, pixel)| *pixel = 9);
+}
+pub fn map_enum_override_fold(store: &mut EnumStore<u8>) {
+    store.enum_override_fold().for_each(|(_, _, pixel)| *pixel = 9);
+}
+pub fn map_enum_callback_return(store: &mut EnumStore<u8>) {
+    store.enum_pixels_mut().for_each(|(_, _, pixel)| *pixel = {
+        if (*pixel) == 0 { return; }
+        *pixel
+    });
 }
 pub fn map_two_writes(store: &mut Store<u8>) {
     store.pixels_mut().for_each(|pixel| {
@@ -1120,6 +1240,67 @@ fn main() {
 }
 """
 
+MPF_ENUM_ORACLE_RS = r"""
+fn enum_literal(data: &[u8], x: u32, y: u32, width: u32) -> String {
+    let data_text = data.iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ");
+    format!("Ext_dep__EnumStore<u8, u8> {{ data: [{data_text}], x: {x}u32, y: {y}u32, width: {width}u32 }}")
+}
+fn print_enum_assertions(prefix: &str, count: u8, store: &dep::EnumStore<u8>) {
+    println!("    assert {prefix}_count == {count}u8");
+    println!("    assert {prefix}.data.len() == {}u64", store.data.len());
+    for (index, value) in store.data.iter().enumerate() {
+        println!("    assert {prefix}.data[{index}] == {value}u8");
+    }
+}
+fn enum_call(function: &str, store: &mut dep::EnumStore<u8>, count: &mut u8) {
+    let mut f = |x: u32, y: u32, pixel: u8| {
+        *count = count.wrapping_add(1);
+        pixel.wrapping_add(x as u8).wrapping_add((y * 10) as u8).wrapping_add(*count)
+    };
+    match function {
+        "map_enum" => app::map_enum(store, &mut f),
+        "map_enum_caller" => app::map_enum_caller(store, &mut f),
+        _ => app::map_enum_outer(store, &mut f),
+    }
+}
+fn print_enum_case(case: usize, data: &[u8], x: u32, y: u32, width: u32) {
+    let literal = enum_literal(data, x, y, width);
+    for (suffix, function) in [("direct", "map_enum"), ("caller", "map_enum_caller"), ("outer", "map_enum_outer")] {
+        let mut store = dep::EnumStore::<u8> { data: data.to_vec(), x, y, width };
+        let mut count = 0u8;
+        enum_call(function, &mut store, &mut count);
+        let prefix = format!("enum_{suffix}{case}");
+        let count_name = format!("{prefix}_count");
+        println!("    let {prefix} = {literal}");
+        println!("    let {count_name}: u8 = 0u8");
+        println!("    {function}<u8>(mut {prefix}, {{ (x: u32, y: u32, p: u8) -> u8 => {{");
+        println!("        {count_name} = {count_name}.wrapping_add(1u8)");
+        println!("        p.wrapping_add(x.to_u8()).wrapping_add((y * 10u32).to_u8()).wrapping_add({count_name})");
+        println!("    }}}})");
+        print_enum_assertions(&prefix, count, &store);
+    }
+}
+fn main() {
+    println!("namespace baport");
+    println!("test \"enumerated mutable projection coordinates and callers\" {{");
+    print_enum_case(0, &[], 0, 0, 2);
+    print_enum_case(1, &[1, 2, 3, 4, 5, 6], 0, 0, 2);
+    print_enum_case(2, &[7, 8, 9, 10, 11, 12, 13], 0, 0, 3);
+    print_enum_case(3, &[21, 22, 23, 24], 1, 4, 2);
+    println!("}}");
+    for (label, data, x, y, width) in [
+        ("empty-row-overflow", &[][..], 0, u32::MAX, 0),
+        ("pre-conversion-overflow", &[1u8][..], 1, u32::MAX, 1),
+    ] {
+        let mut store = dep::EnumStore::<u8> { data: data.to_vec(), x, y, width };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app::map_enum(&mut store, |_, _, pixel| pixel);
+        })).is_err();
+        println!("//enum-panic {label} {panicked} {:?}", store.data);
+    }
+}
+"""
+
 MPF_WITNESSES = r"""
 impl BaTrait_dep_Pix<u8> for u8 {
     fn WIDTH() -> u8 { 1u8 }
@@ -1173,7 +1354,13 @@ dep = {{ path = {json.dumps(str(dep))} }}
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["map"]["todo"], items["map"]["todo"])
             self.assertIsNone(items["map_caller"]["todo"], items["map_caller"]["todo"])
+            self.assertIsNone(items["map_enum"]["todo"], items["map_enum"]["todo"])
+            self.assertIsNone(items["map_enum_caller"]["todo"], items["map_enum_caller"]["todo"])
+            self.assertIsNone(items["map_enum_outer"]["todo"], items["map_enum_outer"]["todo"])
             for name in [
+                "map_enum_override_for_each",
+                "map_enum_override_fold",
+                "map_enum_callback_return",
                 "map_two_writes",
                 "map_override_for_each",
                 "map_override_fold",
@@ -1234,6 +1421,40 @@ dep = {{ path = {json.dumps(str(dep))} }}
             self.assertNotEqual(panic.returncode, 0, panic_output)
             self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)
 
+            enum_body = generated[generated.index("pub fn map_enum<"):generated.index("pub fn map_enum_caller<")]
+            wrap = enum_body.index("if baMutGridX >= baMutGridWidth")
+            snapshot = enum_body.index("let baMutGridXValue")
+            increment = enum_body.index("baMutGridX = baMutGridX + 1u32")
+            enum_prepare = enum_body.index("BaView_BaTrait_dep_Pix_write.prepare")
+            self.assertLess(wrap, snapshot)
+            self.assertLess(snapshot, increment)
+            self.assertLess(increment, enum_prepare)
+
+            (app / "src/main.rs").write_text(MPF_ENUM_ORACLE_RS)
+            enum_oracle = subprocess.run(["cargo", "run", "--quiet"], cwd=app, capture_output=True, text=True)
+            self.assertEqual(enum_oracle.returncode, 0, enum_oracle.stdout + enum_oracle.stderr)
+            self.assertIn("//enum-panic empty-row-overflow true []\n", enum_oracle.stdout)
+            self.assertIn("//enum-panic pre-conversion-overflow true [1]\n", enum_oracle.stdout)
+            enum_source = "".join(line for line in enum_oracle.stdout.splitlines(keepends=True) if not line.startswith("//enum-panic"))
+            (port / "mutable_projection_enum_test.blood").write_text(enum_source)
+            enum_native = subprocess.run(
+                ["blood", "test", "mutable_projection_enum_test.blood", "--engine", "native", "--db", root / "enum-native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            enum_output = enum_native.stdout + enum_native.stderr
+            self.assertEqual(enum_native.returncode, 0, enum_output[-2500:])
+            self.assertIn("ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", enum_output)
+
+            enum_panic_source = 'namespace baport\ntest "enumerated mutable final coordinate overflow" {\n    let input = Ext_dep__EnumStore<u8, u8> { data: [], x: 0u32, y: 4294967295u32, width: 0u32 }\n    map_enum<u8>(mut input, { (x: u32, y: u32, p: u8) -> u8 => { p }})\n}\n'
+            (port / "mutable_projection_enum_panic.blood").write_text(enum_panic_source)
+            enum_panic = subprocess.run(
+                ["blood", "test", "mutable_projection_enum_panic.blood", "--engine", "native", "--db", root / "enum-panic.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            enum_panic_output = enum_panic.stdout + enum_panic.stderr
+            self.assertNotEqual(enum_panic.returncode, 0, enum_panic_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", enum_panic_output)
+
 
 
 
@@ -1281,11 +1502,16 @@ edition = "2021"
 dep = {{ path = {json.dumps(str(dep))} }}
 ''')
             (app / "src/lib.rs").write_text(r'''
-use dep::Store;
+use dep::{EnumStore, Pix, Store};
 pub fn map_callback_return(store: &mut Store<u8>) {
     store.pixels_mut().for_each(|pixel| *pixel = {
         if (*pixel) == 0 { return; }
         *pixel
+    });
+}
+pub fn map_enum_callback_return<P: Pix<Sub = u8>>(store: &mut EnumStore<P>) {
+    store.enum_pixels_mut().for_each(|(x, y, pixel)| *pixel = {
+        return;
     });
 }
 ''')
@@ -1297,6 +1523,7 @@ pub fn map_callback_return(store: &mut Store<u8>) {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["map_callback_return"]["todo"], "early return from iterator closure")
+            self.assertEqual(items["map_enum_callback_return"]["todo"], "early return from iterator closure")
             generated = (port / "port.blood").read_text()
             self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
             self.assertNotIn("std.Storable", generated)
