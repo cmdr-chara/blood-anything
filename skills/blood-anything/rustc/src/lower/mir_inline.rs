@@ -10751,13 +10751,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                             }
                         }
                         Err(cause) => {
-                            if std::env::var("BA_TRACE_MIR").is_ok() {
-                                eprintln!(
-                                    "mir-machine-fail {}: {}",
-                                    self.tcx.def_path_str(id),
-                                    cause
-                                );
-                            }
                             return Ok(None);
                         }
                     }
