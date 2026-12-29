@@ -10512,46 +10512,46 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 // propagatable requirement: the composite requirement is kept
                 // as-is, which hard-fails the body exactly like before this
                 // rewrite — an honest loss, never an invalid emission.
+                // Only constructs whose Copy semantics are proven identical
+                // in both languages qualify. Blood has no reference type at
+                // all (parameters are borrows unless marked move), so any
+                // composite embedding a reference has no faithful Blood
+                // representation here — fall back to the original
+                // requirement, which hard-fails the body honestly. ADTs are
+                // never structural: a user struct may drop or simply not be
+                // Copy even when every field is. What remains provable:
+                // tuples of provable leaves, plain parameters, and concrete
+                // leaves rustc itself proves Copy.
                 fn copy_leaves<'tcx>(
+                    tcx: TyCtxt<'tcx>,
                     ty: Ty<'tcx>,
-                    behind: bool,
                     out: &mut Vec<(u32, rustc_span::Symbol)>,
                     unsupported: &mut bool,
                 ) {
                     match ty.kind() {
-                        ty::Param(param) => {
-                            if !behind {
-                                out.push((param.index, param.name));
-                            }
-                        }
-                        ty::Ref(_, inner, _) => copy_leaves(*inner, true, out, unsupported),
+                        ty::Param(param) => out.push((param.index, param.name)),
                         ty::Tuple(fields) => {
                             for field in fields.iter() {
-                                copy_leaves(field, behind, out, unsupported);
+                                copy_leaves(tcx, field, out, unsupported);
                             }
                         }
-                        ty::Adt(def, args) if def.is_struct() || def.is_enum() => {
-                            for arg in args.iter() {
-                                if let Some(inner) = arg.as_type() {
-                                    copy_leaves(inner, behind, out, unsupported);
-                                }
+                        ty::Ref(..) | ty::Adt(..) => *unsupported = true,
+                        ty::Alias(..) => *unsupported = true,
+                        _ => {
+                            if ty.has_param() {
+                                *unsupported = true;
+                            } else if !tcx.type_is_copy_modulo_regions(
+                                ty::TypingEnv::fully_monomorphized(),
+                                ty,
+                            ) {
+                                *unsupported = true;
                             }
                         }
-                        // Concrete leaves (usize, bool, ...) need no
-                        // requirement at all: both languages know them Copy.
-                        // Anything still mentioning a parameter or projection
-                        // that is not itself a plain parameter leaf cannot be
-                        // rewritten soundly at seed time.
-                        _ if !behind && ty.has_param() => *unsupported = true,
-                        _ if !behind && matches!(ty.kind(), ty::Alias(..)) => {
-                            *unsupported = true
-                        }
-                        _ => {}
                     }
                 }
                 let mut leaves = Vec::new();
                 let mut unsupported = false;
-                copy_leaves(self_ty, false, &mut leaves, &mut unsupported);
+                copy_leaves(tcx, self_ty, &mut leaves, &mut unsupported);
                 if unsupported {
                     return vec![r];
                 }
