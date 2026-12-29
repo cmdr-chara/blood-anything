@@ -4868,6 +4868,15 @@ impl<'tcx> Function<'tcx> {
                         self.shared_read = Some(read);
                         continue;
                     }
+                    ref mapped if index == 0
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(slots) = crate::lower::RcSlots::prove_cells(types, body, ty) =>
+                    {
+                        self.erased_borrows = true;
+                        self.params.push((name, slots.input(types)));
+                        self.rc_slots = Some(slots);
+                        continue;
+                    }
                     Ok(mapped) => mapped,
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;

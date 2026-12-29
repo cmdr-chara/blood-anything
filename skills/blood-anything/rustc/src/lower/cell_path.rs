@@ -1,4 +1,4 @@
-//! Resolve a RefCell reached by fields, builtin dereferences and standard Rc dereferences.
+//! Resolve a Cell or RefCell reached by fields, builtin dereferences and standard Rc dereferences.
 use super::dynamic_field::identity;
 use super::rc_dispatch::parameter;
 use super::*;
@@ -81,6 +81,17 @@ impl CellPath {
         let E::MethodCall(_, place, [], _) = guard.kind else {
             return None;
         };
+        let (path, cell) = Self::resolve(types, body, place)?;
+        let payload = types.cell_guard_payload(check, guard, cell, method)?;
+        Some((path, payload))
+    }
+
+    pub(super) fn resolve<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        place: &'tcx Expr<'tcx>,
+    ) -> Option<(Self, Ty<'tcx>)> {
+        let check = types.tcx.typeck_body(body.id());
         let ty::Ref(_, owner, hir::Mutability::Not) =
             *check.pat_ty(body.params.first()?.pat).kind()
         else {
@@ -99,7 +110,6 @@ impl CellPath {
         let fields = field_path(types, body, check, place)?;
         let handle = check.expr_ty(place).peel_refs();
         let cell = types.rc_target(handle).unwrap_or(handle);
-        let payload = types.cell_guard_payload(check, guard, cell, method)?;
         if !matches!(*check.expr_ty_adjusted(place).kind(),ty::Ref(_,t,hir::Mutability::Not) if t==cell)
         {
             return None;
@@ -109,7 +119,7 @@ impl CellPath {
                 root: def.did(),
                 fields,
             },
-            payload,
+            cell,
         ))
     }
 

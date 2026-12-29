@@ -2265,6 +2265,106 @@ pub fn read_item(token: u64, mode: i32, i: u64) -> i32 {
         self.run_owner_host(source, bridge.replace("SPECIAL", instance["name"]),
                             "indexed_read_host.rs", ["indexed_load", "read_item"])
 
+    def test_shared_cell_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::{Cell, RefCell}, rc::Rc};
+struct State { x: Cell<i32>, y: Cell<i32> }
+pub struct Holder {
+    first: Rc<State>,
+    second: Rc<State>,
+    count: Cell<i32>,
+    extra: RefCell<Vec<String>>,
+}
+impl Holder {
+    pub fn x(&self) -> i32 { self.first.x.get() }
+    pub fn count(&self) -> i32 { self.count.get() }
+    pub fn mark(&self, v: i32) { self.second.x.set(v); }
+    pub fn run<T: Copy>(&self, n: i32, _tag: T) -> Result<i32, i32> {
+        let old = self.x();
+        self.mark(n);
+        if n == 7 { return Err(old); }
+        self.count.set(self.x());
+        assert!(n != 13);
+        self.first.y.set(self.count().wrapping_add(1));
+        Ok(self.first.y.get())
+    }
+}
+pub fn call(s: &Holder, n: i32) -> Result<i32, i32> { s.run(n, 4u8) }
+pub fn outer(s: &Holder, n: i32) -> Result<i32, i32> { call(s, n) }
+fn escape(s: &Holder) -> &Cell<i32> { &s.first.x }
+fn mixed(s: &Holder) { s.count.set(1); s.extra.borrow_mut().clear(); }
+fn capture(s: &Holder) -> i32 { let f = || s.first.x.get(); f() }
+fn changed(_s: &Holder, other: &Holder) -> i32 { other.x() }
+fn callback(s: &Holder, f: fn(&Holder) -> i32) -> i32 { f(s) }
+struct Wrapped(Rc<State>);
+impl std::ops::Deref for Wrapped {
+    type Target = State;
+    fn deref(&self) -> &State { panic!("custom") }
+}
+struct Proxy { inner: Wrapped, hidden: RefCell<Vec<String>> }
+fn custom(p: &Proxy) -> i32 { p.inner.x.get() }
+struct Fake;
+impl Fake { fn get(&self) -> i32 { panic!("fake") } }
+struct Other(Fake, RefCell<Vec<String>>);
+fn mimic(o: &Other) -> i32 { o.0.get() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("Holder::x", "Holder::count", "Holder::mark", "Holder::run", "call", "outer"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("escape", "mixed", "capture", "changed", "callback", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(any(s.startswith("BaCellSlots") for s in functions["mimic"]["needs"]))
+        instance, = [f for f in report["instances"] if f["rust"] == "Holder::run"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"fn Holder_x\(this: (BaCellSlots\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn cell_op(token: u64, kind: i32, value: i32) -> i32 = "cell_op"
+}
+"""]
+        paths = [
+            ("Holder::first -> State::x", "Get"),
+            ("Holder::second -> State::x", "Set"),
+            ("Holder::count", "Set"),
+            ("Holder::count", "Get"),
+            ("Holder::first -> State::y", "Set"),
+            ("Holder::first -> State::y", "Get"),
+        ]
+        layers = []
+        for i, (path, action) in enumerate(paths):
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Action{i}"
+            layers.append(layer)
+            if action == "Get":
+                method = f"fn run(token: u64) -> i32 {{ Host.cell_op(token, {i}, 0) }}"
+            else:
+                method = f"fn run(token: u64, value: i32) {{ assert Host.cell_op(token, {i}, value) == 0 }}"
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{ {method} }}")
+        bridge.append(f"""
+@export("run_cell")
+pub fn run_cell(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            try {{
+                let value = if mode == 0 {{ Holder_run<u8>(s, n, move 4u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(s, n, 4u8)? }}
+                    else if mode == 2 {{ call(s, n)? }}
+                    else {{ outer(s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "cell_fields_host.rs", ["run_cell", "cell_op"])
+
     def test_shared_record_operations(self):
         source = r"""
 #![allow(dead_code)]

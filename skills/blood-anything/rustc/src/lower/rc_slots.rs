@@ -1,7 +1,8 @@
-//! Host-backed access to independent Rc fields of one borrowed record.
+//! Host-backed access to interior-mutable fields of one borrowed record.
 //! Keep a ticket to the original holder, never synthesize a new Rc. The
 //! provider resolves the declared field on each operation, so cloned
 //! holders and even two aliases in the same record see each other's writes.
+use super::cell_path::CellPath;
 use super::*;
 use crate::program::builtin_reborrow;
 use crate::types::Types;
@@ -10,15 +11,21 @@ use hir::intravisit::Visitor;
 
 pub(crate) struct RcSlots<'tcx> {
     owner: DefId,
+    cells_only: bool,
     pub(super) operations: HashMap<HirId, Slot<'tcx>>,
     forwards: HashSet<(DefId, HirId)>,
     pure: HashSet<DefId>,
 }
 
 pub(super) struct Slot<'tcx> {
-    field: usize,
+    field: Location,
     ty: Ty<'tcx>,
     action: Action<'tcx>,
+}
+
+enum Location {
+    Rc(usize),
+    Cell(CellPath),
 }
 
 enum Action<'tcx> {
@@ -128,11 +135,24 @@ impl<'tcx> Proof<'_, 'tcx> {
         Some(())
     }
 
-    fn operation(&mut self, field: &'tcx Expr<'tcx>) -> Option<()> {
+    fn operation(&mut self, mut field: &'tcx Expr<'tcx>) -> Option<()> {
         let tcx = self.types.tcx;
         let check = self.check;
-        let rc = check.expr_ty(field);
-        let inner = self.types.rc_target(rc)?;
+        let (location, inner) = if self.slots.cells_only {
+            while let hir::Node::Expr(next) = tcx.parent_hir_node(field.hir_id)
+                && matches!(next.kind, E::Field(..))
+            {
+                field = next;
+            }
+            let (path, cell) = CellPath::resolve(self.types, self.body, field)?;
+            (Location::Cell(path), cell)
+        } else {
+            let index = check.field_index(field.hir_id).as_usize();
+            (
+                Location::Rc(index),
+                self.types.rc_target(check.expr_ty(field))?,
+            )
+        };
         let ty::Adt(container, args) = *inner.kind() else {
             return None;
         };
@@ -155,6 +175,8 @@ impl<'tcx> Proof<'_, 'tcx> {
                 _ => return None,
             };
             (call, ty, action)
+        } else if self.slots.cells_only {
+            return None;
         } else if tcx.is_diagnostic_item(sym::RefCell, container.did()) {
             if !operands.is_empty() {
                 return None;
@@ -173,7 +195,9 @@ impl<'tcx> Proof<'_, 'tcx> {
             let id = check.type_dependent_def_id(site.hir_id)?;
             let write = !args.is_empty();
             let borrow = if write { "borrow_mut" } else { "borrow" };
-            let vec = self.types.rc_guard_payload(check, call, rc, borrow)?;
+            let vec = self
+                .types
+                .rc_guard_payload(check, call, check.expr_ty(field), borrow)?;
             let ty::Adt(_, params) = *vec.kind() else {
                 return None;
             };
@@ -226,7 +250,7 @@ impl<'tcx> Proof<'_, 'tcx> {
                 _ => return None,
             }
         };
-        let field = check.field_index(field.hir_id).as_usize();
+        let field = location;
         self.slots
             .operations
             .insert(site.hir_id, Slot { field, ty, action });
@@ -269,7 +293,13 @@ impl<'tcx> Proof<'_, 'tcx> {
             .any(|(method, _)| *method == callee)
         {
             let body = tcx.hir_maybe_body_owned_by(callee.as_local()?)?;
-            RcSlots::scan(self.types, body, self.slots.owner, self.chain)?;
+            RcSlots::scan(
+                self.types,
+                body,
+                self.slots.owner,
+                self.slots.cells_only,
+                self.chain,
+            )?;
         }
         self.slots.forwards.insert((callee, expr.hir_id));
         Some(())
@@ -327,13 +357,33 @@ impl<'tcx> RcSlots<'tcx> {
         {
             return None;
         }
-        Self::scan(types, body, def.did(), &mut HashSet::new())
+        Self::scan(types, body, def.did(), false, &mut HashSet::new())
+    }
+
+    // A partial view can omit live Cell fields. Allow mixed records here
+    // only if every use is a proven Cell operation or forwards this holder.
+    pub(crate) fn prove_cells(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        receiver: Ty<'tcx>,
+    ) -> Option<Self> {
+        let ty::Ref(_, owner, hir::Mutability::Not) = *receiver.kind() else {
+            return None;
+        };
+        let ty::Adt(def, args) = *owner.kind() else {
+            return None;
+        };
+        if !def.did().is_local() || !def.is_struct() || !args.is_empty() {
+            return None;
+        }
+        Self::scan(types, body, def.did(), true, &mut HashSet::new())
     }
 
     fn scan(
         types: &Types<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         owner: DefId,
+        cells_only: bool,
         chain: &mut HashSet<hir::BodyId>,
     ) -> Option<Self> {
         let first = body.params.first()?;
@@ -356,6 +406,7 @@ impl<'tcx> RcSlots<'tcx> {
             invalid: false,
             slots: Self {
                 owner,
+                cells_only,
                 operations: HashMap::new(),
                 forwards: HashSet::new(),
                 pure: HashSet::new(),
@@ -382,13 +433,19 @@ impl<'tcx> RcSlots<'tcx> {
 
     pub(super) fn forwards(&self, next: &Self, method: DefId, args: &[&Expr<'_>]) -> bool {
         self.owner == next.owner
+            && self.cells_only == next.cells_only
             && args
                 .first()
                 .is_some_and(|arg| self.forwards.contains(&(method, arg.hir_id)))
     }
 
     pub(crate) fn input(&self, types: &Types<'tcx>) -> String {
-        let name = format!("BaRcSlots{}", self.owner.index.as_u32());
+        let prefix = if self.cells_only {
+            "BaCellSlots"
+        } else {
+            "BaRcSlots"
+        };
+        let name = format!("{prefix}{}", self.owner.index.as_u32());
         types
             .witness_declarations
             .borrow_mut()
@@ -411,7 +468,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             Action::Snapshot => ("Snapshot", String::new(), format!(" -> Option<{ty}>")),
             Action::Push(_) => ("Push", format!(", value: {ty}"), " -> bool".into()),
         };
-        let service = format!("{}At{}{tag}", function.params[0].1, slot.field);
+        let (suffix, description) = match &slot.field {
+            Location::Rc(index) => (index.to_string(), String::new()),
+            Location::Cell(path) => (path.name(), format!("    // {}\n", path.describe(self.tcx))),
+        };
+        let service = format!("{}At{suffix}{tag}", function.params[0].1);
         if self.unique_local(service.clone()) != service {
             return Err("shadowed Rc field service".into());
         }
@@ -422,7 +483,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             format!("    fn run(token: u64{params}){output};")
         };
-        let decl = format!("pub service {service} {{\n{operations}\n}}");
+        let decl = format!("pub service {service} {{\n{description}{operations}\n}}");
         self.program
             .types
             .witness_declarations
