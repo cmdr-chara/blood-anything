@@ -2848,8 +2848,7 @@ fn wrapper_reborrow<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, body: &'tcx hir::Body<'t
     let [input] = sig.inputs() else { return false };
     let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind() else { return false };
     let ty::Adt(def, args) = *sig.output().kind() else { return false };
-    if !matches!(inner.kind(), ty::Param(_))
-        || crate::types::loan_wrapper_inner(tcx, sig.output()) != Some(inner)
+    if crate::types::loan_wrapper_inner(tcx, sig.output()) != Some(inner)
         || def.non_enum_variant().fields.raw[0].ty(tcx, args).skip_normalization() != *input
     {
         return false;

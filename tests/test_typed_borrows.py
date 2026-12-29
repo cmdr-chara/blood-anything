@@ -1015,9 +1015,8 @@ pub fn read_copy(n: i32) -> i32 {
         )
         self.assertEqual(report["verified_samples"], 8)
         self.assertEqual(report["verified_symbols"], ["run_q", "read_copy"])
-        for name in ["makeq", "idq", "useq", "useqr", "localq", "copyq", "read_copy"]:
+        for name in ["makeq", "idq", "useq", "useqr", "localq", "mutq", "copyq", "read_copy"]:
             self.assertIsNone(items[name]["todo"])
-        self.assertEqual(items["mutq"]["todo"], "loan wrapper return")
         self.assertEqual(items["cellq"]["todo"], "unsupported item QC")
         blood = (self.root / "port/port.blood").read_text()
         blood += (self.root / "port/module.blood").read_text()

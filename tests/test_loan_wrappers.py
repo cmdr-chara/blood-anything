@@ -460,11 +460,11 @@ test "tri map_err propagation converts once on the failure path" {
             self.assertIsNone(items["probe"]["todo"], items["probe"]["todo"])
             self.assertGreaterEqual(report.get("verified_samples", 0), 40)
 
-    def test_returned_or_stored_wrappers_stay_todo(self):
+    def test_returned_wrappers_writeback_and_stored_stays_todo(self):
         with tempfile.TemporaryDirectory() as root:
             report, items, out = translate(NEGATIVES, root)
-            self.assertEqual(items["returned"]["todo"], "loan wrapper return")
-            self.assertEqual(items["returned_tup"]["todo"], "loan wrapper return")
+            self.assertIsNone(items["returned"]["todo"], items["returned"]["todo"])
+            self.assertIsNone(items["returned_tup"]["todo"], items["returned_tup"]["todo"])
             self.assertEqual(items["stored"]["todo"], "stored loan wrapper")
             self.assertIsNone(items["ok_use"]["todo"], items["ok_use"]["todo"])
             # A single-field carrier of a mutable slice borrow is not a sized
@@ -472,6 +472,36 @@ test "tri map_err propagation converts once on the failure path" {
             # becoming transparent.
             diagnostics = "\\n".join(report.get("diagnostics", []))
             self.assertNotIn("SliceWrap", json.dumps({f["name"]: f.get("instances") for f in report["functions"]}))
+
+    def test_concrete_returned_wrapper_writeback_against_rust(self):
+        source = r"""
+pub struct Inner { pub v: u64 }
+struct Wrap<'a> { ser: &'a mut Inner }
+struct Tup<'a>(&'a mut Inner);
+impl<'a> Wrap<'a> {
+    fn bump(self) { self.ser.v += 1; }
+}
+impl<'a> Tup<'a> {
+    fn add(self, n: u64) { self.0.v += n; }
+}
+pub fn returned(x: &mut Inner) -> Wrap<'_> { Wrap { ser: x } }
+pub fn returned_tup(x: &mut Inner) -> Tup<'_> { Tup(x) }
+pub fn probe(seed: u64) -> u64 {
+    let mut owner = Inner { v: seed % 20 };
+    let w = returned(&mut owner);
+    w.bump();
+    let t = returned_tup(&mut owner);
+    t.add(30);
+    owner.v
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            report, items, out = translate(source, root, "--verify", "--edges", "--count", "40")
+            self.assertIsNone(items["returned"]["todo"], items["returned"]["todo"])
+            self.assertIsNone(items["returned_tup"]["todo"], items["returned_tup"]["todo"])
+            self.assertIsNone(items["probe"]["todo"], items["probe"]["todo"])
+            self.assertIn("probe", report["verified_symbols"])
+            self.assertGreaterEqual(report.get("verified_samples", 0), 40)
 
 
 
