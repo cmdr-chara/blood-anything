@@ -134,8 +134,6 @@ class BloomCustomHash(unittest.TestCase):
         wrapper = [k for k in items if k.endswith("insert_pair")]
         self.assertTrue(wrapper, "insert_pair must be listed")
         todo = items[wrapper[0]]["todo"]
-        if todo is not None:
-            self.skipTest(f"custom Hash dispatch not yet translating: {todo}")
         self.assertIsNone(todo)
 
         lines = ["    let f = default_16()"]
@@ -164,12 +162,6 @@ class BloomCustomHash(unittest.TestCase):
             ["blood", "test", "--engine", "native", "--db", str(work / "db"), "port.blood"],
             cwd=work, capture_output=True, text=True, env=blood_env(),
         )
-        if "no impl of" in (run.stdout + run.stderr) and "BaTrait_std_hash_Hash" in (run.stdout + run.stderr):
-            self.skipTest(
-                "user-written Hash impls are not yet emitted as blood witnesses: "
-                "the generic dispatch needs the witness impl for the user type "
-                "(machinery frontier documented in scan-design.md)"
-            )
         self.assertIn(
             "executed=1 passed=1", run.stdout,
             run.stdout[-600:] + run.stderr[-400:],
