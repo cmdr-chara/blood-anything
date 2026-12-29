@@ -32,11 +32,35 @@ extern "C" fn map_key_at(token: u64, at: u64) -> u64 {
     MAP.with(|m| m.borrow().keys().copied().nth(at as usize).unwrap())
 }
 
+#[unsafe(no_mangle)]
+extern "C" fn map_value_at(token: u64, at: u64) -> u64 {
+    let _ = token;
+    MAP.with(|m| m.borrow().values().copied().nth(at as usize).unwrap())
+}
+
 #[link(name = "owner", kind = "static")]
 unsafe extern "C" {
     fn blood_thread_enter() -> i32;
     fn blood_thread_leave();
     fn scan_keys_export(token: u64) -> u64;
+    fn scan_values_x(token: u64) -> u64;
+    fn scan_entries_x(token: u64) -> u64;
+}
+
+fn scan_values_rust(map: &HashMap<u64, u64>) -> u64 {
+    let mut last = 0u64;
+    for value in map.values() {
+        last = *value;
+    }
+    last
+}
+
+fn scan_entries_rust(map: &HashMap<u64, u64>) -> u64 {
+    let mut acc = 0u64;
+    for (key, value) in map.iter() {
+        acc = acc * 31 + key * 3 + value;
+    }
+    acc
 }
 
 fn scan_keys_rust(map: &HashMap<u64, u64>) -> u64 {
@@ -59,6 +83,14 @@ fn main() {
         let blood_result = scan_keys_export(1);
         blood_thread_leave();
         assert_eq!(blood_result, oracle);
+    }
+    let ov = MAP.with(|m| scan_values_rust(&m.borrow()));
+    let oe = MAP.with(|m| scan_entries_rust(&m.borrow()));
+    unsafe {
+        assert_eq!(blood_thread_enter(), 0);
+        assert_eq!(scan_values_x(1), ov, "values order exact");
+        assert_eq!(scan_entries_x(1), oe, "entries rolling order exact");
+        blood_thread_leave();
     }
     MAP.with(|m| {
         let mut fresh = HashMap::new();
@@ -110,6 +142,22 @@ pub fn scan_keys(map: &HashMap<u64, u64>) -> u64 {
     }
     last * 100 + count
 }
+
+pub fn scan_values(map: &HashMap<u64, u64>) -> u64 {
+    let mut last = 0u64;
+    for value in map.values() {
+        last = *value;
+    }
+    last
+}
+
+pub fn scan_entries(map: &HashMap<u64, u64>) -> u64 {
+    let mut acc = 0u64;
+    for (key, value) in map.iter() {
+        acc = acc * 31 + key * 3 + value;
+    }
+    acc
+}
 """)
         rep = json.loads((out / "translation.json").read_text())
         self.assertIsNone(rep["functions"][0].get("todo"))
@@ -121,13 +169,21 @@ pub fn scan_keys(map: &HashMap<u64, u64>) -> u64 {
         (port / "package.blood").write_text(
             'Package {\n    name: "baport"\n    version: "0.1.0"\n'
             '    toolchain: "0.0.23"\n'
-            '    ffi: Ffi { symbols: ["scan_keys_export", "map_len", "map_key_at"] }\n}\n'
+            '    ffi: Ffi { symbols: ["scan_keys_export", "scan_values_x", "scan_entries_x", "map_len", "map_key_at", "map_value_at"] }\n}\n'
         )
         (port / "bridge.blood").write_text('''
 namespace baport
 @export("scan_keys_export")
 pub fn scan_keys_export(token: u64) -> u64 needs { BaHashHost } {
     scan_keys(token)
+}
+@export("scan_values_x")
+pub fn scan_values_x(token: u64) -> u64 needs { BaHashHost } {
+    scan_values(token)
+}
+@export("scan_entries_x")
+pub fn scan_entries_x(token: u64) -> u64 needs { BaHashHost } {
+    scan_entries(token)
 }
 ''')
         build = subprocess.run(

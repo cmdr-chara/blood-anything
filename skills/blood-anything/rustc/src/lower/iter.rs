@@ -3231,14 +3231,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // the whole iteration, hence the eager gather is
                 // indistinguishable from the lazy walk even on early exit.
                 if self.program.types.hash_map(ty)
-                    && op.as_str() == "keys"
+                    && matches!(op.as_str(), "keys" | "values" | "iter")
                     && let Some(binding) = self.expr_local_through_refs(recv)
                     && self.host_token_binding(binding)
                 {
                     let token = self.expr(recv)?;
                     self.effects.needs.insert("BaHashHost".into());
-                    self.helper("baHostKeysU64");
-                    return Ok((format!("baHostKeysU64({token})"), false));
+                    let gather = match op.as_str() {
+                        "keys" => "baHostKeysU64",
+                        "values" => "baHostValuesU64",
+                        _ => "baHostEntriesU64",
+                    };
+                    self.helper(match op.as_str() {
+                        "keys" => "baHostKeysU64",
+                        "values" => "baHostValuesU64",
+                        _ => "baHostEntriesU64",
+                    });
+                    return Ok((format!("{gather}({token})"), false));
                 }
                 if self.hash_reduce == 0 {
                     return Err("hash iteration order".into());

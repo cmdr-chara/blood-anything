@@ -1307,6 +1307,32 @@ const HOST_KEYS_U64: &str = "priv fn baHostKeysU64(token: u64) -> Vec<u64> needs
     out
 }";
 
+// values() walks the same positions as keys() — std guarantees one
+// iteration order per collection state — so the value gather follows the
+// owner-imposed order exactly.
+const HOST_VALUES_U64: &str = "priv fn baHostValuesU64(token: u64) -> Vec<u64> needs { BaHashHost } {
+    let out: Vec<u64> = []
+    let at = 0u64
+    let len = BaHashHost.map_len(token)
+    while at < len {
+        out.push(BaHashHost.map_value_at(token, at))
+        at = at + 1u64
+    }
+    out
+}";
+
+// iter() yields (key, value) pairs in the same owner-imposed order.
+const HOST_ENTRIES_U64: &str = "priv fn baHostEntriesU64(token: u64) -> Vec<(u64, u64)> needs { BaHashHost } {
+    let out: Vec<(u64, u64)> = []
+    let at = 0u64
+    let len = BaHashHost.map_len(token)
+    while at < len {
+        out.push((BaHashHost.map_key_at(token, at), BaHashHost.map_value_at(token, at)))
+        at = at + 1u64
+    }
+    out
+}";
+
 pub fn sources(name: &str) -> Vec<String> {
     match name {
         "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
@@ -1419,6 +1445,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
             &[include_str!("helpers/sip_hash.blood")]
         }
         "baHostKeysU64" => &[HOST_KEYS_U64],
+        "baHostValuesU64" => &[HOST_VALUES_U64],
+        "baHostEntriesU64" => &[HOST_ENTRIES_U64],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED_RESULT, PARSE_UNSIGNED],
         "baParseUnsignedResult" => &[PARSE_UNSIGNED_RESULT],
