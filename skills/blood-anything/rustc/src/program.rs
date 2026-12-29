@@ -185,6 +185,7 @@ pub struct Function<'tcx> {
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
+    pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
@@ -4844,6 +4845,15 @@ impl<'tcx> Function<'tcx> {
                         self.params.push((name, signature));
                         continue;
                     }
+                    ref mapped if index == 0
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
+                    {
+                        self.erased_borrows = true;
+                        self.params.push((name, read.input(types)));
+                        self.shared_read = Some(read);
+                        continue;
+                    }
                     Ok(mapped) => mapped,
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;
@@ -4947,6 +4957,10 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if let Some(read) = &self.shared_read {
+            self.output = read.output(types)?;
+            return Ok(());
+        }
         if let Some(constructor) = &self.dynamic_output {
             self.output = constructor.output(types);
             return Ok(());
@@ -7079,6 +7093,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(read) = &self.functions[&key].shared_read {
+            lower.shared_read_body(body, read)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {
             lower.dynamic_output_body(body, constructor)
         } else if let Some(field) = &self.functions[&key].dynamic_field {

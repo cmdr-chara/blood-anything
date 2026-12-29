@@ -1486,6 +1486,165 @@ pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
             for name in ("tagged", "middle", "outer", "Node_show"):
                 self.assertTrue(functions[name]["todo"], name)
 
+    def test_shared_read(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+pub struct Data {
+    pub value: i32,
+    pub trace: Cell<u32>,
+}
+impl Data {
+    pub fn compute(&self, a: i32, b: i32) -> i32 {
+        self.trace.set(self.trace.get() + 1);
+        assert!(a != 13);
+        self.value.wrapping_add(a).wrapping_sub(b)
+    }
+    #[track_caller]
+    pub fn tracked(&self) -> i32 {
+        self.value
+    }
+}
+type Handle = Rc<RefCell<Data>>;
+pub struct Store {
+    pub first: Handle,
+    pub second: Handle,
+    pub label: RefCell<Option<String>>,
+    pub active: RefCell<Option<Handle>>,
+}
+pub struct Window<'a>(pub &'a Store);
+pub fn tagged<T: Copy>(s: &Store, x: i32, y: i32, _tag: T) -> i32 {
+    s.first.borrow().compute(y, x)
+}
+pub fn middle(s: &Store, x: i32, y: i32) -> i32 {
+    tagged(s, x, y, 2u8)
+}
+pub fn outer(s: &Store, x: i32, y: i32) -> i32 {
+    middle(s, x, y)
+}
+pub fn left(s: &Store) -> i32 {
+    s.first.borrow().value
+}
+pub fn right(s: &Store) -> i32 {
+    s.second.borrow().value
+}
+pub fn nested(w: &Window<'_>) -> i32 {
+    w.0.second.borrow().value
+}
+pub fn read_label(s: &Store) -> Option<String> {
+    s.label.borrow().clone()
+}
+pub fn active(s: &Store) -> Option<Handle> {
+    s.active.borrow().clone()
+}
+pub fn tracked(s: &Store) -> i32 {
+    s.first.borrow().tracked()
+}
+pub fn bad(s: &Store, x: i32) -> i32 {
+    s.first.borrow().compute(x, s.second.borrow().value)
+}
+pub fn side(s: &Store) -> i32 {
+    s.first.borrow_mut().value = 1;
+    s.first.borrow().value
+}
+pub fn leak(s: &Store) -> std::cell::Ref<'_, Data> {
+    s.first.borrow()
+}
+pub fn mutate(s: &Store) -> i32 {
+    s.first.borrow_mut().value
+}
+pub fn switched(_s: &Store, t: &Store) -> i32 {
+    left(t)
+}
+struct Proxy(Store);
+impl std::ops::Deref for Proxy {
+    type Target = Store;
+    fn deref(&self) -> &Store { panic!("proxy") }
+}
+fn indirect(p:&Proxy) -> i32 { p.first.borrow().value }
+struct Custom;
+impl Clone for Custom { fn clone(&self) -> Self { panic!("custom clone") } }
+struct Owner(RefCell<Custom>);
+fn custom(o:&Owner) -> Custom { o.0.borrow().clone() }
+struct Borrowed<'a>(RefCell<Rc<&'a str>>);
+fn borrowed<'a>(o:&Borrowed<'a>) -> Rc<&'a str> { o.0.borrow().clone() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tagged", "middle", "outer", "left", "right", "nested", "read_label", "active"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("tracked", "side", "leak", "mutate", "switched", "bad",
+                     "indirect", "custom", "borrowed"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn left\(s: (\w+)", code)[1]
+        window = re.search(r"fn nested\(w: (\w+)", code)[1]
+        owner, = re.findall(r"pub linear struct (BaSharedOwner\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, op: i32) -> i32 = "acquire"
+    fn consume(token: u64, a: i32, b: i32) -> i64 = "consume"
+}
+"""]
+        layers = []
+        for op, name in enumerate(("left", "right", "nested", "tagged", "read_label", "active")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            layer = f"ReadLayer{op}"
+            layers.append(layer)
+            params, args = (", arg0: i32, arg1: i32", "arg0, arg1") if op == 3 else ("", "0, 0")
+            result = "i32"
+            body = "assert answer >= -2147483648i64\n        answer.to_i32()"
+            if op == 4:
+                result = "Option<str>"
+                body = 'if answer == 0i64 { .None } else { .Some("鹿") }'
+            if op == 5:
+                result = f"Option<{owner}>"
+                body = f"if answer == 0i64 {{ .None }} else {{ .Some(move {owner} {{ ticket: answer.to_u64() }}) }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> Option<{lease}> {{
+        if Host.acquire(token, {op}) == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}
+    fn read(move guard: {lease}{params}) -> {result} {{
+        let {lease} {{ ticket: token }} = move guard
+        let answer = Host.consume(token, {args})
+        {body}
+    }}
+}}""")
+        bridge.append(f"""
+@export("shared_read")
+pub fn shared_read(token: u64, mode: i32, x: i32, y: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            if mode == 0 {{ left(s) }}
+            else if mode == 1 {{ right(s) }}
+            else if mode == 2 {{ nested({window} {{ token: token }}) }}
+            else if mode == 3 {{ tagged<u8>(s, x, y, move 2u8) }}
+            else if mode == 4 {{ {instance['name']}(s, x, y, 2u8) }}
+            else if mode == 5 {{ middle(s, x, y) }}
+            else if mode == 6 {{ outer(s, x, y) }}
+            else if mode == 7 {{ if read_label(s).unwrap_or("") == "鹿" {{ 1 }} else {{ 0 }} }}
+            else {{
+                match move active(s) {{
+                    .None => 0,
+                    .Some(v) => {{ let {owner} {{ ticket: id }} = move v; id.to_i32() }}
+                }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "shared_read_host.rs",
+                            ["shared_read", "acquire", "consume"])
+
     def test_dynamic_output(self):
         source = r"""
 #![allow(dead_code)]

@@ -43,6 +43,8 @@ mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
 mod rc_slots;
 pub(crate) use rc_slots::RcSlots;
+mod shared_read;
+pub(crate) use shared_read::SharedRead;
 mod text;
 mod thread_local;
 pub(crate) use thread_local::{ThreadLoad, ThreadOwner};

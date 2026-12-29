@@ -4240,7 +4240,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if let Some(constructor) = &function.dynamic_output {
+        if let Some(read) = &function.shared_read {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].shared_read.as_ref()
+                    .is_some_and(|caller| caller.forwards(read, key.id, args))
+            {
+                return Err("unproved shared cell receiver".into());
+            }
+        } else if let Some(constructor) = &function.dynamic_output {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].dynamic_output.as_ref()
                     .is_some_and(|caller| caller.forwards(constructor, key.id, args))

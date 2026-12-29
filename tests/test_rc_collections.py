@@ -150,9 +150,11 @@ class CollectionReads(unittest.TestCase):
             for name in ("count", "Handle_empty", "Handle_checked", "Handle_checked_empty"):
                 self.assertIsNone(todos[name], name)
             for name in ("Handle_side_effect", "Handle_effectful_ctor", "ambiguous", "impostor",
-                         "forward_counter", "forward_checked", "Slots_get", "Slots_altered",
+                         "forward_counter", "forward_checked", "Slots_altered",
                          "Group_T__proxy", "Group_T__effect", "Group_T__hidden"):
                 self.assertIsNotNone(todos[name], name)
+            self.assertIsNone(todos["Slots_get"])
+            self.assertIn("-> Option<BaSharedOwner", (port / "port.blood").read_text())
             source.write_text(SOURCE + ORACLE)
             exe = root / ("oracle.exe" if sys.platform == "win32" else "oracle")
             subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", source, "-o", exe], check=True)
