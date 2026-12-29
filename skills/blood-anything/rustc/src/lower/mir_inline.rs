@@ -1262,6 +1262,75 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let constant = self.scalar_const_value(*inner, bits)?;
             return Ok(self.value(constant.text, ty));
         }
+        // A promoted reference to a unit enum constant — `&Ordering::Less` in
+        // a comparison is the canonical case — is the enum value read through
+        // the pointer: Blood erases the shared reference, so the referent is
+        // exactly the operand. The discriminant is decoded from the target
+        // allocation with the same layout the direct enum path uses.
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Adt(def, _) = inner.kind()
+            && def.is_enum()
+            && let mir::ConstValue::Scalar(scalar) = value
+        {
+            let tcx = self.tcx();
+            let (provenance, offset) = scalar
+                .to_pointer(&tcx)
+                .into_pointer_or_addr()
+                .map_err(|_| format!("mir enum reference scalar {ty}"))?
+                .prov_and_relative_offset();
+            let GlobalAlloc::Memory(memory) = tcx.global_alloc(provenance.alloc_id()) else {
+                return Err(format!("mir enum reference allocation {ty}"));
+            };
+            let inner_ty = *inner;
+            let bits = if def.variants().len() == 1 {
+                0u128
+            } else {
+                let layout = tcx
+                    .layout_of(
+                        ty::TypingEnv::post_analysis(tcx, self.lower.id).as_query_input(inner_ty),
+                    )
+                    .map_err(|_| format!("mir enum reference layout {ty}"))?;
+                if layout.size.bits() == 0 {
+                    0u128
+                } else {
+                    let rustc_abi::Variants::Multiple {
+                        tag,
+                        tag_encoding: TagEncoding::Direct,
+                        tag_field,
+                        ..
+                    } = layout.variants
+                    else {
+                        return Err(format!("mir enum reference niche {ty}"));
+                    };
+                    let start = offset.bytes_usize()
+                        + layout.fields.offset(tag_field.as_usize()).bytes_usize();
+                    let width = tag.size(&tcx).bytes_usize();
+                    let bytes = memory
+                        .inner()
+                        .inspect_with_uninit_and_ptr_outside_interpreter(start..start + width);
+                    self.lower.decode(bytes)
+                }
+            };
+            let Some((variant, _)) = def
+                .discriminants(tcx)
+                .find(|(_, discr)| discr.val == bits)
+            else {
+                return Err(format!("mir enum reference discriminant {ty}"));
+            };
+            let variant_def = def.variant(variant);
+            if !variant_def.fields.is_empty() {
+                return Err(format!("mir enum reference payload {ty}"));
+            }
+            let text = format!("{}.{}", self.lower.ty(inner_ty)?, ident(variant_def.name));
+            return Ok(MirValue {
+                text,
+                ty: inner_ty,
+                shape: MirShape::Adt {
+                    variant,
+                    fields: Vec::new(),
+                },
+            });
+        }
         if wide_int(ty) {
             let bits = value
                 .try_to_bits(Size::from_bits(128))
@@ -2474,6 +2543,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         _ => return Err("mir 128-bit operator".into()),
                     };
                     return Ok(self.value(text, dest_ty));
+                }
+                // rustc lowers derived Ord comparisons to the three-way Cmp
+                // operator. For scalar operands it is exactly the ordering of
+                // the two values — the enum Ordering ordering is defined by
+                // the primitive order, no user code runs.
+                if matches!(op, mir::BinOp::Cmp) {
+                    let scalar = |ty: Ty<'tcx>| {
+                        matches!(
+                            ty.kind(),
+                            ty::Uint(_) | ty::Int(_) | ty::Bool | ty::Char
+                        )
+                    };
+                    if !scalar(left.ty) || left.ty != right.ty {
+                        return Err("mir cmp operator type".into());
+                    }
+                    let ordering = self.lower.ty(dest_ty)?;
+                    return Ok(self.value(
+                        format!(
+                            "(if {} < {} {{ {ordering}.Less }} else {{ (if {} == {} {{ {ordering}.Equal }} else {{ {ordering}.Greater }}) }})",
+                            left.text, right.text, left.text, right.text
+                        ),
+                        dest_ty,
+                    ));
                 }
                 // Operands are pure values, so short-circuiting is exact.
                 let logical = left.ty.is_bool();
@@ -6312,6 +6404,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             && let mir::AggregateKind::Closure(id, closure_args) = **boxed
                             && dest.projection.is_empty()
                         {
+                            // Closure args carry the enclosing body's generics
+                            // as their prefix: like every type read from this
+                            // body they are instantiated exactly once, so the
+                            // closure body's own instantiation below never
+                            // sees the parent's parameter indices unresolved.
+                            let closure_args = self.instantiate(closure_args);
                             if self.assignments(dest.local) != 1 {
                                 return Err("machine reassigned closure".into());
                             }
