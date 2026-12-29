@@ -157,13 +157,121 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
     }
 
-    // Structural dominance proof for early exits in a writeback arm. A
-    // return is correct exactly when control reaches it only through a
-    // complete reassignment of the extracted place: the restoration is then
-    // dead on that path. The proof threads a covered flag through the
-    // statements of every block in order; match arms and branches inherit
-    // only the enclosing state, never a sibling's. Anything the walker does
-    // not understand is treated as uncovered.
+    // Positive structural proof of reassignment-exit pairing inside a
+    // writeback arm: wholesale reassignments of the extracted place are
+    // correct exactly when immediately followed by a return in the same
+    // block (the writeback is dead on that path), and every exit in the arm
+    // must be such a return. Everything else — reassignments that fall
+    // through, exits without reassignment, either shape nested inside an
+    // expression — is unproven. Closures are skipped because their exits
+    // cannot leave the arm; captures are rejected by the escape scan.
+    fn proven_reassignment_exits(&self, block: &'tcx hir::Block<'tcx>, root: hir::HirId) -> bool {
+        fn wholesale<'t>(check: &ty::TypeckResults<'t>, expr: &Expr<'t>, root: hir::HirId) -> bool {
+            let E::Assign(target, _, _) = expr.kind else {
+                return false;
+            };
+            let inner = if let E::Unary(UnOp::Deref, inner) = target.kind {
+                inner
+            } else {
+                target
+            };
+            matches!(inner.kind, E::Path(ref path)
+                if check.qpath_res(path, inner.hir_id) == Res::Local(root))
+        }
+        struct Proof<'r, 't> {
+            check: &'r ty::TypeckResults<'t>,
+            root: hir::HirId,
+            bad: bool,
+        }
+        impl<'v, 'r> intravisit::Visitor<'v> for Proof<'r, 'v> {
+            fn visit_block(&mut self, block: &'v hir::Block<'v>) {
+                if self.bad {
+                    return;
+                }
+                let mut index = 0;
+                while index < block.stmts.len() {
+                    let stmt = &block.stmts[index];
+                    let expr = match stmt.kind {
+                        hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e) => e,
+                        hir::StmtKind::Let(let_stmt) => {
+                            if let Some(init) = let_stmt.init {
+                                self.visit_expr(init);
+                            }
+                            if let Some(els) = let_stmt.els {
+                                self.visit_block(els);
+                            }
+                            index += 1;
+                            continue;
+                        }
+                        hir::StmtKind::Item(_) => {
+                            index += 1;
+                            continue;
+                        }
+                    };
+                    if wholesale(self.check, expr, self.root) {
+                        // The very next statement (or the block tail) must be
+                        // the return: then the writeback is dead on this path
+                        // and everything after is unreachable.
+                        let following = if index + 1 < block.stmts.len() {
+                            match block.stmts[index + 1].kind {
+                                hir::StmtKind::Expr(e) | hir::StmtKind::Semi(e) => Some(e),
+                                _ => None,
+                            }
+                        } else {
+                            block.expr
+                        };
+                        if following.is_some_and(|next| matches!(next.kind, E::Ret(..))) {
+                            return;
+                        }
+                        self.bad = true;
+                        return;
+                    }
+                    if matches!(expr.kind, E::Ret(..) | E::Break(..) | E::Continue(..)) {
+                        self.bad = true;
+                        return;
+                    }
+                    self.visit_expr(expr);
+                    if self.bad {
+                        return;
+                    }
+                    index += 1;
+                }
+                if let Some(tail) = block.expr {
+                    if matches!(tail.kind, E::Ret(..) | E::Break(..) | E::Continue(..))
+                        || wholesale(self.check, tail, self.root)
+                    {
+                        self.bad = true;
+                        return;
+                    }
+                    self.visit_expr(tail);
+                }
+            }
+            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                if self.bad {
+                    return;
+                }
+                match expr.kind {
+                    E::Closure(_) => return,
+                    E::Ret(..) | E::Break(..) | E::Continue(..) => {
+                        self.bad = true;
+                        return;
+                    }
+                    _ => {}
+                }
+                if wholesale(self.check, expr, self.root) {
+                    // a reassignment nested inside an expression has no
+                    // provable ordering against the writeback
+                    self.bad = true;
+                    return;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut proof = Proof { check: self.check.raw, root, bad: false };
+        proof.visit_block(block);
+        !proof.bad
+    }
+
     fn reassigns_place(&self, expr: &Expr<'tcx>, root: hir::HirId) -> bool {
         let E::Assign(target, _, _) = expr.kind else {
             return false;
@@ -504,11 +612,21 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         // owned take form has no restoration obligation: the place is
         // emptied exactly as in Rust and the arms manage it explicitly.
         if writeback {
-            let (_, closure_escape, early_exit) = self.scan_local_block(key, then_block);
-            let root = self.place_root(init);
-            let uncovered = root.is_some_and(|root| self.exits_uncovered_block(then_block, root, false));
-            if (early_exit && uncovered) || closure_escape {
+            let (_, closure_escape, _) = self.scan_local_block(key, then_block);
+            if closure_escape {
                 return Err("branch rows extraction with unproven exit".into());
+            }
+            // Positive structural proof: every wholesale reassignment of the
+            // extracted place inside the arm must be immediately followed by
+            // a return statement in the same block (making the writeback dead
+            // on exactly that path), and every exit anywhere in the arm must
+            // be such a following return. A reassignment that falls through
+            // would be overwritten by the writeback; an exit without
+            // reassignment would leave the caller observing the empty place.
+            if let Some(root) = self.place_root(init) {
+                if !self.proven_reassignment_exits(then_block, root) {
+                    return Err("branch rows extraction with unproven exit".into());
+                }
             }
             // The original place is emptied for the whole arm and restored
             // only at the end. Rust's NLL still allows reassigning or reading
@@ -531,9 +649,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 impl<'v, 'r> intravisit::Visitor<'v> for ReadScan<'r, 'v> {
                     fn visit_expr(&mut self, expr: &'v Expr<'v>) {
                         if let E::Assign(target, value, _) = expr.kind {
-                            // the target place is written, not read: walk the
-                            // value normally but skip the target's root read
-                            intravisit::walk_expr(self, value);
+                            // the target place is written, not read: scan the
+                            // value itself but skip the target's root read
+                            self.visit_expr(value);
                             let inner = if let E::Unary(UnOp::Deref, inner) = target.kind {
                                 inner
                             } else {

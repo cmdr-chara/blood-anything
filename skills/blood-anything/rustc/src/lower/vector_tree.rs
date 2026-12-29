@@ -486,7 +486,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         impl<'v> intravisit::Visitor<'v> for TryScan {
             fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                // `?` desugars to a match; explicit return/break/continue in
+                // an argument would escape with the place emptied exactly the
+                // same way. Closures cannot escape their own body, so their
+                // interiors are skipped.
+                if matches!(expr.kind, E::Closure(_)) {
+                    return;
+                }
                 if let E::Match(_, _, hir::MatchSource::TryDesugar(_)) = expr.kind {
+                    self.found = true;
+                }
+                if matches!(expr.kind, E::Ret(..) | E::Break(..) | E::Continue(..)) {
                     self.found = true;
                 }
                 intravisit::walk_expr(self, expr);

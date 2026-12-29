@@ -279,6 +279,8 @@ class AvlInsert(unittest.TestCase):
         self.assertIsNotNone(entry, "call_sink must be listed")
         text = (port / "port.blood").read_text()
         sink_entry = items.get("avl_tree::sink")
+        self.assertIsNotNone(sink_entry, "sink must be listed")
+        self.assertIsNone(sink_entry["todo"], "sink must translate for a meaningful check")
         if sink_entry is not None and sink_entry["todo"] is None:
             # sink genuinely carries the rows representation: the conversion
             # at the call site would extract before the `?` argument is even
@@ -289,6 +291,53 @@ class AvlInsert(unittest.TestCase):
                 section[:800],
                 "a try-desugar in an earlier argument must block the rows conversion",
             )
+
+
+
+    def test_wholesale_reassignment_fallthrough_rejected(self):
+        # `clear` reassigns the place wholesale inside the arm but then falls
+        # through: the unconditional writeback would restore the old node and
+        # overwrite the reassignment. Without a following return the shape is
+        # unproven and must be rejected.
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(
+                "\npub fn clear(tree: &mut Option<Box<AVLNode<u32>>>) {\n"
+                "    if let Some(node) = tree {\n"
+                "        node.height = 1;\n"
+                "        *tree = None;\n"
+                "    } else {}\n"
+                "}\n"
+                "\npub fn clear_conditional(tree: &mut Option<Box<AVLNode<u32>>>) {\n"
+                "    if let Some(node) = tree {\n"
+                "        node.height = 1;\n"
+                "        if node.value > 0 {\n"
+                "            *tree = None;\n"
+                "        }\n"
+                "    } else {}\n"
+                "}\n"
+                "\npub fn clear_returning(tree: &mut Option<Box<AVLNode<u32>>>) {\n"
+                "    if let Some(node) = tree {\n"
+                "        node.height = 1;\n"
+                "        *tree = None;\n"
+                "        return;\n"
+                "    } else {}\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ("clear", "clear_conditional"):
+            entry = items.get(f"avl_tree::{name}")
+            self.assertIsNotNone(entry, f"{name} must be listed")
+            self.assertIsNotNone(
+                entry["todo"], f"{name} reassigns without a following return: must be rejected"
+            )
+        proven = items.get("avl_tree::clear_returning")
+        self.assertIsNotNone(proven, "clear_returning must be listed")
+        self.assertIsNone(
+            proven["todo"],
+            "reassignment immediately followed by return is the proven shape",
+        )
 
 
 if __name__ == "__main__":
