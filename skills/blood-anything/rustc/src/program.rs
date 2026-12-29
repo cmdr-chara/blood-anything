@@ -11914,7 +11914,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         impls.sort_by_key(|imp| imp.index);
         for imp in impls {
             let self_ty = tcx.type_of(imp).skip_binder();
-            if !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local()) {
+            // Generic implementors have no concrete erased witness: the
+            // parameter would be unbound in the impl. Only monomorphic
+            // local types participate.
+            if self_ty.has_non_region_param()
+                || !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+            {
                 continue;
             }
             user_rows.push((imp, self_ty));
@@ -12002,7 +12007,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             hasher_impls.sort_by_key(|imp| imp.index);
             for imp in hasher_impls {
                 let self_ty = tcx.type_of(imp).skip_binder();
-                if !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local()) {
+                if self_ty.has_non_region_param()
+                    || !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+                {
                     continue;
                 }
                 let Ok(implementor) = program.types.blood(self_ty) else {

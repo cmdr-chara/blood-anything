@@ -10,6 +10,7 @@ mod calls;
 mod component;
 pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
+mod random;
 mod constants;
 mod global_objects;
 mod hook_dispatch;

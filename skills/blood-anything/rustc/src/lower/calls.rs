@@ -8324,6 +8324,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{}.from_bits({value})", self.ty(dest)?)
             });
         }
+        if let Some(code) = self.rand_constructor(id, args)? {
+            return Ok(code);
+        }
         if let Some(code) = self.clock_constructor(e, id, args)? {
             return Ok(code);
         }
@@ -15537,6 +15540,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(code) = self.rand_method(e, id, receiver, args)? {
+            return Ok(code);
+        }
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
         }
