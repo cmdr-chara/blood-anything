@@ -33,6 +33,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             body: tcx.optimized_mir(id),
             args,
             depth,
+            frame: MirInline::next_frame(),
             aliases: Default::default(),
             alias_shapes: Default::default(),
             closures: Default::default(),
@@ -2148,6 +2149,33 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     }
 
 
+    pub(in crate::lower) fn enumerated_chunk_candidate(&self, source: &'tcx Expr<'tcx>) -> bool {
+        if !matches!(source.kind, E::MethodCall(..)) {
+            return false;
+        }
+        let ty::Adt(def, args) = self.check.expr_ty(source).kind() else {
+            return false;
+        };
+        if !def.is_struct() || def.did().is_local() || def.non_enum_variant().fields.len() != 4 {
+            return false;
+        }
+        let mut cursors = 0;
+        let mut scalars = 0;
+        for field in &def.non_enum_variant().fields {
+            let field_ty = field.ty(self.tcx, args).skip_normalization();
+            if matches!(field_ty.kind(), ty::Adt(cursor, _)
+                if cursor.is_struct()
+                    && !cursor.did().is_local()
+                    && cursor.non_enum_variant().fields.len() == 1)
+            {
+                cursors += 1;
+            } else if field_ty.is_integral() && !wide_int(field_ty) {
+                scalars += 1;
+            }
+        }
+        cursors == 1 && scalars == 3
+    }
+
     pub(in crate::lower) fn mapped_chunks(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -2158,6 +2186,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if let E::MethodCall(_, left, [right], _) = source.kind
             && self.iterator_method(source, "zip")
         {
+            // Zip termination can be caused by either side. The phantom final
+            // coordinate pull is exact for a fully consumed row-major source,
+            // but a zip may stop after a partial pull caused by the other
+            // side; keep that composition conservative.
+            if self.enumerated_chunk_candidate(left) || self.enumerated_chunk_candidate(right) {
+                return Err("enumerate chunk zip".into());
+            }
             let id = self
                 .check
                 .type_dependent_def_id(source.hir_id)
@@ -2191,6 +2226,157 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         Ok(format!("0..{len}"))
     }
 
+    fn enumerated_chunk_loop(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Code {
+        let E::MethodCall(_, owner, [], _) = source.kind else {
+            return Err("enumerate method".into());
+        };
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, args) = *iterator.kind() else {
+            return Err("enumerate iterator".into());
+        };
+        if !def.is_struct()
+            || def.did().is_local()
+            || def.has_dtor(tcx)
+            || def.non_enum_variant().fields.len() != 4
+            || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+            || self.check.expr_ty(owner).peel_refs()
+                != self.check.expr_ty_adjusted(owner).peel_refs()
+            || !matches!(
+                self.check.expr_ty_adjusted(owner).kind(),
+                ty::Ref(_, _, hir::Mutability::Not)
+            )
+        {
+            return Err("enumerate iterator receiver".into());
+        }
+        let mut cursor_field = None;
+        let mut scalar_fields = Vec::new();
+        let mut scalar_ty = None;
+        for (index, field) in def.non_enum_variant().fields.iter_enumerated() {
+            let field_ty = field.ty(tcx, args).skip_normalization();
+            let chunk_cursor = matches!(field_ty.kind(), ty::Adt(cursor_def, _)
+                if cursor_def.is_struct()
+                    && !cursor_def.did().is_local()
+                    && !cursor_def.has_dtor(tcx)
+                    && cursor_def.non_enum_variant().fields.len() == 1);
+            if chunk_cursor {
+                if cursor_field.replace(index.as_usize()).is_some() {
+                    return Err("enumerate cursor count".into());
+                }
+            } else if field_ty.is_integral() && !wide_int(field_ty) {
+                if let Some(previous) = scalar_ty {
+                    if previous != field_ty {
+                        return Err("enumerate scalar types".into());
+                    }
+                } else {
+                    scalar_ty = Some(field_ty);
+                }
+                scalar_fields.push(index.as_usize());
+            } else {
+                return Err("enumerate field".into());
+            }
+        }
+        let Some(cursor_field) = cursor_field else {
+            return Err("enumerate cursor missing".into());
+        };
+        let Some(coordinate_ty) = scalar_ty else {
+            return Err("enumerate scalar missing".into());
+        };
+        if scalar_fields.len() != 3 {
+            return Err("enumerate scalar count".into());
+        }
+        let cursor_ty = def.non_enum_variant().fields[rustc_abi::FieldIdx::from_usize(cursor_field)]
+            .ty(tcx, args)
+            .skip_normalization();
+        let ty::Adt(cursor_def, cursor_args) = *cursor_ty.kind() else {
+            return Err("enumerate cursor type".into());
+        };
+        let inner_cursor = cursor_def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+            .ty(tcx, cursor_args)
+            .skip_normalization();
+        let method = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .ok_or("enumerate factory")?;
+        let (target, site) = self.resolved(method, self.check.node_args(source.hir_id));
+        let receiver = self.expr(owner)?;
+        let mut factory = MirInline::chunk_body(self, target, site, 0)?;
+        let cursor_ty = factory.normalize_ty(cursor_ty);
+        let inner_cursor = factory.normalize_ty(inner_cursor);
+        let outer_ty = factory.normalize_ty(iterator);
+        let input = factory.value(receiver, factory.local_ty(mir::Local::from_usize(1)));
+        let values = factory.enumerate_source(input, setup, cursor_ty, inner_cursor, outer_ty)?;
+        let Some(cursor_value) = values.get(cursor_field) else {
+            return Err("enumerate cursor value".into());
+        };
+        let MirShape::Tuple(parts) = &cursor_value.shape else {
+            return Err("enumerate cursor storage".into());
+        };
+        let [base, _] = parts.as_slice() else {
+            return Err("enumerate chunk arguments".into());
+        };
+        let next = tcx
+            .lang_items()
+            .get(LangItem::IteratorNext)
+            .ok_or("iterator next")?;
+        let (target, site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
+        let mut body = MirInline::chunk_body(self, target, site, 0)?;
+        let roles = body.grid_roles(cursor_field, &scalar_fields)?;
+        let (target, site) = self.resolved(next, tcx.mk_args(&[cursor_ty.into()]));
+        let chunk = self.chunk_local("baChunk");
+        let mut inner = MirInline::chunk_body(self, target, site, 0)?;
+        let mapped = inner.chunk_item(inner_cursor, &chunk)?;
+        let coordinate_type = self.ty(coordinate_ty)?;
+        let x_state = self.chunk_local("baGridX");
+        let y_state = self.chunk_local("baGridY");
+        let width_state = self.chunk_local("baGridWidth");
+        for (name, field) in [(x_state.as_str(), roles.x), (y_state.as_str(), roles.y), (width_state.as_str(), roles.width)] {
+            let Some(initial) = values.get(field) else {
+                return Err("enumerate initial state".into());
+            };
+            if initial.ty != coordinate_ty {
+                return Err("enumerate initial type".into());
+            }
+            setup.push(format!("let {name}: {coordinate_type} = {}", initial.text));
+        }
+        let zero = format!("0{coordinate_type}");
+        let one = format!("1{coordinate_type}");
+        let x_value = self.chunk_local("baGridXValue");
+        let y_value = self.chunk_local("baGridYValue");
+        let base = &base.text;
+        let size = &cursor_value.text;
+        let len = self.chunk_local("baGridLen");
+        setup.push(format!("let {len}: u64 = (({base}).len() / {size})"));
+        // A consuming iterator performs the coordinate transition once more
+        // on the final `next` that observes the exhausted chunk cursor. Model
+        // that call as a phantom driver iteration. It runs only when the
+        // consumer did not break early, and it traps on coordinate overflow
+        // before the loop would otherwise end.
+        steps.push(format!(
+            "if {item} >= {len} {{\nif {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}\n{x_state} = {x_state} + {one}\nbreak\n}}"
+        ));
+        steps.push(format!(
+            "if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}"
+        ));
+        steps.push(format!("let {x_value}: {coordinate_type} = {x_state}"));
+        steps.push(format!("let {y_value}: {coordinate_type} = {y_state}"));
+        steps.push(format!("{x_state} = {x_state} + {one}"));
+        let start = format!("{item} * {size}");
+        steps.push(format!("let {chunk} = ({base})[{start}..{start} + {size}]"));
+        let mapped_name = self.chunk_local("baEnumeratedPixel");
+        steps.push(format!("let {mapped_name} = {mapped}"));
+        let tuple = self.chunk_local("baEnumeratedItem");
+        steps.push(format!("let {tuple} = ({x_value}, {y_value}, {mapped_name})"));
+        *item = tuple;
+        Ok(format!("({len} + 1)"))
+    }
+
     pub(in crate::lower) fn chunk_loop(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -2206,6 +2392,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let ty::Adt(def, args) = *iterator.kind() else {
             return Err("chunk iterator".into());
         };
+        if def.is_struct() && !def.did().is_local() && def.non_enum_variant().fields.len() == 4 {
+            return self.enumerated_chunk_loop(source, setup, steps, item);
+        }
         if !def.is_struct()
             || def.did().is_local()
             || def.has_dtor(tcx)

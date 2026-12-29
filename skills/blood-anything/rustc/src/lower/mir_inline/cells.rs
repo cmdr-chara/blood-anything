@@ -114,6 +114,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             body,
             args,
             depth: 0,
+            frame: MirInline::next_frame(),
             aliases: RefCell::default(),
             alias_shapes: RefCell::default(),
             closures: RefCell::default(),

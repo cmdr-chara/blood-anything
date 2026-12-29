@@ -2939,6 +2939,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         item: &mut String,
         prefer_indexed: bool,
     ) -> Result<(String, bool), String> {
+        if self.enumerated_chunk_candidate(x) {
+            // Row-major chunk cursors are finite positional sources. Prove the
+            // factory and transition once at the innermost end of an adapter
+            // chain, then let ordinary filter/map/terminal logic compose the
+            // per-item steps in pull order.
+            let mut chunk_setup = Vec::new();
+            let mut chunk_steps = Vec::new();
+            let mut chunk_item = item.clone();
+            if let Ok(range) = self.mapped_chunks(x, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                setup.extend(chunk_setup);
+                steps.extend(chunk_steps);
+                *item = chunk_item;
+                return Ok((range, false));
+            }
+        }
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
             && self.lazy_iterators.contains_key(&key)
@@ -10954,7 +10969,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                             let mut chunk_setup = Vec::new();
                             let mut chunk_steps = Vec::new();
                             let mut chunk_item = binder.clone();
-                            if let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                            if !self.enumerated_chunk_candidate(other)
+                                && let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item)
+                            {
                                 setup.extend(chunk_setup);
                                 setup.extend(place_setup);
                                 steps.extend(chunk_steps);
