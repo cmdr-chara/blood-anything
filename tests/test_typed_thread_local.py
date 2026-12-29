@@ -3551,6 +3551,98 @@ pub fn read_item(token: u64, mode: i32, i: u64) -> i32 {
         self.run_owner_host(source, bridge.replace("SPECIAL", instance["name"]),
                             "indexed_read_host.rs", ["indexed_load", "read_item"])
 
+    def test_collection_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell, collections::{HashMap,VecDeque}};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Layout { pending: VecDeque<Handle>, items: Vec<Handle>, hook: Option<Handle>, index: HashMap<String,Handle> }
+pub struct State { layout: Layout, extra: u32 }
+pub fn count(s:&State) -> usize { s.layout.pending.len() }
+pub fn busy(s:&State) -> bool { !s.layout.pending.is_empty() || !s.layout.items.is_empty() }
+pub fn idle(s:&State) -> bool { s.layout.hook.is_none() && s.layout.index.is_empty() }
+pub fn run<T:Copy>(s:&State, n:i32, _tag:T) -> Result<usize,i32> {
+    if s.layout.hook.is_some() { return Err(n); }
+    if busy(s) { return Ok(count(s)); }
+    assert!(n != 13);
+    Ok(s.layout.items.len() + s.layout.index.len())
+}
+pub fn middle(s:&State,n:i32) -> Result<usize,i32> { run(s,n,4u8) }
+pub fn outer(s:&State,n:i32) -> Result<usize,i32> { middle(s,n) }
+pub fn direct(s:&Layout) -> usize { s.items.len() }
+pub fn direct_some(s:&Layout) -> bool { s.hook.is_some() }
+pub fn changed(_s:&State, other:&State) -> usize { count(other) }
+pub fn capture(s:&State) -> bool { let f = || s.layout.items.is_empty(); f() }
+pub struct Fake(Handle);
+impl Fake { fn len(&self) -> usize { panic!("fake") } }
+pub struct Other { value: Fake }
+pub fn fake(s:&Other) -> usize { s.value.len() }
+pub struct Wrapper(Layout);
+impl std::ops::Deref for Wrapper {
+    type Target = Layout;
+    fn deref(&self) -> &Layout { panic!("custom") }
+}
+pub struct Hidden { data: Wrapper }
+pub fn custom(s:&Hidden) -> usize { s.data.items.len() }
+#[track_caller]
+pub fn tracked(s:&State) -> bool { s.layout.pending.is_empty() }
+pub fn alias(s:&State) -> usize { let p = &s.layout; p.items.len() }
+pub fn effect(s:&State) -> bool { s.layout.items[0].borrow_mut().clear(); busy(s) }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("busy", "idle", "count", "run", "middle", "outer", "direct", "direct_some"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("changed", "capture", "fake", "custom", "alias", "effect"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(functions["tracked"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "run"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("fn direct(s: LayoutView) -> u64", code)
+        self.assertIn("fn direct_some(s: LayoutView) -> bool", code)
+        owner = re.search(r"fn busy\(s: (BaCollectionSlots\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn read(token: u64, kind: i32) -> u64 = "metadata_read"
+}
+"""]
+        layers = []
+        for i, field in enumerate(("pending", "items", "hook", "index")):
+            action = "Present" if field == "hook" else "Len"
+            path = f"State::layout -> Layout::{field}"
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Metadata{i}"
+            layers.append(layer)
+            output = "bool" if field == "hook" else "u64"
+            test = " != 0u64" if field == "hook" else ""
+            bridge.append(f"""layer {layer}: {service} needs {{ Host }} {{
+                fn run(token: u64) -> {output} {{ Host.read(token, {i}){test} }}
+            }}""")
+        bridge.append(f"""
+@export("query")
+pub fn query(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            if mode == 4 {{ return if idle(s) {{ 1i64 }} else {{ 0i64 }} }}
+            try {{
+                let value = if mode == 0 {{ run<u8>(s, n, move 4u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(s, n, 4u8)? }}
+                    else if mode == 2 {{ middle(s, n)? }}
+                    else {{ outer(s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "collection_fields_host.rs",
+                            ["query", "metadata_read"])
+
     def test_shared_cell_fields(self):
         source = r"""
 #![allow(dead_code)]

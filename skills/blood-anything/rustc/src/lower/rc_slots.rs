@@ -1,4 +1,4 @@
-//! Host-backed access to interior-mutable fields of one borrowed record.
+//! Host-backed access to shared fields of one borrowed record.
 //! Keep a ticket to the original holder, never synthesize a new Rc. The
 //! provider resolves the declared field on each operation, so cloned
 //! holders and even two aliases in the same record see each other's writes.
@@ -9,9 +9,16 @@ use crate::types::Types;
 use hir::HirId;
 use hir::intravisit::Visitor;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Rc,
+    Cells,
+    Collections,
+}
+
 pub(crate) struct RcSlots<'tcx> {
     owner: DefId,
-    cells_only: bool,
+    mode: Mode,
     pub(super) operations: HashMap<HirId, Slot<'tcx>>,
     forwards: HashSet<(DefId, HirId)>,
     pure: HashSet<DefId>,
@@ -25,13 +32,15 @@ pub(super) struct Slot<'tcx> {
 
 enum Location {
     Rc(usize),
-    Cell(CellPath),
+    Path(CellPath),
 }
 
 enum Action<'tcx> {
     Get,
     Set(&'tcx Expr<'tcx>),
     Len,
+    Size { empty: bool },
+    Presence { inverted: bool },
     Cloned(&'tcx Expr<'tcx>),
     Snapshot,
     Push(&'tcx Expr<'tcx>),
@@ -135,17 +144,83 @@ impl<'tcx> Proof<'_, 'tcx> {
         Some(())
     }
 
+    // Query only the standard container metadata. Keep the collection
+    // and its elements on the host even if a later read is short-circuited.
+    fn metadata(&mut self, field: &'tcx Expr<'tcx>) -> Option<()> {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let (site, []) = parent_method(tcx, field)? else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(site.hir_id)?;
+        let ty = check.expr_ty(field);
+        let def = ty.ty_adt_def()?;
+        if tcx.trait_of_assoc(method).is_some()
+            || tcx
+                .type_of(tcx.impl_of_assoc(method)?)
+                .skip_binder()
+                .ty_adt_def()
+                != Some(def)
+            || !builtin_reborrow(check.expr_adjustments(field))
+            || !matches!(*check.expr_ty_adjusted(field).kind(), ty::Ref(_, t, hir::Mutability::Not) if t == ty)
+            || !check.expr_adjustments(site).is_empty()
+        {
+            return None;
+        }
+        let name = tcx.item_name(method);
+        let (action, output) = if self.types.option_payload(ty).is_some() {
+            let inverted = match name.as_str() {
+                "is_some" => false,
+                "is_none" => true,
+                _ => return None,
+            };
+            (Action::Presence { inverted }, tcx.types.bool)
+        } else {
+            let kinds = [
+                sym::Vec,
+                rustc_span::Symbol::intern("VecDeque"),
+                sym::HashMap,
+                sym::HashSet,
+            ];
+            if !kinds
+                .into_iter()
+                .any(|kind| tcx.is_diagnostic_item(kind, def.did()))
+            {
+                return None;
+            }
+            let empty = match name.as_str() {
+                "len" => false,
+                "is_empty" => true,
+                _ => return None,
+            };
+            (Action::Size { empty }, tcx.types.usize)
+        };
+        let path = CellPath::field(self.types, self.body, field)?;
+        self.slots.operations.insert(
+            site.hir_id,
+            Slot {
+                field: Location::Path(path),
+                ty: output,
+                action,
+            },
+        );
+        Some(())
+    }
+
     fn operation(&mut self, mut field: &'tcx Expr<'tcx>) -> Option<()> {
         let tcx = self.types.tcx;
         let check = self.check;
-        let (location, inner) = if self.slots.cells_only {
+        let (location, inner) = if self.slots.mode != Mode::Rc {
             while let hir::Node::Expr(next) = tcx.parent_hir_node(field.hir_id)
                 && matches!(next.kind, E::Field(..))
             {
                 field = next;
             }
+            if self.slots.mode == Mode::Collections {
+                return self.metadata(field);
+            }
             let (path, cell) = CellPath::resolve(self.types, self.body, field)?;
-            (Location::Cell(path), cell)
+            (Location::Path(path), cell)
         } else {
             let index = check.field_index(field.hir_id).as_usize();
             (
@@ -175,7 +250,7 @@ impl<'tcx> Proof<'_, 'tcx> {
                 _ => return None,
             };
             (call, ty, action)
-        } else if self.slots.cells_only {
+        } else if self.slots.mode != Mode::Rc {
             return None;
         } else if tcx.is_diagnostic_item(sym::RefCell, container.did()) {
             if !operands.is_empty() {
@@ -297,7 +372,7 @@ impl<'tcx> Proof<'_, 'tcx> {
                 self.types,
                 body,
                 self.slots.owner,
-                self.slots.cells_only,
+                self.slots.mode,
                 self.chain,
             )?;
         }
@@ -357,7 +432,7 @@ impl<'tcx> RcSlots<'tcx> {
         {
             return None;
         }
-        Self::scan(types, body, def.did(), false, &mut HashSet::new())
+        Self::scan(types, body, def.did(), Mode::Rc, &mut HashSet::new())
     }
 
     // A partial view can omit live Cell fields. Allow mixed records here
@@ -376,24 +451,39 @@ impl<'tcx> RcSlots<'tcx> {
         if !def.did().is_local() || !def.is_struct() || !args.is_empty() {
             return None;
         }
-        Self::scan(types, body, def.did(), true, &mut HashSet::new())
+        Self::scan(types, body, def.did(), Mode::Cells, &mut HashSet::new()).or_else(|| {
+            Self::scan(
+                types,
+                body,
+                def.did(),
+                Mode::Collections,
+                &mut HashSet::new(),
+            )
+        })
     }
 
     fn scan(
         types: &Types<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         owner: DefId,
-        cells_only: bool,
+        mode: Mode,
         chain: &mut HashSet<hir::BodyId>,
     ) -> Option<Self> {
         let first = body.params.first()?;
         let check = types.tcx.typeck_body(body.id());
-        let ty::Ref(_, original, _) = *check.pat_ty(first.pat).kind() else {
+        let receiver = check.pat_ty(first.pat);
+        let ty::Ref(_, original, mutability) = *receiver.kind() else {
             return None;
         };
         let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind else {
             return None;
         };
+        if mode == Mode::Collections
+            && (mutability.is_mut()
+                || track_caller(types.tcx, first.hir_id.owner.def_id.to_def_id()))
+        {
+            return None;
+        }
         if original.ty_adt_def()?.did() != owner || !chain.insert(body.id()) {
             return None;
         }
@@ -406,7 +496,7 @@ impl<'tcx> RcSlots<'tcx> {
             invalid: false,
             slots: Self {
                 owner,
-                cells_only,
+                mode,
                 operations: HashMap::new(),
                 forwards: HashSet::new(),
                 pure: HashSet::new(),
@@ -424,6 +514,14 @@ impl<'tcx> RcSlots<'tcx> {
         {
             return None;
         }
+        // Existing snapshots and field summaries take priority. Forwarders
+        // only reach this point when each callee needed a live projection.
+        if mode == Mode::Collections
+            && slots.forwards.is_empty()
+            && types.input_type(body, 0, receiver, None).is_ok()
+        {
+            return None;
+        }
         Some(slots)
     }
 
@@ -433,17 +531,17 @@ impl<'tcx> RcSlots<'tcx> {
 
     pub(super) fn forwards(&self, next: &Self, method: DefId, args: &[&Expr<'_>]) -> bool {
         self.owner == next.owner
-            && self.cells_only == next.cells_only
+            && self.mode == next.mode
             && args
                 .first()
                 .is_some_and(|arg| self.forwards.contains(&(method, arg.hir_id)))
     }
 
     pub(crate) fn input(&self, types: &Types<'tcx>) -> String {
-        let prefix = if self.cells_only {
-            "BaCellSlots"
-        } else {
-            "BaRcSlots"
+        let prefix = match self.mode {
+            Mode::Rc => "BaRcSlots",
+            Mode::Cells => "BaCellSlots",
+            Mode::Collections => "BaCollectionSlots",
         };
         let name = format!("{prefix}{}", self.owner.index.as_u32());
         types
@@ -463,14 +561,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (tag, params, output) = match slot.action {
             Action::Get => ("Get", String::new(), format!(" -> {ty}")),
             Action::Set(_) => ("Set", format!(", value: {ty}"), String::new()),
-            Action::Len => ("Len", String::new(), format!(" -> {ty}")),
+            Action::Presence { .. } => ("Present", String::new(), format!(" -> {ty}")),
+            Action::Size { .. } | Action::Len => ("Len", String::new(), format!(" -> {ty}")),
             Action::Cloned(_) => ("Cloned", ", index: u64".into(), format!(" -> {ty}")),
             Action::Snapshot => ("Snapshot", String::new(), format!(" -> Option<{ty}>")),
             Action::Push(_) => ("Push", format!(", value: {ty}"), " -> bool".into()),
         };
         let (suffix, description) = match &slot.field {
             Location::Rc(index) => (index.to_string(), String::new()),
-            Location::Cell(path) => (path.name(), format!("    // {}\n", path.describe(self.tcx))),
+            Location::Path(path) => (path.name(), format!("    // {}\n", path.describe(self.tcx))),
         };
         let service = format!("{}At{suffix}{tag}", function.params[0].1);
         if self.unique_local(service.clone()) != service {
@@ -493,7 +592,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.effects.needs.insert(service.clone());
         let call = format!("{service}.run({token}");
         Ok(match slot.action {
-            Action::Get | Action::Len => format!("{call})"),
+            Action::Size { empty: true } => format!("({call}) == 0u64)"),
+            Action::Presence { inverted: true } => format!("(!{call}))"),
+            Action::Get | Action::Len | Action::Size { .. } | Action::Presence { .. } => {
+                format!("{call})")
+            }
             Action::Set(arg) | Action::Cloned(arg) => format!("{call}, {})", self.expr(arg)?),
             Action::Snapshot => {
                 format!("match {call}) {{ .Some(values) => values, .None => {{ assert false }} }}")
