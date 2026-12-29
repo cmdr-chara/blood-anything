@@ -5382,6 +5382,115 @@ pub fn send_locked(mode: i32, i: i32, x: i32, first: bool, last: bool) -> i32 {
         bridge = bridge.replace("LEFT", left).replace("RIGHT", right).replace("OWNER", owner)
         self.run_owner_host(source, bridge, "mutex_host.rs", ["emit_locked", "send_locked"])
 
+    def test_mutex_callbacks(self):
+        source = r"""
+#![allow(dead_code)]
+use std::sync::{Arc, Mutex, Weak};
+pub struct Store {
+    owner: Weak<Mutex<Bank>>,
+    values: Vec<(u64, i32)>,
+}
+impl Store {
+    pub fn save(&mut self, key: u64, x: i32) {
+        let bank = self.owner.upgrade().unwrap();
+        assert!(matches!(bank.try_lock(), Err(std::sync::TryLockError::WouldBlock)));
+        self.values.push((key, x));
+        assert_ne!(x, -1);
+    }
+    pub fn push(&mut self, x: i32, key: u64, pair: [i32; 2]) {
+        self.save(key, x);
+        self.save(key, pair[0]);
+        self.save(key, pair[1]);
+    }
+    #[track_caller]
+    pub fn observe(&mut self, key: u64) { panic!() }
+}
+pub struct Bank { pub left: Store, pub right: Store }
+pub struct Client(pub Arc<Mutex<Bank>>);
+impl Client {
+    fn select(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 { call(&mut self.0.lock().unwrap().left, id - 1); }
+    }
+    fn subset(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if 7 <= id { call(&mut self.0.lock().unwrap().right, id - 5); }
+    }
+    fn wrong(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id > 1 { call(&mut self.0.lock().unwrap().right, id - 3); }
+    }
+    fn after(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 { call(&mut self.0.lock().unwrap().left, id); panic!() }
+    }
+    fn before(&mut self, id: u64, call: impl FnOnce(&mut Store, u64)) {
+        if id != 0 {
+            let _ = std::mem::size_of_val(&call);
+            call(&mut self.0.lock().unwrap().left, id);
+        }
+    }
+    pub fn store(&mut self, id: u64, x: i32) {
+        self.select(id, |store, k| store.save(k, x));
+    }
+    pub fn append(&mut self, id: u64, x: i32, pair: [i32; 2]) {
+        self.subset(id, move |store, k| store.push(x, k, pair));
+    }
+    pub fn both(&mut self, id: u64, x: i32, pair: [i32; 2]) {
+        self.store(id, x);
+        self.append(id, x, pair);
+        assert_ne!(x, -2);
+    }
+    fn underflow(&mut self, id: u64) { self.wrong(id, |s,k| s.save(k, 1)); }
+    fn latter(&mut self, id: u64) { self.after(id, |s,k| s.save(k, 2)); }
+    fn inspect(&mut self, id: u64) { self.before(id, |s,k| s.save(k, 3)); }
+    fn located(&mut self, id: u64) { self.select(id, |s,k| s.observe(k)); }
+    fn ignored(&mut self, id: u64) { self.select(id, |s,_| s.save(id, 4)); }
+    fn computed(&mut self, id: u64, n: i32) { self.select(id, |s,k| s.save(k, 1 / n)); }
+    fn unbound(&mut self, id: u64) { self.select(id + 1, |s,k| s.save(k, 7)); }
+    fn twice(&mut self, id: u64) {
+        self.select(id, |s,k| { s.save(k, 0); s.save(k, 1); });
+    }
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("underflow", "latter", "inspect", "located", "ignored", "computed",
+                     "unbound", "twice"):
+            self.assertTrue(functions["Client_" + name]["todo"], name)
+        for name in ("Client_store", "Client_append", "Client_both"):
+            self.assertIsNone(functions[name]["todo"], functions[name])
+        left, = functions["Client_store"]["needs"]
+        right, = functions["Client_append"]["needs"]
+        self.assertEqual(set(functions["Client_both"]["needs"]), {left, right})
+        owner = left.split("At")[0]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn store(token: u64, right: bool, id: u64, x: i32, a: i32, b: i32) -> bool = "store_locked"
+}
+layer First: LEFT needs { Host } {
+    fn run(token: u64, id: u64, x: i32) -> bool {
+        Host.store(token, false, id, x, 0, 0)
+    }
+}
+layer Second: RIGHT needs { Host } {
+    fn run(token: u64, x: i32, id: u64, pair: [i32; 2]) -> bool {
+        Host.store(token, true, id, x, pair[0], pair[1])
+    }
+}
+@export("call_locked")
+pub fn call_locked(mode: i32, id: u64, x: i32, a: i32, b: i32) -> bool {
+    provide { Host } {
+        provide { First, Second } {
+            let client = OWNER { token: 41u64 }
+            if mode == 0 { Client_store(mut client, id, x) }
+            else if mode == 1 { Client_append(mut client, id, x, [a, b]) }
+            else { Client_both(mut client, id, x, [a, b]) }
+            true
+        }
+    }
+}
+"""
+        bridge = bridge.replace("LEFT", left).replace("RIGHT", right).replace("OWNER", owner)
+        self.run_owner_host(source, bridge, "mutex_callback_host.rs", ["store_locked", "call_locked"])
+
     def test_deferred_virtual_methods(self):
         source = r"""
 #![allow(dead_code)]

@@ -39,7 +39,7 @@ enum Location {
 }
 
 enum Action<'tcx> {
-    Locked(DefId, &'tcx [Expr<'tcx>]),
+    Locked(Box<locked::Call<'tcx>>),
     Get,
     Set(&'tcx Expr<'tcx>),
     Len,
@@ -358,6 +358,13 @@ impl<'tcx> Proof<'_, 'tcx> {
         };
         let callee = match parent.kind {
             E::Field(..) => return self.operation(parent),
+            E::MethodCall(_, receiver, [key, callback], _)
+                if receiver.hir_id == expr.hir_id
+                    && matches!(self.slots.mode, Mode::Mutex(_))
+                    && matches!(callback.kind, E::Closure(_)) =>
+            {
+                return self.locked_adapter(parent, key, callback);
+            }
             E::MethodCall(_, receiver, _, _) if receiver.hir_id == expr.hir_id => {
                 self.check.type_dependent_def_id(parent.hir_id)?
             }
@@ -581,9 +588,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let token = format!("{}.token", function.params[0].0);
         let ty = self.ty(slot.ty)?;
         let (tag, params, output) = match slot.action {
-            Action::Locked(_, args) => {
+            Action::Locked(ref op) => {
                 let mut params = String::new();
-                for (i, arg) in args.iter().enumerate() {
+                for (i, arg) in op.args.iter().enumerate() {
                     let input = self.ty(self.check.expr_ty(arg))?;
                     params.push_str(&format!(", arg{i}: {input}"));
                 }
@@ -603,9 +610,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             Location::Path(path) => (path.name(), format!("    // {}\n", path.describe(self.tcx))),
         };
         let mut service = format!("{}At{suffix}{tag}", function.params[0].1);
-        if let Action::Locked(method, _) = slot.action {
-            service.push_str(&super::dynamic_field::identity(method));
-            description = format!("    // lock().unwrap().{}\n", self.tcx.def_path_str(method));
+        if let Action::Locked(ref op) = slot.action {
+            description = op.describe(self.tcx, &mut service);
         }
         if self.unique_local(service.clone()) != service {
             return Err("shadowed Rc field service".into());
@@ -627,13 +633,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.effects.needs.insert(service.clone());
         let call = format!("{service}.run({token}");
         Ok(match slot.action {
-            Action::Locked(_, args) => {
-                let mut invoke = call;
-                for arg in args {
-                    invoke.push_str(&format!(", {}", self.expr(arg)?));
-                }
-                format!("{{ assert {invoke}) }}")
-            }
+            Action::Locked(ref op) => op.invoke(self, call)?,
             // The provider catches unwind around the real clear (including
             // element destructors). Abort the caller before its next operation.
             Action::Clear => format!("{{ assert {call}) }}"),
