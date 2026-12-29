@@ -139,6 +139,11 @@ enum MirShape<'tcx> {
         ty::GenericArgsRef<'tcx>,
         Vec<MirValue<'tcx>>,
     ),
+    // A type parameter the caller declared as a Blood callable. The text is
+    // the callable variable; like a closure it is second-class and must be
+    // invoked, never materialised into a value position. The booleans mark
+    // which inputs the invocation consumes.
+    CallableParam(Vec<bool>),
     Adt {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
@@ -683,7 +688,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     fn shape_bears_closure(shape: &MirShape<'tcx>) -> bool {
         match shape {
-            MirShape::Closure(..) => true,
+            MirShape::Closure(..) | MirShape::CallableParam(..) => true,
             MirShape::Adt { fields, .. } | MirShape::Tuple(fields) => {
                 fields.iter().any(|field| Self::shape_bears_closure(&field.shape))
             }
@@ -1822,6 +1827,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         Err("mir undowncast control-flow projection".into())
                     }
                     MirShape::Closure(..) => Err("mir closure projection".into()),
+                    MirShape::CallableParam(..) => Err("mir callable projection".into()),
                     MirShape::LocalTail(_)
                     | MirShape::FormatArgument(_)
                     | MirShape::FormatArgumentDebug(_)
@@ -5418,6 +5424,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     .insert(local, (id, closure_args, captures));
                 continue;
             }
+            // A callable parameter is second-class exactly like a closure:
+            // it crosses the boundary as the same virtual value and only
+            // the invocation path may consume it.
+            if matches!(input.shape, MirShape::CallableParam(..)) {
+                env.insert(local, input);
+                continue;
+            }
             // A virtual input (closure-bearing adapter) crosses the machine
             // boundary as a shape only: it is seeded into the environment
             // without any declaration, exactly as the virtual write path
@@ -6487,6 +6500,70 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 || method.as_str() == "call_mut"
                                     && self.tcx().is_lang_item(tr, LangItem::FnMut)
                         });
+                    if fn_trait_call && args.len() == 2
+                        && self.closure_operand(&args[0].node).is_none()
+                    {
+                        // The receiver may be the caller's own callable
+                        // parameter, carried structurally through adapter
+                        // fields rather than a statically known closure.
+                        if let Ok(receiver) = self.eval_operand(&args[0].node, &env)
+                            && let MirShape::CallableParam(moves) = &receiver.shape
+                        {
+                            let tuple = self.eval_operand(&args[1].node, &env)?;
+                            let ty::Tuple(fields) = tuple.ty.kind() else {
+                                return Err("machine callable argument tuple".into());
+                            };
+                            let call_args = match tuple.shape {
+                                MirShape::Tuple(fields) => fields,
+                                _ => {
+                                    if fields.len() != 1 {
+                                        return Err("machine callable opaque tuple".into());
+                                    }
+                                    vec![MirValue {
+                                        text: format!("({}).field0", tuple.text),
+                                        ty: fields[0],
+                                        shape: MirShape::Plain,
+                                    }]
+                                }
+                            };
+                            let inputs: Vec<String> = call_args
+                                .iter()
+                                .enumerate()
+                                .map(|(index, value)| {
+                                    if moves.get(index).copied().unwrap_or(false) {
+                                        format!("move {}", value.text)
+                                    } else {
+                                        value.text.clone()
+                                    }
+                                })
+                                .collect();
+                            let dest_ty = self.local_ty(destination.local);
+                            let value = MirValue {
+                                text: format!("{}({})", receiver.text, inputs.join(", ")),
+                                ty: dest_ty,
+                                shape: MirShape::Plain,
+                            };
+                            if !destination.projection.is_empty() {
+                                let target_text = self.machine_place_target(*destination, &env)?;
+                                lines.push(format!("{target_text} = {}", value.text));
+                            } else if let Some(slot) = env.get(&destination.local) {
+                                lines.push(format!("{} = {}", slot.text, value.text));
+                            } else {
+                                if self.assignments(destination.local) != 1 {
+                                    return Err("machine reassigned callable result".into());
+                                }
+                                env.insert(destination.local, value);
+                            }
+                            lines.push(format!("baMbb = {}u32", next.as_u32()));
+                            arms.push(format!(
+                                "if baMbb == {}u32 {{\n{}\n}}",
+                                bb.as_u32(),
+                                lines.join("\n")
+                            ));
+                            continue;
+                        }
+                        return Err("machine fnmut receiver".into());
+                    }
                     if fn_trait_call && args.len() == 2 {
                         let Some((closure_id, closure_args, captures)) =
                             self.closure_operand(&args[0].node)
@@ -9858,6 +9935,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                         MirShape::EmptyPartial
                     } else if let Some((shape, _)) = &closure_inputs[index] {
                         shape.clone()
+                    } else if let ty::Param(param) = input_ty.peel_refs().kind()
+                        && let Some(callable) = self
+                            .program
+                            .functions
+                            .get(&self.key)
+                            .and_then(|function| function.callables.get(&param.index))
+                    {
+                        // A callable parameter enters the machine as the
+                        // callable value itself. Keeping it virtual lets
+                        // adapter fields carry it without materialisation.
+                        MirShape::CallableParam(callable.moves.clone())
                     } else {
                         recovered_inputs[index]
                             .1
