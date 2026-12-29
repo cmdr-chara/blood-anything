@@ -571,6 +571,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.program.types.branch_rows_mut(*input).is_some()
     }
 
+    // Whether the base types as a Box of a recognized binary tree node.
+    // The rows representation erases exactly this box into the plain struct,
+    // so field writes through it are direct data movement with no box
+    // indirection — unlike a real Box, which blood cannot project into.
+    fn binary_tree_box_base(&self, base: &Expr<'tcx>) -> bool {
+        let mut node = self.check.expr_ty_adjusted(base).peel_refs();
+        if let ty::Adt(def, args) = node.kind()
+            && def.is_box()
+        {
+            node = args.type_at(0);
+        }
+        if let ty::Adt(def, _) = node.kind() {
+            self.program.types.binary_trees.contains_key(&def.did())
+        } else {
+            false
+        }
+    }
+
     fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
         if self.expr_local(base).is_none() {
             return false;
@@ -580,7 +598,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         match parent.kind {
-            E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
+            E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => {
+                self.box_copy_adjustment(base) || self.binary_tree_box_base(base)
+            }
             E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
                 if self.cursor_child(edge, base) {
                     return true;
