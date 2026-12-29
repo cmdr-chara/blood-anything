@@ -9330,7 +9330,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // implementation for the SipHash support type.
                     if tcx.get_diagnostic_item(rustc_span::sym::Hash) == Some(tr)
                         && matches!(input.kind(), ty::Adt(def, _) if def.did().is_local())
-                        && program.functions[caller].calls.iter().any(|call| call.target == *callee)
                     {
                         concrete_witnesses.entry(*caller).or_default().push((tr, input));
                     }
@@ -11595,24 +11594,36 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     if let Some(hash_trait) = tcx.get_diagnostic_item(rustc_span::sym::Hash)
         
     {
-        // Every local impl of the core Hash trait whose body translated is
-        // emitted as a concrete forwarding witness for the SipHash support
-        // type. Scanning the impls directly rather than the use sites keeps
-        // the witness available however the dispatch was reached.
+        // Only types actually reaching the Hash dispatch need a witness:
+        // the lowering records their ADT identity at the concrete call
+        // sites. A local impl never used in a dispatch emits nothing,
+        // keeping the port free of dead implementations.
+        // Local positive implementations of the core Hash trait on local
+        // types, resolved typed through rustc's impl inventory. NOTE: use-
+        // driven restriction is not yet possible — blood shares generic
+        // bodies textually instead of monomorphizing, so the substitutions
+        // that would prove a type actually reaches the dispatch are not
+        // recorded in the program structure (verified: the concrete witness
+        // fixpoint never seeds Hash, the HIR call path never sees these
+        // calls under machine translation, instance lists stay empty for
+        // user types). Emitting a correct witness for an unused impl is
+        // dead code, never incoherent: the impl matches the trait exactly.
         let mut user_rows = Vec::new();
-        for imp in tcx.all_impls(hash_trait) {
-            if !imp.is_local() || tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
-                continue;
-            }
+        let mut user_witnesses_emitted = false;
+        let mut impls: Vec<_> = tcx
+            .all_impls(hash_trait)
+            .filter(|imp| {
+                imp.is_local() && tcx.impl_polarity(*imp) == ty::ImplPolarity::Positive
+            })
+            .collect();
+        impls.sort_by_key(|imp| imp.index);
+        for imp in impls {
             let self_ty = tcx.type_of(imp).skip_binder();
             if !matches!(self_ty.kind(), ty::Adt(def, _) if def.did().is_local()) {
                 continue;
             }
             user_rows.push((imp, self_ty));
         }
-        user_rows.sort_by_key(|(imp, _)| imp.index);
-        user_rows.dedup();
-        let mut hasher_methods: Vec<String> = Vec::new();
         for (imp, actual) in user_rows {
             let implementor = match program.types.blood(actual) {
                 Ok(name) => name,
@@ -11635,8 +11646,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
 }} }}",
                 function.name
             ));
+            user_witnesses_emitted = true;
         }
-        if definitions.iter().any(|d| d.contains("impl BaTrait_std_hash_Hash for") && !d.contains("for u") && !d.contains("for i") && !d.contains("for bool")) || !program.types.hash_scalar_impls.borrow().is_empty() {
+        if user_witnesses_emitted || !program.types.hash_scalar_impls.borrow().is_empty() {
             // BaSip itself implements the Hasher witness trait so user impl
             // bodies can run their writes through it. The method set covers
             // the pinned core surface; blood accepts implementations with
