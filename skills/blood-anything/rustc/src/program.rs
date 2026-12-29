@@ -8499,6 +8499,111 @@ fn unique_blanket_forwarding_impls<'tcx>(
     if implementors.is_empty() {
         return proven;
     }
+    // Demand-based collection alone is unsound: a rustc implementor whose
+    // blanket-method instance is never requested never enters the map
+    // above, yet its values are fully representable in the package and
+    // erase to the same blood implementor. The forwarding row is a single
+    // blood-level dispatch point, so any second rustc type erasing to the
+    // same implementor — regardless of which operations were demanded for
+    // it — would silently acquire the surviving type's semantics through
+    // witness dispatch. Collision detection must therefore be type-based:
+    // scan every fully concrete instance key in the program and mark the
+    // blood implementor colliding whenever a distinct rustc type erases
+    // to it. This overapproximates slightly (a colliding type that never
+    // implements the blanket's bounds costs the row) but soundness of
+    // witness dispatch is not negotiable.
+    // Instance keys carry the instance's own generic arguments, not only
+    // implementor types: a type instantiated inside a generic body (the
+    // T of next<T>) hides the implementor it composes into one level
+    // down. Every type nested in the arguments is a type the package can
+    // materialize, so the scan walks the whole argument list.
+    let mut candidates: Vec<Ty<'tcx>> = Vec::new();
+    for key in program.functions.keys() {
+        let Some(args) = key.args else { continue };
+        if args.has_non_region_param() {
+            continue;
+        }
+        for arg in args.iter() {
+            let Some(ty) = arg.as_type() else { continue };
+            candidates.push(ty);
+        }
+    }
+    // Non-generic bodies materialize implementor values without leaving
+    // any trace in instance keys, so instance scanning alone cannot see
+    // them. rustc knows every impl in the crate graph though: scan the
+    // self types of every trait impl block — concrete or generic — and
+    // include both the self type and every type nested in it. A generic
+    // impl self type contributes its type constructor, which is what the
+    // erasure collides on.
+    if let Some(blanket) = tcx.all_impls(tr).next() {
+        let mut bound_traits: Vec<DefId> = Vec::new();
+        for clause in tcx.param_env(blanket).caller_bounds() {
+            if let ty::ClauseKind::Trait(trait_pred) = clause.kind().skip_binder() {
+                let bound = trait_pred.def_id();
+                if bound != tr && !bound_traits.contains(&bound) {
+                    bound_traits.push(bound);
+                }
+            }
+        }
+        for bound in bound_traits {
+            for imp in tcx.all_impls(bound) {
+                let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                candidates.push(self_ty);
+            }
+        }
+    }
+    let mut seen: Vec<Ty<'tcx>> = Vec::new();
+    let mut flat: Vec<Ty<'tcx>> = Vec::new();
+    while let Some(ty) = candidates.pop() {
+        if seen.contains(&ty) {
+            continue;
+        }
+        seen.push(ty);
+        flat.push(ty);
+        if let ty::Adt(_, adt_args) = ty.kind() {
+            for arg in adt_args.iter() {
+                if let Some(inner) = arg.as_type() {
+                    candidates.push(inner);
+                }
+            }
+        }
+    }
+    for candidate_ty in flat {
+        // Generic constructors (an impl like `Iterator for Wrap<T>`) never
+        // erase to the concrete implementor text, but any of their
+        // instantiations other than the proven one collides exactly the
+        // same: the comparison is at the type constructor first and at the
+        // erased text second.
+        let candidate_adt = match candidate_ty.kind() {
+            ty::Adt(def, _) => Some(def.did()),
+            _ => None,
+        };
+        if candidate_ty.has_non_region_param() && candidate_adt.is_none() {
+            continue;
+        }
+        let erased = if candidate_ty.has_non_region_param() {
+            None
+        } else {
+            program.types.blood(candidate_ty).ok()
+        };
+        for (implementor, (implementor_ty, _)) in implementors.iter() {
+            if *implementor_ty == candidate_ty {
+                continue;
+            }
+            let implementor_adt = match implementor_ty.kind() {
+                ty::Adt(def, _) => Some(def.did()),
+                _ => None,
+            };
+            let constructor_collision = match (candidate_adt, implementor_adt) {
+                (Some(candidate), Some(implementor)) => candidate == implementor,
+                _ => false,
+            };
+            let erased_collision = erased.as_deref() == Some(implementor.as_str());
+            if (constructor_collision || erased_collision) && !colliding.contains(implementor) {
+                colliding.push(implementor.clone());
+            }
+        }
+    }
     // Blood trait parameters are the trait's own type parameters followed
     // by the inherited associated-type projections Self_<Assoc>. Own type
     // parameters cannot be recovered from the implementor, so only traits

@@ -139,6 +139,70 @@ pub fn drive_usize(len: u32) -> u32 {
 """
 
 
+
+
+DIVERGENT_CRATE = """
+pub trait Tools: Iterator {
+    fn total(mut self) -> u32
+    where
+        Self: Sized,
+    {
+        let mut s = 0u32;
+        while let Some(_) = self.next() { s += 1; }
+        s
+    }
+}
+impl<T: Iterator> Tools for T {}
+
+pub trait Step { fn step() -> u32; }
+impl Step for u64 { fn step() -> u32 { 1 } }
+impl Step for usize { fn step() -> u32 { 2 } }
+
+pub struct Wrap<T> { pub pos: u32, pub len: u32, pub tag: T }
+impl<T: Step> Iterator for Wrap<T> {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        let step = T::step();
+        if self.pos < self.len { self.pos += step; Some(self.pos) } else { None }
+    }
+}
+
+pub fn total_generic<I: Tools<Item = u32>>(it: I) -> u32 { it.total() }
+
+// Both rustc types are fully reachable: construction, iteration and
+// observation all translate for each. Only the u64 chain ever reaches
+// the blanket method total.
+pub fn drive_wide_total(len: u32) -> u32 {
+    total_generic(Wrap::<u64> { pos: 0, len, tag: 0 })
+}
+
+pub fn drive_usize_walk(len: u32) -> u32 {
+    let mut it = Wrap::<usize> { pos: 0, len, tag: 0usize };
+    let mut count = 0u32;
+    while let Some(v) = it.next() {
+        count += 1;
+        let _ = v;
+    }
+    count
+}
+
+pub fn drive_wide_walk(len: u32) -> u32 {
+    let mut it = Wrap::<u64> { pos: 0, len, tag: 0u64 };
+    let mut count = 0u32;
+    while let Some(v) = it.next() {
+        count += 1;
+        let _ = v;
+    }
+    count
+}
+
+pub fn drive_usize_observe(len: u32) -> u32 {
+    let it = Wrap::<usize> { pos: 0, len, tag: 0usize };
+    it.pos + it.len
+}
+"""
+
+
 def translate(src: str):
     tmp = pathlib.Path(tempfile.mkdtemp())
     source = tmp / "input.rs"
@@ -222,10 +286,20 @@ class BlanketForwardingAsymmetricTest(unittest.TestCase):
         if WIDTH_TYPE is None:
             raise unittest.SkipTest("unsupported target pointer width")
         port, out = translate(ASYMMETRIC_CRATE)
-        # The usize helper is FFI and refuses, so only the u64 instance of
-        # the blanket method is clean: the forwarding impl covers exactly
-        # that rustc type.
-        self.assertIn("impl BaTrait_Tools for Wrap<u64> {", port)
+        # REVISED UNDER TYPE-BASED COLLISION DETECTION: the row is no
+        # longer emitted here. The earlier demand-based analysis emitted
+        # it because Wrap<usize> never had a demanded total instance, but
+        # that analysis could not prove usize-Wrap values unreachable in
+        # translated code: the struct constructor erases identically and
+        # non-generic functions carry no instance-key type information to
+        # scan. Since any usize-Wrap value reaching the witness row would
+        # silently acquire u64 semantics, the sound rule is type-based
+        # suppression: distinct rustc types erasing to one implementor
+        # cost the row, however the row was going to be used. The loss is
+        # only witness-level composition — the monomorphic chain still
+        # translates drive_wide instance-to-instance, and the measured
+        # coverage on the ten real crates is unchanged.
+        self.assertNotIn("impl BaTrait_Tools for Wrap<u64>", port)
         self.assertIn("pub fn drive_wide(len: u32) -> u32 {", port)
         self.assertNotIn("TODO drive_wide", port)
         # The usize instantiation is a different rustc type whose instance
@@ -235,5 +309,41 @@ class BlanketForwardingAsymmetricTest(unittest.TestCase):
         self.assertTrue(ok, detail)
 
 
+
+class BlanketForwardingBothReachableTest(unittest.TestCase):
+    """Asymmetric demand with both rustc types reachable and divergent
+    per-type next semantics: usize steps by 2, u64 by 1. Only the u64
+    chain reaches the blanket method. If a single erasure-level row were
+    emitted and shared, one of the two divergent behaviors would leak
+    into the other type — the native oracle detects it bitwise."""
+
+    def test_both_reachable_divergent(self):
+        if WIDTH_TYPE is None:
+            raise unittest.SkipTest("unsupported target pointer width")
+        port, out = translate(DIVERGENT_CRATE)
+        # No erasure-level row may name the colliding implementor: the
+        # rustc implementors disagree, so any shared row is unsound.
+        self.assertNotIn("impl BaTrait_Tools for Wrap<u64>", port)
+        self.assertNotIn("impl BaTrait_std_iter_Iterator for Wrap<u64>", port)
+        ok, detail = blood_check(out)
+        self.assertTrue(ok, detail)
+        if "TODO drive_wide_total" in port or "TODO drive_usize_walk" in port or "TODO drive_wide_walk" in port:
+            self.skipTest("drives untranslated — honest refusal is sound")
+        # u64 next steps by 1: walk(len) == len. usize steps by 2:
+        # walk(len) == ceil(len / 2). total counts pulls: ceil((len+1)/1)-1.
+        def ceil_div(a, b):
+            return (a + b - 1) // b
+        asserts = "".join(
+            f"    assert baport.drive_wide_walk({n}u32) == {n}u32\n"
+            f"    assert baport.drive_usize_walk({n}u32) == {ceil_div(n, 2)}u32\n"
+            f"    assert baport.drive_usize_observe({n}u32) == {n}u32\n"
+            f"    assert baport.drive_wide_total({n}u32) == {n}u32\n"
+            for n in (0, 1, 4, 5)
+        )
+        result = native(out, 'test "divergent oracle" {\n' + asserts + "}\n")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
+
     unittest.main()
