@@ -4899,8 +4899,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     // The callee failing would propagate past the writeback
                     // with the place emptied; argument exits are ordered
-                    // before the extraction by materialization instead.
-                    if !function.effects.fails.is_empty() {
+                    // before the extraction by materialization instead. A
+                    // trap inside the callee is equally exposed through the
+                    // blood ABI, so the conversion requires a callee proven
+                    // free of user-code dispatch, division, indexing and
+                    // other trapping constructs.
+                    if !function.effects.fails.is_empty() || !self.callee_trap_free(key.id, instantiation) {
                         return Err("branch rows boundary across unproven exit".into());
                     }
                     if values.len() != index {
@@ -4967,11 +4971,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // emptied while the caller still observes it.
                 // The callee failing would propagate past the writeback
                 // with the place emptied; argument exits are ordered before
-                // the extraction by materialization instead.
-                if !function.effects.fails.is_empty() {
+                // the extraction by materialization instead. Traps inside
+                // the callee are equally exposed through the blood ABI.
+                if !function.effects.fails.is_empty() || !self.callee_trap_free(key.id, instantiation) {
                     return Err("branch rows boundary across unproven exit".into());
                 }
 
+                // The place text is emitted twice — at the extraction and
+                // again in the writeback — so it must be inert: an indexing
+                // place would evaluate the index twice against state the
+                // callee may have changed, and any effect would duplicate.
+                if !self.inert_place(place_expr) {
+                    return Err("branch rows boundary place with effects".into());
+                }
                 let place_probe = self.expr(place_expr)?;
                 if rows_writebacks.iter().any(|(done, _, _)| done == &place_probe) {
                     return Err("concurrent branch rows conversions".into());
@@ -5506,14 +5518,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("branch rows and uninit writeback composition".into());
             }
             let mut lines = setup.clone();
-            lines.push(format!("let baRowsResult = {invocation}"));
+            // The result local must be unique even when nested conversions
+            // flatten into one block scope.
+            let rows_result = self.unique_local(format!(
+                "baRowsResult{}",
+                args.len()
+            ));
+            lines.push(format!("let {rows_result} = {invocation}"));
             for (place, open_expr, _) in rows_writebacks {
                 lines.push(format!("{place} = {open_expr}"));
             }
             for (_, restore_match) in branch_writebacks {
                 lines.push(restore_match);
             }
-            lines.push("baRowsResult".into());
+            lines.push(rows_result);
             return Ok(block(&lines));
         }
         if !uninit_writebacks.is_empty() {
@@ -12804,6 +12822,113 @@ fn local_from_key<'tcx>(
     Some(Key::original(method.def_id))
 }
 
+
+// Substitute exactly-parametric type arguments through the scan's
+// outer instantiation. Types nested inside constructors stay
+// unsubstituted, which only ever makes the scan more conservative.
+fn compose_scan_args<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    inner: ty::GenericArgsRef<'tcx>,
+    outer: ty::GenericArgsRef<'tcx>,
+) -> ty::GenericArgsRef<'tcx> {
+    let mapped: Vec<ty::GenericArg<'tcx>> = inner
+        .iter()
+        .map(|arg| {
+            if let Some(ty) = arg.as_type() {
+                if let ty::Param(param) = ty.kind() {
+                    if let Some(outer_arg) = outer.get(param.index as usize) {
+                        return *outer_arg;
+                    }
+                }
+            }
+            arg
+        })
+        .collect();
+    tcx.mk_args(&mapped)
+}
+
+struct TrapScan<'a, 'tcx> {
+    tcx: ty::TyCtxt<'tcx>,
+    check: &'a ty::TypeckResults<'tcx>,
+    args: Option<ty::GenericArgsRef<'tcx>>,
+    clean: bool,
+    pending: &'a mut Vec<(DefId, Option<ty::GenericArgsRef<'tcx>>)>,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for TrapScan<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        if !self.clean {
+            return;
+        }
+        match expr.kind {
+            E::Binary(op, lhs, _) => {
+                if !self.check.expr_ty_adjusted(lhs).is_primitive()
+                    || matches!(op.node, hir::BinOpKind::Div | hir::BinOpKind::Rem)
+                {
+                    self.clean = false;
+                    return;
+                }
+            }
+            E::MethodCall(_, receiver, _, _) => {
+                if let Some(target) = self.check.type_dependent_def_id(expr.hir_id) {
+                    let recv_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+                    if let Some(trait_id) = self.tcx.trait_of_assoc(target) {
+                        if let ty::Param(param) = recv_ty.kind() {
+                            let resolved = self.args.and_then(|args| {
+                                args.get(param.index as usize).and_then(|arg| {
+                                    arg.as_type()
+                                })
+                            });
+                            let pure_primitive = resolved.is_some_and(|ty| {
+                                ty.is_primitive()
+                                    && self.tcx.crate_name(trait_id.krate).as_str() == "core"
+                                    && matches!(
+                                        self.tcx.item_name(trait_id).as_str(),
+                                        "Ord" | "PartialOrd" | "Eq" | "PartialEq" | "Hash"
+                                    )
+                            });
+                            if !pure_primitive {
+                                self.clean = false;
+                                return;
+                            }
+                        }
+                    }
+                    if target.is_local() {
+                        let mut inner = self.check.node_args(expr.hir_id);
+                        if let Some(outer) = self.args {
+                            inner = compose_scan_args(self.tcx, inner, outer);
+                        }
+                        self.pending.push((target, Some(inner)));
+                    }
+                }
+            }
+            E::Call(fun, _) => {
+                if let ty::FnDef(callee, callee_args) = *self.check.expr_ty(fun).kind() {
+                    if callee.is_local() {
+                        let mut inner = callee_args.skip_binder();
+                        if let Some(outer) = self.args {
+                            inner = compose_scan_args(self.tcx, inner, outer);
+                        }
+                        self.pending.push((callee, Some(inner)));
+                    } else if !matches!(
+                        self.tcx.crate_name(callee.krate).as_str(),
+                        "core" | "std" | "alloc"
+                    ) {
+                        self.clean = false;
+                        return;
+                    }
+                }
+            }
+            E::Index(..) => {
+                self.clean = false;
+                return;
+            }
+            _ => {}
+        }
+        hir::intravisit::walk_expr(self, expr);
+    }
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // A parse helper preserves success and the number but erases the error
     // payload. Only inline a From body which unconditionally returns a unit
@@ -13275,6 +13400,54 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => false,
         }
+    }
+
+    // A boundary conversion is sound only when the callee cannot trap: the
+    // blood ABI exposes traps with the place emptied, while in Rust no
+    // extraction exists at all. The scan walks the callee bodies reachable
+    // through local calls and rejects any construct that can diverge at
+    // runtime: operators on non-primitive operands dispatch to user code,
+    // divisions and indexing trap on their own, and trait dispatch on type
+    // parameters resolves to arbitrary implementations.
+    // A trait method call on a type parameter dispatches to user code which
+    // can trap — unless the boundary instantiation substitutes the parameter
+    // with a primitive scalar and the trait is a core comparison or hashing
+    // trait: the orphan rule then confines the impl to core itself, whose
+    // primitive impls are pure. Nested callees are scanned without the
+    // substitution unless they are the boundary callee itself (recursion
+    // preserves the instantiation).
+    // The scan propagates the instantiation rustc records at every call
+    // site: a callee reached through monomorphic local wrappers is scanned
+    // with the substituted arguments of that call, so trait dispatch on a
+    // type parameter is pure exactly when the substitution makes the
+    // receiver a primitive under a core comparison or hashing trait. Each
+    // (callee, instantiation) pair is scanned on its own; a genuine generic
+    // recursion keeps the parameter and stays unproven.
+    fn callee_trap_free(&self, id: DefId, args: Option<ty::GenericArgsRef<'tcx>>) -> bool {
+        let mut done = std::collections::HashSet::new();
+        let mut pending = vec![(id, args)];
+        while let Some((current, current_args)) = pending.pop() {
+            if !done.insert((current, current_args.map(|a| format!("{a:?}")))) {
+                continue;
+            }
+            if !current.is_local() {
+                return false;
+            }
+            let body = self.tcx.hir_body_owned_by(current.expect_local());
+            let check = self.tcx.typeck(current.expect_local());
+            let mut scan = TrapScan {
+                tcx: self.tcx,
+                check,
+                args: current_args,
+                clean: true,
+                pending: &mut pending,
+            };
+            hir::intravisit::walk_expr(&mut scan, body.value);
+            if !scan.clean {
+                return false;
+            }
+        }
+        true
     }
 
     // Constructing a temporary of a type with drop glue runs user code when
