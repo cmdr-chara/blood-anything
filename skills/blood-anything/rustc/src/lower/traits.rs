@@ -2560,6 +2560,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Some(Ok(value));
             }
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                && self.tcx.item_name(method).as_str() == "eq"
+                && args.len() == 1
+            {
+                match self.opaque_eq_machine(receiver, &args[0], method) {
+                    Ok(Some(code)) => return Some(Ok(code)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if std::env::var("BA_EQ_DEBUG").is_ok() {
+                            eprintln!("eq machine error: {error}");
+                        }
+                        return Some(Err(format!("eq opaque: {error}")));
+                    }
+                }
+            }
+            if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
                     "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned" | "zip"
