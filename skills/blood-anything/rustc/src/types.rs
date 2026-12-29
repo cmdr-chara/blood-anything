@@ -2839,6 +2839,13 @@ impl<'tcx> Types<'tcx> {
                     self.helpers.borrow_mut().insert("baSipNew".into());
                     return Ok("BaSip".into());
                 }
+                if self.thread_rng(ty) {
+                    self.witness_declarations.borrow_mut().insert(
+                        "BaRngHandle".into(),
+                        "pub struct BaRngHandle {}".to_string(),
+                    );
+                    return Ok("BaRngHandle".into());
+                }
                 if self.hash_map(ty) {
                     // The storage type itself has no Eq/Hash requirement.
                     // Operations on an abstract key supply their own witnesses.
@@ -3709,6 +3716,17 @@ impl<'tcx> Types<'tcx> {
         let id = def.did();
         self.tcx.crate_name(id.krate).as_str() == "std"
             && self.tcx.item_name(id).as_str() == "DefaultHasher"
+    }
+
+    // rand's thread generator handle carries no state blood can observe:
+    // every handle shares the one entropy source behind the BaRandom service.
+    pub fn thread_rng(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        let id = def.did();
+        self.tcx.crate_name(id.krate).as_str() == "rand"
+            && self.tcx.item_name(id).as_str() == "ThreadRng"
     }
 
     fn hash_container(&self, ty: Ty<'tcx>, name: rustc_span::Symbol, payload: usize) -> bool {

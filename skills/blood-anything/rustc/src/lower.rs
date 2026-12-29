@@ -7,6 +7,7 @@ mod calls;
 mod component;
 pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
+mod random;
 mod constants;
 mod global_objects;
 pub(crate) use global_objects::static_handle_writer;
