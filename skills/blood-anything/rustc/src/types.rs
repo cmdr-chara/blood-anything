@@ -1753,7 +1753,6 @@ impl<'tcx> Types<'tcx> {
             return false;
         }
         let variant = record.non_enum_variant();
-        let dbg = std::env::var_os("BA_CLONE_DEBUG").is_some();
         // The constructor must resolve to this type's own variant: a call
         // through any other function is not the reconstruction.
         let ctor_variant = |id: DefId| {
@@ -1775,9 +1774,6 @@ impl<'tcx> Types<'tcx> {
                     },
                     _ => check.type_dependent_def_id(tail.hir_id).map(ctor_variant),
                 };
-                if dbg {
-                    eprintln!("clone-proof struct braced resolved={resolved:?} variant={:?} adt={:?} fields={} declared={}", variant.def_id, record.did(), fields.len(), record.all_fields().count());
-                }
                 if !matches!(resolved, Some(id) if id == variant.def_id || id == record.did())
                     || fields.len() != record.all_fields().count()
                 {
@@ -1792,9 +1788,6 @@ impl<'tcx> Types<'tcx> {
             }
             // Tuple structs construct positionally through the constructor.
             hir::ExprKind::Call(callee, values) => {
-                if dbg {
-                    eprintln!("clone-proof call ctor callee_kind={:?}", std::mem::discriminant(&callee.kind));
-                }
                 let resolved = match callee.kind {
                     hir::ExprKind::Path(ref path) => match check.qpath_res(path, callee.hir_id) {
                         hir::def::Res::Def(_, id) => Some(ctor_variant(id)),
@@ -1805,9 +1798,6 @@ impl<'tcx> Types<'tcx> {
                     },
                     _ => None,
                 };
-                if dbg {
-                    eprintln!("clone-proof struct tuple resolved={resolved:?} variant={:?} adt={:?}", variant.def_id, record.did());
-                }
                 if !matches!(resolved, Some(id) if id == variant.def_id || id == record.did()) {
                     return false;
                 }

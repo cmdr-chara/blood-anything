@@ -8521,25 +8521,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
-        let mir_debug = std::env::var_os("BA_MIR_DEBUG").is_some();
-        macro_rules! bail {
-            ($spot:expr) => {{
-                if mir_debug {
-                    eprintln!("mir-inline bail {}: {}", $spot, self.tcx.def_path_str(id));
-                }
-                return Ok(None);
-            }};
-        }
-        if mir_debug {
-            eprintln!("mir-inline enter {} local={}", self.tcx.def_path_str(id), id.is_local());
-        }
         if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
         {
-            bail!("mir-availability");
+            return Ok(None);
         }
         if args.len() != self.tcx.generics_of(id).count() {
-            bail!("arg-count");
+            return Ok(None);
         }
         let recovered_inputs: Vec<(Ty<'tcx>, Option<(Ty<'tcx>, Ty<'tcx>)>)> = hir_args
             .iter()
@@ -8614,7 +8602,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if unsafe_read && !super::range_reader::shared_range_reader(
             &self.program.types, self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e),
         ) {
-            bail!("l8491");
+            return Ok(None);
         }
         let mutable_input_count = input_types
             .iter()
@@ -8631,7 +8619,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .and_then(|item| item.trait_item_def_id())
                 .is_some_and(|method| self.tcx.is_lang_item(method, LangItem::IteratorNext));
             if !iterator_item || !self.program.types.snapshot_borrowed_output(output) {
-                bail!("l8508");
+                return Ok(None);
             }
         }
         // Keep shared local references connected to their original binding.
@@ -8675,11 +8663,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
         {
-            bail!("l8551");
+            return Ok(None);
         }
         let body = self.tcx.optimized_mir(id);
         if body.arg_count != hir_args.len() {
-            bail!("l8555");
+            return Ok(None);
         }
         let mut closure_inputs = Vec::new();
         for (index, arg) in hir_args.iter().enumerate() {
@@ -8688,13 +8676,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let ty::Closure(_, args) = input_types[index].kind()
                 && !args.as_closure().upvar_tys().is_empty()
             {
-                bail!("l8564");
+                return Ok(None);
             }
             if let Some((_, setup)) = &input
                 && !setup.is_empty()
                 && !Self::borrowed_closure_arg(body, mir::Local::from_usize(index + 1))
             {
-                bail!("l8570");
+                return Ok(None);
             }
             closure_inputs.push(input);
         }
@@ -8706,7 +8694,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let mut setup = Vec::new();
             let Some(place) = self.exclusive_place(hir_args[index], &mut setup)? else {
-                bail!("l8582");
+                return Ok(None);
             };
             mutable_targets[index] = Some((place, setup));
         }
@@ -8776,15 +8764,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let result = match structured_result {
                 Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
-                    bail!("l8652");
+                    return Ok(None);
                 }
                 Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
-                Err(_structured_error) => {
-                    if mir_debug {
-                        eprintln!("mir-inline structured-err {}: {}", self.tcx.def_path_str(id), _structured_error);
-                    }
+                Err(_) => {
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())
@@ -8814,24 +8799,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(machine_error) => {
-                            if mir_debug {
-                                eprintln!("mir-inline machine-err {}: {}", self.tcx.def_path_str(id), machine_error);
-                            }
-                            bail!("substitute-fail");
-                        }
+                        Err(_) => return Ok(None),
                     }
                 }
             };
         if MirInline::shape_has_address(&result.shape)
             || MirInline::shape_has_erased_dyn(&result.shape)
         {
-            bail!("l8694");
+            return Ok(None);
         }
         let output = self.check.expr_ty(e);
         let result = if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind() {
             if !self.program.types.snapshot_ref(output) {
-                bail!("l8699");
+                return Ok(None);
             }
             MirValue {
                 text: format!("({}).clone()", result.text),
