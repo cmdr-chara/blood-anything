@@ -77,6 +77,7 @@ impl<'tcx> SharedRead<'tcx> {
             };
             let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
             if !def.is_struct()
+                || track_caller(tcx, body.id().hir_id.owner.def_id.to_def_id())
                 || !def.did().is_local()
                 || params.types().next().is_some()
                 || params.consts().next().is_some()

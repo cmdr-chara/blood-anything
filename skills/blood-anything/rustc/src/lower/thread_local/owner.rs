@@ -165,7 +165,14 @@ impl ThreadOwner {
 }
 
 fn owner_type(types: &Types<'_>, key: DefId, optional: bool) -> String {
-    let owner = format!("BaOpaqueThreadOwner{}", key.index.as_u32());
+    thread_ticket(
+        types,
+        format!("BaOpaqueThreadOwner{}", key.index.as_u32()),
+        optional,
+    )
+}
+
+fn thread_ticket(types: &Types<'_>, owner: String, optional: bool) -> String {
     types
         .witness_declarations
         .borrow_mut()

@@ -2934,6 +2934,202 @@ pub fn loan(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "opaque_field_host.rs",
                             ["loan", "lend_field", "release_field"])
 
+    def test_thread_local_weak_read(self):
+        source = r"""
+use std::{cell::RefCell,rc::{Rc,Weak}};
+pub struct Item(Vec<u8>);
+pub struct Other(Weak<Item>);
+impl Other { fn upgrade(&self) -> Option<Rc<Item>> { panic!("custom") } }
+thread_local! {
+    static DIRECT: RefCell<Weak<Item>> = RefCell::new(Weak::new());
+    static OPTIONAL: RefCell<Option<Weak<Item>>> = const { RefCell::new(None) };
+    static WRONG: RefCell<Other> = RefCell::new(Other(Weak::new()));
+}
+pub fn put(value: Weak<Item>) { DIRECT.with(|i| *i.borrow_mut() = value); }
+pub fn direct<T: Copy>(_x: T) -> Option<Rc<Item>> { DIRECT.with(|i| i.borrow().upgrade()) }
+pub fn first() -> Option<Rc<Item>> { direct(1u8) }
+pub fn second() -> Option<Rc<Item>> { first() }
+pub fn optional() -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()))
+}
+pub fn custom() -> Option<Rc<Item>> { WRONG.with(|s| s.borrow().upgrade()) }
+pub fn captured(other: &Weak<Item>) -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|_| other.upgrade()))
+}
+pub fn effect() -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|w| { drop(slot.borrow_mut()); w.upgrade() }))
+}
+#[track_caller]
+pub fn tracked() -> Option<Rc<Item>> { first() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("first", "second", "direct", "optional"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("custom", "captured", "effect", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "direct")
+        self.assertIsNone(direct["todo"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(op: i32) -> u64 = "tls_acquire"
+    fn drop_ticket(token: u64) = "tls_drop"
+}
+"""]
+        for index, name in enumerate(("direct", "optional")):
+            service, = functions[name]["needs"]
+            owner = service.replace("BaThreadUpgrade", "BaThreadStrong")
+            if index == 0:
+                self.assertIsNone(functions["put"]["todo"])
+                stored = service.replace("BaThreadUpgrade", "BaOpaqueThreadOwner")
+                code = (self.port / "port.blood").read_text()
+                self.assertIn(f"fn put(move value: {stored})", code)
+                self.assertIn(f"pub linear struct {owner}", code)
+            bridge.append(f"""
+layer Read{index}: {service} needs {{ Host }} {{
+    fn upgrade() -> Option<Option<{owner}>> {{
+        let id = Host.acquire({index})
+        if id == 1u64 {{ return .None }}
+        let result: Option<{owner}> = if id == 0u64 {{ .None }}
+            else {{ .Some(move {owner} {{ ticket: id }}) }}
+        .Some(move result)
+    }}
+    fn release(move value: {owner}) {{
+        let {owner} {{ ticket: token }} = move value
+        Host.drop_ticket(token)
+    }}
+}}""")
+        branches = []
+        for call in ("direct<u8>(move 1u8)", direct["name"] + "(1u8)", "first()", "second()", "optional()"):
+            name = "optional" if call == "optional()" else "direct"
+            service, = functions[name]["needs"]
+            branches.append(f"""match move {call} {{
+                .Some(v) => {{ assert fail == 0; {service}.release(move v); 1 }}, .None => 0
+            }}""")
+        cases = "".join(f"if mode == {i} {{ {b} }} else " for i, b in enumerate(branches[:-1]))
+        bridge.append(f"""
+@export("tls_read")
+pub fn tls_read(mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Read0, Read1 }} {{ {cases}{{ {branches[-1]} }} }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "weak_tls_host.rs",
+                            ["tls_read", "tls_acquire", "tls_drop"])
+
+    def test_weak_field_upgrade(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::{Rc,Weak},cell::RefCell};
+pub struct Node { bytes: RefCell<Vec<u8>> }
+pub struct Nested { weak: Weak<Node> }
+pub struct Frame { first: Weak<Node>, nested: Rc<Nested>, slot: RefCell<Weak<Node>> }
+pub fn recover<T: Copy>(s: &Frame, _tag: T) -> Option<Rc<Node>> { s.first.upgrade() }
+pub fn inner(s: &Frame) -> Option<Rc<Node>> { recover(s, 5u8) }
+pub fn outer(s: &Frame) -> Option<Rc<Node>> { inner(s) }
+pub fn require<T: Copy>(s: &Frame, _tag: T) -> Rc<Node> { s.nested.weak.upgrade().expect("é\0gone") }
+pub fn middle(s: &Frame) -> Rc<Node> { require(s, 7u16) }
+pub fn must(s: &Frame) -> Rc<Node> { middle(s) }
+pub fn guarded(s: &Frame) -> Option<Rc<Node>> { s.slot.borrow().upgrade() }
+pub fn guarded_expect(s: &Frame) -> Rc<Node> { s.slot.borrow().upgrade().expect("held") }
+pub fn noisy(s: &Frame) -> Option<Rc<Node>> { drop(s.slot.borrow_mut()); s.first.upgrade() }
+pub fn wrong(_: &Frame, other: &Frame) -> Option<Rc<Node>> { other.first.upgrade() }
+pub fn alias(s: &Frame) -> Option<Rc<Node>> { let t = &s.first; t.upgrade() }
+pub fn dynamic(s: &Frame, msg: &str) -> Rc<Node> { s.first.upgrade().expect(msg) }
+#[track_caller]
+pub fn observed(s: &Frame) -> Option<Rc<Node>> { s.first.upgrade() }
+pub struct Fake(Weak<Node>);
+impl Fake { pub fn upgrade(&self) -> Option<Rc<Node>> { panic!("custom") } }
+pub struct Trap { weak: Fake }
+pub fn fake(s: &Trap) -> Option<Rc<Node>> { s.weak.upgrade() }
+pub struct Wrapper(Frame);
+impl std::ops::Deref for Wrapper {
+    type Target = Frame;
+    fn deref(&self) -> &Frame { panic!("custom") }
+}
+pub fn deref(s: &Wrapper) -> Option<Rc<Node>> { s.first.upgrade() }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("recover", "inner", "outer", "require", "middle", "must", "guarded"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+        for name in ("wrong", "noisy", "alias", "dynamic", "guarded_expect", "observed",
+                     "fake", "deref"):
+            self.assertTrue(funcs[name]["todo"], name)
+        for name in ("recover", "require"):
+            self.assertIsNone(instances[name]["todo"])
+            self.assertEqual(instances[name]["needs"], funcs[name]["needs"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn get(token: u64, op: i32) -> u64 = "weak_acquire"
+    fn inspect(token: u64) = "weak_use"
+    fn release(token: u64) = "weak_release"
+    fn emit(b: u8) = "weak_message"
+}
+"""]
+        for op, name in enumerate(("recover", "require", "guarded")):
+            service, = funcs[name]["needs"]
+            ticket = service.replace("BaGetWeak", "BaWeak")
+            self.assertIn(f"pub linear struct {ticket}", code)
+            expired = """
+    fn expired(message: str) {
+        let bytes: [u8] = message
+        for byte in bytes { Host.emit(byte) }
+    }
+""" if name == "require" else ""
+            bridge.append(f"""
+layer Weak{op}: {service} needs {{ Host }} {{
+    fn upgrade(token: u64) -> Option<Option<{ticket}>> {{
+        let id = Host.get(token, {op})
+        if id == 1u64 {{ return .None }}
+        let result: Option<{ticket}> = if id == 0u64 {{ .None }}
+            else {{ .Some(move {ticket} {{ ticket: id }}) }}
+        .Some(move result)
+    }}
+    {expired}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: id }} = move value
+        Host.release(id)
+    }}
+}}""")
+        calls = [
+            ("recover", "recover<u8>(s, move 5u8)"),
+            ("recover", instances["recover"]["name"] + "(s, 5u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("require", "require<u16>(s, move 7u16)"),
+            ("require", instances["require"]["name"] + "(s, 7u16)"),
+            ("middle", "middle(s)"), ("must", "must(s)"), ("guarded", "guarded(s)"),
+            ("outer", "outer(s)"), ("must", "must(s)"), ("guarded", "guarded(s)"),
+        ]
+        branches = []
+        for name, call in calls:
+            service, = funcs[name]["needs"]
+            use = f"Host.inspect(token); assert mode < 9; {service}.release(move v); 1"
+            if name in ("require", "middle", "must"):
+                branches.append(f"let v = move {call}; {use}")
+            else:
+                branches.append(f"match move {call} {{ .Some(v) => {{ {use} }}, .None => 0 }}")
+        cases = "".join(f"if mode == {i} {{ {b} }} else " for i, b in enumerate(branches[:-1]))
+        bridge.append(f"""
+@export("weak_call")
+pub fn weak_call(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Weak0, Weak1, Weak2 }} {{
+            let s = {holder} {{ token: token }}
+            {cases}{{ {branches[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "weak_host.rs",
+                            ["weak_call", "weak_acquire", "weak_use", "weak_release", "weak_message"])
+
     def test_rc_field_slot_and_owner(self):
         source = r"""
 #![allow(dead_code)]

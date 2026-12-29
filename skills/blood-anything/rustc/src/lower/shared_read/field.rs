@@ -1,5 +1,5 @@
 //! A shared field reference points at the actual slot or buffer in its
-//! host. Only an explicit Rc clone creates another strong owner.
+//! host. A strong owner requires an explicit clone or successful upgrade.
 use super::*;
 
 #[derive(PartialEq)]
@@ -12,6 +12,10 @@ pub(super) struct Handle {
 enum Kind {
     RcSlot,
     RcOwner,
+    Upgrade {
+        guarded: bool,
+        message: Option<rustc_span::Symbol>,
+    },
     Field,
     Payload,
     Slice,
@@ -67,7 +71,59 @@ fn vec_slice_adjustments<'tcx>(
 
 impl Handle {
     pub(super) fn borrowed(&self) -> bool {
-        self.kind != Kind::RcOwner
+        !matches!(self.kind, Kind::RcOwner | Kind::Upgrade { .. })
+    }
+
+    fn prove_upgrade<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        tail: &'tcx Expr<'tcx>,
+        rc: Ty<'tcx>,
+        optional: bool,
+    ) -> Option<(CellPath, Self)> {
+        let tcx = types.tcx;
+        let check = tcx.typeck_body(body.id());
+        let (call, message) = if optional {
+            (tail, None)
+        } else {
+            let E::MethodCall(_, base, [arg], _) = tail.kind else {
+                return None;
+            };
+            let method = check.type_dependent_def_id(tail.hir_id)?;
+            let E::Lit(lit) = arg.kind else { return None };
+            let LitKind::Str(text, _) = lit.node else {
+                return None;
+            };
+            if !types.is_option_method(method)
+                || tcx.item_name(method).as_str() != "expect"
+                || !builtin_reborrow(check.expr_adjustments(arg))
+            {
+                return None;
+            }
+            (base, Some(text))
+        };
+        let (field, weak) = types.weak_upgrade(check, call, rc)?;
+        let (path, guarded) =
+            if check.expr_ty(field) == weak && builtin_reborrow(check.expr_adjustments(field)) {
+                (CellPath::field(types, body, field)?, false)
+            } else {
+                // A failing expect must not release a guard before its panic.
+                if message.is_some() {
+                    return None;
+                }
+                let (path, payload) = CellPath::prove(types, body, field, "borrow")?;
+                if payload != weak {
+                    return None;
+                }
+                (path, true)
+            };
+        Some((
+            path,
+            Self {
+                kind: Kind::Upgrade { guarded, message },
+                optional,
+            },
+        ))
     }
 
     pub(super) fn prove_rc<'tcx>(
@@ -106,6 +162,11 @@ impl Handle {
             .any(|a| a.as_region().is_some_and(|r| !r.is_static()))
         {
             return None;
+        }
+        if !borrowed
+            && let Some(handle) = Self::prove_upgrade(types, body, tail, expected, optional)
+        {
+            return Some(handle);
         }
         let place = match tail.kind {
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, field)
@@ -276,6 +337,11 @@ impl Handle {
         let kind = match self.kind {
             Kind::RcSlot => "RcFieldSlot",
             Kind::RcOwner => "RcFieldOwner",
+            Kind::Upgrade { guarded: true, .. } => "WeakCell",
+            Kind::Upgrade {
+                message: Some(_), ..
+            } => "WeakExpect",
+            Kind::Upgrade { .. } => "WeakField",
             Kind::Field => "FieldLoan",
             Kind::Payload => "PayloadLoan",
             Kind::Slice => "SliceLoan",
@@ -312,7 +378,40 @@ impl Handle {
         let result = self.output(&lower.program.types, path)?;
         let field = path.describe(lower.tcx);
         let method = if self.borrowed() { "borrow" } else { "retain" };
+        let input = &lower.program.functions[&lower.key].params[0].0;
         let contract = match self.kind {
+            Kind::Upgrade { guarded, message } => {
+                let source = if guarded {
+                    "Borrow the RefCell and upgrade its Weak before releasing the guard."
+                } else {
+                    "Upgrade the original Weak once."
+                };
+                let expired = if message.is_some() {
+                    "\n    fn expired(message: str);"
+                } else {
+                    ""
+                };
+                let declaration = format!(
+                    "pub service {provider} {{
+    // {field}
+    // {source} Outer None means unwind, inner None means expired.
+    // Release drops the strong owner. Drain live tickets on host unwind.
+    fn upgrade(token: u64) -> Option<Option<{name}>>;{expired}
+    fn release(move value: {name});
+}}"
+                );
+                let mut value = format!(
+                    "match move {provider}.upgrade({input}.token) {{ .Some(v) => move v, .None => {{ assert false }} }}"
+                );
+                if let Some(text) = message {
+                    let literal = string_literal(text.as_str())?;
+                    let upgraded = lower.unique_local("baUpgraded".into());
+                    value = format!(
+                        "let {upgraded} = {value}\n    match move {upgraded} {{ .Some(owner) => move owner, .None => {{ {provider}.expired({literal}); assert false }} }}"
+                    );
+                }
+                return Self::emit(lower, provider, declaration, value);
+            }
             Kind::RcOwner => "Clone the Rc once. Release drops the returned owner.",
             Kind::RcSlot => {
                 "Lend the physical Rc slot within the receiver's lifetime. Release ends this loan."
@@ -333,6 +432,15 @@ impl Handle {
     fn release(move value: {name});
 }}"
         );
+        Self::emit(
+            lower,
+            provider.clone(),
+            decl,
+            format!("move {provider}.{method}({input}.token)"),
+        )
+    }
+
+    fn emit(lower: &mut Lower<'_, '_>, provider: String, decl: String, value: String) -> Code {
         if lower
             .program
             .types
@@ -344,10 +452,7 @@ impl Handle {
         {
             return Err("conflicting field access".into());
         }
-        lower.effects.needs.insert(provider.clone());
-        let input = &lower.program.functions[&lower.key].params[0].0;
-        Ok(format!(
-            "{{\n    move {provider}.{method}({input}.token)\n}}"
-        ))
+        lower.effects.needs.insert(provider);
+        Ok(format!("{{\n    {value}\n}}"))
     }
 }
