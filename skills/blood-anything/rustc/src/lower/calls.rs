@@ -3871,6 +3871,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             raw: tcx.typeck(local),
             tcx,
             args: Some(instance.args),
+        mir_only: false,
         };
         if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
             || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
@@ -4367,6 +4368,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // A concrete Result may need a different error wrapper, and a
                 // conversion call needs the callee's dedicated array-view
                 // variant. Resume this body once that signature is available.
+                self.request = Some(key);
+            } else if key.is_original()
+                && !key.id.is_local()
+                && self.tcx.is_mir_available(key.id)
+                && self.tcx.intrinsic(key.id).is_none()
+            {
+                // An external generic body renders on demand from its
+                // encoded MIR. The caller resumes once the signature is
+                // registered; the body itself may still refuse, in which
+                // case witness validation keeps every dependent blocked.
                 self.request = Some(key);
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
@@ -9029,7 +9040,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(fun.kind, E::Path(_)) && args.len() == 2
                 && self.inline_dynamic_argument(target, &args[1])
         } else {
-            !self.program.functions.contains_key(&Key::original(target))
+            // External MIR inlines whenever the body allows it; the demanded
+            // standalone is the fallback for shapes inlining cannot express
+            // (recursion, machine iteration), never a replacement.
+            true
         };
         if can_inline
             && let Some(code) =
