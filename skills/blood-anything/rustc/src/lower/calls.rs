@@ -14641,8 +14641,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(or_id) = self.check.type_dependent_def_id(e.hir_id)
             && self.tcx.item_name(or_id).as_str() == "or_insert"
             && let [default] = args
-            && let Some((map_receiver, key)) = self.hash_entry_place(receiver)?
+            && let Some(chain) = (match self.hash_entry_place(receiver)? {
+                Some((map, key)) => Some((map, key, None)),
+                None => self
+                    .hash_entry_modify_chain(receiver)?
+                    .map(|(map, key, callback)| (map, key, Some(callback))),
+            })
         {
+            let (map_receiver, key, chain_callback) = chain;
             // `map.entry(key).or_insert(default)` as a statement: insert the
             // default only when the key is vacant. The Entry object never
             // escapes the chain. The default evaluates before the insertion
@@ -14675,6 +14681,76 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.require_hash_bounds(key_ty)?;
             } else if !self.program.types.hash_key(key_ty) {
                 return Err("or_insert key".into());
+            }
+            if let Some(callback) = chain_callback {
+                // Chained and_modify(..).or_insert(..): the closure runs on
+                // the occupied value first; the default evaluates after the
+                // closure (argument evaluation order of the outer call) but
+                // before the vacancy decision. The closure shape is
+                // restricted exactly as in the standalone and_modify
+                // lowering, plus the write-ordering scan: every write to
+                // the entry value must sit in the closure's final statement,
+                // so no trap can expose a partially mutated value — the
+                // copy-out/writeback is then unobservable.
+                let callback_expr = match callback.kind {
+                    E::Path(ref path)
+                        if let Res::Local(binding) = self.check.qpath_res(path, callback.hir_id)
+                            && let Some(&local) = self.local_closures.get(&binding) =>
+                    {
+                        local
+                    }
+                    _ => callback,
+                };
+                let E::Closure(closure) = callback_expr.kind else {
+                    return Err("or_insert chain capture".into());
+                };
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                for capture in self.tcx.closure_captures(closure.def_id) {
+                    let capture_ty = self.check.instantiate(capture.place.ty());
+                    match capture.info.capture_kind {
+                        ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+                            if self.program.types.cloneable_data(capture_ty) => {}
+                        ty::UpvarCapture::ByValue
+                            if self.tcx.type_is_copy_modulo_regions(env, capture_ty) => {}
+                        _ => return Err("or_insert chain capture".into()),
+                    }
+                }
+                if !self.entry_writes_final_only(closure) {
+                    return Err("or_insert chain mutation ordering".into());
+                }
+                if !self.program.types.snapshot_cloneable_data(value_ty) {
+                    return Err("or_insert chain value".into());
+                }
+                let mut lines = Vec::new();
+                let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+                    return Err("or_insert receiver".into());
+                };
+                let key_blood = self.ty(key_ty)?;
+                let value_blood = self.ty(value_ty)?;
+                let suffix = e.hir_id.local_id.as_u32();
+                let ok = self.unique_local(format!("baOrKey{suffix}"));
+                let dv = self.unique_local(format!("baOrValue{suffix}"));
+                let probe = self.unique_local(format!("baOrProbe{suffix}"));
+                let cur = self.unique_local(format!("baOrCurrent{suffix}"));
+                let wrapped = self.unique_local(format!("baOrWrapped{suffix}"));
+                lines.push(format!("let {ok}: {key_blood} = {}", self.expr(key)?));
+                lines.push(format!("let {probe} = ({place}.lookup({ok}))"));
+                let mut effect = vec![
+                    format!("let {cur}: {value_blood} = {wrapped}.clone()"),
+                    format!("defer {place}.insert({ok}, move {cur})"),
+                ];
+                let closure_body = self.closure(callback, &[&cur], &mut effect)?;
+                effect.push(closure_body);
+                lines.push(format!(
+                    "if {probe} is .Some({wrapped}) {}",
+                    block(&effect)
+                ));
+                lines.push(format!("let {dv}: {value_blood} = {}", self.expr(default)?));
+                lines.push(format!(
+                    "if {probe} is .None {{ {place}.insert({ok}, move {dv}) }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
             }
             let mut lines = Vec::new();
             let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
@@ -21040,6 +21116,89 @@ let {mapped}: {output_text} = {value}
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
+    }
+
+    // `map.entry(key).and_modify(callback)` as the receiver of or_insert:
+    // the chained form. Returns the map receiver, the key and the callback.
+    fn hash_entry_modify_chain(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(modify_seg, entry_call, [callback], _) = receiver.kind else {
+            return Ok(None);
+        };
+        if modify_seg.ident.as_str() != "and_modify" {
+            return Ok(None);
+        }
+        let Some(modify_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(modify_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(modify_id).is_some()
+        {
+            return Ok(None);
+        }
+        let Some((map_receiver, key)) = self.hash_entry_place(entry_call)? else {
+            return Ok(None);
+        };
+        Ok(Some((map_receiver, key, callback)))
+    }
+
+    // Write-ordering scan for chained entry closures: every write through
+    // the entry parameter must sit in the closure's final statement. Within
+    // one statement the write is atomic with respect to panics in both
+    // semantics — evaluation completes before the single store — so no
+    // trap can expose a partially mutated map value, which makes the
+    // copy-out/deferred-writeback indistinguishable from Rust's &mut.
+    fn entry_writes_final_only(&self, closure: &hir::Closure<'_>) -> bool {
+        let body = self.tcx.hir_body(closure.body);
+        let Some(param) = body.params.first() else {
+            return false;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, entry_key, _, None) = param.pat.kind else {
+            return false;
+        };
+        struct Scan {
+            writes: Vec<hir::HirId>,
+        }
+        impl<'v> hir::intravisit::Visitor<'v> for Scan {
+            fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+                if let hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, ..) =
+                    expr.kind
+                {
+                    let mut base = lhs;
+                    while let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind {
+                        base = inner;
+                    }
+                    if matches!(base.kind, hir::ExprKind::Path(_)) {
+                        self.writes.push(base.hir_id);
+                    }
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = Scan { writes: Vec::new() };
+        hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+        let mut write_spans = Vec::new();
+        for base_id in scan.writes {
+            if let hir::Node::Expr(base_expr) = self.tcx.hir_node(base_id)
+                && let hir::ExprKind::Path(ref qpath) = base_expr.kind
+                && let Res::Local(binding) = self.check.qpath_res(qpath, base_id)
+                && binding == entry_key
+            {
+                write_spans.push(base_expr.span);
+            }
+        }
+        if write_spans.is_empty() {
+            return true;
+        }
+        let hir::ExprKind::Block(blk, _) = body.value.kind else {
+            return false;
+        };
+        let Some(last) = blk.stmts.last() else {
+            return false;
+        };
+        write_spans.iter().all(|span| last.span.contains(*span))
     }
 
     // The same immediate-chain shape for concrete hash maps: the Entry
