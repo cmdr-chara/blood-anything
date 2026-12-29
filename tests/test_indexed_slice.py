@@ -79,6 +79,79 @@ impl Index<Key<Data>> for Checked {
     }
 }
 pub fn guarded(a: &Checked, k: Key<Data>) -> &[u32] { &a[k].values }
+
+fn add(a: &mut Slots<Data>, k: Key<Data>, fail: bool) -> Result<u32, u8> {
+    a[k].values.push(44);
+    if fail { return Err(3); }
+    Ok(7)
+}
+fn extend(a: &mut Slots<Data>, k: Key<Data>, fail: bool) -> Result<u32, u8> {
+    let tag = add(a, k, fail)?;
+    return Ok({
+        a[k].values.push(88);
+        tag
+    });
+}
+pub fn pushes(i: u8) -> u32 {
+    let mut a = initial();
+    let pos = (i % 2) as u32;
+    let k = Key { pos, tag: PhantomData };
+    let mut seen = 1u32;
+    a[Key { pos: { seen += 1; pos }, tag: PhantomData }].values.push({ seen *= 4; seen });
+    a[Key { pos: { seen += 1; pos }, tag: PhantomData }].serial = { seen *= 4; seen };
+    let v = match extend(&mut a, k, i % 5 == 0) { Ok(v) => v, Err(v) => v as u32 };
+    let rec = &a.data[pos as usize];
+    let mut result = v + 10 * rec.serial + a.bias * 1000 + seen * 10000;
+    for &x in &rec.values { result += x; }
+    result
+}
+pub struct World { slots: Slots<Data> }
+impl World {
+    pub fn by_key(&mut self, k: Key<Data>) -> &mut Data { &mut self.slots[k] }
+}
+pub fn receiver(i: u8) -> u32 {
+    let mut w = World { slots: initial() };
+    let k = Key { pos: (i % 2) as u32, tag: PhantomData };
+    w.by_key(k).values.push(23);
+    w.by_key(k).serial = i as u32;
+    let rec = &w.slots.data[k.pos as usize];
+    rec.serial + rec.values[1] + w.slots.bias * 1000
+}
+pub struct Indirect { data: Data }
+impl std::ops::Deref for Indirect {
+    type Target = Data;
+    fn deref(&self) -> &Data { &self.data }
+}
+impl std::ops::DerefMut for Indirect {
+    fn deref_mut(&mut self) -> &mut Data { panic!("must run") }
+}
+pub fn adjusted(a: &mut Slots<Indirect>, k: Key<Indirect>) {
+    a[k].values.push(5);
+}
+pub struct Plain { inner: Data }
+pub fn nested(a: &mut Slots<Plain>, k: Key<Plain>) {
+    a[k].inner.values.push(12);
+    a[k].inner.serial = 6;
+}
+pub struct Other { value: Data }
+impl Index<u32> for Other {
+    type Output = Data;
+    fn index(&self, _: u32) -> &Data { &self.value }
+}
+impl IndexMut<u32> for Other {
+    fn index_mut(&mut self, _: u32) -> &mut Data { &mut self.value }
+}
+pub fn detached(a: &mut Other) { a[4].values.push(10); }
+pub fn project<T>(a: &mut Slots<T>, k: Key<T>) -> &mut T { &mut a[k] }
+pub fn through(i: u8) -> u32 {
+    let mut a = initial();
+    let pos = (i % 2) as u32;
+    let k = Key { pos, tag: PhantomData };
+    project(&mut a, k).values.push(19);
+    project(&mut a, k).serial = i as u32;
+    let x = &a.data[pos as usize];
+    x.values[1] + x.serial + 1000 * a.bias
+}
 """
 
 
@@ -91,11 +164,16 @@ class IndexedSlice(unittest.TestCase):
             port = Path(tmp) / "port"
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "256"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_symbols"], ["evaluate", "flow"])
-            self.assertEqual(report["verified_samples"], 512)
+            self.assertEqual(report["verified_symbols"], ["evaluate", "flow", "pushes", "receiver", "through"])
+            self.assertEqual(report["verified_samples"], 1280)
             self.assertEqual(
                 {f["name"]: f["todo"] for f in report["functions"] if f["todo"]},
-                {"guarded": "unproven shared index projection"},
+                {
+                    "guarded": "unproven shared index projection",
+                    "Indirect_deref_mut": "mutable loan projection",
+                    "adjusted": "overloaded index",
+                    "detached": "overloaded index",
+                },
             )
             module = (port / "module.blood").read_text()
             self.assertIn("a.data[(k).pos.to_u64()].values[..]", module)
@@ -121,6 +199,16 @@ test "forwarded generic loans" {
     assert b.data[0] == 25 && b.data[1] == 4 && b.bias == 1
     let key = Key<u32> { pos: 1, tag: () }
     assert Slots_T__index<u32>(b, move key) == 4
+    let index = Key<u32> { pos: 1, tag: () }
+    {
+        let v = project<u32>(mut b, move index)
+        v[0] = 55
+    }
+    assert b.data[0] == 25 && b.data[1] == 55 && b.bias == 2
+    let c = Slots<Plain> { data: [Plain { inner: Data { serial: 8, values: [3] } }], bias: 0 }
+    nested(mut c, Key<BaMarker_Plain> { pos: 0, tag: () })
+    assert c.bias == 2 && c.data[0].inner.serial == 6
+    assert c.data[0].inner.values.len() == 2 && c.data[0].inner.values[1] == 12
 }
 """)
             result = subprocess.run(

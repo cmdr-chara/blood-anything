@@ -17109,12 +17109,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let vec_deque = is(rustc_span::Symbol::intern("VecDeque"));
         let deque = vec_deque || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
-        if name == "push"
-            && is(sym::Vec)
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
-            && let [item] = args
-        {
+        if self.inherent_vec_method(id, &["push"]) && let [item] = args {
+            if matches!(receiver.kind, E::Field(..))
+                && let ty::Adt(_, params) = self.check.expr_ty(receiver).kind()
+                && self.program.types.vec_element(self.check.expr_ty(receiver)) == Some(self.check.expr_ty(item))
+                && self.program.types.global_allocator(params)
+                && self.closed_copy(self.check.expr_ty(item))
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+                && let Some((binding, field)) = self.projected_slot_field(receiver, args)?
+            {
+                let value = self.value(item)?;
+                return Ok(block(&[binding, format!("{field}.push({value})")]));
+            }
             if let Some(source) = self.branch_push_source(e) {
                 let mut setup = Vec::new();
                 let place = self.exclusive_place(receiver, &mut setup)?.ok_or("branch stack place")?;
