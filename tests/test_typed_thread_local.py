@@ -2918,6 +2918,123 @@ pub fn project(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "dynamic_lookup_host.rs",
                             ["project", "find_atom", "cast_atom", "finish_atom"])
 
+    def test_indexed_rc_text(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+pub struct Source {
+    pub offset: usize,
+    text: Rc<str>,
+    events: Rc<RefCell<Vec<usize>>>,
+}
+pub fn load(s: &Source, i: usize) -> Option<Rc<str>> {
+    s.events.borrow_mut().extend([i, Rc::strong_count(&s.text)]);
+    match i {
+        0 => None,
+        1 => Some(s.text.clone()),
+        2 => Some(Rc::from("")),
+        3 => panic!("read"),
+        _ => Some(Rc::from(format!("n={i}"))),
+    }
+}
+pub fn read<T: Copy>(s: &Source, i: usize, _tag: T) -> Option<String> {
+    load(s, i).map(|value| value.to_string())
+}
+pub fn middle(s: &Source, i: usize) -> Option<String> { read(s, i, 2u8) }
+pub fn outer(s: &Source, i: usize) -> Option<String> { middle(s, i) }
+pub fn empty(s: &Source, i: usize) -> String {
+    load(s, i).map(|value| value.to_string()).unwrap_or_default()
+}
+pub fn alt(s: &Source, i: usize) -> String {
+    load(s, i).map_or_else(|| "無".to_string(), |value| value.to_string())
+}
+pub fn twice(s: &Source, i: usize) -> Option<String> {
+    let _first = load(s, 1).map(|x| x.to_string());
+    load(s, i).map(|x| x.to_string())
+}
+#[track_caller]
+pub fn observed(s: &Source, i: usize) -> Option<Rc<str>> { load(s, i) }
+pub fn tracked(s: &Source) -> Option<String> { observed(s, 0).map(|x| x.to_string()) }
+pub fn capture(s: &Source) -> Option<String> { load(s, 0).map(|_| s.text.to_string()) }
+pub fn alias(s: &Source) -> Option<String> { let t = s; load(t, 0).map(|x| x.to_string()) }
+pub fn noisy(s: &Source) -> Option<String> {
+    load(s, 0).map(|x| { s.events.borrow_mut().push(8); x.to_string() })
+}
+pub fn fallback(s: &Source) -> String {
+    load(s, 0).map_or_else(|| { panic!("other") }, |x| x.to_string())
+}
+pub struct Special(Rc<str>);
+impl Special { fn to_string(&self) -> String { panic!("overridden") } }
+pub fn adapted(s: &Source, i: usize) -> Option<Special> { load(s, i).map(Special) }
+pub fn custom(s: &Source) -> Option<String> { adapted(s, 0).map(|x| x.to_string()) }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("read", "middle", "outer", "empty", "alt", "twice"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+            self.assertEqual(funcs[name]["needs"], funcs["read"]["needs"])
+        for name in ("tracked", "capture", "alias", "noisy", "fallback", "custom"):
+            self.assertTrue(funcs[name]["todo"], name)
+        service, = funcs["read"]["needs"]
+        instance, = [i for i in report["instances"] if i["rust"] == "read"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], [service])
+        frame = re.search(r"fn read<[^>]+>\(s: (\w+)", (self.port / "port.blood").read_text())[1]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn get(token: u64, index: u64) -> i32 = "text_get"
+    fn byte(token: u64, index: u64) -> i32 = "text_byte"
+    fn emit(token: u64, byte: u8) = "text_emit"
+}
+layer Reader: SERVICE needs { Host } {
+    fn get(token: u64, index: u64) -> Option<SERVICEOwner> {
+        let status = Host.get(token, index)
+        assert status >= 0
+        if status == 0 { return .None }
+        .Some(move SERVICEOwner { ticket: token })
+    }
+    fn into_text(move owner: SERVICEOwner) -> str {
+        let SERVICEOwner { ticket: id } = move owner
+        let bytes: Vec<u8> = Vec.new<u8>()
+        loop {
+            let b = Host.byte(id, bytes.len())
+            if b < 0 { break }
+            bytes.push(b.to_u8())
+        }
+        std.text.from_utf8_lossy(bytes[..])
+    }
+}
+@export("invoke_text")
+pub fn invoke_text(token: u64, mode: i32, i: u64) -> i32 {
+    provide { Host } {
+        provide { Reader } {
+            let s = FRAME { token: token }
+            let result: Option<str> = match mode {
+                0 => read<u8>(s, i, move 2u8),
+                1 => SPECIAL(s, i, 2u8),
+                2 => outer(s, i),
+                3 => .Some(empty(s, i)),
+                4 => .Some(alt(s, i)),
+                _ => twice(s, i)
+            }
+            match move result {
+                .Some(value) => {
+                    let bytes: [u8] = value
+                    for b in bytes { Host.emit(token, b) }
+                    return 1
+                },
+                .None => { return 0 }
+            }
+        }
+    }
+}
+"""
+        bridge = (bridge.replace("FRAME", frame).replace("SERVICE", service)
+                  .replace("SPECIAL", instance["name"]))
+        self.run_owner_host(source, bridge, "indexed_text_host.rs",
+                            ["text_get", "text_byte", "text_emit", "invoke_text"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]

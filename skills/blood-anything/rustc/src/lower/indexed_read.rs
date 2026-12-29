@@ -1,8 +1,10 @@
-//! Read a scalar from a short-lived, opaque enum. The host performs the
+//! Read a scalar or owned text through a shared, opaque input.
+//! For a scalar read from an owned enum the host performs the
 //! resolved indexed method and the immediate borrowed conversion together.
 //! It owns the temporary through the conversion (including unwind), and
 //! returns None on panic. Only inert scalar operations can follow the read
 //! before the Rust temporary's drop point.
+mod text;
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
@@ -12,6 +14,7 @@ use hir::intravisit::Visitor;
 pub(crate) struct IndexedRead<'tcx> {
     owner: DefId,
     pub(super) operation: Option<Operation<'tcx>>,
+    pub(super) text: HashMap<HirId, text::TextRead<'tcx>>,
     forwarded: HashSet<(DefId, HirId)>,
 }
 
@@ -182,6 +185,10 @@ impl<'tcx> Proof<'_, 'tcx> {
                 if tcx.trait_of_assoc(target).is_some() {
                     return None;
                 }
+                if let Some((site, op)) = self.text_read(target, parent) {
+                    self.read.text.insert(site, op);
+                    return Some(());
+                }
                 if !self.read.forwarded.iter().any(|(id, _)| *id == target) {
                     let nested = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
                     IndexedRead::scan(self.types, nested, self.read.owner, self.chain)?;
@@ -269,13 +276,16 @@ impl<'tcx> IndexedRead<'tcx> {
             read: Self {
                 owner,
                 operation: None,
+                text: HashMap::new(),
                 forwarded: HashSet::new(),
             },
         };
         proof.visit_expr(body.value);
         proof.chain.remove(&body.id());
         let read = proof.read;
-        (!proof.invalid && (read.operation.is_some() || !read.forwarded.is_empty())).then_some(read)
+        (!proof.invalid
+            && (read.operation.is_some() || !read.text.is_empty() || !read.forwarded.is_empty()))
+        .then_some(read)
     }
 
     pub(super) fn forwards(&self, next: &Self, target: DefId, args: &[&Expr<'_>]) -> bool {

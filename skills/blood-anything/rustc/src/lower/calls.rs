@@ -13461,6 +13461,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = read.text.get(&e.hir_id)
+        {
+            return self.indexed_text(op);
+        }
         if let Some(slots) = &self.program.functions[&self.key].rc_slots
             && let Some(op) = slots.operations.get(&e.hir_id)
         {
