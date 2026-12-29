@@ -24,6 +24,98 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class StructuralSnapshots(unittest.TestCase):
+    def test_optional_snapshot_before_branch_join(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r"""
+pub struct Entry { pub state: Vec<i32>, pub tag: i32 }
+impl Clone for Entry {
+    fn clone(&self) -> Self { panic!("as_ref never calls Clone") }
+}
+pub struct Table { pub entries: Vec<Option<Entry>>, pub min: i32, pub max: i32 }
+impl Table {
+    fn valid(&self, idx: i32) -> bool { idx >= self.min && idx <= self.max }
+    fn get(&self, idx: i32, calls: &mut i32) -> Option<&Entry> {
+        if self.valid(idx) {
+            self.entries[{ *calls += 1; (idx - self.min) as usize }].as_ref()
+        } else {
+            None
+        }
+    }
+    fn select(&self, idx: i32, calls: &mut i32) -> Option<&Entry> {
+        match idx {
+            -1 => self.entries[2].as_ref(),
+            n if n > 2 => { *calls += 1; self.entries[0].as_ref() },
+            2 => None,
+            _ => self.choose(idx, calls),
+        }
+    }
+    fn choose(&self, idx: i32, calls: &mut i32) -> Option<&Entry> {
+        if idx < -3 { return None; }
+        if idx >= 0 {
+            self.entries[1].as_ref()
+        } else if self.valid(idx) {
+            self.get(idx, calls)
+        } else {
+            self.entries[0].as_ref()
+        }
+    }
+}
+pub fn probe(x: i8) -> i32 {
+    let table = Table {
+        entries: vec![
+            Some(Entry { state: vec![3], tag: 5 }),
+            None,
+            Some(Entry { state: vec![7], tag: 11 }),
+        ],
+        min: -2,
+        max: 0,
+    };
+    let mut calls = 0;
+    let idx = (x % 7) as i32;
+    let a = table.get(idx, &mut calls);
+    let mut r = 0i32;
+    if let Some(v) = a { r += v.tag + v.state[0]; }
+    if let Some(v) = table.choose(idx, &mut calls) { r += 100 * v.tag + v.state[0]; }
+    if let Some(v) = table.select(idx, &mut calls) { r += 10 * v.state[0]; }
+    10000 * calls + r
+}
+pub fn interior(data: &Option<std::cell::Cell<i32>>, ok: bool) -> Option<&std::cell::Cell<i32>> {
+    if ok { data.as_ref() } else { None }
+}
+pub fn exclusive(data: &mut Option<Entry>, ok: bool) -> Option<&mut Entry> {
+    if ok { data.as_mut() } else { None }
+}
+
+pub struct Effect(Vec<i32>);
+impl Drop for Effect {
+    fn drop(&mut self) { panic!("drop") }
+}
+pub fn effect(data: &[Option<Effect>], ok: bool) -> Option<&Effect> {
+    if ok { data[0].as_ref() } else { None }
+}
+pub struct Shared(std::rc::Rc<i32>);
+pub fn refcount(data: &[Option<Shared>], ok: bool) -> Option<&Shared> {
+    if ok { data[0].as_ref() } else { None }
+}
+pub struct Slot { n: i32, flag: std::cell::Cell<bool> }
+pub fn cell(data: &[Option<Slot>], ok: bool) -> Option<&Slot> {
+    if ok { data[0].as_ref() } else { None }
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "256"],
+                           check=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["verified_symbols"], ["probe"])
+            self.assertEqual(report["verified_samples"], 256)
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ("Table_get", "Table_choose", "Table_select", "probe"):
+                self.assertIsNone(items[name]["todo"], name)
+            for name in ("interior", "exclusive", "effect", "refcount", "cell"):
+                self.assertTrue(items[name]["todo"], name)
+
     def test_nested_immutable_reader_snapshots(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
