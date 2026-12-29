@@ -413,11 +413,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            affine_aliases: Default::default(),
+            machine_in_entry_prelude: std::cell::Cell::new(false),
+            machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
+            machine_cyclic_blocks: Default::default(),
+            machine_emitted_sound: true,
+            machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: true,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         };
         let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
         let formatter_ty = inline.local_ty(mir::Local::from_usize(2));
