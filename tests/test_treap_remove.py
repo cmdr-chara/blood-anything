@@ -231,6 +231,70 @@ class TreapRemove(unittest.TestCase):
         # the plain sink must translate, so the checks above are non-vacuous
         self.assertIsNone(items["treap::sink2"]["todo"], "sink2 must translate")
 
+    def test_custom_deref_projection_not_rows(self):
+        # A projection chain through a user-defined Deref impl is not inert:
+        # the implicit deref call can run arbitrary code including panic.
+        child = self.tmp / "derefprobe"
+        (child / "src").mkdir(parents=True)
+        (child / "Cargo.toml").write_text(
+            '[package]\nname = "derefprobe"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        (child / "src" / "lib.rs").write_text(
+            "pub struct Node {\n"
+            "    pub value: u32,\n"
+            "    pub left: Option<Box<Node>>,\n"
+            "    pub right: Option<Box<Node>>,\n"
+            "}\n"
+            "pub struct Wrap {\n"
+            "    pub inner: Option<Box<Node>>,\n"
+            "    pub armed: bool,\n"
+            "}\n"
+            "impl std::ops::Deref for Wrap {\n"
+            "    type Target = Option<Box<Node>>;\n"
+            "    fn deref(&self) -> &Self::Target {\n"
+            "        if self.armed { panic!(\"deref trap\") }\n"
+            "        &self.inner\n"
+            "    }\n"
+            "}\n"
+            "impl std::ops::DerefMut for Wrap {\n"
+            "    fn deref_mut(&mut self) -> &mut Self::Target {\n"
+            "        if self.armed { panic!(\"deref trap\") }\n"
+            "        &mut self.inner\n"
+            "    }\n"
+            "}\n"
+            "fn insert(tree: &mut Option<Box<Node>>, value: u32) {\n"
+            "    if tree.is_none() {\n"
+            "        *tree = Some(Box::new(Node { value, left: None, right: None }));\n"
+            "    }\n"
+            "}\n"
+            "pub fn through_deref(w: &mut Wrap, value: u32) {\n"
+            "    insert(&mut **w, value)\n"
+            "}\n"
+        )
+        out = self.tmp / "derefout"
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(child / "Cargo.toml"), str(out), "--rustc"],
+            cwd=pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts",
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-600:])
+        report = json.loads((out / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        entry = items.get("through_deref")
+        self.assertIsNotNone(entry, "through_deref must be listed: " + str(sorted(items)))
+        # The rows conversion must NOT fire through a custom Deref chain:
+        # the implicit deref can panic, so the boundary ordering proof does
+        # not carry. Rejection is the only sound outcome.
+        self.assertIsNotNone(
+            entry["todo"],
+            "rows conversion through panicking custom deref must stay rejected",
+        )
+        self.assertIn(
+            "overloaded dereference",
+            entry["todo"],
+            "the rejection must be the sound overloaded-deref one: " + str(entry["todo"]),
+        )
+
     def test_drop_node_is_not_rows(self):
         # A node type with a Drop impl can never use the rows representation:
         # extraction and writeback reorder drops observably.
