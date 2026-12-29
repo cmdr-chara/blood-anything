@@ -2810,32 +2810,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             .parametric_rows
             .borrow_mut()
             .push((tr, arg, self.key));
-        // The row forwarder can only call implementor methods that exist as
-        // Blood functions. External ones join the inventory through the same
-        // demand path as any external callee; a method that never completes
-        // keeps the row unemittable and the dependent refused, which is the
-        // correct transitive outcome rather than an approximation.
-        if let Some((imp, _)) = self.program.resolve_carrying_impl(tr, arg) {
-            for &implemented in tcx.associated_item_def_ids(imp) {
-                if tcx.def_kind(implemented) != DefKind::AssocFn {
-                    continue;
-                }
-                if implemented.is_local()
-                    || !tcx.is_mir_available(implemented)
-                    || tcx.intrinsic(implemented).is_some()
-                {
-                    continue;
-                }
-                let key = Key::original(implemented);
-                if self.program.functions.contains_key(&key) {
-                    continue;
-                }
-                let mut queue = self.program.demand_queue.borrow_mut();
-                if !queue.contains(&key) {
-                    queue.push(key);
-                }
-            }
-        }
         // The row binds the implementor's own parameters, so instantiating it
         // is only possible where those parameters satisfy the impl's bounds.
         // The body must carry the same bounds in its signature, or Blood
