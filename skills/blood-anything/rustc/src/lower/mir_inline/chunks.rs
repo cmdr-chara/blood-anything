@@ -43,6 +43,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             enum_constraints: Vec::new(),
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
+            option_wrapped: std::cell::RefCell::new(std::collections::HashSet::new()),
         })
     }
 
