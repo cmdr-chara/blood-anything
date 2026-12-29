@@ -1150,8 +1150,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{recv}{copy}.contains({needle})"));
         }
 
-        // Local types do not automatically implement Blood Eq. Compare
-        // derived, Copy values by their fields or variant, never by identity.
+        // A local Copy type can implement equality independently of Clone.
+        // Use the selected PartialEq instance for concrete element types
+        // without a Blood witness, including generic wrappers.
         let unsupported = "contains of a non-scalar element";
         if !self.program.types.is_copy(elem) {
             return Err(unsupported.into());
@@ -1161,9 +1162,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|name| self.unique_local(format!("baContains{name}{n}")));
         let equal = if let Some(witness) = self.slice_equality_witness(elem) {
             format!("{witness}.eq({item}, {needle})")
-        } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local())
-            || !elem.is_structural_eq_shallow(self.tcx)
+        } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local()) {
+            return Err(unsupported.into());
+        } else if !elem.has_non_region_param()
+            && elem.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            && self.program.types.snapshot_cloneable_data(elem)
         {
+            self.typed_equality_test(&[receiver, value], elem, &item, &needle)?
+        } else if !elem.is_structural_eq_shallow(self.tcx) {
             return Err(unsupported.into());
         } else if let ty::Adt(def, _) = elem.kind()
             && def.is_enum() && def.all_fields().next().is_none()
