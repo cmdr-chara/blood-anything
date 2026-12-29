@@ -2947,6 +2947,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !forwarded {
                 return Err("unresolved trait argument".into());
             }
+            // The witness row for the enumerate cursor is demanded exactly
+            // when a forwarded call relies on it: typed data from the
+            // resolution itself, not the emitted text.
+            if arg.is_some_and(|arg| self.structural_enumerate_forwarded(tr, arg)) {
+                self.program.enumerate_witness_required.set(true);
+            }
             if let Some(arg) = arg
                 && arg.has_non_region_param()
                 && (self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
