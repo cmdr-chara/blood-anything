@@ -696,12 +696,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(_, args) = node.kind() else {
             return Err("recursive cursor type".into());
         };
-        let item = args.type_at(0);
-        if branch && matches!(item.kind(), ty::Param(_)) {
-            let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
-            self.propagated_refs
-                .borrow_mut()
-                .push(ty::TraitRef::new(self.tcx, copy, [item]));
+        self.require_cursor_payload(args.type_at(0), branch)
+    }
+
+    pub(super) fn require_cursor_payload(
+        &mut self,
+        item: Ty<'tcx>,
+        allow_copy_witness: bool,
+    ) -> Result<(), String> {
+        if allow_copy_witness && matches!(item.kind(), ty::Param(_)) {
+            self.copy_witness(item)?;
         } else if !self
             .tcx
             .type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), item)

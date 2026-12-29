@@ -1,5 +1,5 @@
 //! Fold construction and consumption of private, iteratively drained links.
-//! Only the owner changes representation. Never materialize a fake Box or
+//! Owners and shared cursors use flat storage. Never materialize a fake Box or
 //! expose the backing storage as an Option place.
 use super::*;
 use crate::LangItem;
@@ -342,8 +342,170 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|name| format!("{name} {{ {}: [] }}", ident(field.ident.name))),
                 )
             }
+            // Iterator construction over the shared chain: the only field is
+            // the head link observed through as_deref. The erased machine is
+            // an owned copy of the flat payload buffer, exact because the
+            // shared borrow forbids any mutation during the cursor lifetime.
+            // Pop order is iteration order since the head sits at the back.
+            E::Struct(_, [field], hir::StructTailExpr::None) => {
+                let iter_ty = self.check.expr_ty(e);
+                let ty::Adt(iter_adt, iter_args) = *iter_ty.kind() else {
+                    return None;
+                };
+                let E::MethodCall(_, place, [], _) = field.expr.kind else {
+                    return None;
+                };
+                let method = self.check.type_dependent_def_id(field.expr.hir_id)?;
+                if !self.program.types.is_option_method(method)
+                    || self.tcx.item_name(method).as_str() != "as_deref"
+                {
+                    return None;
+                }
+                let (chain, _, owner) = self.chain_place(place)?;
+                let iter = types.chain_iters.get(&iter_adt.did())?;
+                if iter.chain.head != chain.head {
+                    return None;
+                }
+                let element = iter
+                    .element
+                    .instantiate(self.tcx, iter_args)
+                    .skip_normalization();
+                // A generic snapshot requires Copy and Freeze at each use.
+                // A structural Copy alone could hide an alias of a Cell.
+                if matches!(element.kind(), ty::Param(_)) {
+                    if let Err(reason) = self.require_cursor_payload(element, true) {
+                        return Some(Err(reason));
+                    }
+                } else if !(element.is_numeric() || element.is_bool() || element.is_char()) {
+                    return None;
+                }
+                self.chain_uses.extend([e.hir_id, place.hir_id]);
+                Some(Ok(format!("{owner}.clone()")))
+            }
             _ => None,
         }
+    }
+
+    // The Iterator::next body of a chain iterator advances the shared
+    // cursor and copies the payload out of the node. The erased machine is
+    // the owned snapshot copy itself, so advancing is a pop from the back
+    // (the head end) and the payload comes with it: one exact operation.
+    // Only the canonical `self.next.map(|node| { self.next = ...; &node.elem })`
+    // shape proves the order; anything else keeps the body unsupported.
+    pub(crate) fn chain_iter_next_body(&mut self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
+        let owner_impl = self.tcx.impl_of_assoc(self.id)?;
+        let self_ty = self
+            .tcx
+            .type_of(owner_impl)
+            .instantiate_identity()
+            .skip_normalization();
+        let iter_adt = self_ty.ty_adt_def()?;
+        let types = &self.program.types;
+        let iter = types.chain_iters.get(&iter_adt.did())?;
+        if self.tcx.item_name(self.id).as_str() != "next" {
+            return None;
+        }
+        // The impl reference is the witness rustc used for this body: a
+        // chain iterator body only exists inside its Iterator impl.
+        if !matches!(
+            self.tcx.def_kind(owner_impl),
+            DefKind::Impl { of_trait: true }
+        ) {
+            return None;
+        }
+        let tr = self
+            .tcx
+            .impl_trait_ref(owner_impl)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        if !self.tcx.is_lang_item(tr, crate::LangItem::Iterator) {
+            return None;
+        }
+        // Shape proof: the tail expression is a map over the cursor field
+        // whose closure reseats the cursor to the node link and yields the
+        // payload reference. Only the exact order of the canonical loop is
+        // proven; the payload copy is inert data either way. A plain body
+        // block around the expression carries no meaning of its own.
+        let mut value = body.value;
+        while let E::Block(inner, None) = value.kind {
+            let Some(([], tail)) = last(inner) else {
+                break;
+            };
+            value = tail;
+        }
+        let E::MethodCall(_, receiver, [closure], _) = value.kind else {
+            return None;
+        };
+        let map_id = self.check.type_dependent_def_id(value.hir_id)?;
+        if !self.program.types.is_option_method(map_id)
+            || self.tcx.item_name(map_id).as_str() != "map"
+        {
+            return None;
+        }
+        // Every binding is verified by HirId, never by shape alone: the
+        // receiver base must be exactly the self parameter of this body,
+        // and every node mention must be the closure's own parameter, so no
+        // interposed call or side effect can hide inside the machine step.
+        let [self_param] = body.params else {
+            return None;
+        };
+        let self_hir = binding(self_param.pat)?;
+        if types.chain_field(self.check.raw, receiver, iter.field)? != self_hir {
+            return None;
+        }
+        let E::Closure(closure) = closure.kind else {
+            return None;
+        };
+        let closure_body = self.tcx.hir_body(closure.body);
+        let [node_param] = closure_body.params else {
+            return None;
+        };
+        let node_hir = binding(node_param.pat)?;
+        let E::Block(closure_block, None) = closure_body.value.kind else {
+            return None;
+        };
+        let [reseat] = closure_block.stmts else {
+            return None;
+        };
+        let yield_expr = closure_block.expr?;
+        let (StmtKind::Semi(assign) | StmtKind::Expr(assign)) = reseat.kind else {
+            return None;
+        };
+        let E::Assign(dest, source, _) = assign.kind else {
+            return None;
+        };
+        // The destination is the cursor field on self again; the source is
+        // the node link observed through as_deref, and the yield is the
+        // payload behind a shared reference. Rebinding details are proven
+        // by the types: payload and link fields come from the chain proof.
+        if types.chain_field(self.check.raw, dest, iter.field)? != self_hir {
+            return None;
+        }
+        let E::MethodCall(_, link_place, [], _) = source.kind else {
+            return None;
+        };
+        let as_deref = self.check.type_dependent_def_id(source.hir_id)?;
+        if !self.program.types.is_option_method(as_deref)
+            || self.tcx.item_name(as_deref).as_str() != "as_deref"
+        {
+            return None;
+        }
+        // A field behind an overloaded dereference can invoke user code.
+        // Require both paths to refer directly to the node binding.
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, payload) = yield_expr.kind else {
+            return None;
+        };
+        if types.chain_field(self.check.raw, link_place, iter.chain.next)? != node_hir
+            || types.chain_field(self.check.raw, payload, iter.chain.payload)? != node_hir
+            || !self.check.expr_adjustments(payload).is_empty()
+            || !self.check.expr_adjustments(yield_expr).is_empty()
+        {
+            return None;
+        }
+        self.chain_uses.extend([receiver.hir_id, dest.hir_id]);
+        let name = &self.program.functions[&self.key].params[0].0;
+        Some(block(&[format!("(try {name}.pop()).ok()")]))
     }
 
     pub(crate) fn drain_body(&self) -> Option<String> {
@@ -395,12 +557,18 @@ impl<'tcx> Visitor<'tcx> for CheckUses<'_, 'tcx> {
             _ => None,
         };
         if let Some(def) = owner.and_then(|ty| ty.ty_adt_def())
-            && self
+            && (self
                 .lower
                 .program
                 .types
                 .owned_chains
                 .contains_key(&def.did())
+                || self
+                    .lower
+                    .program
+                    .types
+                    .chain_iters
+                    .contains_key(&def.did()))
             && !self.lower.chain_uses.contains(&expr.hir_id)
         {
             self.valid = false;
@@ -412,12 +580,18 @@ impl<'tcx> Visitor<'tcx> for CheckUses<'_, 'tcx> {
         if matches!(pat.kind, PatKind::Struct(..))
             && let Some(ty) = self.lower.check.node_type_opt(pat.hir_id)
             && let Some(def) = ty.peel_refs().ty_adt_def()
-            && self
+            && (self
                 .lower
                 .program
                 .types
                 .owned_chains
                 .contains_key(&def.did())
+                || self
+                    .lower
+                    .program
+                    .types
+                    .chain_iters
+                    .contains_key(&def.did()))
         {
             self.valid = false;
         }

@@ -69,6 +69,14 @@ pub fn is_char_indices(tcx: TyCtxt<'_>, id: DefId) -> bool {
         && matches!(tcx.def_path_str(id).as_str(), "std::str::CharIndices" | "core::str::CharIndices")
 }
 
+pub fn is_chunks_exact_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::slice::ChunksExactMut" | "core::slice::ChunksExactMut"
+        )
+}
+
 pub fn is_chunks_exact(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"
         && matches!(
@@ -1128,6 +1136,7 @@ pub struct Types<'tcx> {
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub vector_trees: HashMap<DefId, VectorTree>,
     pub binary_trees: HashMap<DefId, BinaryTree>,
+    pub chain_iters: HashMap<DefId, owned_chain::ChainIter<'tcx>>,
     pub owned_chains: HashMap<DefId, owned_chain::Chain<'tcx>>,
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
@@ -2694,6 +2703,13 @@ impl<'tcx> Types<'tcx> {
             // The enclosing ADT retains its generic arguments. The marker
             // itself has one possible value and carries no runtime data.
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
+            // A chain iterator is its snapshot machine: an owned copy of the
+            // flat payload buffer, consumed from the back in iteration order.
+            ty::Adt(def, args) if self.chain_iters.contains_key(&def.did()) => {
+                let iter = &self.chain_iters[&def.did()];
+                let element = iter.element.instantiate(self.tcx, args).skip_normalization();
+                Ok(format!("Vec<{}>", self.blood(element)?))
+            }
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 let inner = args.type_at(0);
                 if let ty::Slice(element) = inner.kind() {
@@ -4029,6 +4045,11 @@ impl<'tcx> Types<'tcx> {
         if is_chunks_exact(tcx, id) {
             return Ok(format!(
                 "pub struct {name}<T> {{ v: [T], rem: [T], chunk_size: u64, front: u64, back: u64 }}"
+            ));
+        }
+        if is_chunks_exact_mut(tcx, id) {
+            return Ok(format!(
+                "pub struct {name}<T> {{ data: Vec<T>, width: u64, front: u64 }}"
             ));
         }
         if let Some(impls) = self.implementations.get(&id) {

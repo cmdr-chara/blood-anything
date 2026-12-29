@@ -14,6 +14,39 @@ SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 
 LIB = r'''
+use std::slice::ChunksExactMut;
+
+pub fn paint(cursor: &mut ChunksExactMut<u8>, values: &[u8]) -> bool {
+    for &value in values {
+        if let Some(chunk) = cursor.next() {
+            chunk[0] = value;
+            chunk[1] = value + 1;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn forward(cursor: &mut ChunksExactMut<u8>, values: &[u8]) -> bool {
+    paint(cursor, values)
+}
+
+pub fn repaint(cursor: &mut ChunksExactMut<u8>, values: &[u8]) -> bool {
+    forward(cursor, values)
+}
+
+pub fn replace<'a>(cursor: &mut ChunksExactMut<'a, u8>, other: &mut ChunksExactMut<'a, u8>) {
+    if let Some(chunk) = cursor.next() {
+        std::mem::swap(cursor, other);
+        chunk[0] = 7;
+    }
+}
+
+pub fn escape<'a>(cursor: &mut ChunksExactMut<'a, u8>) -> Option<&'a mut [u8]> {
+    if let Some(chunk) = cursor.next() { Some(chunk) } else { None }
+}
+
 fn bump_edges(chunk: &mut [u8]) {
     chunk[0] += 1;
     chunk[chunk.len() - 1] += 2;
@@ -83,6 +116,26 @@ fn main() {
     println!("    let values4: Vec<u8> = [{}]", u8s(&initial));
     println!("    let sharedlen = pass_shared(mut values4[..], 4u64)");
     println!("    assert sharedlen == {len}u64");
+    for (i, width) in [2, 3, 4, 8].into_iter().enumerate() {
+        let mut data = initial.clone();
+        let mut cursor = data.chunks_exact_mut(width);
+        let total = cursor.len();
+        println!("    let raw{i}: Vec<u8> = [{}]", u8s(&initial));
+        println!("    let c{i} = Ext_std__slice__ChunksExactMut<u8> {{ data: raw{i}, width: {width}, front: 0 }}");
+        for (step, (name, input)) in [
+            ("paint", vec![]), ("forward", vec![11]), ("repaint", vec![5, 6, 7]),
+            ("paint", vec![1, 2, 3, 4]), ("repaint", vec![8]),
+        ].into_iter().enumerate() {
+            let ok = repaint(&mut cursor, &input);
+            let remaining = cursor.len();
+            println!("    let ids{i}x{step}: Vec<u8> = [{}]", u8s(&input));
+            println!("    assert {name}(mut c{i}, ids{i}x{step}) == {ok}");
+            println!("    assert c{i}.front == {}u64", total - remaining);
+        }
+        for (index, value) in data.iter().enumerate() {
+            println!("    assert c{i}.data[{index}] == {value}u8");
+        }
+    }
     println!("}}");
 }
 '''
@@ -119,8 +172,13 @@ class MutableExactChunkPass(unittest.TestCase):
                 "pass_reborrow_then_write",
                 "pass_shared",
                 "pass_enumerate",
+                "paint",
+                "forward",
+                "repaint",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
+            self.assertIn("cursor overlap", items["replace"]["todo"])
+            self.assertTrue(items["escape"]["todo"])
 
             (root / "oracle.rs").write_text(LIB + ORACLE)
             subprocess.run(["rustc", "--edition=2021", "oracle.rs"], cwd=root, check=True)

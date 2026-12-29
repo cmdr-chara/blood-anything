@@ -246,6 +246,10 @@ pub struct Function<'tcx> {
     // A packed chain requires a proof of the projection before the backing
     // vector can be used as the source of a shared view or indexed loan.
     pub chain_view: Option<hir::Mutability>,
+    // A proven two-variant branch projection `match side { V1 => &mut self.f1,
+    // V2 => &mut self.f2 }` over packed tree edges. Calls lower as atomic
+    // conditional open/pack operations; the value never materializes.
+    pub branch_choice: Option<BranchChoice>,
     pub mutable_view_output: bool,
     pub snapshot_text: bool,
     pub snapshot_borrows: bool,
@@ -2795,6 +2799,157 @@ fn loan_path_local<'tcx>(
     }
 }
 
+pub(crate) type BranchChoice = [(String, String); 2];
+
+// A mutable projection selecting one of two packed branch fields through a
+// match on a Copy enum parameter: every arm returns `&mut self.<field>` for
+// a distinct field of the owner, both typed exactly as the instantiated
+// output payload. Variants and fields are proven distinct separately,
+// custom derefs are rejected, the selector must be Copy without a drop,
+// and every shape detail comes from rustc DefIds.
+fn branch_choice_loan<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    body: &hir::Body<'tcx>,
+    tail: &hir::Expr<'tcx>,
+    root: hir::HirId,
+    owner: Ty<'tcx>,
+    payload: Ty<'tcx>,
+) -> Option<BranchChoice> {
+    let hir::ExprKind::Match(scrutinee, arms, hir::MatchSource::Normal) = tail.kind else {
+        return None;
+    };
+    if arms.len() != 2 || body.params.len() != 2 {
+        return None;
+    }
+    let mut scrutinee = scrutinee;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    // No custom deref may appear on the scrutinee path.
+    if check.expr_adjustments(scrutinee).iter().any(|adj| {
+        matches!(adj.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+    }) {
+        return None;
+    }
+    let PatKind::Binding(_, side_binding, _, None) = body.params[1].pat.kind else {
+        return None;
+    };
+    if loan_path_local(check, scrutinee) != Some(side_binding) {
+        return None;
+    }
+    let side_ty = check.expr_ty(scrutinee);
+    let ty::Adt(side_def, _) = *side_ty.kind() else {
+        return None;
+    };
+    if !side_def.is_enum() || side_def.variants().len() != 2
+        || side_def.variants().iter().any(|variant| !variant.fields.is_empty())
+    {
+        return None;
+    }
+    // The selector type must be Copy without a drop: the conditional
+    // lowering copies the discriminant to select the branch, and a drop
+    // could observe the selection.
+    let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id.to_def_id());
+    if !tcx.type_is_copy_modulo_regions(env, side_ty)
+        || side_ty.needs_drop(tcx, env)
+        || side_def.has_dtor(tcx)
+    {
+        return None;
+    }
+    let ty::Adt(owner_def, owner_args) = *owner.kind() else {
+        return None;
+    };
+    if !types.binary_trees.contains_key(&owner_def.did()) {
+        return None;
+    }
+    let mut projections = Vec::new();
+    let mut variants = Vec::new();
+    let mut fields = Vec::new();
+    for arm in arms {
+        if arm.guard.is_some() {
+            return None;
+        }
+        let variant_ctor = |pat: &hir::Pat<'tcx>| -> Option<DefId> {
+            let path = match pat.kind {
+                PatKind::Expr(pat_expr) => match pat_expr.kind {
+                    hir::PatExprKind::Path(ref path) => path,
+                    _ => return None,
+                },
+                PatKind::TupleStruct(ref path, [], _) | PatKind::Struct(ref path, [], _) => path,
+                _ => return None,
+            };
+            match check.qpath_res(path, pat.hir_id) {
+                Res::Def(DefKind::Ctor(_, _), ctor) => Some(tcx.parent(ctor)),
+                Res::Def(DefKind::Variant, variant) => Some(variant),
+                _ => return None,
+            }
+        };
+        let variant = variant_ctor(arm.pat)?;
+        if tcx.parent(variant) != side_def.did() {
+            return None;
+        }
+        let mut arm_body = arm.body;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = arm_body.kind {
+            arm_body = inner;
+        }
+        let inner = if let hir::ExprKind::Block(block, None) = arm_body.kind {
+            if !block.stmts.is_empty() {
+                return None;
+            }
+            block.expr?
+        } else {
+            arm_body
+        };
+        let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = inner.kind
+        else {
+            return None;
+        };
+        let hir::ExprKind::Field(base, field) = place.kind else {
+            return None;
+        };
+        // No adjustments on the place, no custom deref on the base path:
+        // both would interpose user code between the loan and the field.
+        if !check.expr_adjustments(place).is_empty()
+            || !check.expr_adjustments(base).iter().all(|adj| {
+                matches!(
+                    adj.kind,
+                    ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)
+                        | ty::adjustment::Adjust::Borrow(_)
+                )
+            })
+            || loan_path_local(check, base) != Some(root)
+        {
+            return None;
+        }
+        // The field belongs to the owner, is a packed branch edge, and its
+        // type instantiated with the owner's arguments is exactly the loan
+        // payload.
+        let field_index = check.field_index(place.hir_id);
+        let field_def = owner_def.non_enum_variant().fields[field_index].did;
+        if tcx.parent(field_def) != owner_def.did() {
+            return None;
+        }
+        let field_ty = tcx
+            .type_of(field_def)
+            .instantiate(tcx, owner_args)
+            .skip_normalization();
+        if field_ty != payload || types.binary_edge(owner, field.name).is_none() {
+            return None;
+        }
+        variants.push(variant);
+        fields.push(field_def);
+        projections.push((ident(tcx.item_name(variant)), ident(field)));
+    }
+    // Variants and fields must each be distinct across the two arms; pair
+    // comparison alone would miss a repeated variant or a repeated field.
+    if variants[0] == variants[1] || fields[0] == fields[1] {
+        return None;
+    }
+    projections.try_into().ok()
+}
+
 fn loan_field_path<'tcx>(
     check: &TypeckResults<'tcx>,
     expr: &hir::Expr<'tcx>,
@@ -4689,6 +4844,23 @@ impl<'tcx> Function<'tcx> {
             types.panic_location_used.set(true);
             self.caller_context = Some(self.params.len());
             self.params.push((name, "BaLocation".into()));
+        }
+        // A two-variant branch projection over packed tree edges: the body
+        // proof runs once here and callers rewrite operations atomically.
+        // The function itself never materializes in blood: a mutable loan
+        // cannot be a return value, so it stays unwritten and every caller
+        // must rewrite through the proof or fail.
+        if key.is_original()
+            && body.params.len() == 2
+            && let ty::Ref(_, owner, hir::Mutability::Mut) = *sig.inputs()[0].kind()
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = *sig.output().kind()
+        {
+            let check = tcx.typeck(body.id().hir_id.owner.def_id);
+            if let PatKind::Binding(_, root, _, None) = body.params[0].pat.kind
+                && let Some(tail) = direct_tail(body.value)
+            {
+                self.branch_choice = branch_choice_loan(tcx, types, check, body, tail, root, owner, inner);
+            }
         }
         let mut output = sig.output();
         // A link payload occupies one slot in the owner's packed Vec.
@@ -6781,6 +6953,8 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(chain_next) = lower.chain_iter_next_body(body) {
+            Ok(chain_next)
         } else if let Some(drain) = lower.drain_body() {
             Ok(drain)
         } else if let Some(mode) = self.functions[&key].chain_view {
@@ -8490,6 +8664,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         binary_trees: HashMap::new(),
         tcx,
         owned_chains: HashMap::new(),
+        chain_iters: HashMap::new(),
         views: HashMap::new(),
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
@@ -8679,6 +8854,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         types.names.insert(id, unique_name(base, &mut used));
     }
+    // Reserve names before erasing cursor declarations so later types
+    // keep their suffix. The cursor itself is always a vector of payloads.
+    data.retain(|&id| {
+        let Some(iter) = types.chain_iter(id) else { return true };
+        types.chain_iters.insert(id, iter);
+        types.names.remove(&id);
+        false
+    });
     for &id in &data {
         if let Some(tree) = types.vector_tree(id, |name| unique_name(name, &mut used)) {
             types.vector_trees.insert(id, tree);

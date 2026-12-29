@@ -7451,7 +7451,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let swapped = self.check.expr_ty_adjusted(left).peel_refs();
             if !self.program.types.is_copy(swapped) {
                 // Blood requires Storable to swap values that move.
-                if self.program.types.tree(swapped).is_some()
+                if (self.program.types.tree(swapped).is_some()
+                    || swapped
+                        .ty_adt_def()
+                        .is_some_and(|def| self.program.types.binary_trees.contains_key(&def.did())))
                     && let ty::Adt(_, args) = swapped.kind()
                     && matches!(args.type_at(0).kind(), ty::Param(_))
                 {
@@ -14868,6 +14871,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.check.expr_ty_adjusted(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
         ) && self.box_write_place(receiver)
+            && !self.erased_box_local(receiver)
         {
             return self.boxed_mut_method(e, receiver, args, id);
         }

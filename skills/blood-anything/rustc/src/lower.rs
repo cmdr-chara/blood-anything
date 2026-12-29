@@ -1,4 +1,5 @@
 mod atomic;
+mod branch_choice;
 mod byte_cursor;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
@@ -449,6 +450,10 @@ pub struct Lower<'a, 'tcx> {
     loan_receivers: HashMap<hir::HirId, String>,
     tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     tree_cursors: HashSet<hir::HirId>,
+    // Locals bound to the materialized content of a branch-projection
+    // take+unwrap: their Rust type is a Box but the blood value is the bare
+    // struct, so reboxing and as_mut erasure are exact only for these.
+    erased_boxes: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -820,6 +825,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loan_receivers: HashMap::new(),
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
+            erased_boxes: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -1384,8 +1390,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             self.tcx.is_diagnostic_item(rustc_span::sym::AsMut, tr)
                         })
                 });
-        standard_as_mut
-            && matches!(self.check.expr_ty(expr).peel_refs().kind(), ty::Slice(..))
+        if !standard_as_mut {
+            return false;
+        }
+        // Only Box<T>: AsMut<T> is the identity on a materialized node.
+        // A user implementation for another target may run arbitrary code.
+        if self.erased_box_local(inner)
+            && let ty::Adt(def, args) = self.check.expr_ty(inner).peel_refs().kind()
+            && def.is_box()
+        {
+            return self.check.expr_ty(expr).peel_refs() == args.type_at(0);
+        }
+        matches!(self.check.expr_ty(expr).peel_refs().kind(), ty::Slice(..))
             && (matches!(
                 self.check.expr_ty(inner).peel_refs().kind(),
                 ty::Array(..) | ty::Slice(_)
@@ -6715,6 +6731,74 @@ let {pair} = {value}[{at}].clone()
         lowered
     }
 
+    // The caller supplies the backing buffer, width and number of complete
+    // chunks already consumed. Advance before a possible early exit.
+    fn conditional_mutable_chunk(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, receiver, [], _) = local.init.kind else {
+            return Ok(None);
+        };
+        let ty::Ref(_, cursor, hir::Mutability::Mut) = *self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        let ty::Adt(def, args) = *cursor.kind() else {
+            return Ok(None);
+        };
+        let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
+            return Ok(None);
+        };
+        if !crate::types::is_chunks_exact_mut(self.tcx, def.did())
+            || !self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+            || self.check.node_args(local.init.hir_id).type_at(0) != cursor
+        {
+            return Ok(None);
+        }
+        let key = self.some_binding(local.pat).ok_or("mutable chunk pattern")?;
+        let root = self.expr_local(receiver).ok_or("mutable chunk cursor place")?;
+        let index = *self.origins.get(&root).ok_or("mutable chunk cursor parameter")?;
+        // Rust permits replacing the iterator while the returned slice is
+        // live. An offset into the replacement buffer would be incorrect.
+        let E::Block(arm, _) = yes.kind else {
+            return Err("mutable chunk arm".into());
+        };
+        if self.local_use_count(arm, root) != 0 {
+            return Err("mutable chunk cursor overlap".into());
+        }
+        let element = args.types().next().ok_or("mutable chunk element")?;
+        if wide_int(element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return Err("mutable chunk element".into());
+        }
+        let place = self.bindings.get(&root).ok_or("mutable chunk cursor")?.clone();
+        self.effects.mutable.insert(index);
+        let at = self.unique_local(format!("baChunk{}", local.init.hir_id.local_id.as_u32()));
+        let chunk = MutableSliceChunk {
+            source: format!("{place}.data"),
+            width: format!("{place}.width"),
+            at: at.clone(),
+            window: None,
+        };
+        self.mutable_slice_chunks.insert(key, chunk);
+        let body = self.expr(yes);
+        self.mutable_slice_chunks.remove(&key);
+        let advance = block(&[
+            format!("let {at} = {place}.front"),
+            format!("{place}.front += 1"),
+            body?,
+        ]);
+        let mut code = format!("if {place}.front < {place}.data.len() / {place}.width {advance}");
+        if let Some(no) = no {
+            code.push_str(&format!(" else {}", self.expr(no)?));
+        }
+        Ok(Some(code))
+    }
+
     fn conditional_indexed_loan(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -10192,10 +10276,14 @@ let {pair} = {value}[{at}].clone()
             }
         }
         let mut scope: Option<projected_slice::SliceScope> = None;
+        let mut branch_writeback: Option<(usize, String)> = None;
         let mut statements = b.stmts.iter().enumerate();
         while let Some((statement_index, stmt)) = statements.next() {
             if scope.as_ref().is_some_and(|s| s.end == statement_index) {
                 scope.take().unwrap().finish(&mut lines);
+            }
+            if branch_writeback.as_ref().is_some_and(|(end, _)| *end <= statement_index) {
+                lines.push(branch_writeback.take().unwrap().1);
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
@@ -10209,6 +10297,42 @@ let {pair} = {value}[{at}].clone()
                     if let Some(call) = self.scoped_view_call(b, statement_index, local)? {
                         lines.extend(call);
                         statements.next();
+                        continue;
+                    }
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(_, key, _, None) = local.pat.kind
+                        && let Some((receiver, selector, pairs)) =
+                            self.branch_scoped_loan_shape(init)
+                    {
+                        // The selector is materialized once before the
+                        // extraction: re-evaluating it at writeback time
+                        // could observe a mutation performed through the
+                        // loan itself and restore the rows into the wrong
+                        // child. The Rust call evaluates it exactly once at
+                        // the projection, so binding it here is identical.
+                        let sel_name = self.unique_local(format!(
+                            "baBranchSel{}",
+                            key.local_id.as_u32()
+                        ));
+                        let sel_value = self.expr(selector).map_err(|cause| {
+                            format!("branch scoped loan selector: {cause}")
+                        })?;
+                        let extraction = self
+                            .branch_take_unwrap_emission(init, receiver, &sel_name, &pairs)
+                            .map_err(|cause| format!("branch scoped loan: {cause}"))?;
+                        if branch_writeback.is_some() {
+                            return Err("overlapping branch loans".into());
+                        }
+                        let end = self.branch_loan_end(b, statement_index, key, receiver)?;
+                        let name = self.local_name(key);
+                        let restore = self.branch_scoped_writeback(
+                            key.local_id.as_u32(), &name, receiver, &sel_name, &pairs,
+                        )?;
+                        lines.push(format!("let {sel_name} = {sel_value}"));
+                        lines.push(format!("let {name} = {extraction}"));
+                        self.erased_boxes.insert(key);
+                        branch_writeback = Some((end, restore));
                         continue;
                     }
                     // The entry match already acquired this guard.
@@ -11317,7 +11441,14 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             self.program.types.signature_type(ty)?
                         };
-                        format!("let {pat}: {local_ty} = {value}")
+                        if local.init.is_some_and(|init| self.branch_take_unwrap_shape(init)) {
+                            if let PatKind::Binding(_, key, _, None) = local.pat.kind {
+                                self.erased_boxes.insert(key);
+                            }
+                            format!("let {pat} = {value}")
+                        } else {
+                            format!("let {pat}: {local_ty} = {value}")
+                        }
                     };
                     if pat == "_" {
                         line = format!("let ignored{} = {value}", stmt.hir_id.local_id.as_u32());
@@ -11376,6 +11507,9 @@ let {pair} = {value}[{at}].clone()
         }
         if let Some(s) = scope {
             s.finish(&mut lines);
+        }
+        if let Some((_, restore)) = branch_writeback {
+            lines.push(restore);
         }
         Ok(lines)
     }
@@ -12911,6 +13045,15 @@ let {pair} = {value}[{at}].clone()
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
             return code;
         }
+        if let Some(code) = self.branch_choice_presence(e) {
+            return code;
+        }
+        if let Some(code) = self.branch_choice_take_unwrap(e) {
+            return code;
+        }
+        if let Some(code) = self.branch_choice_take(e) {
+            return code;
+        }
         if self.indexed_loan_arms.remove(&e.hir_id) {
             return self.return_value(e);
         }
@@ -12968,7 +13111,8 @@ let {pair} = {value}[{at}].clone()
                 return self.expr(arg);
             }
         }
-        let box_copy = !self.suppress_box_copy && self.box_copy_adjustment(e);
+        let erased_path = self.erased_box_local(e);
+        let box_copy = !erased_path && !self.suppress_box_copy && self.box_copy_adjustment(e);
         if box_copy
             && matches!(
                 self.check.expr_ty_adjusted(e).kind(),
@@ -13741,6 +13885,9 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.branch_choice_assignment(x, y) {
+                    return code;
+                }
                 if let Some(key) = self.expr_local(x)
                     && self.tree_cursors.contains(&key)
                 {
@@ -14959,6 +15106,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!(
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
+            }
+            E::If(cond, yes, no)
+                if let Some(code) = self.conditional_mutable_chunk(cond, yes, no)? =>
+            {
+                Ok(code)
             }
             E::If(cond, yes, no)
                 if let Some(code) = self.conditional_indexed_loan(cond, yes, no, self.check.expr_ty(e))? =>
