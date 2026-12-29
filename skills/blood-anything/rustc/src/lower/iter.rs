@@ -4702,6 +4702,170 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err(format!("iterator source {ty}"))
     }
 
+
+    // Structural Iterator::eq for opaque inputs. The default engine polls
+    // the left iterator first on every round and the right one inside; when
+    // the left exhausts cleanly a single extra right poll decides equality.
+    // Reduction overrides on the left type would reroute the engine, so
+    // eq, try_fold and try_for_each are deferred to instantiation validation
+    // exactly like the fused reductions. The TrustedLen specialization only
+    // differs in observable poll counts, never in the result; instantiation
+    // validation refuses types carrying the marker.
+    pub(super) fn opaque_eq_machine(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        other: &'tcx Expr<'tcx>,
+        method: DefId,
+    ) -> Result<Option<String>, String> {
+        let peel = |expr: &'tcx Expr<'tcx>| -> Option<(&'tcx Expr<'tcx>, ty::ParamTy)> {
+            // Either a bare parameter path or its into_iter conversion.
+            if matches!(expr.kind, E::Path(_))
+                && let ty::Param(param) = self.check.expr_ty(expr).kind()
+            {
+                return Some((expr, *param));
+            }
+            if let E::MethodCall(_, inner, [], _) = expr.kind
+                && self.check.expr_adjustments(inner).is_empty()
+                && let Some(conversion) = self.check.type_dependent_def_id(expr.hir_id)
+                && self.tcx.item_name(conversion).as_str() == "into_iter"
+                && self
+                    .tcx
+                    .trait_of_assoc(conversion)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr))
+                && matches!(inner.kind, E::Path(_))
+                && let ty::Param(param) = self.check.expr_ty(inner).kind()
+            {
+                return Some((inner, *param));
+            }
+            None
+        };
+        if std::env::var("BA_EQ_DEBUG").is_ok() {
+            eprintln!("eq machine probe: recv kind {:?} other kind {:?}", std::mem::discriminant(&receiver.kind), std::mem::discriminant(&other.kind));
+        }
+        let Some((left, left_param)) = peel(receiver) else {
+            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: left peel failed"); }
+            return Ok(None);
+        };
+        let Some((right, right_param)) = peel(other) else {
+            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: right peel failed"); }
+            return Ok(None);
+        };
+        if !self.check.expr_adjustments(other).is_empty() {
+            return Ok(None);
+        }
+        let iterator = self.tcx.lang_items().iterator_trait().ok_or("iterator")?;
+        // Defer the reduction-override proofs on the left type. The right
+        // side is only ever polled through next, so no reduction of it is
+        // observable.
+        for name in ["try_fold", "try_for_each"] {
+            let Some(reduction) = self
+                .tcx
+                .associated_items(iterator)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == name)
+            else {
+                return Ok(None);
+            };
+            self.default_reductions.insert((reduction.def_id, left_param.index));
+        }
+        self.default_reductions.insert((method, left_param.index));
+        // The cross equality witness requires the exact caller bound.
+        let eq_trait = self.tcx.lang_items().get(crate::LangItem::PartialEq).ok_or("PartialEq")?;
+        let owner = self.tcx.get_diagnostic_item(sym::IntoIterator).ok_or("IntoIterator")?;
+        let into_iter_assoc = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "IntoIter")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::IntoIter")?;
+        let left_ty = self.check.expr_ty(left);
+        let right_ty = self.check.expr_ty(right);
+        let left_args = self.tcx.mk_args(&[left_ty.into()]);
+        let right_args = self.tcx.mk_args(&[right_ty.into()]);
+        let left_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, left_args);
+        let right_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, right_args);
+        let item_assoc = self
+            .tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+            .ok_or("Iterator::Item")?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let left_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, self.tcx.mk_args(&[left_iterator_ty.into()]));
+        let right_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, self.tcx.mk_args(&[right_iterator_ty.into()]));
+        let left_raw = ty::EarlyBinder::bind(self.tcx, left_item).instantiate_identity();
+        let left_item = self
+            .tcx
+            .try_normalize_erasing_regions(env, left_raw)
+            .unwrap_or(left_item);
+        let right_raw = ty::EarlyBinder::bind(self.tcx, right_item).instantiate_identity();
+        let right_item = self
+            .tcx
+            .try_normalize_erasing_regions(env, right_raw)
+            .unwrap_or(right_item);
+        let witness_args = self.tcx.mk_args(&[left_item.into(), right_item.into()]);
+        if std::env::var("BA_EQ_DEBUG").is_ok() {
+            for clause in self.tcx.param_env(self.id).caller_bounds() {
+                if let Some(bound) = clause.as_trait_clause() {
+                    let b = bound.skip_binder();
+                    if b.def_id() == eq_trait {
+                        eprintln!("eq clause args: {:?}", b.trait_ref.args);
+                    }
+                }
+            }
+            eprintln!("eq witness args: {:?}", witness_args);
+        }
+        let verified = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let bound = bound.skip_binder();
+                bound.def_id() == eq_trait && bound.trait_ref.args == witness_args
+            })
+        });
+        if !verified {
+            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: cross bound not verified"); }
+            return Err("cross equality bound".into());
+        }
+        self.method_witnesses.push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness_args));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaCrossPartialEq".into(),
+            "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
+        );
+        let n = left.hir_id.local_id.as_u32();
+        let left_input = self.expr(left)?;
+        let right_input = self.expr(right)?;
+        let left_impl = type_param_name(left_param.name, left_param.index);
+        let right_impl = type_param_name(right_param.name, right_param.index);
+        let owner_name = crate::types::trait_name(self.tcx, owner);
+        let mut setup = Vec::new();
+        let left_initial = format!("{owner_name}.into_iter<{left_impl}>(move {left_input})");
+        let Some(left_poll) = self.opaque_iterator_state(left_ty, left_iterator_ty, left_initial, left.hir_id, &mut setup)? else {
+            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: left cursor failed"); }
+            return Err("eq left cursor".into());
+        };
+        let right_initial = format!("{owner_name}.into_iter<{right_impl}>(move {right_input})");
+        let Some(right_poll) = self.opaque_iterator_state(right_ty, right_iterator_ty, right_initial, right.hir_id, &mut setup)? else {
+            return Err("eq right cursor".into());
+        };
+        let x = self.unique_local(format!("baEqLeft{n}"));
+        let y = self.unique_local(format!("baEqRight{n}"));
+        let extra = self.unique_local(format!("baEqExtra{n}"));
+        let acc = self.unique_local(format!("baEqMatch{n}"));
+        let left_poll_some = left_poll.replace("{state}", "");
+        let right_poll_some = right_poll.replace("{state}", "");
+        let _ = (left_poll_some, right_poll_some);
+        // opaque_iterator_state returns the poll template embedding the
+        // cursor local; use it directly.
+        let body = format!(
+            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if (BaCrossPartialEq.eq({x}, {y})) == false {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
+            setup = setup.join("\n    ") + "\n    ",
+            left_poll = left_poll,
+            right_poll = right_poll,
+        );
+        Ok(Some(body))
+    }
+
     // Build the mutable state for a generic IntoIterator input when the
     // consuming algorithm itself knows that iteration starts with into_iter.
     // Unlike opaque_map_pipeline, the source expression is bare: no explicit

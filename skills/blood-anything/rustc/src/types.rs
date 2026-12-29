@@ -53,6 +53,43 @@ pub fn uninhabited_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bo
     }
 }
 
+// TrustedLen is an unstable unsafe trait in core::iter with no lang item
+// or diagnostic entry. Discover it once by walking the core crate modules;
+// the trait is public, so item_children exposes it.
+pub fn trusted_len_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
+    use rustc_span::def_id::DefId;
+    let core = tcx
+        .crates(())
+        .iter()
+        .copied()
+        .find(|&cnum| tcx.crate_name(cnum).as_str() == "core")?;
+    let root = DefId {
+        krate: core,
+        index: rustc_span::def_id::DefIndex::from_u32(0),
+    };
+    let mut stack = vec![root];
+    let mut depth = 0usize;
+    while let (Some(module), true) = (stack.pop(), depth < 40) {
+        depth += 1;
+        if !matches!(tcx.def_kind(module), hir::def::DefKind::Mod) {
+            continue;
+        }
+        for child in tcx.module_children(module).iter() {
+            let did = child.res.def_id();
+            if tcx.def_kind(did) == hir::def::DefKind::Trait
+                && tcx.item_name(did).as_str() == "TrustedLen"
+                && tcx.crate_name(did.krate).as_str() == "core"
+            {
+                return Some(did);
+            }
+            if matches!(tcx.def_kind(did), hir::def::DefKind::Mod) {
+                stack.push(did);
+            }
+        }
+    }
+    None
+}
+
 pub fn str_chars_def(tcx: TyCtxt<'_>) -> Option<rustc_span::def_id::DefId> {
     let method = tcx
         .get_diagnostic_item(rustc_span::Symbol::intern("str_chars"))?;
@@ -3089,6 +3126,9 @@ impl<'tcx> Types<'tcx> {
                 }
                 if self.projections.borrow().contains(&name) {
                     return Ok(name);
+                }
+                if std::env::var("BA_EQ_DEBUG").is_ok() {
+                    eprintln!("projection miss: {name} not in {:?}", self.projections.borrow());
                 }
                 Err(format!("unsupported type {ty}"))
             }

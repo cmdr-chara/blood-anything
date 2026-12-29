@@ -7147,7 +7147,16 @@ impl<'tcx> Program<'tcx> {
                                         let overridden = crate::lower::iterator_method_overridden(
                                             tcx, env, owner, actual,
                                         );
-                                        tra_risk || overridden
+                                        // The TrustedLen specialization of eq
+                                        // skips polling when lengths provably
+                                        // differ; observable poll counts
+                                        // change, so any implementor is
+                                        // refused at instantiation.
+                                        let trusted_len_risk = tcx.item_name(owner).as_str() == "eq"
+                                            && crate::types::trusted_len_def(tcx).is_some_and(|tr| {
+                                                Function::implied_trait(tcx, id.id, tr, actual)
+                                            });
+                                        tra_risk || overridden || trusted_len_risk
                                             // Enumerated comparisons use the concrete cursor's
                                             // next and potentially an associated item comparison.
                                             // Check the complete impl even through forwarders.
