@@ -4451,6 +4451,24 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if let Some((inner, _, _)) = self.flatten_option(ty) {
             return self.machine_zero(inner);
         }
+        // Pattern types (rustc niche wrappers) erase to their base scalar in
+        // Blood, so their zero is the base zero. The machine zero is never
+        // observed on a returning path, hence the range constraint the
+        // pattern encodes is irrelevant here. The same erasure applies to
+        // single-field newtype structs whose own rendering fails: the Blood
+        // representation of the parent holds the scalar directly.
+        if let ty::Pat(base, _) = ty.kind() {
+            return self.machine_zero(*base);
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && def.is_struct()
+            && def.non_enum_variant().fields.len() == 1
+            && self.lower.ty(ty).is_err()
+        {
+            let field = &def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO];
+            let field_ty = self.normalize_ty(field.ty(self.tcx(), args).skip_normalization());
+            return self.machine_zero(field_ty);
+        }
         if self.lower.program.types.slice_iter_element(ty).is_some() {
             return Ok("([], (0u64, 0u64))".into());
         }
@@ -4564,6 +4582,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         if let ty::Adt(def, args) = ty.kind()
             && def.is_box()
+            && self.lower.program.types.erased_box(args)
+        {
+            // Erased boxes hold the payload directly in Blood: the zero is
+            // the payload zero, exactly as the erased representation renders
+            // every other value of the type.
+            return self.machine_zero(args.type_at(0));
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && def.is_box()
             && self.lower.program.types.boxed_value(ty).is_some()
         {
             let inner = args.type_at(0);
@@ -4595,6 +4622,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if self.tcx().is_lang_item(def.did(), crate::LangItem::Option) {
                 let rendered = self.lower.ty(ty)?;
                 return Ok(format!("{rendered}.None"));
+            }
+            // std.Result is Blood's own enum: the payload constructor is
+            // positional and the field is named `value`/`error`, never the
+            // Rust tuple index. Any constructible arm is exact because no
+            // path reads the zero before the first assignment.
+            if let Some((value, error)) = crate::types::result_parts(self.tcx(), ty) {
+                let rendered = self.lower.ty(ty)?;
+                if let Ok(zero) = self.machine_zero(value) {
+                    return Ok(format!("{rendered}.Ok({zero})"));
+                }
+                let zero = self.machine_zero(error)?;
+                return Ok(format!("{rendered}.Err({zero})"));
             }
             // Plain data structs have a structural zero: every field its own
             // zero. Anything with invariants (non-zero types, manual Drop) is
@@ -4986,7 +5025,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine expansion limit".into());
         }
         let machine_return = self.instantiate_ty(self.body.return_ty());
-        let machine_return_data = match machine_return.kind() {
+        let _machine_return_data = match machine_return.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => machine_return,
         };
@@ -4998,13 +5037,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine partial return with unknown drop state".into());
         }
         let mutable_ref_return = matches!(machine_return.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        // Duplicability is not a property of the return type in the
+        // abstract: the zero only initialises the slot and rustc's
+        // initialisation dataflow guarantees no returning path observes it,
+        // while the final read is a move. MIR is affine-correct by
+        // construction, so no use inside the loop can duplicate the value
+        // either; what Blood cannot prove affine it rejects, which is a
+        // translation failure rather than unsoundness.
         if !mutable_ref_return
             && (self.machine_zero(machine_return).is_err()
-                || self.machine_local_type(machine_return).is_err()
-                || (!self.lower.program.types.is_copy(machine_return_data)
-                    && !machine_return_data.is_unit()
-                    && !self.lower.program.types.cloneable_data(machine_return_data)
-                    && !self.lower.mir_partial_view_mirror(machine_return_data)))
+                || self.machine_local_type(machine_return).is_err())
         {
             return Err("machine return type".into());
         }
@@ -5895,12 +5937,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             } else {
                 "()".into()
             }
-        } else if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
-            result_name.clone()
         } else {
-            // A clone, not a move: the machine loop reassigns the slot, so
-            // Blood cannot prove single ownership of the variable.
-            format!("{result_name}.clone()")
+            // A move, not a clone: the final read is the last use of the
+            // slot. Reassignment inside the loop does not weaken the proof
+            // — Blood locals are mutable until borrowed and the move-out
+            // consumes them exactly once. MIR is affine-correct by
+            // construction, so no use of the return place duplicates the
+            // value, and Blood's own affine checker verifies the rendered
+            // use chain.
+            result_name.clone()
         };
         let machine = format!(
             "let baMbb: u32 = 0u32
