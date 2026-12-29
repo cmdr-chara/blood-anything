@@ -12,8 +12,10 @@ Pins:
 - filter on an opaque input discards elements through a continue in the
   loop body: poll order and per-item predicate evaluation match the Rust
   forwarding exactly, verified bitwise including the all-filtered case.
-- multi-adapter chains stay an honest TODO: the pipeline threads exactly
-  one adapter onto the projection cursor.
+- map/filter chains of any length meet every item in the Rust chaining
+  order, verified bitwise in both composition orders.
+- adapters outside the map/filter pair (take, skip, inspect) stay honest
+  refusals.
 """
 
 import os
@@ -181,13 +183,38 @@ pub fn drive_filter_count() -> u64 {
     filter_count(CountIt::new(vec![1, 4, 5]))
 }
 
-// Frontier pin: chains of two or more adapters stay refused — the opaque
-// pipeline threads exactly one adapter onto the projection cursor.
+// Two-level chains in both orders: the adapters must meet every item in
+// the Rust chaining order.
 pub fn mf_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
     a.into_iter().map(|x| x + 1).filter(|x| x % 2 == 0).sum::<u64>()
 }
+
+pub fn fm_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().filter(|x| x % 2 == 0).map(|x| x + 1).sum::<u64>()
+}
+
+pub fn mmf_max<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x * 2).map(|x| x + 1).filter(|x| x % 4 == 1).max().unwrap_or(99)
+}
+
 pub fn drive_mf() -> u64 {
-    mf_sum(CountIt::new(vec![1, 2]))
+    mf_sum(CountIt::new(vec![1, 2, 3]))
+}
+
+pub fn drive_fm() -> u64 {
+    fm_sum(CountIt::new(vec![1, 2, 4]))
+}
+
+pub fn drive_mmf() -> u64 {
+    mmf_max(CountIt::new(vec![1, 2, 3, 4]))
+}
+
+// Frontier pin: unsupported adapters in the chain stay refused.
+pub fn take_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).take(2).sum::<u64>()
+}
+pub fn drive_take() -> u64 {
+    take_sum(CountIt::new(vec![1, 2]))
 }
 """
 
@@ -212,6 +239,9 @@ fn main() {
     println!("drive_filter_sum value {}", drive_filter_sum());
     println!("drive_filter_empty value {}", drive_filter_empty());
     println!("drive_filter_count value {}", drive_filter_count());
+    println!("drive_mf value {}", drive_mf());
+    println!("drive_fm value {}", drive_fm());
+    println!("drive_mmf value {}", drive_mmf());
 }
 """
 
@@ -274,6 +304,9 @@ class OpaqueMapTerminalsTest(unittest.TestCase):
         self.assertEqual(oracle.get("drive_filter_sum"), 6, oracle)
         self.assertEqual(oracle.get("drive_filter_empty"), 0, oracle)
         self.assertEqual(oracle.get("drive_filter_count"), 2, oracle)
+        self.assertEqual(oracle.get("drive_mf"), 6, oracle)
+        self.assertEqual(oracle.get("drive_fm"), 8, oracle)
+        self.assertEqual(oracle.get("drive_mmf"), 9, oracle)
 
         target = work / "out"
         result = subprocess.run(
@@ -287,7 +320,7 @@ class OpaqueMapTerminalsTest(unittest.TestCase):
         # Frontier pins: position indexes into the loop and multi-adapter
         # chains exceed the single-adapter threading — honest refusals.
         self.assertIn("TODO map_pos", port, "position on opaque map chains must stay refused for now")
-        self.assertIn("TODO mf_sum", port, "multi-adapter chains must stay refused for now")
+        self.assertIn("TODO take_sum", port, "unsupported adapters in chains must stay refused")
 
         env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
         check = subprocess.run(

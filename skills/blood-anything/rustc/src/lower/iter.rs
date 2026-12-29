@@ -5885,30 +5885,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !is_map && !is_filter {
             return Ok(None);
         }
-        let E::MethodCall(_, source, [], _) = into_expr.kind else {
-            return Ok(None);
-        };
-        let Some(into_method) = self.check.type_dependent_def_id(into_expr.hir_id) else {
-            return Ok(None);
-        };
-        let Some(into_trait) = self.tcx.trait_of_assoc(into_method) else {
-            return Ok(None);
-        };
-        if !self.tcx.is_diagnostic_item(sym::IntoIterator, into_trait)
-            || self.tcx.item_name(into_method).as_str() != "into_iter"
+        // The chain recurses inward: a map/filter receiver is either the
+        // terminal into_iter conversion of a generic parameter — the base
+        // case owning the cursor state — or another map/filter adapter,
+        // whose steps must precede this one in the loop body so every item
+        // meets the adapters in the Rust chaining order.
+        let next_call = if let E::MethodCall(_, source, [], _) = into_expr.kind
+            && let Some(into_method) = self.check.type_dependent_def_id(into_expr.hir_id)
+            && let Some(into_trait) = self.tcx.trait_of_assoc(into_method)
+            && self.tcx.is_diagnostic_item(sym::IntoIterator, into_trait)
+            && self.tcx.item_name(into_method).as_str() == "into_iter"
         {
-            return Ok(None);
-        }
-        let source_ty = self.check.expr_ty_adjusted(source);
-        let iterator_ty = self.check.expr_ty(into_expr);
-        if !matches!(source_ty.kind(), ty::Param(_)) {
-            return Ok(None);
-        }
-        let initial = self.expr(into_expr)?;
-        let Some(next_call) = self.opaque_iterator_state(
-            source_ty, iterator_ty, initial, into_expr.hir_id, setup,
-        )? else {
-            return Ok(None);
+            let source_ty = self.check.expr_ty_adjusted(source);
+            let iterator_ty = self.check.expr_ty(into_expr);
+            if !matches!(source_ty.kind(), ty::Param(_)) {
+                return Ok(None);
+            }
+            let initial = self.expr(into_expr)?;
+            let Some(next_call) = self.opaque_iterator_state(
+                source_ty, iterator_ty, initial, into_expr.hir_id, setup,
+            )? else {
+                return Ok(None);
+            };
+            next_call
+        } else {
+            let Some(inner) = self.opaque_map_pipeline(into_expr, setup, steps, item)? else {
+                return Ok(None);
+            };
+            inner
         };
         let suffix = into_expr.hir_id.local_id.as_u32();
         let input = item.clone();
