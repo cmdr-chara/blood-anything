@@ -468,6 +468,166 @@ test "normal form, channels, capacity and ownership" {
     } else { assert false }
 }
 """
+FROM_FN_ORACLE = r"""
+use image::{ImageBuffer, Luma, Rgb};
+fn main() {
+    let mut count = 0u32;
+    let img: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::from_fn(2, 2, |x, y| {
+        count += 1;
+        Luma([(x + y * 10 + count) as u8])
+    });
+    println!("luma count={} data={:?}", count, img.as_raw());
+    let mut empty_count = 0u32;
+    let empty: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::from_fn(0, 3, |_, _| {
+        empty_count += 1;
+        Luma([0])
+    });
+    println!("empty count={} data={:?}", empty_count, empty.as_raw());
+    let mut rgb_count = 0u32;
+    let rgb: ImageBuffer<Rgb<u8>, Vec<u8>> = ImageBuffer::from_fn(2, 2, |x, y| {
+        rgb_count += 1;
+        Rgb([(x + rgb_count) as u8, (y * 10 + rgb_count) as u8, (x + y + rgb_count) as u8])
+    });
+    println!("rgb count={} data={:?}", rgb_count, rgb.as_raw());
+    let mut panic_count = 0u32;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _: ImageBuffer<Luma<u8>, Vec<u8>> = ImageBuffer::from_fn(2, 1, |x, _| {
+            panic_count += 1;
+            assert!(x != 1, "second pixel");
+            Luma([7])
+        });
+    })).is_err();
+    println!("panic count={} panicked={}", panic_count, panicked);
+}
+"""
+
+FROM_FN_LUMA_WITNESS = r"""
+impl BaSliceView_BaTrait_traits_Pixel_pixels_from_channels_mut<u8> for Luma<u8> {
+    fn prepare(mut data: [u8], start: u64, end: u64, tag: Option<Self>) -> u64 {
+        assert end <= data.len()
+        end - start
+    }
+    fn get(data: [u8], start: u64, end: u64, at: u64) -> Self {
+        assert at < end - start
+        Luma<u8> { field0: [data[start + at]] }
+    }
+    fn put(mut data: [u8], start: u64, end: u64, at: u64, move value: Self) -> () {
+        assert at < end - start
+        data[start + at] = value.field0[0]
+    }
+}
+"""
+
+FROM_FN_RGB_IMPLS = r"""
+impl BaTrait_traits_Pixel<u8> for Rgb<u8> {
+    fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn HAS_ALPHA() -> bool { false }
+    fn apply(mut arg0: Rgb<u8>, arg1: (u8) -> u8) -> () {
+        arg0.field0[0] = arg1(arg0.field0[0])
+        arg0.field0[1] = arg1(arg0.field0[1])
+        arg0.field0[2] = arg1(arg0.field0[2])
+    }
+    fn apply2(mut arg0: Rgb<u8>, arg1: Rgb<u8>, arg2: (u8, u8) -> u8) -> () {
+        arg0.field0[0] = arg2(arg0.field0[0], arg1.field0[0])
+        arg0.field0[1] = arg2(arg0.field0[1], arg1.field0[1])
+        arg0.field0[2] = arg2(arg0.field0[2], arg1.field0[2])
+    }
+    fn apply_with_alpha(mut arg0: Rgb<u8>, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () {
+        arg0.field0[0] = arg1(arg0.field0[0])
+        arg0.field0[1] = arg1(arg0.field0[1])
+        arg0.field0[2] = arg1(arg0.field0[2])
+    }
+    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut arg0: Rgb<u8>, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> () {
+        arg0.field0[0] = arg1(arg0.field0[0])
+        arg0.field0[1] = arg1(arg0.field0[1])
+        arg0.field0[2] = arg1(arg0.field0[2])
+    }
+    fn broadcast(move arg0: u8) -> Rgb<u8> { Rgb<u8> { field0: [arg0, arg0, arg0] } }
+    fn from_slice(arg0: [u8]) -> Rgb<u8> { assert arg0.len() == 3
+        Rgb<u8> { field0: [arg0[0], arg0[1], arg0[2]] } }
+    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(arg0: Rgb<u8>, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> Rgb<u8> {
+        Rgb<u8> { field0: [arg1(arg0.field0[0]), arg1(arg0.field0[1]), arg1(arg0.field0[2])] }
+    }
+    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn to_luma_alpha(arg0: Rgb<u8>) -> LumaA<u8> { assert false }
+}
+impl BaSliceView_BaTrait_traits_Pixel_pixels_from_channels_mut<u8> for Rgb<u8> {
+    fn prepare(mut data: [u8], start: u64, end: u64, tag: Option<Self>) -> u64 {
+        assert end <= data.len()
+        (end - start) / 3u64
+    }
+    fn get(data: [u8], start: u64, end: u64, at: u64) -> Self {
+        assert at < (end - start) / 3u64
+        let base: u64 = start + at * 3u64
+        Rgb<u8> { field0: [data[base], data[base + 1u64], data[base + 2u64]] }
+    }
+    fn put(mut data: [u8], start: u64, end: u64, at: u64, move value: Self) -> () {
+        assert at < (end - start) / 3u64
+        let base: u64 = start + at * 3u64
+        data[base] = value.field0[0]
+        data[base + 1u64] = value.field0[1]
+        data[base + 2u64] = value.field0[2]
+    }
+}
+"""
+
+FROM_FN_POSITIVE = r"""
+test "from fn luma coordinates and empty" {
+    let count: u32 = 0u32
+    let img = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_fn<u8, Luma<u8>>(2u32, 2u32, {{ (x: u32, y: u32) -> Luma<u8> => {{
+        count = count + 1u32
+        Luma<u8> { field0: [(x + y * 10u32 + count).to_u8()] }
+    }}}})
+    assert count == 4u32
+    assert img.data.len() == 4u64
+    assert img.data[0] == 1u8
+    assert img.data[1] == 3u8
+    assert img.data[2] == 13u8
+    assert img.data[3] == 15u8
+    let empty_count: u32 = 0u32
+    let empty = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_fn<u8, Luma<u8>>(0u32, 3u32, {{ (x: u32, y: u32) -> Luma<u8> => {{
+        empty_count = empty_count + 1u32
+        Luma<u8> { field0: [0u8] }
+    }}}})
+    assert empty_count == 0u32
+    assert empty.data.len() == 0u64
+}
+
+test "from fn rgb channels" {
+    let rgb_count: u32 = 0u32
+    let rgb = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_fn<u8, Rgb<u8>>(2u32, 2u32, {{ (x: u32, y: u32) -> Rgb<u8> => {{
+        rgb_count = rgb_count + 1u32
+        Rgb<u8> { field0: [(x + rgb_count).to_u8(), (y * 10u32 + rgb_count).to_u8(), (x + y + rgb_count).to_u8()] }
+    }}}})
+    assert rgb_count == 4u32
+    assert rgb.data.len() == 12u64
+    assert rgb.data[0] == 1u8
+    assert rgb.data[1] == 1u8
+    assert rgb.data[2] == 1u8
+    assert rgb.data[3] == 3u8
+    assert rgb.data[4] == 2u8
+    assert rgb.data[5] == 3u8
+    assert rgb.data[6] == 3u8
+    assert rgb.data[7] == 13u8
+    assert rgb.data[8] == 4u8
+    assert rgb.data[9] == 5u8
+    assert rgb.data[10] == 14u8
+    assert rgb.data[11] == 6u8
+}
+"""
+
+FROM_FN_PANIC_TEST = r"""
+test "from fn callback panic propagates" {
+    let count: u32 = 0u32
+    let img = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_fn<u8, Luma<u8>>(2u32, 1u32, {{ (x: u32, y: u32) -> Luma<u8> => {{
+        count = count + 1u32
+        assert x != 1u32
+        Luma<u8> { field0: [7u8] }
+    }}}})
+}
+"""
 
 
 def layout_checks(oracle):
@@ -522,3 +682,46 @@ class ImageFieldSliceViews(unittest.TestCase):
                                       cwd=port, env=env, text=True, capture_output=True)
             self.assertNotEqual(conflict.returncode, 0)
             self.assertIn("live_view", conflict.stdout + conflict.stderr)
+
+
+@unittest.skipUnless(IMAGE and shutil.which("blood") and shutil.which("cargo"),
+                     "requires BA_IMAGE_CHECKOUT, cargo and Blood")
+class ImageBufferFromFn(unittest.TestCase):
+    def test_pinned_from_fn(self):
+        image = Path(IMAGE).resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "src/main.rs").write_text(FROM_FN_ORACLE)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname = "fromfn-oracle"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\nimage = { path = ' + json.dumps(str(image)) +
+                ', default-features = false }\n'
+            )
+            oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=root, text=True)
+            lines = [line for line in oracle.splitlines() if line.startswith(("luma ", "empty ", "rgb ", "panic "))]
+            self.assertEqual(lines, [
+                "luma count=4 data=[1, 3, 13, 15]",
+                "empty count=0 data=[]",
+                "rgb count=4 data=[1, 1, 1, 3, 2, 3, 3, 13, 4, 5, 14, 6]",
+                "panic count=2 panicked=true",
+            ])
+            port = root / "port"
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run([*CLI, image / "Cargo.toml", port], check=True, env=env,
+                           stdout=subprocess.DEVNULL)
+            check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
+            self.assertTrue(json.loads(check)["ok"])
+            positive = port / "fromfn_test.blood"
+            positive.write_text(NATIVE + FROM_FN_LUMA_WITNESS + FROM_FN_RGB_IMPLS + FROM_FN_POSITIVE)
+            result = subprocess.run(["blood", "test", "--engine", "native", positive.name],
+                                    cwd=port, env=env, text=True, capture_output=True)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertIn("listed=0 picked=10 executed=10 passed=10", output)
+            base = NATIVE[:NATIVE.index('\ntest "')]
+            positive.write_text(base + FROM_FN_LUMA_WITNESS + FROM_FN_PANIC_TEST)
+            panic = subprocess.run(["blood", "test", "--engine", "native", positive.name],
+                                   cwd=port, env=env, text=True, capture_output=True)
+            panic_output = panic.stdout + panic.stderr
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)

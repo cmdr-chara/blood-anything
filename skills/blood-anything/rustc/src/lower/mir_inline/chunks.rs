@@ -22,7 +22,6 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<Self, String> {
         let tcx = lower.tcx;
         if depth > 4
-            || id.is_local()
             || !tcx.is_mir_available(id)
             || (tcx.def_kind(id) != hir::def::DefKind::Closure
                 && tcx.fn_sig(id).skip_binder().safety().is_unsafe())
@@ -94,6 +93,101 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             };
         }
         Err("chunk cycle".into())
+    }
+
+    // A trait can reinterpret a whole mutable slice as a mutable slice of
+    // another Copy element. Unlike the single-projection witness, conversion
+    // happens once at the factory call. The witness returns the logical
+    // element count then, while indexed get/put operations represent the
+    // later iterator accesses without repeating conversion effects.
+    fn projected_mut_slice(
+        &mut self,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        inputs: &[MirValue<'tcx>],
+        dest: Ty<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let tcx = self.tcx();
+        let [input] = inputs else { return Ok(None) };
+        let Some(owner) = tcx.trait_of_assoc(method) else { return Ok(None) };
+        let MirShape::MutSliceAddress { element, start, end, projection: None, setup: None, .. } =
+            &input.shape else { return Ok(None) };
+        let ty::Ref(_, input_slice, hir::Mutability::Mut) = *input.ty.kind() else {
+            return Ok(None);
+        };
+        let ty::Slice(input_element) = *input_slice.kind() else {
+            return Ok(None);
+        };
+        if self.normalize_ty(input_element) != *element {
+            return Ok(None);
+        }
+        let ty::Ref(_, output_slice, hir::Mutability::Mut) = *dest.kind() else {
+            return Ok(None);
+        };
+        let ty::Slice(target) = *output_slice.kind() else {
+            return Ok(None);
+        };
+        if !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.lower.id), target) {
+            return Ok(None);
+        }
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        if sig.safety().is_unsafe()
+            || !matches!((sig.inputs(), sig.output().kind()),
+                ([input_sig], ty::Ref(out_region, out_ty, hir::Mutability::Mut))
+                if matches!(out_ty.kind(), ty::Slice(out_element) if out_element.is_param(0))
+                    && matches!(input_sig.kind(),
+                        ty::Ref(in_region, in_ty, hir::Mutability::Mut)
+                        if in_region == out_region && !in_region.is_static() && in_ty.is_slice()))
+        {
+            return Ok(None);
+        }
+        if self.lower.key.args.is_some()
+            || site.types().collect::<Vec<_>>() != [target]
+            || site.iter().any(|arg| arg.as_const().is_some())
+            || !self.mir_trait_bound_proven(owner, target)
+        {
+            return Ok(None);
+        }
+        let witness = format!("BaSliceView_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(method)));
+        let view_args = tcx.mk_args(&[target.into(), (*element).into()]);
+        self.lower.method_witnesses.push((rustc_span::Symbol::intern(&witness), view_args));
+        if element.has_non_region_param() {
+            let storage = tcx.mk_args(&[(*element).into()]);
+            self.lower.method_witnesses.push((rustc_span::Symbol::intern("std.Storable"), storage));
+        }
+        self.lower.program.types.witness_declarations.borrow_mut().insert(
+            witness.clone(),
+            format!("pub trait {witness}<T> {{
+    fn prepare(mut data: [T], start: u64, end: u64, tag: Option<Self>) -> u64
+    fn get(data: [T], start: u64, end: u64, at: u64) -> Self
+    fn put(mut data: [T], start: u64, end: u64, at: u64, move value: Self) -> ()
+}}"),
+        );
+        let len = self.lower.chunk_local("baSliceProjectionLen");
+        let parameter = self.lower.ty(target)?;
+        setup.push(format!(
+            "let {len}: u64 = {witness}.prepare(mut {}, {start}, {end}, Option<{parameter}>.None)",
+            input.text
+        ));
+        let view = MirValue {
+            text: input.text.clone(),
+            ty: dest,
+            shape: MirShape::MutSliceAddress {
+                element: *element,
+                align: None,
+                projection: Some(witness),
+                start: start.clone(),
+                end: end.clone(),
+                setup: None,
+            },
+        };
+        let len_value = self.value(len, tcx.types.u64);
+        Ok(Some(MirValue {
+            text: input.text.clone(),
+            ty: dest,
+            shape: MirShape::Tuple(vec![view, len_value]),
+        }))
     }
 
     // Evaluate the source and width in MIR order. Keep views rooted at the
@@ -248,6 +342,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 setup: None,
                             },
                         }
+                    } else if let Some(projected) = self.projected_mut_slice(id, site, &inputs, dest, setup)? {
+                        projected
                     } else if let [base] = inputs.as_slice()
                         && matches!(dest.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
                         && matches!(base.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
@@ -610,6 +706,28 @@ struct GridRoles {
     x: usize,
     y: usize,
     width: usize,
+}
+
+struct EnumeratedMutableProjection {
+    setup: Vec<String>,
+    backing: String,
+    start_base: String,
+    end_base: String,
+    width: String,
+    witness: String,
+    target_ty: String,
+    coordinate_type: String,
+    x_state: String,
+    y_state: String,
+    width_state: String,
+    total: String,
+    ordinal: String,
+    start: String,
+    end: String,
+    current: String,
+    x_value: String,
+    y_value: String,
+    direct_slice: bool,
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
@@ -1114,7 +1232,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     for arg in args {
                         inputs.push(self.eval_operand(arg, &env)?);
                     }
-                    let value = if self.erase_cursor_regions(dest) == self.erase_cursor_regions(cursor) {
+                    let value = if self.erase_cursor_regions(dest) == self.erase_cursor_regions(cursor)
+                        && self.lower.inherent_slice_method(id, &["iter_mut"])
+                    {
+                        let [base] = inputs.as_slice() else {
+                            return Err("enumerate cursor input".into());
+                        };
+                        if !matches!(base.ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice()) {
+                            return Err("enumerate slice cursor input".into());
+                        }
+                        let MirShape::Tuple(parts) = &base.shape else {
+                            return Err("enumerate slice cursor storage".into());
+                        };
+                        let [view, len] = parts.as_slice() else {
+                            return Err("enumerate slice cursor view".into());
+                        };
+                        if !matches!(view.shape, MirShape::MutSliceAddress { projection: Some(_), .. })
+                            || len.ty != tcx.types.u64
+                        {
+                            return Err("enumerate slice cursor projection".into());
+                        }
+                        cursors.insert(local);
+                        MirValue { text: base.text.clone(), ty: dest, shape: base.shape.clone() }
+                    } else if self.erase_cursor_regions(dest) == self.erase_cursor_regions(cursor) {
                         let [base] = inputs.as_slice() else {
                             return Err("enumerate cursor input".into());
                         };
@@ -1123,6 +1263,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         let value = nested.chunk_source(base.clone(), setup, chunk_cursor)?;
                         cursors.insert(local);
                         value
+                    } else if matches!(dest.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+                        && inputs.len() == 1
+                    {
+                        let (method, types) = self.lower.resolved(id, site);
+                        let mut nested = MirInline::chunk_body(self.lower, method, types, self.depth + 1)?;
+                        nested.chunk_source(inputs[0].clone(), setup, chunk_cursor)?
                     } else if dest.is_integral()
                         && inputs.iter().all(|v| v.ty.is_integral())
                     {
@@ -1173,13 +1319,37 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return false;
         };
         let iterator = self.check.expr_ty(source);
-        let ty::Adt(def, _) = *iterator.kind() else {
+        let ty::Adt(def, args) = *iterator.kind() else {
             return false;
         };
-        def.is_struct()
-            && !def.did().is_local()
-            && !def.has_dtor(self.tcx)
-            && matches!(def.non_enum_variant().fields.len(), 1 | 4)
+        if !def.is_struct() || def.has_dtor(self.tcx) {
+            return false;
+        }
+        let fields = &def.non_enum_variant().fields;
+        let shape = match fields.len() {
+            1 => true,
+            4 => {
+                let mut cursors = 0;
+                let mut scalar_ty = None;
+                let mut scalars = 0;
+                for field in fields {
+                    let field_ty = field.ty(self.tcx, args).skip_normalization();
+                    if matches!(field_ty.kind(), ty::Adt(cursor_def, _) if cursor_def.is_struct() && !cursor_def.has_dtor(self.tcx)) {
+                        cursors += 1;
+                    } else if matches!(field_ty.kind(), ty::Int(_) | ty::Uint(_)) && !wide_int(field_ty) {
+                        if scalar_ty.is_none() {
+                            scalar_ty = Some(field_ty);
+                        }
+                        if scalar_ty == Some(field_ty) {
+                            scalars += 1;
+                        }
+                    }
+                }
+                cursors == 1 && scalars == 3
+            }
+            _ => false,
+        };
+        shape
             && matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
             && self.check.expr_ty(owner).peel_refs() == self.check.expr_ty_adjusted(owner).peel_refs()
             && matches!(self.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
@@ -1207,11 +1377,109 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             .witness_declarations
             .borrow()
             .clone();
+        let method_witnesses = self.method_witnesses.len();
         let result = self.mutable_projected_for_each_inner(source, callback);
         if result.is_err() {
             *self.program.types.witness_declarations.borrow_mut() = witnesses;
+            self.method_witnesses.truncate(method_witnesses);
         }
         result
+    }
+
+    fn mutable_projection_assignment_rhs(
+        &mut self,
+        assignment: &'tcx Expr<'tcx>,
+        pixel_key: hir::HirId,
+    ) -> Result<&'tcx Expr<'tcx>, String> {
+        let E::Assign(place, rhs, _) = assignment.kind else {
+            return Err("mutable projection callback assignment".into());
+        };
+        let mut place_cursor = place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = place_cursor.kind {
+            place_cursor = inner;
+        }
+        let E::Unary(UnOp::Deref, pixel_place) = place_cursor.kind else {
+            return Err("mutable projection callback place".into());
+        };
+        let mut pixel_cursor = pixel_place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = pixel_cursor.kind {
+            pixel_cursor = inner;
+        }
+        let E::Path(hir::QPath::Resolved(_, pixel_path)) = pixel_cursor.kind else {
+            return Err("mutable projection callback place".into());
+        };
+        if pixel_path.res != Res::Local(pixel_key) {
+            return Err("mutable projection callback place".into());
+        }
+        struct UsesLocal<'tcx> {
+            tcx: TyCtxt<'tcx>,
+            key: hir::HirId,
+            uses: Vec<hir::HirId>,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for UsesLocal<'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
+                    && path.res == Res::Local(self.key)
+                {
+                    self.uses.push(e.hir_id);
+                }
+                hir::intravisit::walk_expr(self, e);
+            }
+
+            fn visit_nested_body(&mut self, id: hir::BodyId) {
+                self.visit_expr(self.tcx.hir_body(id).value);
+            }
+        }
+        let mut uses = UsesLocal { tcx: self.tcx, key: pixel_key, uses: Vec::new() };
+        hir::intravisit::Visitor::visit_expr(&mut uses, rhs);
+        for use_id in uses.uses {
+            let mut child = use_id;
+            loop {
+                let parent = self.tcx.parent_hir_node(child);
+                let hir::Node::Expr(parent_expr) = parent else {
+                    return Err("mutable projection callback pixel use".into());
+                };
+                match parent_expr.kind {
+                    E::DropTemps(inner) | E::Use(inner, _) if inner.hir_id == child => {
+                        child = parent_expr.hir_id;
+                    }
+                    E::Unary(UnOp::Deref, inner) if inner.hir_id == child => {
+                        let deref_id = parent_expr.hir_id;
+                        let mut owner = deref_id;
+                        loop {
+                            let hir::Node::Expr(owner_expr) = self.tcx.parent_hir_node(owner) else {
+                                break;
+                            };
+                            match owner_expr.kind {
+                                E::DropTemps(inner) | E::Use(inner, _) if inner.hir_id == owner => {
+                                    owner = owner_expr.hir_id;
+                                }
+                                E::Field(inner, _) if inner.hir_id == owner => {
+                                    owner = owner_expr.hir_id;
+                                }
+                                E::Index(inner, _, _) if inner.hir_id == owner => {
+                                    owner = owner_expr.hir_id;
+                                }
+                                E::AddrOf(_, _, inner) if inner.hir_id == owner => {
+                                    return Err("mutable projection callback reference in rhs".into());
+                                }
+                                E::MethodCall(_, receiver, ..) if receiver.hir_id == owner => {
+                                    return Err("mutable projection callback method receiver".into());
+                                }
+                                E::Assign(lhs, ..) | E::AssignOp(_, lhs, ..) if lhs.hir_id == owner => {
+                                    return Err("mutable projection callback write in rhs".into());
+                                }
+                                _ => break,
+                            }
+                        }
+                        break;
+                    }
+                    _ => return Err("mutable projection callback pixel use".into()),
+                }
+            }
+        }
+
+        Ok(rhs)
     }
 
     fn mutable_projected_for_each_inner(
@@ -1228,7 +1496,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return Ok(None);
         };
         if !def.is_struct()
-            || def.did().is_local()
             || def.has_dtor(tcx)
             || !matches!(def.non_enum_variant().fields.len(), 1 | 4)
             || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
@@ -1294,93 +1561,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         } else {
             tail
         };
-        let E::Assign(place, rhs, _) = assignment.kind else {
-            return Err("mutable projection callback assignment".into());
-        };
-        let mut place_cursor = place;
-        while let E::DropTemps(inner) | E::Use(inner, _) = place_cursor.kind {
-            place_cursor = inner;
-        }
-        let E::Unary(UnOp::Deref, pixel_place) = place_cursor.kind else {
-            return Err("mutable projection callback place".into());
-        };
-        let mut pixel_cursor = pixel_place;
-        while let E::DropTemps(inner) | E::Use(inner, _) = pixel_cursor.kind {
-            pixel_cursor = inner;
-        }
-        let E::Path(hir::QPath::Resolved(_, pixel_path)) = pixel_cursor.kind else {
-            return Err("mutable projection callback place".into());
-        };
-        if pixel_path.res != Res::Local(pixel_key) {
-            return Err("mutable projection callback place".into());
-        }
-        struct UsesLocal<'tcx> {
-            tcx: TyCtxt<'tcx>,
-            key: hir::HirId,
-            uses: Vec<hir::HirId>,
-        }
-        impl<'tcx> hir::intravisit::Visitor<'tcx> for UsesLocal<'tcx> {
-            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
-                if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
-                    && path.res == Res::Local(self.key)
-                {
-                    self.uses.push(e.hir_id);
-                }
-                hir::intravisit::walk_expr(self, e);
-            }
-
-            fn visit_nested_body(&mut self, id: hir::BodyId) {
-                self.visit_expr(self.tcx.hir_body(id).value);
-            }
-        }
-        let mut uses = UsesLocal { tcx, key: pixel_key, uses: Vec::new() };
-        hir::intravisit::Visitor::visit_expr(&mut uses, rhs);
-        for use_id in uses.uses {
-            let mut child = use_id;
-            loop {
-                let parent = self.tcx.parent_hir_node(child);
-                let hir::Node::Expr(parent_expr) = parent else {
-                    return Err("mutable projection callback pixel use".into());
-                };
-                match parent_expr.kind {
-                    E::DropTemps(inner) | E::Use(inner, _) if inner.hir_id == child => {
-                        child = parent_expr.hir_id;
-                    }
-                    E::Unary(UnOp::Deref, inner) if inner.hir_id == child => {
-                        let deref_id = parent_expr.hir_id;
-                        let mut owner = deref_id;
-                        loop {
-                            let hir::Node::Expr(owner_expr) = self.tcx.parent_hir_node(owner) else {
-                                break;
-                            };
-                            match owner_expr.kind {
-                                E::DropTemps(inner) | E::Use(inner, _) if inner.hir_id == owner => {
-                                    owner = owner_expr.hir_id;
-                                }
-                                E::Field(inner, _) if inner.hir_id == owner => {
-                                    owner = owner_expr.hir_id;
-                                }
-                                E::Index(inner, _, _) if inner.hir_id == owner => {
-                                    owner = owner_expr.hir_id;
-                                }
-                                E::AddrOf(_, _, inner) if inner.hir_id == owner => {
-                                    return Err("mutable projection callback reference in rhs".into());
-                                }
-                                E::MethodCall(_, receiver, ..) if receiver.hir_id == owner => {
-                                    return Err("mutable projection callback method receiver".into());
-                                }
-                                E::Assign(lhs, ..) | E::AssignOp(_, lhs, ..) if lhs.hir_id == owner => {
-                                    return Err("mutable projection callback write in rhs".into());
-                                }
-                                _ => break,
-                            }
-                        }
-                        break;
-                    }
-                    _ => return Err("mutable projection callback pixel use".into()),
-                }
-            }
-        }
+        let _rhs = self.mutable_projection_assignment_rhs(assignment, pixel_key)?;
 
         if def.non_enum_variant().fields.len() == 4 {
             if !tuple_callback {
@@ -1470,15 +1651,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
 
     // Mutable row-major enumerated cursor. The outer grid proof fixes the
     // coordinate roles and transition, while the inner mutable chunk proof
-    // fixes conversion order. `for_each` is consuming, so the final `next`
-    // performs one last coordinate transition after all element iterations.
-    fn mutable_enumerated_projected_for_each(
+    // fixes conversion order. A consuming scan performs one last coordinate
+    // transition in the final `next` after all element iterations.
+    fn enumerated_mutable_projection(
         &mut self,
         source: &'tcx Expr<'tcx>,
-        closure: &'tcx hir::Closure<'tcx>,
-        pattern: &'tcx Pat<'tcx>,
         target: Ty<'tcx>,
-    ) -> Result<String, String> {
+    ) -> Result<EnumeratedMutableProjection, String> {
         let E::MethodCall(_, owner, [], _) = source.kind else {
             return Err("enumerated mutable projection method".into());
         };
@@ -1495,12 +1674,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let mut scalar_ty = None;
         for (index, field) in def.non_enum_variant().fields.iter_enumerated() {
             let field_ty = field.ty(tcx, args).skip_normalization();
-            let chunk_cursor = matches!(field_ty.kind(), ty::Adt(cursor_def, _)
-                if cursor_def.is_struct()
-                    && !cursor_def.did().is_local()
-                    && !cursor_def.has_dtor(tcx)
-                    && cursor_def.non_enum_variant().fields.len() == 1);
-            if chunk_cursor {
+            let opaque_cursor = matches!(field_ty.kind(), ty::Adt(cursor_def, _)
+                if cursor_def.is_struct() && !cursor_def.has_dtor(tcx));
+            if opaque_cursor {
                 if cursor_field.replace(index.as_usize()).is_some() {
                     return Err("enumerated mutable cursor count".into());
                 }
@@ -1532,9 +1708,14 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let ty::Adt(cursor_def, cursor_args) = *cursor_ty.kind() else {
             return Err("enumerated mutable cursor type".into());
         };
-        let inner_cursor = cursor_def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
-            .ty(tcx, cursor_args)
-            .skip_normalization();
+        let cursor_is_chunk = cursor_def.non_enum_variant().fields.len() == 1;
+        let inner_cursor = if cursor_is_chunk {
+            cursor_def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+                .ty(tcx, cursor_args)
+                .skip_normalization()
+        } else {
+            cursor_ty
+        };
         let method = self
             .check
             .type_dependent_def_id(source.hir_id)
@@ -1555,22 +1736,55 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let MirShape::Tuple(parts) = &cursor_value.shape else {
             return Err("enumerated mutable cursor storage".into());
         };
-        let [base, _] = parts.as_slice() else {
-            return Err("enumerated mutable chunks".into());
-        };
-        let (backing, start_base, end_base) = match &base.shape {
-            MirShape::MutablePlace => (
-                base.text.clone(),
-                "0u64".to_owned(),
-                format!("{}.len()", base.text),
-            ),
-            MirShape::MutSliceAddress { start, end, projection: None, setup: view_setup, .. } => {
-                if let Some(view_setup) = view_setup {
-                    setup.push(view_setup.clone());
+        let mut direct_slice = false;
+        let (backing, start_base, end_base, width, slice_witness, slice_len) = if cursor_is_chunk {
+            let [base, _] = parts.as_slice() else {
+                return Err("enumerated mutable chunks".into());
+            };
+            let provenance = match &base.shape {
+                MirShape::MutablePlace => (
+                    base.text.clone(),
+                    "0u64".to_owned(),
+                    format!("{}.len()", base.text),
+                ),
+                MirShape::MutSliceAddress { start, end, projection: None, setup: view_setup, .. } => {
+                    if let Some(view_setup) = view_setup {
+                        setup.push(view_setup.clone());
+                    }
+                    (base.text.clone(), start.clone(), end.clone())
                 }
-                (base.text.clone(), start.clone(), end.clone())
+                _ => return Err("enumerated mutable projection provenance".into()),
+            };
+            (provenance.0, provenance.1, provenance.2, cursor_value.text.clone(), None, None)
+        } else {
+            let [base, len] = parts.as_slice() else {
+                return Err("enumerated mutable slice cursor".into());
+            };
+            let ty::Ref(_, slice_ty, hir::Mutability::Mut) = *base.ty.kind() else {
+                return Err("enumerated mutable slice type".into());
+            };
+            let ty::Slice(view_target) = *slice_ty.kind() else {
+                return Err("enumerated mutable slice element".into());
+            };
+            if factory.normalize_ty(view_target) != factory.normalize_ty(target) {
+                return Err("enumerated mutable projection target mismatch".into());
             }
-            _ => return Err("enumerated mutable projection provenance".into()),
+            let MirShape::MutSliceAddress { start, end, projection: Some(witness), setup: view_setup, .. } =
+                &base.shape else {
+                return Err("enumerated mutable projection provenance".into());
+            };
+            if let Some(view_setup) = view_setup {
+                setup.push(view_setup.clone());
+            }
+            direct_slice = true;
+            (
+                base.text.clone(),
+                start.clone(),
+                end.clone(),
+                String::new(),
+                Some(witness.clone()),
+                Some(len.text.clone()),
+            )
         };
         let next = tcx
             .lang_items()
@@ -1579,12 +1793,17 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let (next_impl, next_site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
         let mut outer_next = MirInline::chunk_body(self, next_impl, next_site, 0)?;
         let roles = outer_next.grid_roles(cursor_field, &scalar_fields)?;
-        let (inner_impl, inner_site) = self.resolved(next, tcx.mk_args(&[cursor_ty.into()]));
-        let mut inner_next = MirInline::chunk_body(self, inner_impl, inner_site, 0)?;
-        let (witness, witness_target) = inner_next.mutable_chunk_item(inner_cursor)?;
-        if witness_target != target {
-            return Err("enumerated mutable projection target mismatch".into());
-        }
+        let witness = if let Some(witness) = slice_witness {
+            witness
+        } else {
+            let (inner_impl, inner_site) = self.resolved(next, tcx.mk_args(&[cursor_ty.into()]));
+            let mut inner_next = MirInline::chunk_body(self, inner_impl, inner_site, 0)?;
+            let (witness, witness_target) = inner_next.mutable_chunk_item(inner_cursor)?;
+            if witness_target != target {
+                return Err("enumerated mutable projection target mismatch".into());
+            }
+            witness
+        };
 
         let coordinate_type = self.ty(coordinate_ty)?;
         let x_state = self.chunk_local("baMutGridX");
@@ -1611,8 +1830,112 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let current = self.chunk_local("baMutProjectionCurrent");
         let x_value = self.chunk_local("baMutGridXValue");
         let y_value = self.chunk_local("baMutGridYValue");
-        let width = &cursor_value.text;
-        setup.push(format!("let {total}: u64 = (({end_base}) - ({start_base})) / {width}"));
+        let width = width;
+        if direct_slice {
+            let len = slice_len.ok_or("enumerated mutable slice length")?;
+            setup.push(format!("let {total}: u64 = {len}"));
+        } else {
+            setup.push(format!("let {total}: u64 = (({end_base}) - ({start_base})) / {width}"));
+        }
+        Ok(EnumeratedMutableProjection {
+            setup,
+            backing,
+            start_base,
+            end_base,
+            width,
+            witness,
+            target_ty,
+            coordinate_type,
+            x_state,
+            y_state,
+            width_state,
+            total,
+            ordinal,
+            start,
+            end,
+            current,
+            x_value,
+            y_value,
+            direct_slice,
+        })
+    }
+
+    fn enumerated_mutable_projection_code(
+        projection: EnumeratedMutableProjection,
+        actions: Vec<String>,
+    ) -> String {
+        let EnumeratedMutableProjection {
+            mut setup,
+            backing,
+            start_base,
+            end_base,
+            width,
+            witness,
+            target_ty,
+            coordinate_type,
+            x_state,
+            y_state,
+            width_state,
+            total,
+            ordinal,
+            start,
+            end,
+            current,
+            x_value,
+            y_value,
+            direct_slice,
+        } = projection;
+        let zero = format!("0{coordinate_type}");
+        let one = format!("1{coordinate_type}");
+        let add_base = if start_base == "0u64" {
+            format!("{ordinal} * {width}")
+        } else {
+            format!("({start_base}) + {ordinal} * {width}")
+        };
+        let mut lines = vec![
+            format!("if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}"),
+            format!("let {x_value}: {coordinate_type} = {x_state}"),
+            format!("let {y_value}: {coordinate_type} = {y_state}"),
+            format!("{x_state} = {x_state} + {one}"),
+        ];
+        if direct_slice {
+            lines.push(format!("let {start}: u64 = {start_base}"));
+            lines.push(format!("let {end}: u64 = {end_base}"));
+        } else {
+            lines.push(format!("let {start}: u64 = {add_base}"));
+            lines.push(format!("let {end}: u64 = {start} + {width}"));
+        }
+        if direct_slice {
+            lines.push(format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end}, {ordinal})"));
+        } else {
+            lines.push(format!("{witness}.prepare(mut {backing}, {start}, {end}, Option<{target_ty}>.None)"));
+            lines.push(format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"));
+        }
+        lines.extend(actions);
+        if direct_slice {
+            lines.push(format!("{witness}.put(mut {backing}, {start}, {end}, {ordinal}, move {current})"));
+        } else {
+            lines.push(format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"));
+        }
+        let body = block(&lines);
+        setup.push(format!("for {ordinal} in 0u64..{total} {body}"));
+        setup.push(format!(
+            "if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}\n{x_state} = {x_state} + {one}"
+        ));
+        block(&setup)
+    }
+
+    fn mutable_enumerated_projected_for_each(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        closure: &'tcx hir::Closure<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<String, String> {
+        let mut projection = self.enumerated_mutable_projection(source, target)?;
+        let x_value = projection.x_value.clone();
+        let y_value = projection.y_value.clone();
+        let current = projection.current.clone();
         let PatKind::Tuple([x_pat, y_pat, pixel_pat], _) = pattern.kind else {
             return Err("enumerated mutable projection tuple".into());
         };
@@ -1626,33 +1949,182 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             ],
             &mut callback_setup,
         )?;
-        setup.extend(callback_setup);
-        let zero = format!("0{coordinate_type}");
-        let one = format!("1{coordinate_type}");
-        let add_base = if start_base == "0u64" {
-            format!("{ordinal} * {width}")
-        } else {
-            format!("({start_base}) + {ordinal} * {width}")
-        };
-        let body = block(&[
-            format!("if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}"),
-            format!("let {x_value}: {coordinate_type} = {x_state}"),
-            format!("let {y_value}: {coordinate_type} = {y_state}"),
-            format!("{x_state} = {x_state} + {one}"),
-            format!("let {start}: u64 = {add_base}"),
-            format!("let {end}: u64 = {start} + {width}"),
-            format!("{witness}.prepare(mut {backing}, {start}, {end}, Option<{target_ty}>.None)"),
-            format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"),
-            callback_code,
-            format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"),
-        ]);
-        setup.push(format!("for {ordinal} in 0u64..{total} {body}"));
-        setup.push(format!(
-            "if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}\n{x_state} = {x_state} + {one}"
-        ));
-        Ok(block(&setup))
+        projection.setup.extend(callback_setup);
+        Ok(Self::enumerated_mutable_projection_code(projection, vec![callback_code]))
     }
 
+
+    fn into_iter_identity_conversion(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+    ) -> bool {
+        if self.check.expr_ty(head) != self.check.expr_ty(source) {
+            return false;
+        }
+        let E::Call(fun, [_]) = head.kind else {
+            return false;
+        };
+        let method = if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
+            Some(id)
+        } else if let E::Path(path) = fun.kind {
+            self.check.qpath_res(&path, fun.hir_id).opt_def_id()
+        } else {
+            None
+        };
+        method.is_some_and(|id| self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter))
+    }
+
+    // A `for` loop has no terminal `for_each` call whose default can be
+    // resolved. It is accepted only when rustc selected the standard identity
+    // IntoIterator conversion and the loop body is exactly the same final
+    // assignment shape as the proven callback. Break/continue/return would
+    // observe the absent writeback, so they remain unsupported.
+    pub(in crate::lower) fn mutable_projected_for_loop(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self.into_iter_identity_conversion(head, source)
+            || !self.mutable_projection_source_applicable(source)
+        {
+            return Ok(None);
+        }
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, _) = *iterator.kind() else {
+            return Ok(None);
+        };
+        if def.non_enum_variant().fields.len() != 4 {
+            return Ok(None);
+        }
+        let witnesses = self
+            .program
+            .types
+            .witness_declarations
+            .borrow()
+            .clone();
+        let method_witnesses = self.method_witnesses.len();
+        let result = self.mutable_projected_for_loop_inner(source, pattern, body);
+        if result.is_err() {
+            *self.program.types.witness_declarations.borrow_mut() = witnesses;
+            self.method_witnesses.truncate(method_witnesses);
+        }
+        result.map(Some)
+    }
+
+    fn mutable_projected_for_loop_inner(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<String, String> {
+        struct LoopControl {
+            found: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for LoopControl {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if matches!(e.kind, E::Break(..) | E::Continue(..) | E::Ret(..)) {
+                    self.found = true;
+                }
+                hir::intravisit::walk_expr(self, e);
+            }
+        }
+        let mut control = LoopControl { found: false };
+        hir::intravisit::Visitor::visit_expr(&mut control, body);
+        if control.found {
+            return Err("mutable projection loop control".into());
+        }
+
+        let PatKind::Tuple([x_pat, y_pat, pixel_pat], _) = pattern.kind else {
+            return Err("enumerated mutable projection tuple".into());
+        };
+        for coordinate in [x_pat, y_pat] {
+            if !matches!(coordinate.kind, PatKind::Binding(_, _, _, None))
+                || !matches!(self.check.pat_ty(coordinate).kind(), ty::Int(_) | ty::Uint(_))
+                || wide_int(self.check.pat_ty(coordinate))
+            {
+                return Err("enumerated mutable projection coordinate".into());
+            }
+        }
+        let PatKind::Binding(_, pixel_key, _, None) = pixel_pat.kind else {
+            return Err("enumerated mutable projection pixel".into());
+        };
+        let ty::Ref(_, target, hir::Mutability::Mut) = *self.check.pat_ty(pixel_pat).kind() else {
+            return Err("enumerated mutable projection pixel type".into());
+        };
+        let mut tail = body;
+        while let E::DropTemps(inner) | E::Use(inner, _) = tail.kind {
+            tail = inner;
+        }
+        let assignment = if let E::Block(hir_block, _) = tail.kind {
+            if hir_block.stmts.len() == 1 && hir_block.expr.is_none() {
+                let (StmtKind::Expr(e) | StmtKind::Semi(e)) = hir_block.stmts[0].kind else {
+                    return Err("mutable projection loop body".into());
+                };
+                e
+            } else if hir_block.stmts.is_empty()
+                && let Some(expr) = hir_block.expr
+            {
+                expr
+            } else {
+                return Err("mutable projection loop body".into());
+            }
+        } else {
+            tail
+        };
+        let rhs = self.mutable_projection_assignment_rhs(assignment, pixel_key)?;
+        let projection = self.enumerated_mutable_projection(source, target)?;
+
+        let mut keys = Vec::new();
+        for part in [x_pat, y_pat, pixel_pat] {
+            if let PatKind::Binding(_, key, _, None) = part.kind {
+                keys.push(key);
+            }
+        }
+        let previous: Vec<_> = keys
+            .iter()
+            .map(|key| (*key, self.bindings.get(key).cloned()))
+            .collect();
+        let x_value = projection.x_value.clone();
+        let y_value = projection.y_value.clone();
+        let current = projection.current.clone();
+        let mut actions_result: Result<Vec<String>, String> = Ok(Vec::new());
+        for (part, value) in [
+            (x_pat, x_value.as_str()),
+            (y_pat, y_value.as_str()),
+            (pixel_pat, current.as_str()),
+        ] {
+            if actions_result.is_ok()
+                && let Err(error) = self.bind_pattern(
+                    part,
+                    value,
+                    actions_result.as_mut().expect("projection actions"),
+                )
+            {
+                actions_result = Err(error);
+            }
+        }
+        if actions_result.is_ok() {
+            match self.expr(rhs) {
+                Ok(text) => {
+                    let actions = actions_result.as_mut().expect("projection actions");
+                    actions.push(format!("{current} = {text}"));
+                }
+                Err(error) => actions_result = Err(error),
+            }
+        }
+        for (key, binding) in previous {
+            if let Some(binding) = binding {
+                self.bindings.insert(key, binding);
+            } else {
+                self.bindings.remove(&key);
+            }
+        }
+        let actions = actions_result?;
+        Ok(Self::enumerated_mutable_projection_code(projection, actions))
+    }
 
 
     pub(in crate::lower) fn mapped_chunks(

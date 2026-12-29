@@ -9618,6 +9618,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("for {binder} in {source} {body}"));
             return Ok(block(&setup));
         }
+        if let Some(code) = self.mutable_projected_for_loop(head, source, field.pat, some.body)? {
+            return Ok(code);
+        }
         let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
         let mut item = binder.clone();
         let mut steps = Vec::new();
