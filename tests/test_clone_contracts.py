@@ -45,6 +45,7 @@ test "clone contracts" {
     assert qq<S>(s) == 2i32
     assert both(s) == 6i32
     assert dh(H { n: 2i32 }) == 24i32
+    assert dhh(HH { h: H { n: 2i32 } }) == 24i32
     assert den(En2.A { field0: 7i32 }) == 7i32
     assert den(En2.B) == 0i32
     assert dup2<i32>(7i32) == (7i32, 7i32)
@@ -52,9 +53,8 @@ test "clone contracts" {
 }
 '''
 
-# Derived HH cannot yet destructure the handwritten leaf clone, and the
-# heterogeneous standard containers in dv remain unsupported.
-TODOS = ['dv', 'dhh']
+# The heterogeneous standard containers in dv remain unsupported.
+TODOS = ['dv']
 
 
 class CloneContracts(unittest.TestCase):

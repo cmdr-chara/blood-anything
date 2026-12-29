@@ -34,10 +34,6 @@ impl BaTrait_std_marker_Copy for Corner {
     fn copy_value(value: Self) -> Self { value }
 }
 impl BaTrait_std_marker_Freeze for Corner {}
-impl BaTrait_std_clone_Clone for Corner {
-    fn clone_from(mut arg0: Self, arg1: Self) -> () { arg0 = arg1 }
-    fn clone_op(arg0: Self) -> Self { arg0 }
-}
 '''
 
 
