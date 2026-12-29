@@ -3240,10 +3240,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
-        // A concrete implementor needs its witness row in the port. Register
-        // the requirement so validation refuses this body when the row
-        // cannot be emitted, instead of leaving a dispatch without a row.
-        if !implementor_ty.has_non_region_param()
+        // Register only the Clone witnesses whose rows this port generates
+        // from rustc's impl selection. Other traits keep their existing
+        // targeted validation; foreign traits may intentionally be completed
+        // by a handwritten witness in the porting fixture.
+        if self.tcx().is_lang_item(owner, crate::LangItem::Clone)
+            && !implementor_ty.has_non_region_param()
             && implementor_ty
                 .peel_refs()
                 .ty_adt_def()
