@@ -12435,7 +12435,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
-            && program.enumerate_witness_required.get()
+            && (program.enumerate_witness_required.get() || enumerate_type.as_ref().is_some_and(|name| {
+                // A generic instantiation embedding the enumerate type as a
+                // type argument needs the witness row; struct construction
+                // and field types do not. The comma/angle bracket directly
+                // preceding the type name is the type-application position.
+                let comma = format!(", {name}<");
+                let angle = format!("<{name}<");
+                definitions.iter().any(|text| text.contains(&comma) || text.contains(&angle))
+            }))
             && let Some(enumerate) = &enumerate_type
             && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
         {
