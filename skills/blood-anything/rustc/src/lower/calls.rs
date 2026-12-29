@@ -4409,6 +4409,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err("borrowed iterator needs writeback".into())
     }
 
+    // A generic owned `[T; N]` is represented as `Vec<T>` inside the
+    // polymorphic body. When a call instantiates N concretely, Rust expects
+    // the fixed array again. Reconstitute it at the call boundary; the Vec
+    // invariant is enforced before reading the exact number of elements.
+    fn concrete_array_output(
+        &mut self,
+        key: Key<'tcx>,
+        instantiation: Option<ty::GenericArgsRef<'tcx>>,
+        function: &crate::program::Function<'tcx>,
+        invocation: String,
+    ) -> Code {
+        let Some(site) = instantiation else {
+            return Ok(invocation);
+        };
+        if key.args.is_some() {
+            return Ok(invocation);
+        }
+        let signature = normalized_signature(self.tcx, key)?;
+        match signature.output().kind() {
+            ty::Array(_, len) if matches!(len.kind(), ty::ConstKind::Param(_)) => (),
+            _ => return Ok(invocation),
+        };
+        let actual = ty::EarlyBinder::bind(self.tcx, signature.output())
+            .instantiate(self.tcx, site)
+            .skip_normalization();
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let actual = self
+            .tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(actual))
+            .unwrap_or(actual);
+        let ty::Array(element, len) = actual.kind() else {
+            return Ok(invocation);
+        };
+        if matches!(len.kind(), ty::ConstKind::Param(_)) {
+            return Ok(invocation);
+        }
+        let Some(count) = crate::types::array_len(self.tcx, *len) else {
+            return Err("symbolic array output length".into());
+        };
+        if count == 0 || count > 64 {
+            return Err("symbolic array output length".into());
+        }
+        if self.program.types.borrowed(*element)
+            || !self
+                .tcx
+                .type_is_copy_modulo_regions(env, actual)
+        {
+            return Err("noncopy symbolic array output".into());
+        }
+        let element = self.ty(*element)?;
+        if function.output != format!("Vec<{element}>") {
+            return Ok(invocation);
+        }
+        let local = self.unique_local("baArrayOut".into());
+        let mut lines = vec![
+            format!("let {local}: {} = {invocation}", function.output),
+            format!("assert {local}.len() == {count}"),
+        ];
+        let elements: Vec<String> = (0..count).map(|index| format!("{local}[{index}]")).collect();
+        lines.push(format!("[{}]", elements.join(", ")));
+        Ok(block(&lines))
+    }
+
     pub(super) fn invoke_instantiated(
         &mut self,
         key: Key<'tcx>,
@@ -5910,6 +5973,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(name.clone(), function.component_body.clone());
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        let invocation = self.concrete_array_output(key, instantiation, function, invocation)?;
         if !rows_writebacks.is_empty() || !branch_writebacks.is_empty() {
             if !uninit_writebacks.is_empty() {
                 // Both writeback disciplines on one invocation would need

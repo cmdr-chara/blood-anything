@@ -3499,8 +3499,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.program.types.encodes_trait_type_parameters(tr)
                 && index < parents
                 && index != 0
-                && identity.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
-                    matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
+                && identity.get(index).is_some_and(|arg| {
+                    arg.as_type().is_some_and(|ty| {
+                        matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
+                    }) || arg.as_const().is_some_and(|value| {
+                        matches!(value.kind(), ty::ConstKind::Param(_))
+                    })
                 })
         };
         let mixed = tcx.mk_args_from_iter(identity.iter().enumerate().map(|(index, arg)| {
@@ -4829,6 +4833,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 nested_witness: None,
                 byte_buffer_args: Vec::new(),
             });
+        }
+        if tr.is_local()
+            && self.program.types.encodes_trait_type_parameters(tr)
+            && site.iter().skip(1).any(|arg| arg.as_const().is_some())
+        {
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::from_assoc(tcx, tr, site));
         }
         self.operations.push(operation);
         // A projected receiver already supplies the outer implementor.
