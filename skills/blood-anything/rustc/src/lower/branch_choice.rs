@@ -97,7 +97,47 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     // emission matches on the selector first. The reordering is exact only
     // when the receiver is an inert place: a plain local or its builtin
     // dereferences, with no overloaded deref or call that could observe.
-    fn inert_place(&self, expr: &Expr<'tcx>) -> bool {
+    // A place stores packed rows when it is rooted at a rows parameter of
+    // the current body, or projected through a binary edge field. Plain
+    // locals and wrapper fields keep the materialized option shape, and an
+    // assignment to them must not be packed.
+    pub(super) fn rows_assign_place(&self, place: &Expr<'tcx>) -> bool {
+        let mut current = place;
+        loop {
+            match current.kind {
+                E::Unary(UnOp::Deref, inner) => current = inner,
+                E::Field(base, field) => {
+                    let node = self.check.expr_ty_adjusted(base).peel_refs();
+                    if self.program.types.binary_edge(node, field.name).is_some() {
+                        return true;
+                    }
+                    current = base;
+                }
+                E::Path(ref path) => {
+                    let Res::Local(binding) = self.check.qpath_res(path, current.hir_id) else {
+                        return false;
+                    };
+                    let Some(local) = self.id.as_local() else {
+                        return false;
+                    };
+                    let body = self.tcx.hir_body_owned_by(local);
+                    let Some((index, _)) = body.params.iter().enumerate().find(|(_, param)| {
+                        matches!(param.pat.kind, hir::PatKind::Binding(_, id, _, _) if id == binding)
+                    }) else {
+                        return false;
+                    };
+                    let sig = self.tcx.fn_sig(self.id).skip_binder();
+                    let Some(input) = sig.inputs().skip_binder().get(index) else {
+                        return false;
+                    };
+                    return self.program.types.branch_rows_mut(*input).is_some();
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    pub(super) fn inert_place(&self, expr: &Expr<'tcx>) -> bool {
         match expr.kind {
             E::Path(ref path) => matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)),
             E::Unary(UnOp::Deref, inner) => {
@@ -233,6 +273,98 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             ),
             format!("match {sel} {{ {}, {} }}", arms[0], arms[1]),
             "()".into(),
+        ]))
+    }
+
+    // `if let Some(node) = rows_place { then } else { else_ }` where the
+    // scrutinee is representationally packed rows (a mutable branch
+    // parameter or a rows field). Extraction opens the rows into the head
+    // struct exactly on the presence path; the writeback restores them at
+    // the end of that path. Reassignment of the rows place inside the arm
+    // ends the borrow in Rust, so paths that reassign diverge or the shape
+    // is rejected by the use scan; early returns simply skip the writeback,
+    // which is exact because the owner is then unobservable.
+    pub(super) fn branch_rows_if_let(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::If(cond, then, Some(otherwise)) = e.kind else {
+            return None;
+        };
+        let E::Let(binding) = cond.kind else {
+            return None;
+        };
+        let key = self.some_binding(binding.pat)?;
+        let rows_ty = self.check.expr_ty(binding.init);
+        let (tree, item) = self.program.types.branch_rows(rows_ty)?;
+        let E::Block(then_block, _) = then.kind else {
+            return None;
+        };
+        let E::Block(else_block, _) = otherwise.kind else {
+            return None;
+        };
+        Some(self.branch_rows_if_let_emission(e, binding.init, key, tree, item, then_block, else_block))
+    }
+
+    fn branch_rows_if_let_emission(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        tree: &crate::types::BinaryTree,
+        item: Ty<'tcx>,
+        then_block: &'tcx hir::Block<'tcx>,
+        else_block: &'tcx hir::Block<'tcx>,
+    ) -> Code {
+        let serial = e.hir_id.local_id.as_u32();
+        let place = if self.inert_place(init) {
+            self.expr(init)?
+        } else {
+            return Err("branch rows scrutinee with effects".into());
+        };
+        let item_text = self.ty(item)?;
+        let rows = self.unique_local(format!("baIfRows{serial}"));
+        let opt = self.unique_local(format!("baIfOpt{serial}"));
+        let open = &tree.open;
+        let pack = &tree.pack;
+        let node_name = self.local_name(key);
+        // The writeback type is built from the scrutinee's node type, which
+        // is the same type the pack helper consumes.
+        let boxed_ty = match self.check.expr_ty(init).peel_refs().kind() {
+            ty::Adt(_, args) => args.type_at(0),
+            _ => return Err("branch rows scrutinee type".into()),
+        };
+        let boxed_text = self.ty(boxed_ty)?;
+        self.erased_boxes.insert(key);
+        let mut some_lines = vec![
+            format!("let {node_name} = baBoxed.take()"),
+        ];
+        some_lines.extend(self.statement_lines(then_block).map_err(|cause| {
+            format!("then statements: {cause}")
+        })?);
+        some_lines.push(format!(
+            "{place} = {pack}<{item_text}>(move Option<{boxed_text}>.Some(std.Box.new({node_name})))"
+        ));
+        if let Some(tail) = then_block.expr {
+            some_lines.push(self.expr(tail).map_err(|cause| {
+                format!("then tail: {cause}")
+            })?);
+        } else {
+            some_lines.push("()".into());
+        }
+        let mut none_lines = self.statement_lines(else_block).map_err(|cause| {
+            format!("else statements: {cause}")
+        })?;
+        if let Some(tail) = else_block.expr {
+            none_lines.push(self.expr(tail)?);
+        } else {
+            none_lines.push("()".into());
+        }
+        let some_body = some_lines.join("
+");
+        let none_body = none_lines.join("
+");
+        Ok(block(&[
+            format!("let {rows} = std.mem.replace(mut {place}, [])"),
+            format!("let {opt} = {open}<{item_text}>(mut {rows})"),
+            format!("match {opt} {{ .Some(baBoxed) => {{ {some_body} }}, .None => {{ {none_body} }} }}"),
         ]))
     }
 

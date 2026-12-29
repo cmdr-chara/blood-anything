@@ -1198,6 +1198,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // no mutable field projection, so these places need an explicit writeback
     // and are rejected until one is emitted.
     fn box_write_place(&self, place: &Expr<'tcx>) -> bool {
+        // An erased branch materialization is already the plain struct:
+        // writes through it carry no box indirection at all.
+        if self
+            .place_root(place)
+            .is_some_and(|key| self.erased_boxes.contains(&key))
+        {
+            return false;
+        }
         if self.box_copy_adjustment(place) {
             return true;
         }
@@ -10190,7 +10198,7 @@ let {pair} = {value}[{at}].clone()
         ]))
     }
 
-    fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
+    pub(crate) fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         // The unsafe keyword itself does not change evaluation. Operations that
         // require unsafe proof still have to lower through an exact or safely
         // refined form below; unknown raw memory, volatile and assembly forms
@@ -13081,6 +13089,9 @@ let {pair} = {value}[{at}].clone()
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
             return code;
         }
+        if let Some(code) = self.branch_rows_if_let(e) {
+            return code;
+        }
         if let Some(code) = self.branch_choice_presence(e) {
             return code;
         }
@@ -13926,6 +13937,31 @@ let {pair} = {value}[{at}].clone()
                 if let Some(code) = self.branch_choice_assignment(x, y) {
                     return code;
                 }
+                // Assignment through a rows place (`*tree = Some(Box::new(..))`
+                // or `*tree = node.right.take()` inside a branch borrow) stores
+                // the packed representation: the place already is the rows.
+                if self.program.types.branch_rows(self.check.expr_ty(x)).is_some()
+                    && let Some((tree, item)) =
+                        self.program.types.branch_rows(self.check.expr_ty(x))
+                {
+                    let inner_place = if let E::Unary(UnOp::Deref, inner) = x.kind {
+                        inner
+                    } else {
+                        x
+                    };
+                    if self.rows_assign_place(inner_place) && self.inert_place(inner_place) {
+                        let pack = &tree.pack;
+                        let item_text = self.ty(item)?;
+                        let place = self.expr(inner_place)?;
+                        let value = self.expr(y)?;
+                        return Ok(format!(
+                            "{place} = {pack}<{item_text}>(move {value})"
+                        ));
+                    }
+                    if self.rows_assign_place(inner_place) {
+                        return Err("branch rows assignment with effects".into());
+                    }
+                }
                 if let Some(key) = self.expr_local(x)
                     && self.tree_cursors.contains(&key)
                 {
@@ -14369,7 +14405,9 @@ let {pair} = {value}[{at}].clone()
             }
             E::Field(x, field) => {
                 let node = self.check.expr_ty_adjusted(x).peel_refs();
-                if let Some(tree) = self.program.types.binary_edge(node, field.name) {
+                if let Some(tree) = self.program.types.binary_edge(node, field.name)
+                    && !self.rows_param_borrow(e)
+                {
                     let item = self.tree_item(node)?;
                     let rows = self.unique_local(format!("baBranch{}", e.hir_id.local_id.as_u32()));
                     let base = self.expr(x)?;

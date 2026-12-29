@@ -4584,7 +4584,7 @@ impl<'tcx> Function<'tcx> {
             // ordinary mutable-parameter discipline, so callers pass the
             // rows place directly.
             if let ty::Ref(_, _, hir::Mutability::Mut) = ty.kind()
-                && let Some((tree, item)) = types.branch_rows(ty)
+                && let Some((tree, item)) = types.branch_rows_mut(ty)
             {
                 self.effects.mutable.insert(index);
                 let element = types.blood(item)?;

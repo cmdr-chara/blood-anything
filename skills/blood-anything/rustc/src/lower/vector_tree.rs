@@ -477,6 +477,60 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only a Box update or a shared snapshot consumed by a direct call
     // can pass through the private representation. A mutable projection
     // into a temporary would discard the caller's write.
+    // The place behind a mutable branch borrow already stores packed rows
+    // when its final projection is a binary edge field: node children are
+    // rows in the struct representation, while wrapper roots and plain
+    // locals keep the materialized option.
+    pub(super) fn rows_represented_place(&self, arg: &Expr<'tcx>) -> bool {
+        let place = if let E::AddrOf(_, _, inner) = arg.kind {
+            inner
+        } else {
+            arg
+        };
+        let E::Field(base, field) = place.kind else {
+            return false;
+        };
+        let node = self.check.expr_ty_adjusted(base).peel_refs();
+        self.program.types.binary_edge(node, field.name).is_some()
+    }
+
+    // The edge field is the direct target of a mutable borrow passed as a
+    // call argument whose parameter is representationally the packed rows:
+    // the rows place must reach the callee untouched, since the writeback
+    // discipline of mutable parameters is the propagation channel.
+    pub(super) fn rows_param_borrow(&self, edge: &Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(edge.hir_id);
+        let Some((_, hir::Node::Expr(parent))) = parents.next() else {
+            return false;
+        };
+        if !matches!(parent.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, target)
+            if target.hir_id == edge.hir_id)
+        {
+            return false;
+        }
+        let Some((_, hir::Node::Expr(call))) = parents.next() else {
+            return false;
+        };
+        let E::Call(fun, cargs) = call.kind else {
+            return false;
+        };
+        let Some(position) = cargs.iter().position(|arg| arg.hir_id == parent.hir_id) else {
+            return false;
+        };
+        let ty::FnDef(id, fn_args) = self.check.expr_ty(fun).kind() else {
+            return false;
+        };
+        // The callee parameter must be an exact mutable branch borrow in the
+        // caller's own instantiation: a shared reference cannot propagate
+        // the rows writeback and is not the same representation.
+        let sig = self.tcx.fn_sig(*id).instantiate(self.tcx, fn_args.skip_binder());
+        let sig = sig.skip_binder();
+        let Some(input) = sig.inputs().get(position) else {
+            return false;
+        };
+        self.program.types.branch_rows_mut(*input).is_some()
+    }
+
     fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
         if self.expr_local(base).is_none() {
             return false;
@@ -506,37 +560,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
                         })
             }
-            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _) => {
-                // The edge rows borrowed mutably straight into a call whose
-                // parameter is representationally the rows themselves: the
-                // writeback discipline of mutable parameters is exact, since
-                // the field already stores the same rows.
-                let Some((_, hir::Node::Expr(call))) = parents.next() else {
-                    return false;
-                };
-                let E::Call(fun, cargs) = call.kind else {
-                    return false;
-                };
-                let Some(position) = cargs.iter().position(|arg| arg.hir_id == parent.hir_id)
-                else {
-                    return false;
-                };
-                let ty::FnDef(id, fn_args) = self.check.expr_ty(fun).kind() else {
-                    return false;
-                };
-                let sig = self
-                    .tcx
-                    .fn_sig(*id)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .skip_binder();
-                let Some(input) = sig.inputs().get(position) else {
-                    return false;
-                };
-                // Recognition is structural on the identity instantiation:
-                // the rows shape of the parameter does not depend on how
-                // the caller instantiates the tree payload.
-                self.program.types.branch_rows(*input).is_some()
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _)
+                if matches!(parent.kind, E::AddrOf(_, _, target) if target.hir_id == edge.hir_id) =>
+            {
+                self.rows_param_borrow(edge)
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => {
                 if let Some(cursor) = self.branch_destination(parent) {

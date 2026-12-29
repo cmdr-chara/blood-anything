@@ -4533,6 +4533,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut setup = Vec::new();
         let mut values = Vec::new();
         let mut uninit_writebacks = Vec::new();
+        let mut rows_writebacks: Vec<(String, String, String)> = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
             if function.byte_cursor_input == Some(index) {
@@ -4732,6 +4733,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                 slice
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
                 self.byte_buffer_cast_arg(arg)?
+            } else if function.effects.mutable.contains(&index)
+                && let Some((tree, item)) = declared
+                    .get(index)
+                    .and_then(|ty| self.program.types.branch_rows_mut(*ty))
+                && !self.rows_represented_place(arg)
+            {
+                // The callee parameter is representationally packed rows, but
+                // this place stores the materialized Option<Box>: the mutable
+                // borrow converts across the boundary. Extraction is exact
+                // because rows empty is None and packing a none is empty rows;
+                // the restore opens the rows back into the same option shape.
+                let place_expr = if let E::AddrOf(_, _, inner) = arg.kind {
+                    inner
+                } else {
+                    arg
+                };
+                let serial = arg.hir_id.local_id.as_u32();
+                let conv = self.unique_local(format!("baRowsConv{serial}"));
+                let place = self.expr(place_expr)?;
+                let opt_ty = self.check.expr_ty(place_expr);
+                let Some((_, place_item)) = self.program.types.branch_rows(opt_ty) else {
+                    return Err("branch rows boundary of an unrecognized place".into());
+                };
+                if place_item != item && !matches!(item.kind(), ty::Param(_)) {
+                    return Err("branch rows boundary item mismatch".into());
+                }
+                let item_text = self.ty(place_item)?;
+                let opt_text = self.ty(opt_ty)?;
+                let pack = tree.pack.clone();
+                let open = tree.open.clone();
+                setup.push(format!(
+                    "let {conv} = {pack}<{item_text}>(move std.mem.replace(mut {place}, {opt_text}.None))"
+                ));
+                rows_writebacks.push((place, format!("{open}<{item_text}>(mut {conv})"), conv.clone()));
+                conv
             } else if key.array_view(index)
                 && function.effects.mutable.contains(&index)
                 && let Some(place) = self.mutable_array_try_into_view(arg)?
@@ -5228,6 +5264,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(name.clone(), function.component_body.clone());
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        if !rows_writebacks.is_empty() {
+            let mut lines = setup.clone();
+            lines.push(format!("let baRowsResult = {invocation}"));
+            for (place, open_expr, _) in rows_writebacks {
+                lines.push(format!("{place} = {open_expr}"));
+            }
+            lines.push("baRowsResult".into());
+            return Ok(block(&lines));
+        }
         if !uninit_writebacks.is_empty() {
             let result = self.unique_local(format!("baOutResult{}", values.len()));
             let mut lines = setup;
