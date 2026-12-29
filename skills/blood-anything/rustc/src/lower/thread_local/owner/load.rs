@@ -1,4 +1,4 @@
-//! Reading the original key creates a fresh strong reference.
+//! Transfer the owned result of a read from the original thread-local key.
 use super::*;
 use crate::program::direct_tail;
 
@@ -8,6 +8,7 @@ enum Access {
     Shared,
     Optional,
     Upgrade { optional: bool },
+    Cloned { method: DefId, optional: bool },
     Insert(Initializer),
 }
 
@@ -31,8 +32,21 @@ impl ThreadLoad {
         output: Ty<'tcx>,
     ) -> Option<Self> {
         let optional = types.option_payload(output);
-        types.rc_target(optional.unwrap_or(output))?;
+        let item = optional.unwrap_or(output);
         let tcx = types.tcx;
+        // Keep value-only records on the existing record service. An
+        // opaque owner may require arbitrary Clone and Drop implementations.
+        if types.rc_target(item).is_none()
+            && (!matches!(item.kind(), ty::Adt(def, _) if !def.is_union())
+                || output.has_non_region_param()
+                || output.has_escaping_bound_vars()
+                || !output.needs_drop(
+                    tcx,
+                    ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id),
+                ))
+        {
+            return None;
+        }
         let output = tcx.erase_and_anonymize_regions(output);
         let mut callee = None;
         let mut seen = HashSet::new();
@@ -91,7 +105,11 @@ impl ThreadLoad {
         if let Access::Upgrade { .. } = self.access {
             return self.strong_ticket(types, true);
         }
-        owner_type(types, self.key, self.access == Access::Optional)
+        let optional = matches!(
+            self.access,
+            Access::Optional | Access::Cloned { optional: true, .. }
+        );
+        owner_type(types, self.key, optional)
     }
 
     // A setter on this same key takes a Weak ticket. The upgraded Rc
@@ -109,8 +127,8 @@ impl ThreadLoad {
     }
 }
 
-// Only the standard Rc/Option clone or a proven Weak upgrade may retain
-// the original owner. A custom clone can have other observable effects.
+// Only the standard Rc/Option clone or a proven Weak upgrade can use a
+// retain operation. Other clones must execute with the original guard.
 fn prove_load<'tcx>(
     types: &Types<'tcx>,
     check: &TypeckResults<'tcx>,
@@ -139,7 +157,10 @@ fn prove_load<'tcx>(
     if !unchanged(tcx, check, cloned) {
         return None;
     }
-    if let Some(rc) = types.option_payload(output)
+    let optional = types.option_payload(output);
+    let strong = types.rc_target(optional.unwrap_or(output)).is_some();
+    if strong
+        && let Some(rc) = optional
         && let Some(access) = weak_slot(types, check, cell_ty, handle, cloned, rc)
     {
         return Some(access);
@@ -157,6 +178,36 @@ fn prove_load<'tcx>(
         }
         _ => return None,
     };
+    if !strong {
+        let E::MethodCall(_, target, [], _) = source.kind else {
+            return None;
+        };
+        let stored = types.cell_guard_payload(check, source, cell_ty, "borrow")?;
+        if !matches!(target.kind, E::Path(ref path) if check.qpath_res(path, target.hir_id) == Res::Local(handle))
+            || !crate::program::builtin_reborrow(check.expr_adjustments(target))
+            || !tcx.closure_captures(closure.def_id).is_empty()
+            || !check.expr_adjustments(callback).is_empty()
+            || tcx.erase_and_anonymize_regions(stored) != output
+            || !matches!(*check.expr_ty_adjusted(source).kind(), ty::Ref(_, ty, hir::Mutability::Not) if ty == stored)
+        {
+            return None;
+        }
+        let instance = ty::Instance::try_resolve(
+            tcx,
+            ty::TypingEnv::fully_monomorphized(),
+            tcx.lang_items().clone_fn()?,
+            tcx.mk_args(&[output.into()]),
+        )
+        .ok()??;
+        let method = instance.def_id();
+        if track_caller(tcx, method) {
+            return None;
+        }
+        return Some(Access::Cloned {
+            method,
+            optional: optional.is_some(),
+        });
+    }
     if direct {
         if check.expr_adjustments(source).iter().any(|adj| {
             !matches!(
@@ -489,6 +540,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (prefix, insert) = match proof.access {
             Access::Direct => ("BaThreadRetain".into(), None),
             Access::Upgrade { .. } => ("BaThreadUpgrade".into(), None),
+            Access::Cloned { .. } => ("BaThreadClone".into(), None),
             Access::Insert(Initializer::Default) => {
                 ("BaThreadDefault".into(), Some("insert_default".into()))
             }
@@ -508,20 +560,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.unique_local(service.clone()) != service {
             return Err("thread-local service name collision".into());
         }
-        if let Access::Upgrade { optional } = proof.access {
-            let owner = proof.strong_ticket(&self.program.types, false);
+        if matches!(proof.access, Access::Upgrade { .. } | Access::Cloned { .. }) {
+            let types = &self.program.types;
             let source = self.tcx.def_path_str(key);
-            let operation = if optional {
-                "as_ref().and_then(Weak::upgrade)"
-            } else {
-                "upgrade()"
+            let (operation, read, owner, release) = match proof.access {
+                Access::Cloned { method, .. } => (
+                    format!("clone() via {}", self.tcx.def_path_str(method)),
+                    "clone_owned",
+                    owner_type(types, key, false),
+                    " -> bool",
+                ),
+                Access::Upgrade { optional } => (
+                    if optional {
+                        "as_ref().and_then(Weak::upgrade)"
+                    } else {
+                        "upgrade()"
+                    }
+                    .to_owned(),
+                    "upgrade",
+                    proof.strong_ticket(types, false),
+                    "",
+                ),
+                _ => unreachable!(),
             };
+            let result = proof.output(types);
             let decl = format!(
                 "pub service {service} {{
     // {source}.with(|cell| cell.borrow().{operation})
     // Release the guard before returning. Outer None means unwind.
-    fn upgrade() -> Option<Option<{owner}>>;
-    fn release(move value: {owner});
+    fn {read}() -> Option<{result}>;
+    fn release(move value: {owner}){release};
 }}"
             );
             self.program
@@ -532,7 +600,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .or_insert(decl);
             self.effects.needs.insert(service.clone());
             return Ok(Some(format!(
-                "(match move {service}.upgrade() {{ .Some(v) => move v, .None => {{ assert false }} }})"
+                "(match move {service}.{read}() {{ .Some(v) => move v, .None => {{ assert false }} }})"
             )));
         }
         let owner = owner_type(&self.program.types, key, false);

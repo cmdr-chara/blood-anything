@@ -2934,6 +2934,118 @@ pub fn loan(token: u64, mode: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "opaque_field_host.rs",
                             ["loan", "lend_field", "release_field"])
 
+    def test_thread_local_owned_clone(self):
+        source = r"""
+use std::{cell::{Cell, RefCell}, rc::Rc};
+pub struct Payload {
+    data: Vec<u8>,
+    shared: Rc<Cell<i32>>,
+    copy: bool,
+}
+impl Clone for Payload {
+    fn clone(&self) -> Self {
+        let busy = RAW.with(|r| r.try_borrow_mut().is_err());
+        let other = MAYBE.with(|r| r.try_borrow_mut().is_err());
+        EVENTS.with_borrow_mut(|e| e.push((1, busy, other)));
+        self.shared.set(self.shared.get() + 1);
+        if FAIL.get() == 1 { panic!("clone") }
+        let mut data = self.data.clone();
+        data.push(255);
+        Self { data, shared: self.shared.clone(), copy: true }
+    }
+}
+impl Drop for Payload {
+    fn drop(&mut self) {
+        if self.copy {
+            let busy = RAW.with(|r| r.try_borrow_mut().is_err());
+            let other = MAYBE.with(|r| r.try_borrow_mut().is_err());
+            EVENTS.with_borrow_mut(|e| e.push((2, busy, other)));
+            if FAIL.get() == 2 { panic!("drop") }
+        }
+    }
+}
+pub struct Decoy(Vec<u8>);
+impl Decoy { fn clone(&self) -> Self { panic!("decoy") } }
+thread_local! {
+    static EVENTS: RefCell<Vec<(u8,bool,bool)>> = const { RefCell::new(Vec::new()) };
+    static FAIL: Cell<i32> = const { Cell::new(0) };
+    static RAW: RefCell<Payload> = RefCell::new(Payload {
+        data: vec![0, 41], shared: Rc::new(Cell::new(0)), copy: false
+    });
+    static MAYBE: RefCell<Option<Payload>> = const { RefCell::new(None) };
+    static OTHER: RefCell<Decoy> = RefCell::new(Decoy(vec![]));
+}
+pub fn direct<T: Copy>(_tag: T) -> Payload { RAW.with(|r| r.borrow().clone()) }
+pub fn first() -> Payload { direct(1u8) }
+pub fn second() -> Payload { first() }
+pub fn optional() -> Option<Payload> { MAYBE.with(|r| r.borrow().clone()) }
+pub fn custom() -> Decoy { OTHER.with(|r| r.borrow().clone()) }
+pub fn external(p: &RefCell<Payload>) -> Payload { RAW.with(|_| p.borrow().clone()) }
+pub fn exclusive() -> Payload { RAW.with(|r| r.borrow_mut().clone()) }
+pub fn effect() -> Payload { RAW.with(|r| { FAIL.set(1); r.borrow().clone() }) }
+pub fn discarded() { drop(second()); }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("direct", "first", "second", "optional"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("custom", "exclusive", "external", "effect", "discarded"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "direct")
+        self.assertIsNone(direct["todo"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(op: i32) -> u64 = "acquire_clone"
+    fn release(token: u64) -> bool = "release_clone"
+}
+"""]
+        raw, = functions["direct"]["needs"]
+        optional, = functions["optional"]["needs"]
+        for index, service in enumerate((raw, optional)):
+            owner = service.replace("BaThreadClone", "BaOpaqueThreadOwner")
+            result = f"Option<{owner}>" if index else owner
+            wrap = f"move {owner} {{ ticket: token }}"
+            if index:
+                wrap = f"if token == 0u64 {{ .None }} else {{ .Some({wrap}) }}"
+            bridge.append(f"""
+layer Read{index}: {service} needs {{ Host }} {{
+    fn clone_owned() -> Option<{result}> {{
+        let token = Host.acquire({index})
+        if token == 1u64 {{ return .None }}
+        let v: {result} = {wrap}
+        .Some(move v)
+    }}
+    fn release(move value: {owner}) -> bool {{
+        let {owner} {{ ticket: token }} = move value
+        Host.release(token)
+    }}
+}}""")
+        bridge.append(f"""
+@export("clone_read")
+pub fn clone_read(mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Read0, Read1 }} {{
+            if mode == 4 {{
+                match move optional() {{
+                    .Some(v) => {{ assert fail == 0; assert {optional}.release(move v); 1 }},
+                    .None => 0
+                }}
+            }} else {{
+                let v = if mode == 0 {{ direct<u8>(move 1u8) }}
+                    else if mode == 1 {{ {direct["name"]}(1u8) }}
+                    else if mode == 2 {{ first() }} else {{ second() }}
+                assert fail == 0
+                assert {raw}.release(move v)
+                1
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "clone_tls_host.rs",
+                            ["clone_read", "acquire_clone", "release_clone"])
+
     def test_thread_local_weak_read(self):
         source = r"""
 use std::{cell::RefCell,rc::{Rc,Weak}};
