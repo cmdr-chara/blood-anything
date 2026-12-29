@@ -4608,6 +4608,111 @@ pub fn project(token: u64, mode: i32, index: u64) -> u64 {{
         self.run_owner_host(source, "\n".join(bridge), "dynamic_field_host.rs",
                             ["project", "select_atom", "cast_atom", "finish_atom"])
 
+    def test_dynamic_predicate(self):
+        source = r"""
+#![allow(dead_code)]
+use std::rc::Rc;
+pub trait Labels {
+    fn name(&self) -> &str;
+    fn aliases(&self) -> &[&'static str];
+    #[track_caller] fn tracked(&self) -> &str;
+}
+pub enum Kind {
+    Empty,
+    Label(Rc<dyn Labels>),
+    Other(Rc<dyn Labels>),
+}
+const SPECIAL: &str = "λ\0a";
+pub fn matches_label<T: Copy>(value: &Kind, key: &str, _tag: T) -> bool {
+    match value {
+        Kind::Label(o) => o.name() == key || o.aliases().contains(&key),
+        _ => false,
+    }
+}
+pub fn middle(value: &Kind, key: &str) -> bool { matches_label(value, key, 3u8) }
+pub fn outer(value: &Kind, key: &str) -> bool { middle(value, key) }
+pub fn fixed(value: &Kind) -> bool { outer(value, SPECIAL) }
+pub fn alternate(value: &Kind, key: &str) -> bool {
+    let Kind::Other(x) = value else { return true; };
+    !(key == x.name()) && x.aliases().contains(&key)
+}
+pub fn tracked(value: &Kind, key: &str) -> bool {
+    match value { Kind::Label(x) => x.tracked() == key, _ => false }
+}
+pub fn effect(value: &Kind, key: &str) -> bool {
+    match value { Kind::Label(x) => x.name() == key, _ => { println!("miss"); false } }
+}
+pub fn guard(value: &Kind, key: &str) -> bool {
+    match value { Kind::Label(x) if !key.is_empty() => x.name() == key, _ => false }
+}
+pub fn foreign(value: &Kind, other: &Rc<dyn Labels>, key: &str) -> bool {
+    match value { Kind::Label(_) => other.name() == key, _ => false }
+}
+pub fn impure(value: &Kind, key: &str) -> bool {
+    match value { Kind::Label(x) => x.name() == { println!("read"); key }, _ => false }
+}
+pub fn wrong(_a: &Kind, b: &Kind, key: &str) -> bool { outer(b, key) }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("matches_label", "middle", "outer", "fixed", "alternate"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("tracked", "effect", "guard", "foreign", "impure", "wrong"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "matches_label"]
+        self.assertIsNone(instance["todo"])
+        service, = functions["matches_label"]["needs"]
+        for item in (instance, functions["middle"], functions["outer"], functions["fixed"]):
+            self.assertEqual(item["needs"], [service])
+        code = (self.port / "port.blood").read_text()
+        kind = re.search(r"fn fixed\(value: (\w+)", code)[1]
+        bridge = [r"""
+namespace baport
+extern service Host {
+    fn test_label(token: u64, op: i32, key: i32) -> i32 = "test_label"
+}
+fn key_id(key: str) -> i32 {
+    if key == "λ\u{0}a" { 0 } else if key == "" { 1 }
+    else if key == "other" { 2 } else { assert false }
+}
+"""]
+        for name, layer, select in (("matches_label", "Name", 0), ("alternate", "Other", 1)):
+            provider, = functions[name]["needs"]
+            bridge.append(f"""
+layer {layer}Layer: {provider} needs {{ Host }} {{
+    fn select(token: u64) -> bool {{ Host.test_label(token, {select}, -1) == 1 }}
+    fn test0(token: u64, key: str) -> bool {{
+        let result = Host.test_label(token, 2, key_id(key))
+        assert result >= 0
+        result == 1
+    }}
+    fn test1(token: u64, key: str) -> bool {{
+        let result = Host.test_label(token, 3, key_id(key))
+        assert result >= 0
+        result == 1
+    }}
+}}""")
+        bridge.append(f"""
+@export("run_label")
+pub fn run_label(token: u64, mode: i32, index: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ NameLayer, OtherLayer }} {{
+            let value = {kind} {{ token: token }}
+            let key = if index == 0 {{ "λ\\u{{0}}a" }} else if index == 1 {{ "" }} else {{ "other" }}
+            let result = if mode == 0 {{ matches_label<u8>(value, key, move 3u8) }}
+            else if mode == 1 {{ {instance["name"]}(value, key, 3u8) }}
+            else if mode == 2 {{ middle(value, key) }}
+            else if mode == 3 {{ outer(value, key) }}
+            else if mode == 4 {{ fixed(value) }}
+            else {{ alternate(value, key) }}
+            if result {{ 1 }} else {{ 0 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "dynamic_predicate_host.rs",
+                            ["run_label", "test_label"])
+
     def test_dynamic_lookup(self):
         source = r"""
 #![allow(dead_code)]
