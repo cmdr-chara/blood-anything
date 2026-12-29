@@ -6,17 +6,17 @@ import tempfile
 import unittest
 
 BA = pathlib.Path(__file__).parent.parent
-ITPOS = pathlib.Path("/tmp/itpos")
+sys.path.insert(0, str(pathlib.Path(__file__).parent))
+import fixture_iterwit
 
 
 def installed():
-    return pathlib.Path("/home/ubuntu/.local/ba-tools-023/blood").exists()
+    import shutil
+    return shutil.which("blood") is not None
 
 
 def blood_env():
-    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-    env["PATH"] = "/home/ubuntu/.local/ba-tools-023:" + env.get("PATH", "")
-    return env
+    return dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
 
 
 def translate(source, out):
@@ -37,10 +37,11 @@ class IterwitPositiveForwardingTest(unittest.TestCase):
     must all check and match the Rust oracles natively. No conditional."""
 
     def test_direct_generic_specialization_and_callers(self):
-        if not installed() or not (ITPOS / "Cargo.toml").exists():
-            self.skipTest("requires blood and the isolated positive fixture")
+        if not installed():
+            self.skipTest("requires blood")
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="itpos"))
-        out = translate(ITPOS / "Cargo.toml", tmp / "out")
+        crate = fixture_iterwit.materialize_itpos(tmp)
+        out = translate(crate / "Cargo.toml", tmp / "out")
         port = (out / "port.blood").read_text()
         self.assertIn("impl BaTrait_Itertools<u64> for CopyIt", port,
                       "forwarding witness must be emitted with complete coverage")
