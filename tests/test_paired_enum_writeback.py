@@ -32,7 +32,24 @@ impl Either {
             (slot, other) => *slot = other.duplicate(),
         }
     }
+    pub fn bump(&mut self) {
+        match *self {
+            Self::Left(ref mut p) => bump_item(p, 2),
+            Self::Right(ref mut p) => bump_item(p, 3),
+        }
+    }
+    pub fn bump_escape<'a>(&'a mut self, slot: &mut Option<&'a mut Item>) {
+        match *self {
+            Self::Left(ref mut p) => no_capture(p, slot),
+            Self::Right(ref mut p) => no_capture(p, slot),
+        }
+    }
 }
+pub fn bump_item(item: &mut Item, extra: u32) {
+    item.0 += 1;
+    item.0 += extra;
+}
+pub fn no_capture<'a>(_item: &'a mut Item, _slot: &mut Option<&'a mut Item>) {}
 pub fn run(x: u32, y: u32) -> u32 {
     let mut a = Either::Left(Item(x));
     let b = Either::Left(Item(y));
@@ -97,6 +114,12 @@ fn main() {
     v[0] = 1;
     assert_eq!((tick, v[1], bytes[0]), (1, 9, 8));
     assert!(std::panic::catch_unwind(|| run(3, 99)).is_err());
+    let mut left = Either::Left(Item(3));
+    left.bump();
+    assert!(matches!(left, Either::Left(Item(6))));
+    let mut right = Either::Right(Item(8));
+    right.bump();
+    assert!(matches!(right, Either::Right(Item(12))));
 }
 """
 
@@ -110,6 +133,14 @@ test "forward into old payload or replace whole destination" {
     Either_update(mut dst, src)
     assert match dst { .Right { field0: i } => i.field0 == 13, _ => false }
     assert match src { .Right { field0: i } => i.field0 == 4, _ => false }
+}
+test "non-paired enum payload forwarded to function" {
+    let left = Either.Left { field0: Item { field0: 3 } }
+    Either_bump(mut left)
+    assert match left { .Left { field0: item } => item.field0 == 6, _ => false }
+    let right = Either.Right { field0: Item { field0: 8 } }
+    Either_bump(mut right)
+    assert match right { .Right { field0: item } => item.field0 == 12, _ => false }
 }
 test "generic custom clone_from and specialized vector" {
     let item = Item { field0: 3 }
@@ -152,10 +183,10 @@ class PairedEnumWriteback(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
             for name in (
-                "Either_update", "run", "relay", "relay__std__vec__Vec_u8_", "call_relay", "update_vec",
+                "Either_update", "Either_bump", "run", "relay", "relay__std__vec__Vec_u8_", "call_relay", "update_vec",
             ):
                 self.assertIsNone(todos[name], name)
-            for name in ("guarded", "escape", "custom", "read_alias", "drop_pair"):
+            for name in ("guarded", "escape", "custom", "read_alias", "drop_pair", "Either_bump_escape"):
                 self.assertIsNotNone(todos[name], name)
             (port / "pair_test.blood").write_text(BLOOD)
             (port / "panic_test.blood").write_text("""namespace baport
@@ -166,7 +197,7 @@ test "forwarded mutation panics" { let result = run(3, 99) }
                 cwd=port, env=env, text=True,
             )
             self.assertTrue(json.loads(check)["ok"], check)
-            for case, passed, failed in (("pair", 2, 0), ("panic", 0, 1)):
+            for case, passed, failed in (("pair", 3, 0), ("panic", 0, 1)):
                 result = subprocess.run(
                     ["blood", "test", "--engine", "native", "--db", root / case, f"{case}_test.blood"],
                     cwd=port, env=env, text=True, capture_output=True,

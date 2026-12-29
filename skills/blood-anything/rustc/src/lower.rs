@@ -7603,17 +7603,28 @@ let {pair} = {value}[{at}].clone()
             _ => head,
         };
         let mut root = place;
-        while let E::Field(base, _) = root.kind {
-            let ty = self.check.expr_ty(base).peel_refs();
-            let def = ty.ty_adt_def()?;
-            if self.check.expr_ty_adjusted(base).peel_refs() != ty
-                || !def.is_struct()
-                || !def.did().is_local()
-                || def.has_dtor(self.tcx)
-            {
-                return None;
+        loop {
+            match root.kind {
+                E::Unary(UnOp::Deref, inner)
+                    if self.check.expr_ty(inner).is_ref()
+                        && self.check.expr_adjustments(inner).is_empty() =>
+                {
+                    root = inner;
+                }
+                E::Field(base, _) => {
+                    let ty = self.check.expr_ty(base).peel_refs();
+                    let def = ty.ty_adt_def()?;
+                    if self.check.expr_ty_adjusted(base).peel_refs() != ty
+                        || !def.is_struct()
+                        || !def.did().is_local()
+                        || def.has_dtor(self.tcx)
+                    {
+                        return None;
+                    }
+                    root = base;
+                }
+                _ => break,
             }
-            root = base;
         }
         let E::Path(ref head_path) = root.kind else {
             return None;
@@ -17533,6 +17544,115 @@ impl<'tcx> intravisit::Visitor<'tcx> for PanicAssertScan<'_, 'tcx> {
     }
 }
 
+impl<'tcx> WritebackScan<'_, 'tcx> {
+    fn whole_mutable_alias(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let mut current = expr;
+        loop {
+            match current.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => current = inner,
+                E::Path(ref path) => {
+                    return matches!(
+                        self.check.qpath_res(path, current.hir_id),
+                        Res::Local(id) if id == self.key
+                    );
+                }
+                E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, target) => {
+                    let mut place = target;
+                    loop {
+                        match place.kind {
+                            E::DropTemps(inner) | E::Use(inner, _) => {
+                                place = inner;
+                            }
+                            E::Unary(UnOp::Deref, inner)
+                                if self.check.expr_ty(inner).is_ref()
+                                    && self.check.expr_adjustments(inner).is_empty() =>
+                            {
+                                place = inner;
+                            }
+                            E::Path(ref path) => {
+                                return matches!(
+                                    self.check.qpath_res(path, place.hir_id),
+                                    Res::Local(id) if id == self.key
+                                );
+                            }
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    // A type can retain the loan only when the loan type itself occurs in
+    // its structure. Unresolved type parameters, projections and dynamic
+    // types are conservative because a later substitution or object payload
+    // can hide that structure. Lifetimes do not change the storage shape.
+    fn type_can_hold_loan(&self, ty: Ty<'tcx>, loan: Ty<'tcx>) -> bool {
+        let loan = self.check.tcx.erase_and_anonymize_regions(loan);
+        ty.walk().filter_map(|part| part.as_type()).any(|part| {
+            self.check.tcx.erase_and_anonymize_regions(part) == loan
+                || matches!(
+                    part.kind(),
+                    ty::Param(_) | ty::Alias(..) | ty::Dynamic(..) | ty::Foreign(..) | ty::Error(_)
+                )
+        })
+    }
+
+    // A mutable payload copy may be forwarded as a temporary loan when the
+    // callee cannot retain it: the alias is the whole argument, the formal
+    // input is exactly a mutable reference to the payload, no other input can
+    // store that loan type, and the result cannot carry it back out.
+    fn forwarding_call_arguments(
+        &self,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Vec<bool>> {
+        let ty::FnDef(id, fn_args) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let signature = self.check.tcx.instantiate_bound_regions_with_erased(
+            self.check
+                .tcx
+                .fn_sig(id)
+                .instantiate(self.check.tcx, fn_args.skip_binder())
+                .skip_normalization(),
+        );
+        if signature.inputs().len() != args.len() {
+            return None;
+        }
+        let key_ty = self.check.instantiate(self.check.node_type(self.key));
+        let ty::Ref(_, payload, hir::Mutability::Mut) = *key_ty.kind() else {
+            return None;
+        };
+        if self.type_can_hold_loan(signature.output(), key_ty) {
+            return None;
+        }
+        let mut forwarded = Vec::new();
+        let mut found = false;
+        for (input, arg) in signature.inputs().iter().zip(args) {
+            if self.whole_mutable_alias(arg) {
+                let ty::Ref(_, expected, hir::Mutability::Mut) = *input.kind() else {
+                    return None;
+                };
+                if self.check.tcx.erase_and_anonymize_regions(expected)
+                    != self.check.tcx.erase_and_anonymize_regions(payload)
+                {
+                    return None;
+                }
+                found = true;
+                forwarded.push(true);
+            } else {
+                if self.type_can_hold_loan(*input, key_ty) {
+                    return None;
+                }
+                forwarded.push(false);
+            }
+        }
+        found.then_some(forwarded)
+    }
+}
+
 impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         match e.kind {
@@ -17546,6 +17666,17 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                     && self.check.qpath_res(path, base.hir_id) == Res::Local(self.key) =>
             {
                 self.allowed.insert(base.hir_id);
+            }
+            E::Call(fun, args) => {
+                if let Some(forwarded) = self.forwarding_call_arguments(fun, args) {
+                    self.visit_expr(fun);
+                    for (arg, forwarded) in args.iter().zip(forwarded) {
+                        if !forwarded {
+                            self.visit_expr(arg);
+                        }
+                    }
+                    return;
+                }
             }
             E::AddrOf(_, _, target) => {
                 let mut nested = KeyUseScan {
