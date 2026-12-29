@@ -63,34 +63,35 @@ impl Iterator for PanicIt {
     }
 }
 
-// Overrides zip: any use through the generic constructor must be refused
-// at instantiation because the construction state would not match.
-pub struct OverrideIt {
-    data: Vec<u64>,
+// Non-fused: after one None the iterator resumes yielding. Zip must not
+// latch the None - the default next polls the left side again.
+pub struct ResumeIt {
     pos: usize,
 }
-impl OverrideIt {
-    pub fn new(data: Vec<u64>) -> Self { OverrideIt { data, pos: 0 } }
+impl ResumeIt {
+    pub fn new() -> Self { ResumeIt { pos: 0 } }
 }
-impl Iterator for OverrideIt {
+impl Iterator for ResumeIt {
     type Item = u64;
     fn next(&mut self) -> Option<u64> {
-        if self.pos < self.data.len() {
-            let v = self.data[self.pos];
-            self.pos += 1;
-            Some(v)
-        } else {
-            None
-        }
-    }
-    fn zip<U: IntoIterator>(self, other: U) -> std::iter::Zip<Self, U::IntoIter> {
-        std::iter::Zip::new_placeholder_for_override_test_never_called(self, other.into_iter())
+        let v = match self.pos {
+            0 => Some(10),
+            1 => None,
+            2 => Some(30),
+            _ => None,
+        };
+        self.pos += 1;
+        v
     }
 }
-
 
 pub fn zip_paths<I: Iterator<Item = u64>, J: IntoIterator<Item = u64>>(i: I, j: J) -> std::iter::Zip<I, J::IntoIter> {
     i.zip(j)
+}
+
+// One intermediate generic level: instantiation must propagate through it.
+pub fn zip_middle<I: Iterator<Item = u64>, J: IntoIterator<Item = u64>>(i: I, j: J) -> std::iter::Zip<I, J::IntoIter> {
+    zip_paths(i, j)
 }
 
 pub fn drive_order() -> u64 {
@@ -126,6 +127,28 @@ pub fn drive_two_callers() -> u64 {
     total
 }
 
+pub fn drive_resume() -> u64 {
+    let left = ResumeIt::new();
+    let right = CountIt::new(vec![1, 2, 3, 4, 5]);
+    let mut z = zip_paths(left, right);
+    let mut acc = 0u64;
+    for _ in 0..4 {
+        if let Some((a, b)) = z.next() { acc += a * 100 + b; } else { acc += 1_000_000; }
+    }
+    acc
+}
+
+pub fn drive_two_level() -> u64 {
+    let left = CountIt::new(vec![4, 5]);
+    let right = CountIt::new(vec![6, 7]);
+    let mut z = zip_middle(left, right);
+    let mut acc = 0u64;
+    if let Some((a, b)) = z.next() { acc += a * 100 + b; }
+    if let Some((a, b)) = z.next() { acc += a * 100 + b; }
+    acc
+}
+
+
 pub fn drive_panic_mid() -> u64 {
     let left = PanicIt::new(vec![1, 2, 3, 4]);
     let right = CountIt::new(vec![9, 9, 9, 9]);
@@ -137,10 +160,46 @@ pub fn drive_panic_mid() -> u64 {
     acc
 }
 
+
+
+// Overrides zip: any use through the generic constructor must be refused
+// at instantiation because the construction state would not match.
+pub struct OverrideIt {
+    data: Vec<u64>,
+    pos: usize,
+}
+impl OverrideIt {
+    pub fn new(data: Vec<u64>) -> Self { OverrideIt { data, pos: 0 } }
+}
+impl Iterator for OverrideIt {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.pos < self.data.len() {
+            let v = self.data[self.pos];
+            self.pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+    fn zip<U: IntoIterator>(self, other: U) -> std::iter::Zip<Self, U::IntoIter> {
+        std::iter::Zip::new_placeholder_for_override_test_never_called(self, other.into_iter())
+    }
+}
+
+
+
 pub fn drive_override() -> u64 {
     let left = OverrideIt::new(vec![1]);
     let right = CountIt::new(vec![2]);
     let mut z = zip_paths(left, right);
+    if let Some((a, b)) = z.next() { a * 10 + b } else { 0 }
+}
+
+pub fn drive_override_two_level() -> u64 {
+    let left = OverrideIt::new(vec![1]);
+    let right = CountIt::new(vec![2]);
+    let mut z = zip_middle(left, right);
     if let Some((a, b)) = z.next() { a * 10 + b } else { 0 }
 }
 
@@ -161,6 +220,8 @@ fn main() {
         ("drive_right_short", drive_right_short),
         ("drive_two_callers", drive_two_callers),
         ("drive_panic_mid", drive_panic_mid),
+        ("drive_resume", drive_resume),
+        ("drive_two_level", drive_two_level),
     ];
     for (name, drive) in drives {
         match catch_unwind(AssertUnwindSafe(drive)) {
@@ -209,26 +270,9 @@ class ZipGenericOracleTest(unittest.TestCase):
             "        std::iter::zip(self, other)",
         )
         lib_src.write_text(lib_source)
-        # The oracle compiles only the positive drives; the negative items
-        # exist solely for the translation refusal pins.
-        positive = lib_source
-        for marker in ("pub struct OverrideIt", "pub fn drive_override", "pub fn drive_tra"):
-            start = positive.find(marker)
-            if start != -1:
-                # strip the item: structs end at the next item, functions too;
-                # crude but deterministic for this fixture layout.
-                pass
-        # Simpler: the negative items are contiguous tail sections; cut them.
-        cut = positive.find("pub struct OverrideIt")
-        end_cut = positive.find("pub fn zip_paths")
-        positive = positive[:cut] + positive[end_cut:]
-        # remove negative drives
-        for drive in ("pub fn drive_override", "pub fn drive_tra"):
-            at = positive.find(drive)
-            while at != -1:
-                close = positive.find("\n}\n", at)
-                positive = positive[:at] + positive[close + 3:]
-                at = positive.find(drive)
+        # The oracle compiles only the positive part: every negative item
+        # lives in the tail of the fixture after the override marker.
+        positive = lib_source[:lib_source.find("// Overrides zip:")]
         oracle_src = work / "oracle.rs"
         oracle_src.write_text(ORACLE_HEADER.replace('include!("lib.rs");', 'include!("positive.rs");'))
         (work / "positive.rs").write_text(positive)
@@ -245,7 +289,7 @@ class ZipGenericOracleTest(unittest.TestCase):
             if len(parts) < 3 or not parts[0].startswith("drive_"):
                 continue
             oracle[parts[0]] = (parts[1], int(parts[2]))
-        self.assertEqual(len(oracle), 4, oracle)
+        self.assertEqual(len(oracle), 6, oracle)
         kinds = {k: v[0] for k, v in oracle.items()}
         self.assertIn("panic", kinds.values())
         self.assertIn("value", kinds.values())
@@ -264,6 +308,7 @@ class ZipGenericOracleTest(unittest.TestCase):
         # carrying the random-access specialization must stay refused.
         self.assertIn("TODO drive_override", port)
         self.assertIn("TODO drive_tra", port)
+        self.assertIn("TODO drive_override_two_level", port)
 
         # End-to-end bitwise against the cargo oracle: the generic zip
         # construction, instantiation witness rows and consumption must
