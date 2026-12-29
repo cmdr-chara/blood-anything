@@ -480,66 +480,6 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A `?` inside an argument evaluation leaves the enclosing block early.
     // The boundary conversion cannot span such an exit because the place
     // would stay emptied while the caller still observes it.
-    // A never-typed expression anywhere in an argument diverges: panic!,
-    // unreachable! or a call to a diverging function. After divergence the
-    // writeback never runs, and whether the emptied state is observable
-    // depends on the host intercepting the panic — unproven, so the
-    // conversion is rejected. Detection is by rustc's never type, not by
-    // any macro or function name.
-    pub(super) fn has_never_expr(&self, expr: &Expr<'tcx>) -> bool {
-        struct NeverScan<'r, 't> {
-            check: &'r rustc_middle::ty::TypeckResults<'t>,
-            found: bool,
-        }
-        impl<'v, 'r, 't> intravisit::Visitor<'v> for NeverScan<'r, 't> {
-            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
-                if self.check.expr_ty_adjusted(expr).is_never() {
-                    self.found = true;
-                }
-                intravisit::walk_expr(self, expr);
-            }
-        }
-        let mut scan = NeverScan {
-            check: self.check.raw,
-            found: false,
-        };
-        intravisit::Visitor::visit_expr(&mut scan, expr);
-        scan.found
-    }
-
-    pub(super) fn has_try_desugar(&self, expr: &Expr<'tcx>) -> bool {
-        struct TryScan {
-            found: bool,
-        }
-        impl<'v> intravisit::Visitor<'v> for TryScan {
-            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
-                // `?` desugars to a match; explicit return/break/continue in
-                // an argument would escape with the place emptied exactly the
-                // same way. Closures cannot escape their own body, so their
-                // interiors are skipped.
-                if matches!(expr.kind, E::Closure(_)) {
-                    return;
-                }
-                if let E::Match(_, _, hir::MatchSource::TryDesugar(_)) = expr.kind {
-                    self.found = true;
-                }
-                if matches!(expr.kind, E::Ret(..) | E::Break(..) | E::Continue(..)) {
-                    self.found = true;
-                }
-                intravisit::walk_expr(self, expr);
-            }
-        }
-        let mut scan = TryScan { found: false };
-        // visit_expr on the expression itself: walk_expr alone would only
-        // descend into the children, missing a top-level `?` match.
-        intravisit::Visitor::visit_expr(&mut scan, expr);
-        scan.found
-    }
-
-    // The place behind a mutable branch borrow already stores packed rows
-    // when its final projection is a binary edge field: node children are
-    // rows in the struct representation, while wrapper roots and plain
-    // locals keep the materialized option.
     pub(super) fn rows_represented_place(&self, arg: &Expr<'tcx>) -> bool {
         let place = if let E::AddrOf(_, _, inner) = arg.kind {
             inner
