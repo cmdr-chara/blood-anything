@@ -12168,6 +12168,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let comma = format!(", {name}<");
                 let angle = format!("<{name}<");
                 definitions.iter().any(|text| text.contains(&comma) || text.contains(&angle))
+                    || bodies.values().any(|text| text.contains(&comma) || text.contains(&angle))
             }))
             && let Some(enumerate) = &enumerate_type
             && let Some(implementation) = enumerate_iterator_implementation(tcx, &name, enumerate, &operations)
