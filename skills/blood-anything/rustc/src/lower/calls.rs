@@ -4233,7 +4233,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        if let Some(operation) = &function.rc_dispatch {
+        if let Some(slots) = &function.rc_slots {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].rc_slots.as_ref()
+                    .is_some_and(|caller| caller.forwards(slots, key.id, args))
+            {
+                return Err("unproved shared record receiver".into());
+            }
+        } else if let Some(operation) = &function.rc_dispatch {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].rc_dispatch.as_ref()
                     .is_some_and(|caller| caller.forwards(operation, key.id, args))
@@ -13377,6 +13384,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(slots) = &self.program.functions[&self.key].rc_slots
+            && let Some(op) = slots.operations.get(&e.hir_id)
+        {
+            return self.rc_slot(op);
+        }
         if !self.chunk_origins.is_empty()
             && let [base] = args
             && let Some(offset) = self.chunk_offset(e, receiver, base)

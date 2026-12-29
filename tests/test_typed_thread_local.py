@@ -1168,6 +1168,157 @@ pub fn dispatch(mode: i32, n: i32) -> i32 {
         self.run_owner_host(source, bridge, "rc_dispatch_host.rs",
                             ["dispatch", "acquire_guard", "execute", "release_guard"])
 
+    def test_shared_record_operations(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+#[derive(Clone)]
+struct Stream {
+    index: Rc<Cell<usize>>,
+    expected: Rc<Vec<u8>>,
+    data: Rc<RefCell<Vec<u8>>>,
+    misses: Rc<RefCell<Vec<u8>>>,
+}
+impl Stream {
+    fn record<T: Copy>(&mut self, x: u8, _tag: T) -> Result<u8, u8> {
+        self.data.borrow_mut().push(x);
+        let i = self.index.get();
+        let Some(next) = self.expected.get(i).cloned() else {
+            self.misses.borrow_mut().push(255);
+            return Err(19);
+        };
+        self.index.set(i + 1);
+        if x != next { self.misses.borrow_mut().push(next); }
+        if x == 7 { panic!("committed byte"); }
+        Ok(next)
+    }
+    fn rest(&self) -> usize { self.expected.len() - self.index.get() }
+    fn bytes(&self) -> Vec<u8> { self.data.borrow().clone() }
+}
+fn middle(s: &mut Stream, x: u8) -> Result<u8, u8> { s.record(x, 0i32) }
+fn outer(s: &mut Stream, x: u8) -> Result<u8, u8> { middle(s, x) }
+
+struct Source { byte: u8 }
+impl Source {
+    fn pure(&self) -> u8 { self.byte }
+    fn checked(&self) -> u8 { assert!(self.byte != 0); self.byte }
+    fn effect(&self) -> u8 { indirect(self.byte) }
+}
+thread_local! { static COUNT: Cell<u8> = Cell::new(0); }
+fn indirect(x: u8) -> u8 { COUNT.with(|c| c.set(x)); x }
+fn ok(s: &Stream, input: Source) { s.data.borrow_mut().push(input.pure()); }
+fn checked_push(s: &Stream, x: u8) {
+    let input = Source { byte: x };
+    s.data.borrow_mut().push(input.checked());
+}
+fn side(s: &Stream, input: Source) { s.data.borrow_mut().push(input.effect()); }
+fn reentrant(s: &Stream) { s.data.borrow_mut().push(s.misses.borrow()[0]); }
+fn overlap(s: &Stream) -> ((), Vec<u8>) { (s.data.borrow_mut().push(5), s.misses.borrow().clone()) }
+fn moved(s: &mut Stream) { s.data = s.misses.clone(); }
+fn escapes(s: &Stream) -> Rc<RefCell<Vec<u8>>> { s.data.clone() }
+fn hidden(s: &Stream) -> usize { let read = || s.index.get(); read() }
+fn observed(s: &Stream) -> usize { s.index.get() + Rc::strong_count(&s.data) }
+struct Wrapper(Cell<usize>);
+impl std::ops::Deref for Wrapper {
+    type Target = Cell<usize>;
+    fn deref(&self) -> &Self::Target { COUNT.set(2); &self.0 }
+}
+struct Wrapped { a: Rc<Wrapper>, b: Rc<Cell<usize>> }
+fn coercion(s: &Wrapped) -> usize { s.b.get() + s.a.get() }
+trait Shadow { fn get(&self) -> usize; }
+impl Shadow for Rc<Cell<u32>> { fn get(&self) -> usize { panic!("trait") } }
+struct Shadowed { a: Rc<Cell<u32>>, b: Rc<Cell<usize>> }
+fn via_trait(s: &Shadowed) -> usize { s.a.get() }
+struct Mimic;
+impl Mimic { fn get(&self) -> usize { panic!("custom") } }
+struct Fake { a: Rc<Mimic>, b: Rc<Cell<usize>> }
+fn fake(s: &Fake) -> usize { s.b.get() + s.a.get() }
+struct Dropped;
+impl Drop for Dropped { fn drop(&mut self) { COUNT.set(1); } }
+struct Owned { a: Rc<RefCell<Vec<Dropped>>>, b: Rc<Cell<usize>> }
+fn drop_value(s: &Owned, v: Dropped) { s.a.borrow_mut().push(v); }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("Stream::record", "Stream::rest", "Stream::bytes", "middle", "outer", "ok"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("side", "reentrant", "overlap", "moved", "escapes", "hidden", "observed",
+                     "fake", "drop_value", "coercion", "via_trait"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertIn("effectful argument", functions["side"]["todo"])
+        instance, = [f for f in report["instances"] if f["rust"] == "Stream::record"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"fn Stream_rest\(this: (BaRcSlots\d+)\)", code)[1]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn op(token: u64, kind: i32, value: u64) -> i64 = "stream_op"
+}
+layer Position: OWNERAt0Get needs { Host } {
+    fn run(token: u64) -> u64 { Host.op(token, 0, 0u64).to_u64() }
+}
+layer Advance: OWNERAt0Set needs { Host } {
+    fn run(token: u64, value: u64) { assert Host.op(token, 1, value) == 1i64 }
+}
+layer Count: OWNERAt1Len needs { Host } {
+    fn run(token: u64) -> u64 { Host.op(token, 2, 0u64).to_u64() }
+}
+layer Lookup: OWNERAt1Cloned needs { Host } {
+    fn run(token: u64, index: u64) -> Option<u8> {
+        let x = Host.op(token, 3, index)
+        if x < 0i64 { .None } else { .Some(x.to_u8()) }
+    }
+}
+layer Data: OWNERAt2Push needs { Host } {
+    fn available(token: u64) -> bool { Host.op(token, 4, 0u64) == 1i64 }
+    fn run(token: u64, value: u8) -> bool { Host.op(token, 5, value.to_u64()) == 1i64 }
+}
+layer Misses: OWNERAt3Push needs { Host } {
+    fn available(token: u64) -> bool { Host.op(token, 6, 0u64) == 1i64 }
+    fn run(token: u64, value: u8) -> bool { Host.op(token, 7, value.to_u64()) == 1i64 }
+}
+layer Snapshot: OWNERAt2Snapshot needs { Host } {
+    fn run(token: u64) -> Option<Vec<u8>> {
+        let n = Host.op(token, 8, 0u64)
+        if n < 0i64 { return .None }
+        let data: Vec<u8> = []
+        let i = 0u64
+        while i < n.to_u64() {
+            data.push(Host.op(token, 9, i).to_u8())
+            i += 1u64
+        }
+        .Some(move data)
+    }
+}
+@export("record_byte")
+pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
+    provide { Host } {
+        provide { Position, Advance, Count, Lookup, Data, Misses, Snapshot } {
+            let s = OWNER { token: token }
+            if mode == 5 { checked_push(s, x); return 0 }
+            if mode == 3 { return Stream_rest(s).to_i32() }
+            if mode == 4 {
+                let bytes = Stream_bytes(s)
+                let sum = 0i32
+                for b in bytes { sum += b.to_i32() }
+                return sum
+            }
+            let v: u8 = try {
+                if mode == 0 { Stream_record<i32>(mut s, x, move 0)? }
+                else if mode == 1 { SPECIAL(mut s, x, 0)? }
+                else { outer(mut s, x)? }
+            } catch { BaError0 { value: error } => error }
+            v.to_i32()
+        }
+    }
+}
+"""
+        bridge = bridge.replace("OWNER", owner).replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "rc_slots_host.rs", ["record_byte", "stream_op"])
+
     def test_one_shot_thread_adapters(self):
         source = r"""
 use std::cell::{Cell, RefCell};

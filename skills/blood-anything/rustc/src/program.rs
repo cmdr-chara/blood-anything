@@ -175,6 +175,7 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
+    pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
@@ -4571,6 +4572,17 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some(slots) = crate::lower::RcSlots::prove(types, body, ty)
+            {
+                self.params.push((name, slots.input(types)));
+                if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    self.effects.mutable.insert(index);
+                }
+                self.erased_borrows = true;
+                self.rc_slots = Some(slots);
+                continue;
+            }
+            if index == 0
                 && sig.output().is_unit()
                 && let Some((mapped, setter)) = types.cell_setter(body)
             {
@@ -7142,6 +7154,13 @@ impl<'tcx> Program<'tcx> {
                 let reason = blocked.then(|| format!("blocked by {}", callee.name));
                 let caller = self.functions.get_mut(&id).unwrap();
                 if caller.todo.is_some() {
+                    continue;
+                }
+                if caller.rc_slots.as_ref().is_some_and(|slots| slots.requires_pure(target.id))
+                    && (!effects.needs.is_empty() || !effects.fails.is_empty() || !effects.mutable.is_empty())
+                {
+                    caller.todo = Some("effectful argument under an Rc vector loan".into());
+                    queue.push(id);
                     continue;
                 }
                 if blocked {

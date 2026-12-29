@@ -31,6 +31,8 @@ pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
+mod rc_slots;
+pub(crate) use rc_slots::RcSlots;
 mod text;
 mod thread_local;
 pub(crate) use thread_local::{ThreadLoad, ThreadOwner};
