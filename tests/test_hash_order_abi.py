@@ -125,5 +125,151 @@ class HashOrderAbi(unittest.TestCase):
         self.assertIn("HASH-ORDER-ABI-OK", run.stdout)
 
 
+MUTATION_HOST = '''
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+thread_local! {
+    static EVENTS: RefCell<Vec<(i32, u64)>> = RefCell::new(Vec::new());
+    static MAP: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+}
+
+fn snapshot() -> Vec<u64> {
+    MAP.with(|m| m.borrow().keys().copied().collect())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_record(step: i32, key: u64) -> i32 {
+    EVENTS.with(|e| e.borrow_mut().push((step, key)));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_len(token: u64) -> u64 {
+    let _ = token;
+    MAP.with(|m| m.borrow().len() as u64)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_key_at(token: u64, at: u64) -> u64 {
+    let _ = token;
+    MAP.with(|m| m.borrow().keys().copied().nth(at as usize).unwrap())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_insert(token: u64, key: u64, value: u64) -> i32 {
+    let _ = token;
+    MAP.with(|m| { m.borrow_mut().insert(key, value); });
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_remove(token: u64, key: u64) -> i32 {
+    let _ = token;
+    MAP.with(|m| { m.borrow_mut().remove(&key); });
+    0
+}
+
+#[link(name = "owner", kind = "static")]
+unsafe extern "C" {
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn mutate_scan(token: u64) -> i32;
+}
+
+fn main() {
+    for k in [37u64, 5, 91, 12, 68, 23, 50, 84, 1, 77] {
+        MAP.with(|m| { m.borrow_mut().insert(k, k * 10); });
+    }
+    // ground truth is THIS collection's own order — RandomState keys are
+    // per-instance, so an independent replay can never replicate the order
+    let order_before = snapshot();
+
+    unsafe {
+        assert_eq!(blood_thread_enter(), 0);
+        assert_eq!(mutate_scan(1), 1);
+        blood_thread_leave();
+    }
+    let order_after = snapshot();
+
+    let events = EVENTS.with(|e| e.borrow().clone());
+    let scan1: Vec<u64> = events.iter().filter(|(s, _)| *s < 100).map(|(_, k)| *k).collect();
+    let scan2: Vec<u64> = events.iter().filter(|(s, _)| *s >= 100).map(|(_, k)| *k).collect();
+    assert_eq!(scan1, order_before, "pre-mutation order must match exactly");
+    assert_eq!(scan2, order_after, "post-mutation order must match exactly");
+    assert!(!scan2.contains(&12), "removed key must vanish");
+    assert!(scan2.contains(&200), "inserted key must appear");
+    assert_eq!(snapshot(), order_after, "iteration order is stable for an unchanged map");
+    println!("HASH-MUTATION-ABI-OK");
+}
+'''
+
+
+    def test_mutations_through_token_exact_order(self):
+        # mutations forwarded through the token hit the real collection;
+        # ordering after mutation is observed exactly. NOTE: std RandomState
+        # keys are per-instance — an independent replay can never replicate
+        # the order, so the host's own collection is the only ground truth.
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        port = tmp / "port"
+        port.mkdir()
+        (port / "package.blood").write_text(
+            'Package {\n    name: "baport"\n    version: "0.1.0"\n'
+            '    toolchain: "0.0.23"\n'
+            '    ffi: Ffi { symbols: ["mutate_scan", "map_len", "map_key_at", "map_insert", "map_remove", "host_record"] }\n}\n'
+        )
+        (port / "port.blood").write_text("namespace baport\n")
+        (port / "bridge.blood").write_text(
+            """
+namespace baport
+extern service Host {
+    fn map_len(token: u64) -> u64 = "map_len"
+    fn map_key_at(token: u64, at: u64) -> u64 = "map_key_at"
+    fn map_insert(token: u64, key: u64, value: u64) -> i32 = "map_insert"
+    fn map_remove(token: u64, key: u64) -> i32 = "map_remove"
+    fn record(step: i32, key: u64) -> i32 = "host_record"
+}
+pub fn scan(token: u64, base: i32) -> i32 needs { baport.Host } {
+    let len = Host.map_len(token)
+    let at = 0u64
+    while at < len {
+        let key = Host.map_key_at(token, at)
+        assert Host.record(base + at.to_i32(), key) == 0
+        at = at + 1u64
+    }
+    0
+}
+@export("mutate_scan")
+pub fn mutate_scan(token: u64) -> i32 {
+    provide { Host } {
+        assert scan(token, 0) == 0
+        assert Host.map_insert(token, 200u64, 2000u64) == 0
+        assert Host.map_remove(token, 12u64) == 0
+        assert scan(token, 100) == 0
+        1
+    }
+}
+"""
+        )
+        build = subprocess.run(
+            ["blood", "build", "baport", "--db", str(tmp / "ffi.db"), "--release",
+             "--emit", "staticlib", "-o", str(tmp / "libowner.a")],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, (build.stderr or build.stdout)[-400:])
+        host = tmp / "host.rs"
+        host.write_text(MUTATION_HOST)
+        compile = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
+             str(host), "-L", str(tmp), "-o", str(tmp / "host")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile.returncode, 0, compile.stderr[-300:])
+        run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
+        self.assertIn("HASH-MUTATION-ABI-OK", run.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
