@@ -70,7 +70,10 @@ class AvlInsert(unittest.TestCase):
                 continue
             head, rows = piece.split(":", 1)
             key, result = head.split("=")
-            steps.setdefault(key[0], []).append((key, result == "1", rows))
+            if key[0] == "T":
+                steps.setdefault(key[0], []).append((key, result, rows))
+            else:
+                steps.setdefault(key[0], []).append((key, result == "1", rows))
         return steps
 
     def translate(self):
@@ -116,6 +119,29 @@ class AvlInsert(unittest.TestCase):
                 lines.append(f"    assert rows{key} == {literal}")
                 count = rows.count("u64),") // 2 if rows else 0
                 lines.append(f"    assert {tree}.length == {count}u64")
+        # take_min drains in ascending order: value and full rows per step
+        lines.append("    let rowsT: Vec<((u32, u64), u64)> = []")
+        for v in [5, 3, 8, 2, 4, 7, 9]:
+            lines.append(f"    let ignoredT{v} = insert<u32>(mut rowsT, move {v}u32)")
+        for key, result, rows in steps.get("T", []):
+            step = key[1:]
+            removed = int(key) if False else None
+            mark = int(result) if result.isdigit() else 0
+            # result for the T series is the removed value, zero means empty
+            lines.append(f"    let min{step} = take_min<u32>(mut rowsT)")
+            if mark:
+                lines.append(f"    if min{step} is .Some(minBox{step}) {{")
+                lines.append(f"        let minNode{step} = minBox{step}.take()")
+                lines.append(f"        assert minNode{step}.value == {mark}u32")
+                lines.append("    } else {")
+                lines.append("        assert false")
+                lines.append("    }")
+            else:
+                lines.append(f"    if min{step} is .Some(minBoxUnexpected{step}) {{")
+                lines.append("        assert false")
+                lines.append("    }")
+            literal = "[" + rows + "]" if rows else "[]"
+            lines.append(f"    assert rowsT == {literal}")
         lines.append("    let rowsH: Vec<((u32, u64), u64)> = []")
         for key, result, rows in steps.get("H", []):
             value = int(key[1:])

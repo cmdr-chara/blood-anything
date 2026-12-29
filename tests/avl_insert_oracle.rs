@@ -43,5 +43,16 @@ pub fn insert_oracle() -> String {
         let r = insert(&mut root, v);
         out.push_str(&format!("H{}={}:{};", v, r as u8, rows_of(&root)));
     }
+    // take_min drains the tree in ascending order; each step records the
+    // removed value, whether anything was removed, and the rows after.
+    let mut tmin: Option<Box<AVLNode<u32>>> = None;
+    for v in [5u32, 3, 8, 2, 4, 7, 9] {
+        insert(&mut tmin, v);
+    }
+    for step in 0..8u32 {
+        let taken = take_min(&mut tmin);
+        let mark = taken.as_ref().map(|n| n.value).unwrap_or(0);
+        out.push_str(&format!("T{}={}:{};", step, mark, rows_of(&tmin)));
+    }
     out
 }
