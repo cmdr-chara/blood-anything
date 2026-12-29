@@ -18713,6 +18713,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.tcx.item_name(tr).as_str() == "Hash"
             })
             && self.program.types.sip_hasher(self.check.expr_ty_adjusted(&args[0]).peel_refs())
+            && matches!(
+                self.check.expr_ty_adjusted(receiver).peel_refs().kind(),
+                ty::Uint(ty::UintTy::U8 | ty::UintTy::U32 | ty::UintTy::U64)
+                    | ty::Int(ty::IntTy::I8 | ty::IntTy::I32 | ty::IntTy::I64)
+                    | ty::Bool
+            )
         {
             let receiver_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
             let scalar = match receiver_ty.kind() {
@@ -18723,7 +18729,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Uint(ty::UintTy::U64) => "u64",
                 ty::Int(ty::IntTy::I64) => "i64",
                 ty::Bool => "bool",
-                _ => return Err("hash receiver type".into()),
+                _ => unreachable!("scalar-only guard"),
             };
             // Rust evaluates the receiver before the argument expressions.
             // The witness call inlines both, so the receiver is materialized
