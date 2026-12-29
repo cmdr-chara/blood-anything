@@ -230,6 +230,115 @@ test "abstract entry oracle" {
         )
 
 
+    def test_real_body_subarray_sum_equals_k(self):
+        # the real TheAlgorithms body on primitive Copy keys with the
+        # deref-mutation entry form, plus two levels of wrapper callers —
+        # bit-exact against the Rust oracle including repeated zero keys,
+        # negative numbers, empty input and the crate test vectors
+        probe_src = (
+            pathlib.Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", "/tmp/ba-clones/Rust"))
+            / "src/general/subarray_sum_equals_k.rs"
+        )
+        if not probe_src.exists():
+            self.skipTest("algorithms checkout missing")
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "probe.rs"
+        body = probe_src.read_text().split("#[cfg(test)]")[0]
+        probe.write_text(
+            body
+            + """
+pub fn wrapper_pairs() -> i32 {
+    subarray_sum_equals_k(&[1, 1, 1], 2) + subarray_sum_equals_k(&[1, 2, 3], 3)
+}
+
+pub fn wrapper_outer() -> i32 {
+    wrapper_pairs() * 10 + subarray_sum_equals_k(&[1, -1, 0], 0)
+}
+"""
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        rep = json.loads((out / "translation.json").read_text())
+        for f in rep["functions"]:
+            self.assertIsNone(f.get("todo"), f["name"] + ": " + str(f.get("todo")))
+        (out / "sk_test.blood").write_text(
+            """
+namespace baport
+test "subarray real body oracle" {
+    assert subarray_sum_equals_k([1i32, 1i32, 1i32], 2i32) == 2i32
+    assert subarray_sum_equals_k([1i32, 2i32, 3i32], 3i32) == 2i32
+    assert subarray_sum_equals_k([1i32, -1i32, 0i32], 0i32) == 3i32
+    assert subarray_sum_equals_k([3i32, 4i32, 7i32, 2i32, -3i32, 1i32, 4i32, 2i32], 7i32) == 4i32
+    let e5: [i32] = []
+    assert subarray_sum_equals_k(e5, 0i32) == 0i32
+    assert subarray_sum_equals_k([0i32, 0i32, 0i32], 0i32) == 6i32
+    assert wrapper_pairs() == 4i32
+    assert wrapper_outer() == 43i32
+}
+"""
+        )
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(out / "db")],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-400:]
+        )
+
+    def test_helper_escape_and_nested_write_refused(self):
+        # mutations hidden inside a helper receiving the entry reference, and
+        # nested write-then-panic in the final statement's right side, both
+        # expose partially mutated state in Rust that the deferred writeback
+        # cannot reproduce — both must refuse conservatively
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "neg.rs"
+        probe.write_text(
+            """
+use std::collections::HashMap;
+
+pub fn nested_write_panic(map: &mut HashMap<u32, u64>, key: u32) {
+    map.entry(key).and_modify(|d| {
+        *d = {
+            *d = 1;
+            panic!("boom")
+        };
+    }).or_insert(0);
+}
+
+fn helper_mut(d: &mut u64) {
+    *d = 5;
+    panic!("boom")
+}
+
+pub fn helper_write_panic(map: &mut HashMap<u32, u64>, key: u32) {
+    map.entry(key).and_modify(|d| helper_mut(d)).or_insert(0);
+}
+"""
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        rep = json.loads((out / "translation.json").read_text())
+        todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+        self.assertIsNotNone(todos["nested_write_panic"])
+        self.assertIsNotNone(todos["helper_write_panic"])
+
+
 
 if __name__ == "__main__":
     unittest.main()
