@@ -291,7 +291,8 @@ pub struct Function<'tcx> {
     pub chain_view: Option<hir::Mutability>,
     pub chain_cursor: bool,
     pub link_view: Option<crate::lower::LinkView<'tcx>>,
-    pub tree_lookup: Option<crate::lower::TreeLookup<'tcx>>,
+    pub pointer_lookup: Option<crate::lower::PointerLookup<'tcx>>,
+    pub pointer_cursor: Option<crate::lower::PointerCursor<'tcx>>,
     pub map_visit: Option<crate::lower::MapVisit>,
     // A proven two-variant branch projection `match side { V1 => &mut self.f1,
     // V2 => &mut self.f2 }` over packed tree edges. Calls lower as atomic
@@ -5310,24 +5311,44 @@ impl<'tcx> Function<'tcx> {
         if let [first, second] = body.params
             && let PatKind::Binding(hir::BindingMode::NONE, _, owner, None) = first.pat.kind
             && let PatKind::Binding(hir::BindingMode::NONE, _, query, None) = second.pat.kind
-            && let Some(view) = crate::lower::TreeLookup::input(types, sig)
+            && let Some(view) = crate::lower::PointerLookup::input(types, sig)
         {
-            for ty in [view.key, view.value] {
+            let (layout, [key, value]) = view.signature();
+            for ty in [key, value] {
                 if let ty::Param(param) = *ty.kind() {
                     let name = type_param_name(param.name, param.index);
                     self.copies.insert(param.index);
                     ensure_generic_bound(&mut self.generics, &name, "Copy");
-                    if ty == view.key {
+                    if ty == key {
                         self.ordered.insert(param.index);
                         ensure_generic_bound(&mut self.generics, &name, "Ord");
                         ensure_generic_bound(&mut self.generics, &name, "Eq");
                     }
                 }
             }
-            self.params.push((ident(owner), view.layout.clone()));
-            self.params.push((ident(query), types.blood(view.key)?));
-            self.output = format!("Option<{}>", types.blood(view.value)?);
-            self.tree_lookup = Some(view);
+            self.params.push((ident(owner), layout.to_owned()));
+            self.params.push((ident(query), types.blood(key)?));
+            self.output = format!("Option<{}>", types.blood(value)?);
+            self.pointer_lookup = Some(view);
+            return Ok(());
+        }
+        if let [param] = body.params
+            && let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = param.pat.kind
+            && let Some(cursor) = crate::lower::PointerCursor::input(types, sig)
+        {
+            for ty in cursor.payloads() {
+                if let ty::Param(param) = *ty.kind() {
+                    self.copies.insert(param.index);
+                    ensure_generic_bound(&mut self.generics, &type_param_name(param.name, param.index), "Copy");
+                }
+            }
+            let (input, output) = cursor.signature();
+            self.params.push((ident(name), input));
+            self.output = output;
+            if cursor.advances() {
+                self.effects.mutable.insert(0);
+            }
+            self.pointer_cursor = Some(cursor);
             return Ok(());
         }
         if let [input, index] = sig.inputs()
@@ -5535,6 +5556,10 @@ impl<'tcx> Function<'tcx> {
                 }
                 // Only a host entry point can acquire and return the guard.
                 self.erased_borrows = true;
+                if key.is_original() && loan.forwarded_guard.is_some() && !sig.output().is_unit()
+                {
+                    self.forward_guard_bounds(types, id, body);
+                }
                 self.rc_loan = Some(loan);
                 continue;
             }
@@ -7039,6 +7064,51 @@ impl<'tcx> Function<'tcx> {
         text
     }
 
+    // The guarded call can prove a local higher-ranked trait via a blanket
+    // impl (e.g. FnMut(&I::Item) -> K). Expose the callee's witness at the
+    // host boundary only for an identity substitution with a fixed output.
+    fn forward_guard_bounds(
+        &mut self,
+        types: &Types<'tcx>,
+        id: DefId,
+        body: &hir::Body<'tcx>,
+    ) {
+        let tcx = types.tcx;
+        let Some(call) = direct_tail(body.value) else { return };
+        let check = tcx.typeck_body(body.id());
+        let Some(target) = check.type_dependent_def_id(call.hir_id) else { return };
+        let args = check.node_args(call.hir_id);
+        if args != ty::GenericArgs::identity_for_item(tcx, id)
+            || args != ty::GenericArgs::identity_for_item(tcx, target)
+            || crate::types::repeated_parameterized_bound(types, target)
+        {
+            return;
+        }
+        for clause in tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_projection_clause() else { continue };
+            let projection = bound.skip_binder();
+            let receiver = projection.projection_term.self_ty();
+            let ty::Param(param) = receiver.kind() else { continue };
+            let owner = tcx.parent(projection.def_id());
+            let Some(input) = projection.projection_term.args.get(1).and_then(|a| a.as_type()) else {
+                continue;
+            };
+            let ty::Ref(_, item, hir::Mutability::Not) = *input.kind() else { continue };
+            if self.traits.contains(&(owner, param.index))
+                || shared_item_argument(tcx, target, owner, receiver, item) != Some(projection.def_id())
+                || associated_types(tcx, owner).as_slice() != [projection.def_id()]
+                || !types.encodes_trait_type_parameters(owner)
+                || self.blood_with_current_projections(types, item).is_err()
+            {
+                continue;
+            }
+            let formal = tcx.generics_of(id).param_at(param.index as usize, tcx);
+            let name = type_param_name(formal.name, formal.index);
+            let bound = self.emit_projected_trait(types, target, formal, owner);
+            ensure_generic_bound(&mut self.generics, &name, bound.trim_start_matches(" + "));
+        }
+    }
+
     fn projected_traits(
         &mut self,
         types: &Types<'tcx>,
@@ -8435,10 +8505,15 @@ impl<'tcx> Program<'tcx> {
                 lower.fatal = true;
             }
             result
-        } else if let Some(view) = &self.functions[&key].tree_lookup {
-            lower.tree_lookup_body(body, view).ok_or_else(|| {
+        } else if let Some(view) = &self.functions[&key].pointer_lookup {
+            lower.pointer_lookup_body(body, view).ok_or_else(|| {
                 lower.fatal = true;
-                "unproven pointer tree lookup".to_string()
+                "unproven pointer lookup".to_string()
+            })
+        } else if let Some(cursor) = &self.functions[&key].pointer_cursor {
+            lower.pointer_cursor_body(body, cursor).ok_or_else(|| {
+                lower.fatal = true;
+                "unproven pointer cursor".to_string()
             })
         } else if let Some(view) = &self.functions[&key].link_view {
             let result = lower.link_view_body(body, view);

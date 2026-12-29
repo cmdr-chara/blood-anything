@@ -1,7 +1,7 @@
-//! One host loan, scoped to the entire entry point. Rust keeps the Rc and
+//! One host loan, scoped to the entire entry point. Rust keeps the cell and
 //! its guard. Some carries the projection under try_borrow[_mut], None is
-//! a conflict. The host stores the changed scalar fields through that same
-//! guard before releasing it. No second handle or callback can observe a
+//! a conflict. The host stores the changed fields or cursor through that
+//! same guard before releasing it. No second handle can observe a
 //! detached state in the meantime.
 use super::{E, Types, ident, local_path, snapshot_literal};
 use crate::LangItem;
@@ -12,6 +12,8 @@ pub struct RcLoan {
     pub exclusive: bool,
     pub guard_stmt: Option<HirId>,
     pub projections: Vec<(HirId, String)>,
+    pub iterator_call: Option<(HirId, hir::def_id::DefId)>,
+    pub forwarded_guard: Option<HirId>,
 }
 
 fn scalar(ty: Ty<'_>) -> bool {
@@ -114,7 +116,148 @@ impl<'tcx> Proof<'_, 'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // A single unconditional poll through a temporary guard. The host
+    // keeps the Rc and its borrow flag live, even across trait dispatch.
+    fn rc_iterator_loan(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, RcLoan)> {
+        let [first] = body.params else { return None };
+        let PatKind::Binding(BindingMode::NONE, binding, _, None) = first.pat.kind else {
+            return None;
+        };
+        let E::Block(block, None) = body.value.kind else { return None };
+        let tail = block.expr?;
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        if !block.stmts.is_empty() || !check.expr_adjustments(body.value).is_empty()
+            || !check.expr_adjustments(tail).is_empty()
+        {
+            return None;
+        }
+        let (call, exclusive) = match tail.kind {
+            E::MethodCall(..) => (tail, true),
+            E::Tup([low, high]) if matches!(low.kind, E::Lit(_))
+                && check.expr_ty(low).is_usize()
+                && let E::Field(call, field) = high.kind
+                && field.name.as_str() == "1"
+                && check.expr_adjustments(high).is_empty() => (call, false),
+            _ => return None,
+        };
+        let E::MethodCall(_, guard, [], _) = call.kind else { return None };
+        let E::MethodCall(_, handle, [], _) = guard.kind else { return None };
+        let E::Field(base, _) = handle.kind else { return None };
+        let ty::Ref(_, owner, _) = *check.expr_ty(base).kind() else { return None };
+        let def = owner.ty_adt_def()?;
+        if !local_path(base, binding) || !def.is_struct() || !def.did().is_local()
+            || def.all_fields().count() != 1 || def.has_dtor(tcx)
+            || check.expr_ty_adjusted(base) != owner
+            || !check.expr_adjustments(call).is_empty()
+        {
+            return None;
+        }
+        let rc = check.expr_ty(handle);
+        let borrow = if exclusive { "borrow_mut" } else { "borrow" };
+        let payload = self.rc_guard_payload(check, guard, rc, borrow)?;
+        let ty::Param(param) = *payload.kind() else { return None };
+        let method = check.type_dependent_def_id(call.hir_id)?;
+        let tr = tcx.trait_of_assoc(method)?;
+        let valid = match (exclusive, tcx.item_name(method).as_str()) {
+            (true, "next") | (false, "size_hint") => tcx.is_lang_item(tr, LangItem::Iterator),
+            (true, "next_back") => tcx.crate_name(tr.krate).as_str() == "core"
+                && tcx.item_name(tr).as_str() == "DoubleEndedIterator",
+            _ => false,
+        };
+        if !valid || check.node_args(call.hir_id).type_at(0) != payload
+            || check.expr_ty_adjusted(guard).peel_refs() != payload
+            || check.expr_ty_adjusted(handle).peel_refs() != self.rc_target(rc)?
+        {
+            return None;
+        }
+        let cursor = crate::types::type_param_name(param.name, param.index);
+        Some((format!("Option<{cursor}>"), RcLoan {
+            exclusive,
+            guard_stmt: None,
+            projections: Vec::new(),
+            iterator_call: Some((call.hir_id, method)),
+            forwarded_guard: None,
+        }))
+    }
+
+    // The only argument evaluated while the cell is borrowed is a scalar
+    // parameter. The callee receives the same exclusive place as in Rust.
+    fn cell_forward(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, RcLoan)> {
+        let [first, second] = body.params else { return None };
+        let PatKind::Binding(BindingMode::NONE, binding, _, None) = first.pat.kind else {
+            return None;
+        };
+        let PatKind::Binding(BindingMode::NONE, value, _, None) = second.pat.kind else {
+            return None;
+        };
+        let E::Block(block, None) = body.value.kind else { return None };
+        let call = match (block.stmts, block.expr) {
+            ([], Some(call)) => call,
+            ([stmt], None) if let StmtKind::Semi(call) = stmt.kind => call,
+            _ => return None,
+        };
+        let E::MethodCall(_, guard, [arg], _) = call.kind else { return None };
+        let E::MethodCall(_, handle, [], _) = guard.kind else { return None };
+        let E::Field(base, _) = handle.kind else { return None };
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        let ty::Ref(_, owner, hir::Mutability::Not) = *check.expr_ty(base).kind() else {
+            return None;
+        };
+        let def = owner.ty_adt_def()?;
+        let cell = check.expr_ty(handle);
+        let payload = self.cell_guard_payload(check, guard, cell, "borrow_mut")?;
+        let method = check.type_dependent_def_id(call.hir_id)?;
+        let output = check.expr_ty(call);
+        if !output.is_unit() {
+            block.expr?;
+            let item = self.option_payload(output)?;
+            let ty::Alias(_, alias) = item.kind() else { return None };
+            let ty::AliasTyKind::Projection { def_id } = alias.kind else { return None };
+            if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || !matches!(alias.args.type_at(0).kind(), ty::Param(_))
+            {
+                return None;
+            }
+        }
+        if !local_path(base, binding) || !local_path(arg, value) || !scalar(check.expr_ty(arg))
+            || !check.expr_adjustments(arg).is_empty() || !check.expr_adjustments(call).is_empty()
+            || !check.expr_adjustments(body.value).is_empty() || check.expr_ty_adjusted(base) != owner
+            || check.expr_ty_adjusted(handle).peel_refs() != cell
+            || !def.is_struct() || !def.did().is_local() || def.has_dtor(tcx)
+            || !method.is_local() || tcx.trait_of_assoc(method).is_some()
+            || !matches!(check.expr_ty_adjusted(guard).kind(),
+                ty::Ref(_, target, hir::Mutability::Mut) if *target == payload)
+            || !self.names.contains_key(&payload.ty_adt_def()?.did())
+        {
+            return None;
+        }
+        let mut cells = def.all_fields().filter(|field| {
+            tcx.type_of(field.did).instantiate_identity().skip_normalization()
+                .ty_adt_def().is_some_and(|d| tcx.is_diagnostic_item(rustc_span::sym::RefCell, d.did()))
+        });
+        let selected = &def.non_enum_variant().fields[check.field_index(handle.hir_id)];
+        if cells.next()?.did != selected.did || cells.next().is_some() {
+            return None;
+        }
+        let state = self.signature_type(payload).ok()?;
+        Some((format!("Option<{state}>"), RcLoan {
+            exclusive: true,
+            guard_stmt: None,
+            projections: Vec::new(),
+            iterator_call: None,
+            forwarded_guard: Some(guard.hir_id),
+        }))
+    }
+
     pub fn rc_loan(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, RcLoan)> {
+        if let Some(loan) = self.cell_forward(body) {
+            return Some(loan);
+        }
+        if let Some(loan) = self.rc_iterator_loan(body) {
+            return Some(loan);
+        }
         let [first, rest @ ..] = body.params else {
             return None;
         };
@@ -236,6 +379,8 @@ impl<'tcx> Types<'tcx> {
                 exclusive,
                 guard_stmt: local.map(|(stmt, _)| stmt),
                 projections: Vec::new(),
+                iterator_call: None,
+                forwarded_guard: None,
             },
         };
         if let Some((call, field)) = clone {

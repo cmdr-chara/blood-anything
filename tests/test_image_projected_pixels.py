@@ -14,6 +14,28 @@ from test_image_row_counts import GRAY_PIXEL
 
 
 CALLERS = r"""
+/// Evaluate each argument exactly once, including a move out of a block.
+pub fn ordered_mask<P: Pixel>(
+    src: &ImageBuffer<P, Vec<P::Subpixel>>, data: Vec<P::Subpixel>, trace: &mut u32
+) -> Option<ImageBuffer<Luma<P::Subpixel>, Vec<P::Subpixel>>> {
+    ImageBuffer::from_vec(
+        { *trace = *trace * 10 + 1; src.width() },
+        { *trace = *trace * 10 + 2; src.height() },
+        { *trace = *trace * 10 + 3; data },
+    )
+}
+fn conditional<P: Pixel>(data: Vec<P::Subpixel>) -> Option<ImageBuffer<P, Vec<P::Subpixel>>> {
+    if data.len() < 3 { return None; }
+    ImageBuffer::from_vec(1, 1, data)
+}
+/// An early return in an inlined constructor would bypass the caller's write.
+pub fn escaping_mask<P: Pixel>(
+    data: Vec<P::Subpixel>, trace: &mut u32
+) -> Option<ImageBuffer<Luma<P::Subpixel>, Vec<P::Subpixel>>> {
+    let out = conditional::<Luma<P::Subpixel>>(data);
+    *trace += 1;
+    out
+}
 /// Request the concrete grayscale projection.
 pub fn gray_count(img: &mut GrayImage) -> usize { img.pixels_mut().len() }
 /// Request the concrete three-channel projection.
@@ -77,6 +99,8 @@ pub fn adjusted_mono(pixel: &Rgb<u8>) {
 }
 /// Request a concrete read from a shared view.
 pub fn read_pixel(src: &flat::View<Vec<u8>, Rgb<u8>>) -> Rgb<u8> { src.get_pixel(0, 0) }
+/// Request a concrete strided iterator.
+pub fn windows(src: &flat::View<Vec<u8>, Rgb<u8>>) { src.iter_rows(); }
 /// Request a concrete read from a writable view.
 pub fn read_edit(src: &flat::ViewMut<Vec<u8>, Rgb<u8>>) -> Rgb<u8> { src.get_pixel(0, 0) }
 /// Request the concrete projected zip.
@@ -125,6 +149,28 @@ pub fn limited(count: usize) -> ([u8; 3], usize) {
 """
 
 VALIDATORS = r"""
+impl<B, P: Pixel> View<B, P> where B: AsRef<[P::Subpixel]> {
+    /// The callback has an observable effect whenever it advances.
+    pub fn observed_rows(&self) -> Option<impl Iterator<Item = &[P::Subpixel]> + '_> {
+        let data = self.samples().as_ref();
+        let stride = 1usize;
+        let width = 2usize;
+        Some((0..2usize).map(move |row| {
+            eprintln!("advancing {row}");
+            let start = row * stride;
+            &data[start..start + width]
+        }))
+    }
+    /// Width depends on the current item.
+    pub fn growing_rows(&self) -> Option<impl Iterator<Item = &[P::Subpixel]> + '_> {
+        let data = self.samples().as_ref();
+        let stride = 1usize;
+        Some((0..2usize).map(move |row| {
+            let start = row * stride;
+            &data[start..start + row]
+        }))
+    }
+}
 impl<B> FlatSamples<B> {
     fn adjust<P: Pixel>(mut self) -> Result<View<B, P>, Error>
     where B: AsRef<[P::Subpixel]> {
@@ -174,6 +220,30 @@ impl BaTrait_num_traits_NumCast for u8 {
 """
 
 FLAT_ORACLE = r"""
+/// Collect all rows including overlaps and rejected layouts.
+pub fn read_windows() {
+    for (w, h, cs, xs, ys) in [(2, 2, 1, 3, 6), (2, 2, 1, 3, 8), (2, 3, 1, 3, 1),
+                              (2, 4, 1, 3, 0), (0, 3, 1, 3, 0), (2, 0, 1, 3, 6),
+                              (2, 2, 2, 3, 5), (2, 2, 1, 7, 3)] {
+        let layout = flat::SampleLayout {
+            channels: 3, width: w, height: h, channel_stride: cs, width_stride: xs, height_stride: ys,
+        };
+        let samples = (1u8..=16).collect::<Vec<_>>();
+        let input = FlatSamples { layout, color_hint: None, samples: samples.clone() };
+        let view = input.into_view::<Rgb<u8>>().unwrap();
+        let rows = view.iter_rows().map(|mut iter| {
+            let values = iter.by_ref().collect::<Vec<_>>();
+            assert_eq!(iter.next(), None);
+            values
+        });
+        print!("{w} {h} {cs} {xs} {ys}|{samples:?}|");
+        match rows {
+            Some(values) => println!("{values:?}"),
+            None => println!("null"),
+        }
+    }
+}
+
 /// Index padded, planar, transposed and overlapping samples.
 pub fn read_flat() {
     for (cs, xs, ys, x, y) in [(1, 3, 6, 0, 0), (1, 3, 8, 1, 1), (1, 7, 3, 1, 0),
@@ -231,6 +301,21 @@ use image::{ImageBuffer, Luma, Rgb};
 
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
+    for (w, h) in [(0, 3), (2, 0), (1, 1), (3, 2), (2, 3)] {
+        let data = vec![0, 4, 72, 255, 201, 18, 90, 7, 9, 13, 58, 0, 83, 111];
+        let mut gray = image::GrayImage::from_raw(w, h, data.clone()).unwrap();
+        gray.set_transfer_function(image::metadata::CicpTransferCharacteristics::Linear);
+        let alpha = image::GrayAlphaImage::from_raw(w, h, data.clone()).unwrap();
+        for (name, result) in [("Luma", gray.to_alpha_mask()), ("LumaA", alpha.to_alpha_mask())] {
+            assert_eq!(result.dimensions(), (w, h));
+            assert_eq!(result.color_space(), image::GrayImage::new(w, h).color_space());
+            println!("{name} {w} {h}|{data:?}|{:?}", result.into_raw());
+        }
+        let mut trace = 0;
+        let ordered = image::ordered_mask(&gray, vec![33, 22], &mut trace);
+        println!("{w} {h} {trace}|{data:?}|{}", ordered.is_some());
+    }
+    image::read_windows();
     for (w, h, other) in [(0, 2, 2), (2, 0, 0), (1, 1, 3), (3, 2, 2), (2, 3, 6)] {
         let data = vec![0, 255, 48, 9, 170, 3, 99, 71];
         let mut src = image::GrayImage::from_raw(w, h, data).unwrap();
@@ -514,6 +599,45 @@ impl {ITEM}<u8> for {pixel}<u8> {{
 """
 
 
+def alpha_masks(expected, lines):
+    mask = "images__buffer__ImageBuffer_P__Container__to_alpha_mask"
+    for i, row in enumerate(expected):
+        dims, data, result = row.split("|")
+        if i % 3 == 2:
+            w, h, trace = dims.split()
+            lines.append(f"""
+test "constructor order {i}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .Linear, luminance: .NonConstant }}
+    let src = ImageBuffer<u8, Vec<u8>> {{
+        width: {w}, height: {h}, _phantom: (), color: rgb, data: {data}
+    }}
+    let trace = 0u32
+    let out = ordered_mask<u8, u8>(src, [33u8,22u8], mut trace)
+    assert trace == {trace}u32
+    assert (match move out {{ .Some(image) => image.width == {w} && image.height == {h}, .None => false }}) == {result}
+}}""")
+            continue
+        name, w, h = dims.split()
+        calls = [(name + "<u8>", mask + "__color__" + name + "_u8__std__vec__Vec_u8_")]
+        if name == "Luma":
+            calls.append(("u8", mask + "<u8, u8, Vec<u8>>"))
+        for pixel, call in calls:
+            lines.append(f"""
+test "mask {pixel} {i}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .Linear, luminance: .NonConstant }}
+    let src = ImageBuffer<{pixel}, Vec<u8>> {{
+        width: {w}, height: {h}, _phantom: (), color: rgb, data: {data}
+    }}
+    let out = {call}(src)
+    let expected: Vec<u8> = {result}
+    assert out.width == {w} && out.height == {h}
+    assert (match out.color.transfer {{ .SRgb => true, _ => false }})
+    assert out.data == expected
+    let original: Vec<u8> = {data}
+    assert src.data == original
+}}""")
+
+
 def conversions(expected, lines):
     lines.extend([GRAY_PIXEL, """
 impl BaTrait_color_FromColor<u8> for Rgb<u8> {
@@ -559,6 +683,37 @@ test "unequal zip {i}" {{
     let expected: Vec<u8> = {painted}
     assert result.data == expected
 }}""")
+
+
+def strided_windows(expected, lines):
+    for i, case in enumerate(expected):
+        fields, samples, values = case.split("|")
+        w, h, cs, xs, ys = fields.split()
+        rows = json.loads(values)
+        for mode, suffix in (("generic", "<u8, Rgb<u8>>"),
+                             ("concrete", "__std__vec__Vec_u8__color__Rgb_u8_")):
+            lines.append(f"""
+test "strided rows {i} {mode}" {{
+    let view = View<Vec<u8>, Rgb<u8>> {{
+        inner: FlatSamples_2<Vec<u8>> {{ samples: {samples}, color_hint: .None,
+            layout: SampleLayout {{ channels: 3, width: {w}, height: {h}, channel_stride: {cs},
+                width_stride: {xs}, height_stride: {ys} }} }},
+        phantom: ()
+    }}
+    let result = images__flat__View_Buffer__P__iter_rows{suffix}(view)""")
+            if rows is None:
+                lines.append("    assert (match result { .Some(_) => false, .None => true })\n}")
+                continue
+            lines.append("    let cursor = match move result { .Some(c) => c, .None => { assert false } }")
+            for index, row in enumerate(rows):
+                lines.append(f"""
+    let actual{index} = match baStridedNext(mut cursor) {{ .Some(r) => r, .None => {{ assert false }} }}
+    let expected{index}: Vec<u8> = {row}
+    assert actual{index}.to_vec() == expected{index}""")
+            lines.append("""
+    assert (match baStridedNext(mut cursor) { .Some(_) => false, .None => true })
+    assert (match baStridedNext(mut cursor) { .Some(_) => false, .None => true })
+}""")
 
 
 def flat_reads(expected, lines, traps):
@@ -717,6 +872,12 @@ class ProjectedPixels(unittest.TestCase):
             items = {f["name"]: f["todo"] for f in report["functions"]}
             self.assertTrue(items["read_external"])
             self.assertTrue(items["partial"])
+            self.assertTrue(items["escaping_mask"])
+            self.assertIsNone(items["ordered_mask"])
+            self.assertIsNone(items["images__buffer__ImageBuffer_P__Container__to_alpha_mask"])
+            self.assertIsNone(items["windows"])
+            for method in ("observed_rows", "growing_rows"):
+                self.assertTrue(items["images__flat__View_B__P__" + method])
             self.assertIsNone(items["paint"])
             self.assertIsNone(items["expand"])
             indirect = [f for f in report["functions"] if f["name"].endswith("__P__indirect")]
@@ -730,11 +891,15 @@ class ProjectedPixels(unittest.TestCase):
                 ["cargo", "+" + TOOLCHAIN, "run", "--quiet", "--bin", "projection"],
                 cwd=crate, env=env, text=True,
             ).splitlines()
-            self.assertEqual(len(expected), 57)
+            self.assertEqual(len(expected), 80)
             prelude = [NATIVE.split('\ntest "', 1)[0], FROM_FN_LUMA_WITNESS, FROM_FN_RGB_IMPLS,
                        item_witness("Luma", 1), item_witness("Rgb", 3), NUMERIC_WITNESSES]
             lines = prelude.copy()
             traps = prelude.copy()
+            alpha_masks(expected[:15], lines)
+            expected = expected[15:]
+            strided_windows(expected[:8], lines)
+            expected = expected[8:]
             conversions(expected[:5], lines)
             expected = expected[5:]
             for row in expected[:4]:
@@ -925,7 +1090,7 @@ test "pixels {mode} {i}" {{
                                   root / "test.db", test.name], cwd=port, env=env,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("executed=101 passed=101 failed=0 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=137 passed=137 failed=0 skipped=0 refused=0", run.stdout)
             # A read from the returned slice after mutating its lender must be rejected.
             conflict = "\n".join(lines).replace(
                 "assert view.inner.layout == layout",

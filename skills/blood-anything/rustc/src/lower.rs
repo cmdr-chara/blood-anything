@@ -57,7 +57,9 @@ mod owned_chain;
 mod link_view;
 pub(crate) use link_view::LinkView;
 mod tree_lookup;
-pub(crate) use tree_lookup::TreeLookup;
+pub(crate) use tree_lookup::PointerLookup;
+mod pointer_cursor;
+pub(crate) use pointer_cursor::PointerCursor;
 mod slice_origin;
 mod partial;
 mod range_reader;
@@ -505,6 +507,7 @@ pub struct Lower<'a, 'tcx> {
     key: Key<'tcx>,
     check: Checked<'tcx>,
     pub effects: Effects,
+    inline_depth: usize,
     pub calls: Vec<Call<'tcx>>,
     external_element: Option<Ty<'tcx>>,
     pub external_impls: HashMap<(DefId, Ty<'tcx>), CallbackImpl<'tcx>>,
@@ -1075,6 +1078,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }),
             },
             effects: program.functions[&key].effects.clone(),
+            inline_depth: 0,
             bindings,
             expr_substitutions,
             borrowed_option_getter: None,
@@ -10838,6 +10842,25 @@ let {pair} = {value}[{at}].clone()
     ) -> Code {
         let owner = &self.program.functions[&self.key].params[0].0;
         let state = self.unique_local("baState".to_owned());
+        if let Some(guard) = loan.forwarded_guard {
+            if self.key.args.is_some() {
+                return Err("cell loan requires the host's generic entry point".into());
+            }
+            self.temporary_loan_roots.insert(guard, state.clone());
+        }
+        if let Some((site, method)) = loan.iterator_call {
+            if self.key.args.is_some() {
+                return Err("iterator loan requires the host's generic entry point".into());
+            }
+            let tr = self.tcx.trait_of_assoc(method).ok_or("iterator loan trait")?;
+            let name = self.tcx.item_name(method);
+            let cursor = self.check.node_args(site).type_at(0);
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, tr, [cursor]));
+            self.iterator_primitive(tr, method, name.as_str());
+            let witness = crate::types::trait_name(self.tcx, tr);
+            let mode = if loan.exclusive { "mut " } else { "" };
+            self.expr_substitutions.insert(site, format!("{witness}.{name}({mode}{state})"));
+        }
         for (site, projection) in &loan.projections {
             self.expr_substitutions
                 .insert(*site, format!("{state}.{projection}"));
@@ -10846,11 +10869,20 @@ let {pair} = {value}[{at}].clone()
             return Err("expected a scoped Rc loan".into());
         };
         let mut lines = self.statement_lines(root)?;
+        let mut result = None;
         if let Some(tail) = root.expr {
-            lines.push(self.expr(tail)?);
+            let value = self.expr(tail)?;
+            if loan.exclusive && !self.check.expr_ty(tail).is_unit() {
+                let poll = self.unique_local("baPoll".to_owned());
+                lines.push(format!("let {poll} = {value}"));
+                result = Some(poll);
+            } else {
+                lines.push(value);
+            }
         }
         let mode = if loan.exclusive {
             lines.push(format!("{owner} = .Some(move {state})"));
+            lines.extend(result);
             "move "
         } else {
             ""
@@ -14129,6 +14161,20 @@ let {pair} = {value}[{at}].clone()
             || self.program.types.recursive_link(self.check.expr_ty_adjusted(e))
         {
             return Err("raw recursive link".into());
+        }
+        let function = &self.program.functions[&self.key];
+        if let Some(view) = &function.field_slice && view.strided() {
+            if view.strided_constructor(e.hir_id) {
+                return self.strided_slices(e, view.element);
+            }
+            if let Some(path) = view.strided_projection(e.hir_id) {
+                return Ok(format!("{}.{}", function.params[0].0, path.join(".")));
+            }
+            if crate::program::loan_option_none(self.tcx, self.check.raw, e)
+                && self.check.expr_ty(e) == self.check.expr_ty(self.tcx.hir_body_owned_by(self.id.expect_local()).value)
+            {
+                return Ok(format!("{}.None", function.output));
+            }
         }
         if self.program.functions[&self.key].field_slice.as_ref()
             .is_some_and(|view| view.element_range() && view.borrow == e.hir_id)

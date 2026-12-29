@@ -4869,7 +4869,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if source_ty != ty || self.check.expr_ty_adjusted(x) != ty {
                 return Err("borrowed slice cursor needs writeback".into());
             }
-            if wide_int(element) || !self.program.types.slice_snapshot_element(element) {
+            let generic_copy = matches!(element.kind(), ty::Param(_))
+                && self.tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), element);
+            if wide_int(element) || (!self.program.types.slice_snapshot_element(element) && !generic_copy) {
                 return Err("slice cursor element".into());
             }
             let n = x.hir_id.local_id.as_u32();

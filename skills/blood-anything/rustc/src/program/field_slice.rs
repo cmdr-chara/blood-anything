@@ -18,6 +18,10 @@ pub struct FieldSlice<'tcx> {
 pub enum ViewResult {
     Mutation,
     Read,
+    Strided {
+        constructor: hir::HirId,
+        projections: Vec<(hir::HirId, Vec<String>)>,
+    },
     Slice,
     ProjectedSlice,
     ProjectedCursor {
@@ -62,6 +66,19 @@ pub enum ViewResult {
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn strided(&self) -> bool {
+        matches!(self.result, ViewResult::Strided { .. })
+    }
+
+    pub fn strided_constructor(&self, site: hir::HirId) -> bool {
+        matches!(self.result, ViewResult::Strided { constructor, .. } if constructor == site)
+    }
+
+    pub fn strided_projection(&self, site: hir::HirId) -> Option<&[String]> {
+        let ViewResult::Strided { projections, .. } = &self.result else { return None };
+        projections.iter().find(|(id, _)| *id == site).map(|(_, path)| path.as_slice())
+    }
+
     pub fn projected(&self) -> bool {
         matches!(self.result, ViewResult::ProjectedSlice)
     }
@@ -198,6 +215,9 @@ impl<'tcx> FieldSlice<'tcx> {
     }
 
     pub fn output_type(&self, types: &Types<'tcx>, output: Ty<'tcx>) -> Code {
+        if self.strided() {
+            return Ok(format!("Option<BaStridedSlices<{}>>", types.blood(self.element)?));
+        }
         if self.element_range() {
             return Ok(format!("[{}]", types.blood(self.element)?));
         }
@@ -942,6 +962,71 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .or_else(|| projected_call(types, key))
         .or_else(|| element_range(types, key))
         .or_else(|| shared_read(types, key))
+        .or_else(|| strided_slices(types, key))
+}
+
+// A range map may lend overlapping windows from a single immutable
+// field. Bind that field to Vec and keep only pure getter projections.
+// The closure's offset calculation is validated separately before emission.
+fn strided_slices<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    use hir::ExprKind as E;
+    let tcx = types.tcx;
+    let id = key.id.as_local()?;
+    let sig = tcx.fn_sig(key.id).instantiate_identity().skip_normalization().skip_binder();
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(_, owner, hir::Mutability::Not) = *input.kind() else { return None };
+    let ty::Adt(def, params) = *owner.kind() else { return None };
+    let ty::Adt(option, args) = *sig.output().kind() else { return None };
+    if !def.is_struct() || !def.did().is_local() || def.has_dtor(tcx)
+        || !tcx.is_lang_item(option.did(), crate::LangItem::Option)
+        || crate::types::reveal_local_iterator(tcx, args.type_at(0)) == args.type_at(0)
+    {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(id)?;
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[0].pat.kind else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else { return None };
+    let tail = block.expr?;
+    let E::Call(fun, [map]) = tail.kind else { return None };
+    let check = tcx.typeck_body(body.id());
+    let ty::FnDef(ctor, _) = *check.expr_ty(fun).kind() else { return None };
+    if !matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+        || !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome)
+    {
+        return None;
+    }
+    let E::MethodCall(_, _, [callback], _) = map.kind else { return None };
+    let E::Closure(closure) = callback.kind else { return None };
+    let E::Block(window, None) = tcx.hir_body(closure.body).value.kind else { return None };
+    let base = range_source(tcx, check, window.expr?)?;
+    let source = local_slice_source(tcx, check, block, base, false)?;
+    let E::MethodCall(_, field, [], _) = source.kind else { return None };
+    let ty::Ref(_, storage, hir::Mutability::Not) = *check.expr_ty(field).kind() else { return None };
+    let ty::Ref(_, slice, hir::Mutability::Not) = *check.expr_ty(source).kind() else { return None };
+    let ty::Slice(element) = *slice.kind() else { return None };
+    let tr = tcx.trait_of_assoc(check.type_dependent_def_id(source.hir_id)?)?;
+    if !tcx.is_diagnostic_item(sym::AsRef, tr)
+        || check.node_args(source.hir_id).type_at(0) != storage
+        || !check.expr_adjustments(source).is_empty()
+    {
+        return None;
+    }
+    let getter = getter_path(tcx, check, field, root)?;
+    let mut projections = Vec::new();
+    for stmt in block.stmts {
+        if let hir::StmtKind::Let(local) = stmt.kind
+            && let Some(init) = local.init
+            && let E::Field(parent, _) = init.kind
+            && matches!(check.expr_ty(parent).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && let Some(path) = getter_path(tcx, check, parent, root)
+        {
+            projections.push((parent.hir_id, path));
+        }
+    }
+    let result = ViewResult::Strided { constructor: tail.hir_id, projections };
+    bind_container(types, key, params, storage, element, result, source.hir_id, Some(getter))
 }
 
 // A local shared slice loan from a container field can be used to

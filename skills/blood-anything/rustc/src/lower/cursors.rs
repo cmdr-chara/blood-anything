@@ -6,6 +6,72 @@ use rustc_ast::LitKind;
 use rustc_middle::ty::{self, Ty};
 use rustc_span::def_id::DefId;
 
+impl<'tcx> Lower<'_, 'tcx> {
+    // Defunctionalize a range map only when the entire callback computes
+    // data[i * stride .. i * stride + width] with builtin usize operators.
+    // Arithmetic and bounds checks must remain lazy, including for empty
+    // ranges and zero strides.
+    pub(super) fn strided_slices(&mut self, expr: &'tcx Expr<'tcx>, element: Ty<'tcx>) -> Code {
+        let E::Call(_, [map]) = expr.kind else { return Err("window result".into()) };
+        let E::MethodCall(_, range, [callback], _) = map.kind else { return Err("window map".into()) };
+        let E::Closure(closure) = callback.kind else { return Err("window closure".into()) };
+        let body = self.tcx.hir_body(closure.body);
+        let [index] = body.params else { return Err("window index".into()) };
+        let PatKind::Binding(hir::BindingMode::NONE, at, _, None) = index.pat.kind else {
+            return Err("window index binding".into());
+        };
+        let E::Block(window, None) = body.value.kind else { return Err("window body".into()) };
+        let [stmt] = window.stmts else { return Err("window effects".into()) };
+        let StmtKind::Let(local) = stmt.kind else { return Err("window offset".into()) };
+        let PatKind::Binding(hir::BindingMode::NONE, offset, _, None) = local.pat.kind else {
+            return Err("window offset binding".into());
+        };
+        let E::Binary(mul, row, stride) = local.init.ok_or("missing offset")?.kind else {
+            return Err("window step".into());
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) =
+            window.expr.ok_or("missing window")?.kind else { return Err("window borrow".into()) };
+        let E::Index(data, span, _) = place.kind else { return Err("window indexing".into()) };
+        let E::Struct(_, [start, end], hir::StructTailExpr::None) = span.kind else {
+            return Err("window range".into());
+        };
+        let E::Binary(add, base, width) = end.expr.kind else { return Err("window length".into()) };
+        if !self.iterator_method(map, "map") || !self.check.expr_adjustments(range).is_empty()
+            || !matches!(self.check.expr_ty(span).kind(), ty::Adt(def, _)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::Range))
+            || start.ident.name.as_str() != "start" || end.ident.name.as_str() != "end"
+            || mul.node != BinOpKind::Mul || add.node != BinOpKind::Add
+            || self.expr_local(row) != Some(at) || self.expr_local(start.expr) != Some(offset)
+            || self.expr_local(base) != Some(offset)
+            || ![row, stride, base, width].iter().all(|e| self.check.expr_ty(e).is_usize()
+                && self.expr_local(e).is_some() && self.check.expr_adjustments(e).is_empty())
+            || [stride, width].iter().any(|e| matches!(self.expr_local(e), Some(id) if id == at || id == offset))
+        {
+            return Err("unproven strided slice calculation".into());
+        }
+        let mut setup = Vec::new();
+        let Some((front, end, false)) = self.range_bounds(range, &mut setup)? else {
+            return Err("window iterator domain".into());
+        };
+        let data = self.expr(data)?;
+        let stride = self.expr(stride)?;
+        let width = self.expr(width)?;
+        let item = self.ty(element)?;
+        self.program.types.witness_declarations.borrow_mut().insert("BaStridedSlices".into(),
+            r#"pub struct BaStridedSlices<T> { data: [T], front: u64, end: u64, stride: u64, width: u64 }
+
+pub fn baStridedNext<T>(mut cursor: BaStridedSlices<T>) -> Option<[T]> from { cursor } {
+    if cursor.front >= cursor.end { return .None }
+    let at = cursor.front
+    cursor.front = at + 1u64
+    let start = at * cursor.stride
+    .Some(cursor.data[start..start + cursor.width])
+}"#.into());
+        setup.push(format!("Option<BaStridedSlices<{item}>>.Some(BaStridedSlices<{item}> {{ data: {data}, front: {front}, end: {end}, stride: {stride}, width: {width} }})"));
+        Ok(block(&setup))
+    }
+}
+
 // The width computation can operate on a logical count exactly when the
 // constructor never observes the backing elements. Keep all length checks.
 struct ChunkLengths<'tcx> {

@@ -4631,7 +4631,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         if self.program.functions.get(&Key::original(key.id))
             .and_then(|f| f.field_slice.as_ref())
-            .is_some_and(|view| view.projected_element() || view.checked_projection()
+            .is_some_and(|view| view.strided() || view.projected_element() || view.checked_projection()
                 || (key.args.is_none() && view.element_range())
                 || view.projected_cursor().is_some() || view.projected_chunks().is_some())
             && !chunk_field && (key.args.is_none() || !caller_site.is_some_and(|(site, _)| {
@@ -4931,8 +4931,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.link_view.is_some() && self.program.functions[&self.key].link_view.is_none() {
             return Err("missing pointer identity snapshot".into());
         }
-        if function.tree_lookup.is_some() && self.program.functions[&self.key].tree_lookup.is_none() {
-            return Err("missing tree identity snapshot".into());
+        if function.pointer_lookup.is_some() && self.program.functions[&self.key].pointer_lookup.is_none() {
+            return Err("missing pointer lookup snapshot".into());
+        }
+        if function.pointer_cursor.is_some() && self.program.functions[&self.key].pointer_cursor.is_none() {
+            return Err("missing pointer cursor snapshot".into());
         }
         if function.map_visit.is_some()
             && !matches!(self.program.functions[&self.key].map_visit, Some(MapVisit::Forward))
@@ -9604,6 +9607,71 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.static_caller_location(span)
     }
 
+    // A local ADT such as Wrapper<T::Item> need not have a Blood impl
+    // of every trait used by a generic constructor. Re-check the constructor
+    // with its actual arguments instead. Only accept dependencies resolved
+    // without adding a witness to the caller.
+    fn inline_constructor(
+        &mut self,
+        target: DefId,
+        types: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Code {
+        let key = Key::original(target);
+        let f = self.program.functions.get(&key).ok_or("unresolved helper")?;
+        if self.inline_depth >= 6
+            || f.params.len() != args.len()
+            || f.field_slice.is_some()
+            || !f.effects.mutable.is_empty()
+            || !f.effects.fails.is_empty()
+            || !f.effects.needs.is_empty()
+            || track_caller(self.tcx, target)
+        {
+            return Err("unsupported helper".into());
+        }
+        let body = self.tcx.hir_body_owned_by(target.expect_local());
+        let mut nested = Lower::new(self.program, key);
+        nested.check.args = Some(types);
+        nested.inline_depth = self.inline_depth + 1;
+        // A return (including ? desugaring) cannot target the enclosing
+        // function. Use the same early-exit restrictions as closure bodies.
+        nested.in_closure = true;
+        let mut setup = Vec::new();
+        for (i, (expr, param)) in args.iter().zip(body.params).enumerate() {
+            let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+                return Err("inline binding".into());
+            };
+            let actual = self.check.expr_ty_adjusted(expr);
+            if !self.check.expr_adjustments(expr).is_empty()
+                || (!actual.is_integral() && self.program.types.vec_element(actual).is_none())
+            {
+                return Err("inline input".into());
+            }
+            let name = self.unique_local(format!("baCtor{}Arg{i}", self.inline_depth));
+            setup.push(format!("let {name}: {} = {}", self.ty(actual)?, self.expr(expr)?));
+            nested.bindings.insert(binding, name);
+        }
+        let result = nested.expr(body.value)?;
+        if nested.blocked.is_some() || nested.request.is_some()
+            || !nested.prologues.is_empty()
+            || !nested.operations.is_empty()
+            || !nested.method_witnesses.is_empty()
+            || !nested.effects.needs.is_empty()
+            || !nested.effects.fails.is_empty()
+            || !nested.effects.mutable.is_empty()
+            || nested.calls.iter().any(|call| !call.target.is_original()
+                || self.tcx.generics_of(call.target.id).count() != 0)
+        {
+            return Err("generic constructor dependencies".into());
+        }
+        for call in &mut nested.calls {
+            call.origins.fill(None);
+        }
+        self.calls.extend(nested.calls);
+        setup.push(result);
+        Ok(block(&setup))
+    }
+
     fn invoke_at(
         &mut self,
         site: &'tcx Expr<'tcx>,
@@ -9611,6 +9679,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         types: ty::GenericArgsRef<'tcx>,
         args: &[&'tcx Expr<'tcx>],
     ) -> Code {
+        if target.is_local()
+            && matches!(site.kind, E::Call(fun, _) if matches!(fun.kind, E::Path(_)))
+            && (self.inline_depth > 0
+                || (self.check.expr_ty(site).ty_adt_def().is_some_and(|d|
+                    self.tcx.is_lang_item(d.did(), LangItem::Option))
+                    && args.iter().any(|arg|
+                        self.program.types.vec_element(self.check.expr_ty(arg)).is_some())))
+            && let Some(function) = self.program.functions.get(&Key::original(target))
+            && function.traits.iter().any(|&(owner, index)| {
+                let actual = types.type_at(index as usize);
+                owner.is_local()
+                    && actual.has_non_region_param()
+                    && matches!(actual.kind(), ty::Adt(def, _) if def.did().is_local())
+            })
+        {
+            return self.inline_constructor(target, types, args);
+        }
         if args.is_empty() && crate::program::panic_location_caller(self.tcx, target) {
             return self.caller_location(site.span);
         }

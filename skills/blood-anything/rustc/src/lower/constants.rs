@@ -277,6 +277,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(value) = self.associated_bool(id, expr) {
                     return Ok(value.to_string());
                 }
+                if self.inline_depth > 0 && ty.is_integral() {
+                    let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                    let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+                    if let Ok(value) = self.tcx.const_eval_resolve(env, constant, expr.span) {
+                        return self.render_constant(ty, value);
+                    }
+                }
             }
             return self.constant_operation(id, args);
         }

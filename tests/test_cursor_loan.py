@@ -211,6 +211,358 @@ class CursorLoanTest(unittest.TestCase):
         )
         self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", result)
 
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_shared_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="rc_oracle"\nversion="0.1.0"\nedition="2021"\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+            )
+            (root / "src/main.rs").write_text("""
+use itertools::rciter;
+
+fn main() {
+    for end in [0, 1, 3, 8] {
+        for actions in ["ffbfbbfb", "bffbbfff", "bbbbffff"] {
+            let mut first = rciter(0..end);
+            let mut second = first.clone();
+            for (i, action) in actions.chars().enumerate() {
+                let it = if i % 2 == 0 { &mut first } else { &mut second };
+                let out = if action == 'f' { it.next() } else { it.next_back() };
+                let (lo, hi) = second.size_hint();
+                let state = first.rciter.borrow();
+                println!("{end} {actions} {action} {} {lo} {} {} {}",
+                    out.unwrap_or(-1), hi.unwrap(), state.start, state.end);
+            }
+        }
+    }
+    std::panic::set_hook(Box::new(|_| {}));
+    let first = rciter(0..3);
+    let mut second = first.clone();
+    let reader = first.rciter.borrow();
+    assert_eq!(second.size_hint(), (0, Some(3)));
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.next())).is_err());
+    drop(reader);
+    let _writer = first.rciter.borrow_mut();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| second.size_hint())).is_err());
+}
+""")
+            rows = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True,
+            ).splitlines()
+            self.assertEqual(len(rows), 96)
+            items = self.translate(ITERTOOLS / "Cargo.toml", root)
+            prefix = "rciter_impl__RcIter_I__"
+            for method in ("size_hint", "next", "next_back"):
+                self.assertIsNone(items[prefix + method])
+            fixtures = (ROOT / "benchmarks/iterator_tests.append.blood").read_text()
+            start = fixtures.index("pub struct ZipProbe")
+            probe = fixtures[start:fixtures.index("pub struct OnceEmptyProbe", start)]
+            tests = probe
+            for i, row in enumerate(rows):
+                end, actions, op, expected, lo, hi, front, back = row.split()
+                if i % len(actions) == 0:
+                    tests += f"""
+test "shared cursor {end} {actions}" {{
+    let guard = Option<ZipProbe>.Some(zip_probe_len(0, {end}u32))
+"""
+                method = "next" if op == "f" else "next_back"
+                tests += f"""
+    assert {prefix}{method}<i32, ZipProbe>(mut guard) == {option(expected)}
+    assert {prefix}size_hint<i32, ZipProbe>(guard) == ({lo}u64, Option<u64>.Some({hi}u64))
+    assert match guard {{
+        .Some(s) => s.front == {front}u32 && s.back == {back}u32,
+        .None => false,
+    }}
+"""
+                if (i + 1) % len(actions) == 0:
+                    tests += "}\n"
+            self.native(root, tests, 12)
+            port = root / "port"
+            (port / "conflict.blood").write_text(f"""namespace baport
+test "shared guard prevents mutation" {{
+    let guard = Option<ZipProbe>.None
+    let ignored = {prefix}next<i32, ZipProbe>(mut guard)
+}}
+test "exclusive guard prevents reading" {{
+    let ignored = {prefix}size_hint<i32, ZipProbe>(Option<ZipProbe>.None)
+}}
+""")
+            result = subprocess.run(
+                ["blood", "test", "conflict.blood", "--engine", "native", "--db", root / "conflict.db"],
+                text=True, cwd=port, capture_output=True,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("failed=2", output, output)
+            self.assertIn("assertion_failed", output, output)
+
+    def test_shared_cursor_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text("""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell};
+pub struct Handle<I>(Rc<RefCell<I>>);
+pub fn poll<I: Iterator>(cx: &Handle<I>) -> Option<I::Item> { cx.0.borrow_mut().next() }
+pub struct Cursor(u8);
+impl Iterator for Cursor {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { self.0 += 1; Some(self.0) }
+}
+pub fn call(cx: &Handle<Cursor>) -> Option<u8> { poll(cx) }
+pub fn twice<I: Iterator>(cx: &Handle<I>) -> Option<I::Item> {
+    cx.0.borrow_mut().next();
+    cx.0.borrow_mut().next()
+}
+pub trait Other { fn next(&mut self) -> Option<u8>; }
+pub fn fake<I: Other>(cx: &Handle<I>) -> Option<u8> { cx.0.borrow_mut().next() }
+pub struct Pair<I>(Rc<RefCell<I>>, Rc<RefCell<I>>);
+pub fn ambiguous<I: Iterator>(cx: &Pair<I>) -> Option<I::Item> { cx.1.borrow_mut().next() }
+""")
+            items = self.translate(src, root)
+            self.assertIsNone(items["poll"])
+            self.assertIsNone(items["Cursor_next"])
+            for name in ("call", "twice", "fake", "ambiguous"):
+                self.assertIsNotNone(items[name], name)
+            self.native(root, """
+test "custom cursor through a shared handle" {
+    let guard = Option<Cursor>.Some(Cursor { field0: 3u8 })
+    assert poll<u8, Cursor>(mut guard) == Option<u8>.Some(4u8)
+    assert poll<u8, Cursor>(mut guard) == Option<u8>.Some(5u8)
+}
+""", 1)
+
+    def group_oracle(self, root, main):
+        # Include the pinned module so the oracle can call the private methods
+        # and inspect the actual RefCell after the guard goes out of scope.
+        source = root / "oracle.rs"
+        source.write_text(f"""
+extern crate alloc;
+#[macro_use]
+#[path = "{(ITERTOOLS / 'src/impl_macros.rs').resolve().as_posix()}"]
+mod impl_macros;
+include!("{(ITERTOOLS / 'src/groupbylazy.rs').resolve().as_posix()}");
+""" + main)
+        binary = root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", "-Awarnings",
+                        source, "-o", binary], check=True)
+        return subprocess.check_output([binary], text=True).splitlines()
+
+    def group_fixtures(self):
+        fixtures = (ROOT / "benchmarks/iterator_tests.append.blood").read_text()
+        start = fixtures.index("@derive(Copy)\npub struct RangeProbe")
+        return fixtures, fixtures[start:fixtures.index("@derive(Copy)\npub struct CloneProbe", start)]
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_drop_group(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = self.group_oracle(root, """
+fn main() {
+    for start in [0, 3, 7] {
+        let groups = new(10..14, |x| x / 2);
+        let chunks = new_chunks(10..14, 2);
+        for client in [start, 0, 4, 3, 4, 8, usize::MAX, 1] {
+            groups.drop_group(client);
+            chunks.drop_group(client);
+            let g = groups.inner.try_borrow_mut().unwrap();
+            let c = chunks.inner.try_borrow_mut().unwrap();
+            println!("{start} {client} {} {} {} {}", g.dropped_group,
+                     c.dropped_group, g.iter.start, c.iter.start);
+        }
+    }
+}
+""")
+            self.assertEqual(len(rows), 24)
+            items = self.translate(ITERTOOLS / "Cargo.toml", root)
+            group = "groupbylazy__ChunkBy_K__I__F__drop_group"
+            chunk = "groupbylazy__IntoChunks_I__drop_group"
+            for name in (group, chunk):
+                self.assertIsNone(items[name])
+            fixtures, tests = self.group_fixtures()
+            start = fixtures.index("@derive(Copy)\npub struct PairKey")
+            tests += fixtures[start:fixtures.index('test "group constructors', start)]
+            for i, row in enumerate(rows):
+                initial, client, g, c, pos_g, pos_c = row.split()
+                if i % 8 == 0:
+                    tests += f"""
+test "drop group starting at {initial}" {{
+    let groups = new<i32, i32, RangeProbe, RangeProbe, PairKey>(
+        move range_probe(10, 14), move PairKey {{ calls: 0 }})
+    let chunks = new_chunks<i32, RangeProbe, RangeProbe>(move range_probe(10, 14), 2)
+    let g = Option<GroupInner<i32, RangeProbe, PairKey, i32>>.Some(move groups.inner.value.value)
+    let c = Option<GroupInner<u64, RangeProbe, ChunkIndex, i32>>.Some(move chunks.inner.value.value)
+"""
+                tests += f"""
+    {group}<i32, i32, RangeProbe, PairKey>(mut g, {client}u64)
+    {chunk}<i32, RangeProbe>(mut c, {client}u64)
+    assert match g {{
+        .Some(s) => s.dropped_group == {g}u64 && s.iter.at == {pos_g} && s.key.calls == 0u32,
+        .None => false,
+    }}
+    assert match c {{
+        .Some(s) => s.dropped_group == {c}u64 && s.iter.at == {pos_c} && s.key.index == 0u64,
+        .None => false,
+    }}
+"""
+                if i % 8 == 7:
+                    tests += "}\n"
+            self.native(root, tests, 3)
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_group_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            rows = self.group_oracle(root, """
+fn main() {
+    for limit in [0, 1, 3, 7, 9] {
+        let trace = Cell::new(0u64);
+        let groups = new(0..limit, |x| {
+            trace.set(trace.get() * 10 + *x as u64 + 1);
+            x / 2
+        });
+        for client in [0, 1, 2, 1, 0, 1, 0, 2, 2, 3, 3, 4, 1, 0, 4, 4, 3] {
+            let value = groups.step(client);
+            let s = groups.inner.try_borrow_mut().unwrap();
+            let queues: Vec<_> = s.buffer.iter().map(|it| it.as_slice()).collect();
+            println!("{} {} {} {} {} {} {} {} {} {} {} {:?}", limit, client,
+                value.unwrap_or(-1), trace.get(), s.iter.start, s.current_key.unwrap_or(-1),
+                s.current_elt.unwrap_or(-1), s.done, s.top_group, s.bottom_group,
+                s.oldest_buffered_group, queues);
+        }
+    }
+}
+""")
+            self.assertEqual(len(rows), 85)
+            items = self.translate(ITERTOOLS / "Cargo.toml", root)
+            step = "groupbylazy__ChunkBy_K__I__F__step"
+            self.assertIsNone(items[step])
+            _, tests = self.group_fixtures()
+            tests += """
+@derive(Copy)
+pub struct TraceKey { trace: u64 }
+impl baport.BaTrait_groupbylazy_KeyFunction<i32, i32> for TraceKey {
+    fn call_mut_ref_A(mut arg0: Self, arg1: i32) -> i32 {
+        arg0.trace = arg0.trace * 10 + arg1.to_u64() + 1
+        arg1 / 2
+    }
+}
+"""
+            for i, row in enumerate(rows):
+                (limit, client, value, trace, at, key, pending, done, top, bottom,
+                 oldest, queues) = row.split(maxsplit=11)
+                if i % 17 == 0:
+                    tests += f"""
+test "step through groups to {limit}" {{
+    let groups = new<i32, i32, RangeProbe, RangeProbe, TraceKey>(
+        move range_probe(0, {limit}), move TraceKey {{ trace: 0 }})
+    let g = Option<GroupInner<i32, RangeProbe, TraceKey, i32>>.Some(move groups.inner.value.value)
+"""
+                buffer = json.loads(queues)
+                checks = [f"s.buffer.len() == {len(buffer)}u64"]
+                for j, queue in enumerate(buffer):
+                    checks.append(f"s.buffer[{j}].len() == {len(queue)}u64")
+                    for k, elt in enumerate(queue):
+                        checks.append(f"s.buffer[{j}][{k}] == {elt}")
+                tests += f"""
+    assert {step}<i32, i32, RangeProbe, TraceKey>(mut g, {client}u64) == {option(value)}
+    assert match g {{
+        .Some(s) => s.iter.at == {at} && s.key.trace == {trace}u64
+            && s.current_key == {option(key)} && s.current_elt == {option(pending)}
+            && s.done == {done} && s.top_group == {top}u64 && s.bottom_group == {bottom}u64
+            && s.oldest_buffered_group == {oldest}u64 && {" && ".join(checks)},
+        .None => false,
+    }}
+"""
+                if i % 17 == 16:
+                    tests += "}\n"
+            self.native(root, tests, 5)
+
+    def test_cell_forwarding_poll(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text("""
+#![allow(dead_code)]
+use std::cell::RefCell;
+pub struct State<I> { iter: I }
+impl<I: Iterator> State<I> {
+    pub fn read(&mut self, enabled: bool) -> Option<I::Item> {
+        if enabled { self.iter.next() } else { None }
+    }
+}
+pub struct Owner<I>(RefCell<State<I>>);
+pub fn read<I: Iterator>(o: &Owner<I>, enabled: bool) -> Option<I::Item> {
+    o.0.borrow_mut().read(enabled)
+}
+pub fn discard<I: Iterator>(o: &Owner<I>, enabled: bool) {
+    o.0.borrow_mut().read(enabled);
+}
+pub fn twice<I: Iterator>(o: &Owner<I>, enabled: bool) -> Option<I::Item> {
+    o.0.borrow_mut().read(enabled);
+    o.0.borrow_mut().read(enabled)
+}
+pub struct Cursor(u8);
+impl Iterator for Cursor {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { self.0 += 2; Some(self.0) }
+}
+pub fn internal(o: &Owner<Cursor>) -> Option<u8> { read(o, true) }
+""")
+            items = self.translate(src, root)
+            for name in ("read", "Cursor_next"):
+                self.assertIsNone(items[name], name)
+            for name in ("discard", "twice", "internal"):
+                self.assertIsNotNone(items[name], name)
+            self.native(root, """
+test "owned item survives guard writeback" {
+    let guard = Option<State<Cursor>>.Some(State<Cursor> { iter: Cursor { field0: 3u8 } })
+    assert read<u8, Cursor>(mut guard, true) == Option<u8>.Some(5u8)
+    assert read<u8, Cursor>(mut guard, false) == Option<u8>.None
+    assert read<u8, Cursor>(mut guard, true) == Option<u8>.Some(7u8)
+}
+""", 1)
+
+    def test_cell_forwarding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text("""
+#![allow(dead_code)]
+use std::cell::RefCell;
+pub struct State { x: i32 }
+impl State {
+    pub fn set(&mut self, v: i32) { self.x = v; }
+}
+pub struct Owner { state: RefCell<State> }
+impl Owner {
+    pub fn update(&self, v: i32) { self.state.borrow_mut().set(v); }
+    pub fn computed(&self, v: i32) { self.state.borrow_mut().set(v+1); }
+    pub fn twice(&self, v: i32) {
+        self.state.borrow_mut().set(3);
+        self.state.borrow_mut().set(v);
+    }
+}
+pub struct Pair(RefCell<State>, RefCell<State>);
+pub fn ambiguous(pair: &Pair, v: i32) { pair.1.borrow_mut().set(v); }
+pub fn call(owner: &Owner) { owner.update(2); }
+""")
+            items = self.translate(src, root)
+            self.assertIsNone(items["Owner_update"])
+            for name in ("Owner_computed", "Owner_twice", "ambiguous", "call"):
+                self.assertIsNotNone(items[name], name)
+            self.native(root, """
+test "concrete state mutation" {
+    let guard = Option<State>.Some(State { x: 3 })
+    Owner_update(mut guard, 9)
+    assert match guard { .Some(s) => s.x == 9, .None => false }
+}
+""", 1)
+
     def test_deque_snapshot(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
