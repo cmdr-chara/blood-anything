@@ -106,3 +106,22 @@ fn baSipWriteU32(mut h: BaSip, x: u32) {
         ((x >> 24u32) & 0xffu32).to_u8(),
     ])
 }
+
+fn baSipWriteU64(mut h: BaSip, x: u64) {
+    // Native-endian byte write on this little-endian target, matching the
+    // default Hasher::write_u64 of the pinned Rust core.
+    baSipWrite(mut h, [
+        (x & 0xffu64).to_u8(),
+        ((x >> 8u64) & 0xffu64).to_u8(),
+        ((x >> 16u64) & 0xffu64).to_u8(),
+        ((x >> 24u64) & 0xffu64).to_u8(),
+        ((x >> 32u64) & 0xffu64).to_u8(),
+        ((x >> 40u64) & 0xffu64).to_u8(),
+        ((x >> 48u64) & 0xffu64).to_u8(),
+        ((x >> 56u64) & 0xffu64).to_u8(),
+    ])
+}
+
+fn baSipWriteU8(mut h: BaSip, x: u8) {
+    baSipWrite(mut h, [x])
+}
