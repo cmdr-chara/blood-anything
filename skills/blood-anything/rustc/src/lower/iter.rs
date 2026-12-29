@@ -4976,10 +4976,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = self.tcx.lang_items().iterator_trait().ok_or("iterator trait")?;
         let fold = self.check.type_dependent_def_id(call.hir_id).ok_or("fold method")?;
         let next = self.tcx.lang_items().get(crate::LangItem::IteratorNext).ok_or("next method")?;
-        // std::iter::Fuse never overrides fold or try_fold, so the reduction
-        // is always the default next-loop regardless of the inner type. For
-        // a concrete inner the witness dispatch resolves monomorphically to
-        // the local row; the row captures exactly the user's own next.
+        // std::iter::Fuse::fold delegates to the inner iterator's own fold
+        // (core/src/iter/adapters/fuse.rs): the reduction is the default
+        // next-loop only when the inner itself leaves fold and try_fold at
+        // their defaults. For a concrete inner the witness dispatch resolves
+        // monomorphically to the local row; the row captures exactly the
+        // user's own next, and the override scan below refuses any inner
+        // whose own reduction would be silently dropped.
         if let ty::Param(param) = inner.kind() {
             let try_fold = self.tcx.associated_items(owner).in_definition_order()
                 .find(|method| method.name().as_str() == "try_fold")
@@ -4988,9 +4991,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.default_reductions.insert((try_fold.def_id, param.index));
             self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [inner]));
         } else {
+            // Fuse::fold delegates to the inner fold: an inner overriding
+            // fold or try_fold observes its own reduction, which a next-loop
+            // cannot reproduce. The witness row captures next exactly, but
+            // the reduction is sound only when the inner leaves both
+            // reductions at their defaults.
+            let Some((implementor, _)) = self.program.concrete_local_witness(owner, inner) else {
+                return Ok(None);
+            };
+            let overrides_reduction = self
+                .tcx
+                .associated_items(implementor)
+                .in_definition_order()
+                .any(|item| matches!(item.name().as_str(), "fold" | "try_fold"));
             if inner.has_non_region_param()
                 || self.tcx.trait_of_assoc(fold) != Some(owner)
-                || self.program.concrete_local_witness(owner, inner).is_none()
+                || overrides_reduction
             {
                 return Ok(None);
             }
