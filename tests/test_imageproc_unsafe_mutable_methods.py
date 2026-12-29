@@ -170,6 +170,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "pub struct TinyCC { width: u32, height: u32, data: [u8; 12] }",
                 "",
                 "impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for TinyCC {",
+                "    fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }",
                 "    fn dimensions(arg0: TinyCC) -> (u32, u32) { (arg0.width, arg0.height) }",
                 "    fn get_pixel(arg0: TinyCC, move arg1: u32, move arg2: u32) -> Ext_image__Luma<u8> {",
                 "        Ext_image__Luma<u8> { field0: [arg0.data[(arg2 * arg0.width + arg1).to_u64()]] }",

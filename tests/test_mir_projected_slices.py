@@ -84,6 +84,44 @@ class ProjectedSlices(unittest.TestCase):
         report = json.loads((self.port / "translation.json").read_text())
         return [f["name"] for f in report["functions"] if f["todo"]]
 
+    def test_unit_unwrap_keeps_observable_error_effects_blocked(self):
+        dependency = """
+pub struct Buffer { pub value: u32 }
+pub struct Verbose(u32);
+impl std::fmt::Debug for Verbose {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        eprintln!("debug");
+        write!(f, "{}", self.0)
+    }
+}
+#[derive(Debug)]
+pub struct Cleanup(u32);
+impl Drop for Cleanup {
+    fn drop(&mut self) { eprintln!("drop {}", self.0); }
+}
+impl Buffer {
+    pub fn plain(&mut self, x: u32) -> Result<(), u32> {
+        self.value = x;
+        if x > 90 { Err(42) } else { Ok(()) }
+    }
+    pub fn trace(&mut self, x: u32) -> Result<(), Verbose> {
+        self.value = x;
+        if x > 90 { Err(Verbose(42)) } else { Ok(()) }
+    }
+    pub fn clean(&mut self, x: u32) -> Result<(), Cleanup> {
+        self.value = x;
+        if x > 90 { Err(Cleanup(42)) } else { Ok(()) }
+    }
+}
+"""
+        app = """
+use viewdep::Buffer;
+pub fn plain(b: &mut Buffer, x: u32) { b.plain(x).unwrap(); }
+pub fn trace(b: &mut Buffer, x: u32) { b.trace(x).unwrap(); }
+pub fn clean(b: &mut Buffer, x: u32) { b.clean(x).unwrap(); }
+"""
+        self.assertCountEqual(self.translate(dependency, app), ["trace", "clean"])
+
     def test_external_repetition_dispatches_clone(self):
         dependency = """
 #[inline(never)]

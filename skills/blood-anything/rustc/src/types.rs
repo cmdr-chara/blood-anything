@@ -1184,6 +1184,7 @@ pub(crate) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> St
 
 pub struct Types<'tcx> {
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
+    pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
     pub vector_trees: HashMap<DefId, VectorTree>,
     pub binary_trees: HashMap<DefId, BinaryTree>,
     pub chain_iters: HashMap<DefId, owned_chain::ChainIter<'tcx>>,
@@ -3828,6 +3829,47 @@ impl<'tcx> Types<'tcx> {
         self.hash_container(ty, sym::HashMap, 2)
     }
 
+    // Record the declaration, not an instance. Even after substituting
+    // RandomState the field still owns the builder alongside the entries.
+    pub(crate) fn register_key_tables(&mut self, id: DefId) {
+        if !id.is_local() || self.tcx.def_kind(id) != hir::def::DefKind::Struct {
+            return;
+        }
+        let def = self.tcx.adt_def(id);
+        if def.non_enum_variant().ctor.is_some() {
+            return;
+        }
+        for field in def.all_fields() {
+            let ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            if let ty::Adt(map, args) = ty.kind()
+                && self.tcx.is_diagnostic_item(sym::HashMap, map.did())
+                && args.type_at(1).is_unit()
+                && matches!(args.type_at(2).kind(), ty::Param(_))
+                && self.global_allocator(args)
+            {
+                self.key_tables.insert((id, field.name));
+            }
+        }
+    }
+
+    pub(crate) fn key_table_field(&self, owner: Ty<'tcx>, name: rustc_span::Symbol) -> bool {
+        owner
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|def| self.key_tables.contains(&(def.did(), name)))
+    }
+
+    pub(crate) fn has_key_table(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            def.all_fields()
+                .any(|field| self.key_tables.contains(&(def.did(), field.name)))
+        })
+    }
+
     pub fn hash_set(&self, ty: Ty<'tcx>) -> bool {
         self.hash_container(ty, sym::HashSet, 1)
     }
@@ -4390,7 +4432,13 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if let Some(chain) = self.owned_chains.get(&id) {
+                let storage = if self.key_tables.contains(&(id, field.name))
+                    && let ty::Adt(_, args) = ty.kind()
+                {
+                    let key = self.blood(args.type_at(0))?;
+                    let builder = self.blood(args.type_at(2))?;
+                    format!("(Map<{key}, ()>, {builder})")
+                } else if let Some(chain) = self.owned_chains.get(&id) {
                     format!("Vec<{}>", self.blood(chain.element)?)
                 } else if let Some(tree) = self.vector_trees.get(&id)
                     && field.name == tree.children

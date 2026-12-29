@@ -157,6 +157,7 @@ pub struct Function<'tcx> {
     pub(crate) entry_fold: Option<entry_fold::EntryFold>,
     pub(crate) group_fold: Option<group_fold::GroupFold>,
     pub reference_field: Option<String>,
+    pub wrapper_reborrow: bool,
     pub reference_receivers: HashSet<hir::HirId>,
     pub boxed_receiver: Option<hir::HirId>,
     // Direct Ok and None constructors never transport their opaque payload.
@@ -2220,7 +2221,10 @@ fn representable_needed_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>, param_index
                 ty.has_non_region_param()
                     && !matches!(ty.kind(), ty::Param(p) if p.index == param_index)
             }
-            None => arg.as_region().is_none(),
+            None => match arg.as_const() {
+                Some(value) => !matches!(value.kind(), ty::ConstKind::Param(_)),
+                None => arg.as_region().is_none(),
+            },
         })
         && tcx.fn_trait_kind_from_def_id(owner).is_none()
 }
@@ -2829,6 +2833,60 @@ pub(crate) fn slice_field(
         return None;
     }
     Some(ident(field))
+}
+
+// A transparent wrapper may cross the boundary as a view only if its sole
+// field is the original exclusive loan. Check the generic declaration too:
+// substitution must not make two distinct parameters accidentally equal.
+fn wrapper_reborrow<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, body: &'tcx hir::Body<'tcx>) -> bool {
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_normalization().skip_binder();
+    let [input] = sig.inputs() else { return false };
+    let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind() else { return false };
+    let ty::Adt(def, args) = *sig.output().kind() else { return false };
+    if !matches!(inner.kind(), ty::Param(_))
+        || crate::types::loan_wrapper_inner(tcx, sig.output()) != Some(inner)
+        || def.non_enum_variant().fields.raw[0].ty(tcx, args).skip_normalization() != *input
+    {
+        return false;
+    }
+    let [param] = body.params else { return false };
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = param.pat.kind else {
+        return false;
+    };
+    let check = tcx.typeck_body(body.id());
+    // Only peel empty blocks. In particular, an explicit .use on a
+    // wrapper could run an implementation of Clone.
+    let mut tail = body.value;
+    while let ExprKind::Block(block, _) = tail.kind
+        && block.stmts.is_empty()
+        && let Some(value) = block.expr
+    {
+        tail = value;
+    }
+    let field = match tail.kind {
+        ExprKind::Struct(_, [field], hir::StructTailExpr::None) => field.expr,
+        ExprKind::Call(fun, [field])
+            if matches!(fun.kind, ExprKind::Path(ref path)
+                if matches!(check.qpath_res(path, fun.hir_id), Res::Def(DefKind::Ctor(..), _))) => field,
+        _ => return false,
+    };
+    if check.expr_ty(tail).ty_adt_def() != Some(def)
+        || !builtin_reborrow(check.expr_adjustments(field))
+    {
+        return false;
+    }
+    let mut source = field;
+    while let ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = source.kind {
+        let ExprKind::Unary(hir::UnOp::Deref, base) = place.kind else { return false };
+        if check.type_dependent_def_id(place.hir_id).is_some()
+            || !check.expr_adjustments(base).is_empty()
+        {
+            return false;
+        }
+        source = base;
+    }
+    matches!(source.kind, ExprKind::Path(ref path)
+        if check.qpath_res(path, source.hir_id) == Res::Local(root))
 }
 
 fn loan_path_local<'tcx>(
@@ -3983,6 +4041,7 @@ impl<'tcx> Function<'tcx> {
         };
         self.todo.is_none()
             && !self.erased_borrows
+            && !self.wrapper_reborrow
             && self.output_constructor.is_none()
             && self.variant_output.is_none()
             && !self.state_input && !self.state_output
@@ -4043,6 +4102,29 @@ impl<'tcx> Function<'tcx> {
             }
         }
         Ok(())
+    }
+
+    // Rust Copy on the record only copies its references. Blood stores
+    // the referents inline, so check the instantiated fields too, including
+    // fields hidden behind a local wrapper or a lifetime parameter.
+    fn copy_record_snapshot(&self, types: &Types<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if depth > 64 || !def.did().is_local() || !def.is_struct() || !types.is_copy(ty) {
+            return false;
+        }
+        def.all_fields().all(|field| {
+            let field = field.ty(types.tcx, args).skip_normalization();
+            match field.kind() {
+                ty::Ref(_, inner, hir::Mutability::Not) => match inner.kind() {
+                    ty::Param(p) => self.copies.contains(&p.index),
+                    _ => types.is_copy(*inner) && types.owned_snapshot_data(*inner),
+                },
+                ty::Adt(..) => self.copy_record_snapshot(types, field, depth + 1),
+                _ => field.is_primitive(),
+            }
+        })
     }
 
     fn signature(
@@ -5301,7 +5383,13 @@ impl<'tcx> Function<'tcx> {
                 && types.borrowed(output)
                 && types.owned_text(output)
                 && types.snapshot_borrowed_output(output));
-        let snapshot_borrow_type = if self.error.is_none()
+        // Err diverges on the fail channel. Only the successful record
+        // reaches the same snapshot boundary as an infallible return.
+        let copy_record = self.error.is_some()
+            && !self.snapshot_text
+            && types.borrowed(output)
+            && self.copy_record_snapshot(types, output, 0);
+        let snapshot_borrow_type = if (self.error.is_none() || copy_record)
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
                 || crate::lower::returns_static_slice(tcx, body, output)
@@ -5352,7 +5440,21 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
-        // A loan wrapper inside the return type cannot be represented: the
+        // Keep T in addressable storage, including when T is affine. A
+        // one-element array gives the returned view exactly one origin.
+        if self.params.len() == 1
+            && self.effects.mutable.contains(&0)
+            && crate::types::loan_wrapper_inner(tcx, output).is_some()
+            && wrapper_reborrow(tcx, id, body)
+        {
+            let element = &mut self.params[0].1;
+            self.output = format!("[{element}]");
+            *element = format!("[{element}; 1]");
+            self.shared_view_input = Some(0);
+            self.wrapper_reborrow = true;
+            return Ok(());
+        }
+        // A loan wrapper inside any other return type cannot be represented: the
         // writeback discipline ends at the function boundary, so a wrapper
         // escaping as a value would sever the mutation chain.
         if output.walk().any(|arg| {
@@ -5807,9 +5909,23 @@ impl<'tcx> Function<'tcx> {
         let mut arguments = Vec::new();
         for formal in &tcx.generics_of(owner).own_params {
             if !types.encodes_trait_type_parameters(owner)
-                || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                || !matches!(
+                    formal.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
                 || formal.name == rustc_span::kw::SelfUpper
             {
+                continue;
+            }
+            if matches!(formal.kind, ty::GenericParamDefKind::Const { .. }) {
+                let rendered = explicit_trait
+                    .and_then(|tr| tr.args.get(formal.index as usize))
+                    .and_then(|arg| arg.as_const())
+                    .filter(|value| matches!(value.kind(), ty::ConstKind::Param(_)))
+                    .map_or_else(|| type_param_name(formal.name, formal.index), |value| {
+                        types.const_argument(value).unwrap_or_else(|_| type_param_name(formal.name, formal.index))
+                    });
+                arguments.push(rendered);
                 continue;
             }
             let actual = explicit_trait
@@ -6078,7 +6194,10 @@ impl<'tcx> Function<'tcx> {
                                 && self.projected_trait_argument(types, owner, ty).is_none()
                                 && !self.encodable_trait_type_argument(types, ty)
                         }
-                        None => arg.as_region().is_none(),
+                        None => match arg.as_const() {
+                            Some(value) => !matches!(value.kind(), ty::ConstKind::Param(_)),
+                            None => arg.as_region().is_none(),
+                        },
                     })
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
                 || self.traits.contains(&(owner, param.index))
@@ -7325,7 +7444,10 @@ impl<'tcx> Program<'tcx> {
         }
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let dispatch_only = self.functions[&key].repeated_bound;
-        let mut code = (if let Err(reason) = lower.prepare_tree_fields(body) {
+        let mut code = (if let Err(reason) = lower
+            .check_key_tables(body)
+            .and_then(|()| lower.prepare_tree_fields(body))
+        {
             lower.fatal = true;
             Err(reason)
         } else if dispatch_only {
@@ -7352,6 +7474,16 @@ impl<'tcx> Program<'tcx> {
             Ok(fold.render())
         } else if let Some(fold) = &self.functions[&key].group_fold {
             Ok(fold.render())
+        } else if self.functions[&key].wrapper_reborrow {
+            let owner = &self.functions[&key].params[0].0;
+            // The generic cut keeps its provenance directly. After concrete
+            // specialization Blood treats a bare array cut as read-only.
+            if key.args.is_some() && !key.is_partial() {
+                self.types.helpers.borrow_mut().insert("baChunkMut".into());
+                Ok(format!("{{\n    baChunkMut(mut {owner}[..])\n}}"))
+            } else {
+                Ok(format!("{{\n    {owner}[..]\n}}"))
+            }
         } else if let Some(path) = &self.functions[&key].reference_field {
             Ok(format!("{{\n    this.{path}[..1]\n}}"))
         } else if self.functions[&key].display_fmt {
@@ -9087,6 +9219,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
+        key_tables: Default::default(),
         witness_declarations: Default::default(),
         opaque_error_payloads: Default::default(),
         io_error_used: false.into(),
@@ -9285,6 +9418,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         false
     });
     for &id in &data {
+        types.register_key_tables(id);
         if let Some(tree) = types.vector_tree(id, |name| unique_name(name, &mut used)) {
             types.vector_trees.insert(id, tree);
         } else if let Some(tree) = types.binary_tree(id, |name| unique_name(name, &mut used)) {
@@ -9623,6 +9757,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut debug_floats = HashSet::new();
     let mut debug_vectors = BTreeSet::new();
     let mut concrete_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
+    // Blood 0.0.23 distinguishes implementations by their rendered Self
+    // type, even when Rust can select them by different const arguments.
+    let mut const_sites = HashMap::<(DefId, String), HashMap<_, HashSet<_>>>::new();
     let limit = edge_list.len().max(64);
     for round in 0..=limit {
         let mut changed = false;
@@ -9761,6 +9898,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             .or_default()
                             .push((tr, input));
                     }
+                    if tr.is_local()
+                        && instantiated.iter().skip(1).any(|arg| arg.as_const().is_some())
+                        && program.types.encodes_trait_type_parameters(tr)
+                    {
+                        if !instantiated.has_non_region_param()
+                            && let Ok(implementor) = program.types.blood(input)
+                        {
+                            const_sites.entry((tr, implementor)).or_default()
+                                .entry(instantiated).or_default().insert(*caller);
+                        } else {
+                            unwritable.insert(*caller);
+                        }
+                    }
                     continue;
                 }
                 let entry = requirements.entry(*caller).or_default();
@@ -9841,6 +9991,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         assoc,
                     ))
                 }
+                ty::Alias(..) => program.functions[key]
+                    .nested_projections
+                    .get(&self_ty)
+                    .map(|(_, name)| name.clone()),
                 _ => None,
             };
             let mut writable = owner
@@ -10006,28 +10160,48 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if arg.as_region().is_some() {
                         continue;
                     }
-                    let Some(arg_ty) = arg.as_type() else {
-                        writable = false;
-                        break;
-                    };
-                    match propagation_type_string(tcx, &program.types, arg_ty) {
-                        Ok(text) => {
-                            // A parameter or projection argument is meaningful
-                            // only if the synthetic parameter exists in this
-                            // signature.
-                            if (matches!(arg_ty.kind(), ty::Param(_) | ty::Alias(..))
-                                && arg_ty.has_non_region_param())
-                                && !heads.iter().any(|head| head == &text)
-                            {
+                    if let Some(arg_ty) = arg.as_type() {
+                        // Use the exact nested projection registered by the
+                        // caller. Rendering the outer type alone loses its owner.
+                        let rendered = program.functions[key]
+                            .nested_projections
+                            .get(&arg_ty)
+                            .map(|(_, name)| Ok(name.clone()))
+                            .unwrap_or_else(|| propagation_type_string(tcx, &program.types, arg_ty));
+                        match rendered {
+                            Ok(text) => {
+                                // A parameter or projection argument is meaningful
+                                // only if the synthetic parameter exists in this
+                                // signature.
+                                if (matches!(arg_ty.kind(), ty::Param(_) | ty::Alias(..))
+                                    && arg_ty.has_non_region_param())
+                                    && !heads.iter().any(|head| head == &text)
+                                {
+                                    writable = false;
+                                    break;
+                                }
+                                arguments.push(text);
+                            }
+                            Err(_) => {
                                 writable = false;
                                 break;
                             }
-                            arguments.push(text);
                         }
-                        Err(_) => {
+                    } else if let Some(value) = arg.as_const() {
+                        let Ok(text) = program.types.const_argument(value) else {
+                            writable = false;
+                            break;
+                        };
+                        if matches!(value.kind(), ty::ConstKind::Param(_))
+                            && !heads.iter().any(|head| head == &text)
+                        {
                             writable = false;
                             break;
                         }
+                        arguments.push(text);
+                    } else {
+                        writable = false;
+                        break;
                     }
                 }
                 if writable && !arguments.is_empty() {
@@ -10110,6 +10284,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if let Some(f) = program.functions.get_mut(&key) {
             ensure_generic_bound(&mut f.generics, &owner, &bound);
         }
+    }
+
+    let mut found_conflicts = false;
+    for sites in const_sites.values().filter(|sites| sites.len() > 1) {
+        for caller in sites.values().flatten() {
+            if let Some(f) = program.functions.get_mut(caller)
+                && f.todo.is_none()
+            {
+                f.todo = Some("overlapping const trait witness".into());
+                found_conflicts = true;
+            }
+        }
+    }
+    if found_conflicts {
+        program.propagate(&ids);
     }
 
     for (ty, name) in &errors {
@@ -10806,10 +10995,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .iter()
             .filter(|param| {
                 encode_witness_parameters
-                    && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && matches!(
+                        param.kind,
+                        ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                    )
                     && param.name != rustc_span::kw::SelfUpper
             })
-            .map(|param| ident(param.name))
+            .map(|param| {
+                if matches!(param.kind, ty::GenericParamDefKind::Const { .. }) {
+                    type_param_name(param.name, param.index)
+                } else {
+                    ident(param.name)
+                }
+            })
             .collect();
         params.extend(
             associated
@@ -11396,18 +11594,65 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         for (imp, implementor_ty, implementor) in local_impls {
+            let sites = const_sites.get(&(id, implementor.clone()));
+            if sites.is_some_and(|sites| sites.len() > 1) {
+                continue;
+            }
+            // A free const on the impl needs a single concrete call site.
+            // Keep the existing emission path for non-const traits.
+            let instantiation = sites.and_then(|sites| sites.keys().next().copied());
+            if encode_witness_parameters && instantiation.is_none()
+                && tcx.generics_of(imp).own_params.iter().any(|param| {
+                    matches!(param.kind, ty::GenericParamDefKind::Const { .. })
+                })
+            {
+                continue;
+            }
             let imp_trait = tcx
                 .impl_trait_ref(imp)
                 .instantiate_identity()
                 .skip_normalization();
             let mut trait_arguments = Vec::new();
             let mut trait_substitutions = Vec::new();
+            let mut impl_substitutions = Vec::new();
             let mut trait_arguments_supported = true;
             for formal in &tcx.generics_of(id).own_params {
                 if !encode_witness_parameters
-                    || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                    || !matches!(
+                        formal.kind,
+                        ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                    )
                     || formal.name == rustc_span::kw::SelfUpper
                 {
+                    continue;
+                }
+                if matches!(formal.kind, ty::GenericParamDefKind::Const { .. }) {
+                    let Some(actual) = imp_trait
+                        .args
+                        .get(formal.index as usize)
+                        .and_then(|arg| arg.as_const())
+                    else {
+                        trait_arguments_supported = false;
+                        break;
+                    };
+                    let required = instantiation
+                        .map(|args| args.const_at(formal.index as usize))
+                        .unwrap_or(actual);
+                    let Ok(rendered) = program.types.const_argument(required) else {
+                        trait_arguments_supported = false;
+                        break;
+                    };
+                    if let ty::ConstKind::Param(param) = actual.kind() {
+                        impl_substitutions.push((
+                            type_param_name(param.name, param.index),
+                            rendered.clone(),
+                        ));
+                    }
+                    trait_substitutions.push((
+                        type_param_name(formal.name, formal.index),
+                        rendered.clone(),
+                    ));
+                    trait_arguments.push(rendered);
                     continue;
                 }
                 let Some(actual) = imp_trait
@@ -11707,6 +11952,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         arguments[index].clone()
                     } else if nested.is_some_and(|path| path.parameter(tcx) == name) {
                         arguments[associated.len()].clone()
+                    } else if let Some((_, actual)) = impl_substitutions
+                        .iter()
+                        .find(|(formal, _)| formal == name)
+                    {
+                        actual.clone()
+                    } else if let Some((_, actual)) = trait_substitutions
+                        .iter()
+                        .find(|(formal, _)| formal == name)
+                    {
+                        actual.clone()
                     } else if let Some((_, actual)) = operation
                         .method_types
                         .iter()

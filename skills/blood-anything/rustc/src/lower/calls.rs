@@ -4229,6 +4229,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err("borrowed iterator needs writeback".into())
     }
 
+    // A generic owned `[T; N]` is represented as `Vec<T>` inside the
+    // polymorphic body. When a call instantiates N concretely, Rust expects
+    // the fixed array again. Reconstitute it at the call boundary; the Vec
+    // invariant is enforced before reading the exact number of elements.
+    fn concrete_array_output(
+        &mut self,
+        key: Key<'tcx>,
+        instantiation: Option<ty::GenericArgsRef<'tcx>>,
+        function: &crate::program::Function<'tcx>,
+        invocation: String,
+    ) -> Code {
+        let Some(site) = instantiation else {
+            return Ok(invocation);
+        };
+        if key.args.is_some() {
+            return Ok(invocation);
+        }
+        let signature = normalized_signature(self.tcx, key)?;
+        match signature.output().kind() {
+            ty::Array(_, len) if matches!(len.kind(), ty::ConstKind::Param(_)) => (),
+            _ => return Ok(invocation),
+        };
+        let actual = ty::EarlyBinder::bind(self.tcx, signature.output())
+            .instantiate(self.tcx, site)
+            .skip_normalization();
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let actual = self
+            .tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(actual))
+            .unwrap_or(actual);
+        let ty::Array(element, len) = actual.kind() else {
+            return Ok(invocation);
+        };
+        if matches!(len.kind(), ty::ConstKind::Param(_)) {
+            return Ok(invocation);
+        }
+        let Some(count) = crate::types::array_len(self.tcx, *len) else {
+            return Err("symbolic array output length".into());
+        };
+        if count == 0 || count > 64 {
+            return Err("symbolic array output length".into());
+        }
+        if self.program.types.borrowed(*element)
+            || !self
+                .tcx
+                .type_is_copy_modulo_regions(env, actual)
+        {
+            return Err("noncopy symbolic array output".into());
+        }
+        let element = self.ty(*element)?;
+        if function.output != format!("Vec<{element}>") {
+            return Ok(invocation);
+        }
+        let local = self.unique_local("baArrayOut".into());
+        let mut lines = vec![
+            format!("let {local}: {} = {invocation}", function.output),
+            format!("assert {local}.len() == {count}"),
+        ];
+        let elements: Vec<String> = (0..count).map(|index| format!("{local}[{index}]")).collect();
+        lines.push(format!("[{}]", elements.join(", ")));
+        Ok(block(&lines))
+    }
+
     pub(super) fn invoke_instantiated(
         &mut self,
         key: Key<'tcx>,
@@ -4285,6 +4348,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             !function.component_ops.is_empty()
                 && function.traits.iter().any(|&(_, index)| matches!(site.type_at(index as usize).kind(), ty::Adt(..)))
         });
+        if function.wrapper_reborrow {
+            return Err("loan wrapper requires a direct reborrow".into());
+        }
         if function.reference_field.is_some()
             && (key.args.is_none() || !matches!(args, [owner]
                 if self.program.functions[&self.key].reference_receivers.contains(&owner.hir_id)))
@@ -5598,6 +5664,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(name.clone(), function.component_body.clone());
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        let invocation = self.concrete_array_output(key, instantiation, function, invocation)?;
         if !uninit_writebacks.is_empty() {
             let result = self.unique_local(format!("baOutResult{}", values.len()));
             let mut lines = setup;
@@ -8972,6 +9039,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty() && crate::program::panic_location_caller(self.tcx, target) {
             return self.caller_location(site.span);
         }
+        // A blanket impl for an external ADT may have no nominal Blood
+        // witness. Re-prove the call on the actual exclusive receiver.
+        if target.is_local()
+            && self.check.expr_ty(site).is_unit()
+            && let Some(first) = args.first()
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = first.kind
+            && let actual = self.check.expr_ty(place)
+            && matches!(actual.kind(), ty::Adt(def, _) if !def.did().is_local())
+            && let Some(function) = self.program.functions.get(&Key::original(target))
+            && function.traits.iter().any(|&(owner, index)| {
+                owner.is_local()
+                    && types.get(index as usize).and_then(|t| t.as_type()) == Some(actual)
+                    && self.program.concrete_local_witness(owner, actual).is_none()
+            })
+        {
+            let mut inputs = args.to_vec();
+            inputs[0] = place;
+            if let Some(code) = self.mir_mut_call(
+                target, types, site, &inputs, None, None, mir_inline::MutCall::Local,
+            )? {
+                return Ok(code);
+            }
+        }
         let key = self.call_key(target, types)?;
         if key.is_original()
             && self.program.functions.get(&key).is_some_and(|f| !f.loan_operations.is_empty())
@@ -9001,7 +9091,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(segment, ..) => segment.ident.span,
             _ => site.span,
         };
-        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some((site.hir_id, span)))?;
+        let caller = Some((site.hir_id, span));
+        let code = if let Some(edge) = self.branch_argument(site) {
+            let binding = self.unique_local(format!("baBranch{}", edge.hir_id.local_id.as_u32()));
+            let call = self.invoke_instantiated(key, args, None, Some(types), Some(&[&binding]), caller)?;
+            self.boxed_option_field(edge, BoxFieldOp::Borrow { binding, call })?
+        } else {
+            self.invoke_instantiated(key, args, None, Some(types), None, caller)?
+        };
         // The result can retain a slice passed through a temporary owned
         // snapshot. Cloning a lifetime-bearing aggregate only copies the view.
         if let ty::Adt(_, output_args) = self.check.expr_ty(site).kind()
@@ -12810,7 +12907,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.is_option_method(id)
             && self.tcx.item_name(id).as_str() == "take"
         {
-            return self.boxed_option_field(receiver, None);
+            return self.boxed_option_field(receiver, BoxFieldOp::Take);
         }
         let boxed = self.check.expr_ty(receiver).peel_refs();
         let Some(inner) = self.program.types.boxed_value(boxed) else {
@@ -15080,6 +15177,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some((base, field)) = self.key_table_query(e) {
+            return Ok(format!("{}.{}.0.{name}()", self.expr(base)?, ident(field)));
+        }
         if let Some(code) = self.clock_method(e, id, receiver, args)? {
             return Ok(code);
         }
@@ -17021,6 +17121,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .or(self.utf8_text(receiver)?)
                 {
                     return self.unwrap_option(payload, &parsed);
+                }
+                if name == "unwrap"
+                    && payload.is_unit()
+                    && let E::MethodCall(_, base, arguments, _) = receiver.kind
+                    && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+                {
+                    let site = self.check.node_args(receiver.hir_id);
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let inputs: Vec<_> = std::iter::once(base).chain(arguments).collect();
+                    if let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, method, site)
+                        && let Some(code) = self.mir_mut_call(
+                            instance.def_id(), instance.args, receiver, &inputs,
+                            None, None, mir_inline::MutCall::UnwrapUnit,
+                        )?
+                    {
+                        return Ok(code);
+                    }
                 }
                 let captured = self.capture_result(receiver)?;
                 if !expect_message {

@@ -132,6 +132,7 @@ fn print_canvas_probe() {
     println!("impl BaTrait_definitions_HasBlack for u8 {{  }}");
     println!("impl BaTrait_definitions_HasWhite for u8 {{  }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
@@ -284,6 +285,7 @@ fn canvas_projection_snapshots() {
 
     println!("@derive(Copy)\npub struct StarProbe {{ data: [u8; 16] }}");
     println!("impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for StarProbe {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");

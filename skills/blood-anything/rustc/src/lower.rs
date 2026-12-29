@@ -35,6 +35,7 @@ mod indexed_read;
 mod indexed_slice;
 pub(crate) use indexed_read::IndexedRead;
 mod iter;
+mod key_table;
 mod loan_operation;
 mod state_loan;
 mod state_default;
@@ -76,6 +77,16 @@ fn new_argument<'tcx>(
     expr: &'tcx Expr<'tcx>,
     item: rustc_span::Symbol,
 ) -> Option<&'tcx Expr<'tcx>> {
+    constructor_input(tcx, check, expr, item, "new")
+}
+
+fn constructor_input<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+    item: rustc_span::Symbol,
+    method: &str,
+) -> Option<&'tcx Expr<'tcx>> {
     let E::Call(ctor, [value]) = expr.kind else {
         return None;
     };
@@ -91,7 +102,7 @@ fn new_argument<'tcx>(
         .ty_adt_def()?;
     (tcx.is_diagnostic_item(item, owner.did())
         && tcx.trait_of_assoc(id).is_none()
-        && tcx.item_name(id).as_str() == "new")
+        && tcx.item_name(id).as_str() == method)
     .then_some(value)
 }
 
@@ -277,6 +288,12 @@ impl<'tcx> Checked<'tcx> {
     fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
         self.instantiate(self.raw.node_args(site))
     }
+}
+
+enum BoxFieldOp<'tcx> {
+    Take,
+    Replace(&'tcx Expr<'tcx>),
+    Borrow { binding: String, call: String },
 }
 
 #[derive(Clone)]
@@ -3018,9 +3035,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // Explicit field defaults override the field type's Default.
         tcx.impl_of_assoc(target).is_some_and(|implementation| {
             builtin_derived_impl(tcx, implementation, default_trait, sym::Default)
-        }) && ty
-            .ty_adt_def()
-            .is_some_and(|def| def.all_fields().all(|f| f.value.is_none()))
+        }) && !self.program.types.has_key_table(ty)
+            && ty
+                .ty_adt_def()
+                .is_some_and(|def| def.all_fields().all(|f| f.value.is_none()))
     }
 
     // A derived Default builds each field from its own Default.
@@ -7064,6 +7082,7 @@ let {pair} = {value}[{at}].clone()
         let mut scan = LoanBindingScan {
             lower: self,
             key,
+            wrapper: false,
             violation: false,
         };
         intravisit::Visitor::visit_expr(&mut scan, body);
@@ -7938,6 +7957,46 @@ let {pair} = {value}[{at}].clone()
             return bare_path(payload, err_binding);
         }
         false
+    }
+
+    // At a direct binding the wrapper can borrow the caller's place in
+    // situ. Resolve even default trait methods: an override may run code
+    // before handing back the same reference.
+    fn wrapper_reborrow_place(&self, init: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let (method, args, owner) = match init.kind {
+            E::MethodCall(_, owner, [], _) => (
+                self.check.type_dependent_def_id(init.hir_id)?,
+                self.check.node_args(init.hir_id),
+                owner,
+            ),
+            E::Call(fun, [owner]) if matches!(fun.kind, E::Path(..)) => {
+                let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else { return None };
+                if !matches!(self.tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+                    return None;
+                }
+                (id, args.skip_binder(), owner)
+            }
+            _ => return None,
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let target = ty::Instance::try_resolve(self.tcx, env, method, args).ok()??;
+        let ty::InstanceKind::Item(id) = target.def else { return None };
+        let function = self.program.functions.get(&Key::original(id))?;
+        let inner = crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(init))?;
+        if !function.wrapper_reborrow || function.todo.is_some()
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+            || !matches!(*self.check.expr_ty_adjusted(owner).kind(),
+                ty::Ref(_, ty, hir::Mutability::Mut) if ty == inner)
+        {
+            return None;
+        }
+        let place = match owner.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place)
+                if self.check.expr_adjustments(place).is_empty() => place,
+            _ => owner,
+        };
+        (self.expr_local(place).is_some() && self.check.expr_ty(place).peel_refs() == inner)
+            .then_some(place)
     }
 
     // A loan wrapper may only flow into a loan position: a direct call
@@ -10077,7 +10136,7 @@ let {pair} = {value}[{at}].clone()
     fn boxed_option_field(
         &mut self,
         place: &'tcx Expr<'tcx>,
-        replacement: Option<&'tcx Expr<'tcx>>,
+        op: BoxFieldOp<'tcx>,
     ) -> Code {
         let E::Field(base, field) = place.kind else {
             return Err("mutable Box dereference".into());
@@ -10107,7 +10166,7 @@ let {pair} = {value}[{at}].clone()
         }
         let target = format!("{node}.{}", ident(field));
         let mut lines = Vec::new();
-        let update = if let Some(rhs) = replacement {
+        let update = if let BoxFieldOp::Replace(rhs) = op {
             let value = self.unique_local(format!("baBoxRhs{serial}"));
             let option_ty = self.ty(option)?;
             lines.push(format!("let {value}: {option_ty} = {}", self.value(rhs)?));
@@ -10128,8 +10187,21 @@ let {pair} = {value}[{at}].clone()
         self.suppress_box_copy = previous;
         let owner = owner?.ok_or("mutable Box place")?;
         lines.push(format!("let {node}: {} = {owner}.take()", self.ty(inner)?));
-        lines.push(format!("defer {owner}.set(move {node})"));
-        lines.push(update);
+        if let BoxFieldOp::Borrow { binding, call } = op {
+            let tree = packed.ok_or("mutable branch requires a packed field")?;
+            let item = self.tree_item(inner)?;
+            // Repack before restoring the Box on both success and error.
+            // Leave the invocation last so Result capture sees the call.
+            lines.push(format!("let {binding} = {update}"));
+            lines.push(format!(
+                "defer {{ {target} = {}<{item}>(move {binding}); {owner}.set(move {node}) }}",
+                tree.pack
+            ));
+            lines.push(call);
+        } else {
+            lines.push(format!("defer {owner}.set(move {node})"));
+            lines.push(update);
+        }
         Ok(block(&lines))
     }
 
@@ -10909,6 +10981,23 @@ let {pair} = {value}[{at}].clone()
                         && let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) = local.pat.kind
                         && local.els.is_none()
                     {
+                        if let Some(place) = self.wrapper_reborrow_place(init) {
+                            let mut scan = LoanBindingScan {
+                                lower: self,
+                                key,
+                                wrapper: true,
+                                violation: false,
+                            };
+                            intravisit::Visitor::visit_block(&mut scan, b);
+                            if scan.violation {
+                                return Err("loan wrapper binding escape".into());
+                            }
+                            let root = self.place_root(place).ok_or("loan wrapper owner")?;
+                            let value = self.expr(place)?;
+                            self.wrapper_aliases.insert(key, value);
+                            self.aliases.insert(key, root);
+                            continue;
+                        }
                         let field_expr = match init.kind {
                             E::Struct(_, fields, hir::StructTailExpr::None) if fields.len() == 1 => {
                                 Some(fields[0].expr)
@@ -14629,7 +14718,7 @@ let {pair} = {value}[{at}].clone()
                         return self.box_replacement(x, y);
                     }
                     if matches!(x.kind, E::Field(..)) {
-                        return self.boxed_option_field(x, Some(y));
+                        return self.boxed_option_field(x, BoxFieldOp::Replace(y));
                     }
                     return self.box_array_write(x, y);
                 }
@@ -15443,7 +15532,12 @@ let {pair} = {value}[{at}].clone()
                     // None has no payload. The declared field provides the
                     // type even for an opaque, host-owned error resource.
                     let edge = self.program.types.binary_edge(ty, field.ident.name);
-                    let value = if let E::Path(ref path) = field.expr.kind
+                    let value = if self.program.types.key_table_field(ty, field.ident.name) {
+                        let builder = self
+                            .key_table_builder(field.expr)
+                            .ok_or("stateful hash table initializer")?;
+                        format!("(Map.new(), {})", self.value(builder)?)
+                    } else if let E::Path(ref path) = field.expr.kind
                         && let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
                             self.check.qpath_res(path, field.expr.hir_id)
                         && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
@@ -17523,14 +17617,21 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionRefMutAliasScan {
 struct LoanBindingScan<'a, 'b, 'tcx> {
     lower: &'a Lower<'b, 'tcx>,
     key: hir::HirId,
+    wrapper: bool,
     violation: bool,
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, '_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if self.wrapper && let E::Closure(closure) = e.kind
+            && self.lower.tcx.upvars_mentioned(closure.def_id)
+                .is_some_and(|captures| captures.contains_key(&self.key))
+        {
+            self.violation = true;
+        }
         // Replacing the pointee does not transfer the binding. Still check
         // the right-hand side for a move or a reborrow of the same loan.
-        if let E::Assign(place, value, _) = e.kind
+        if !self.wrapper && let E::Assign(place, value, _) = e.kind
             && let E::Unary(hir::UnOp::Deref, binding) = place.kind
             && let E::Path(ref path) = binding.kind
             && self.lower.check.qpath_res(path, binding.hir_id) == Res::Local(self.key)
@@ -17540,6 +17641,9 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, '_, 'tcx> {
         }
         if let E::MethodCall(_, receiver, args, _) = e.kind
             && let E::Path(ref path) = receiver.kind
+            && (!self.wrapper || crate::program::builtin_reborrow(
+                self.lower.check.expr_adjustments(receiver),
+            ))
             && matches!(
                 self.lower.check.qpath_res(path, receiver.hir_id),
                 Res::Local(id) if id == self.key
@@ -17558,7 +17662,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, '_, 'tcx> {
         {
             // Only a direct owner of another matched loan is reborrowed
             // here. Its inner defer writes back before this arm exits.
-            if let hir::Node::Expr(call) = self.lower.tcx.parent_hir_node(e.hir_id)
+            if !self.wrapper && let hir::Node::Expr(call) = self.lower.tcx.parent_hir_node(e.hir_id)
                 && let hir::Node::Expr(parent) = self.lower.tcx.parent_hir_node(call.hir_id)
                 && let E::Match(head, ..) = parent.kind
                 && head.hir_id == call.hir_id

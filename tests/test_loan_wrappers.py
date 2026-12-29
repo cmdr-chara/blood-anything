@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,112 @@ pub fn entry(seed: u64) -> u64 {
 
 
 class LoanWrapperTest(unittest.TestCase):
+    def test_generic_reborrow(self):
+        source = r"""
+pub struct Lease<'a, T: ?Sized>(&'a mut T);
+pub trait Count {
+    fn borrow(&mut self) -> Lease<'_, Self> { Lease(self) }
+    fn add(&mut self, n: u32);
+}
+impl<T: Count + ?Sized> Lease<'_, T> {
+    pub fn touch(&mut self, n: u32) { self.0.add(n); }
+}
+#[derive(Copy, Clone)]
+pub struct Acc { pub v: u32 }
+impl Count for Acc {
+    fn add(&mut self, n: u32) { self.v = self.v * 10 + n; }
+}
+pub fn loan<T>(v: &mut T) -> Lease<'_, T> { Lease(&mut *v) }
+pub fn through<T: Count>(a: &mut T) {
+    let mut r = loan(a);
+    r.touch(8);
+    r.touch(3);
+}
+pub fn run(x: u32) -> u32 {
+    let mut a = Acc { v: x % 23 };
+    let alias = &mut a;
+    let mut w = alias.borrow();
+    w.touch(6);
+    through(&mut a);
+    if x % 2 == 0 { return a.v; }
+    let mut again = Count::borrow(&mut a);
+    again.touch(7);
+    a.v
+}
+pub fn generic<R: Count>(x: &mut R) {
+    let mut y = x.borrow();
+    y.touch(7)
+}
+pub fn concrete(x: u32) -> u32 {
+    let mut a = Acc { v: x % 23 };
+    generic(&mut a);
+    a.v
+}
+
+#[derive(Copy, Clone)]
+pub struct Bad { pub v: u32 }
+impl Count for Bad {
+    fn add(&mut self, n: u32) { self.v += n; }
+    fn borrow(&mut self) -> Lease<'_, Self> {
+        self.v += 67;
+        Lease(self)
+    }
+}
+pub fn via_bad(a: &mut Bad) {
+    let mut w = a.borrow();
+    w.touch(5);
+}
+pub fn capture(a: &mut Acc) {
+    let r = a.borrow();
+    let mut f = move || r.0.v += 1;
+    f();
+}
+pub fn stored(a: &mut Acc) {
+    let x = Some(a.borrow());
+    if let Some(r) = x { r.0.v += 1; }
+}
+pub struct Guard<'a, T>(&'a mut T);
+impl<T> Drop for Guard<'_, T> { fn drop(&mut self) { panic!() } }
+pub fn guarded<T>(a: &mut T) -> Guard<'_, T> { Guard(a) }
+pub fn effect<T>(a: &mut T) -> Lease<'_, T> {
+    if std::mem::size_of::<T>() != 0 { panic!() }
+    Lease(a)
+}
+pub fn computed(pair: &mut [Acc; 2], i: usize) {
+    let mut r = loan(&mut pair[i]);
+    r.touch(4);
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            report, items, out = translate(source, root, "--verify", "--edges", "--count", "64")
+            self.assertTrue({"run", "concrete"} <= set(report["verified_symbols"]))
+            self.assertGreaterEqual(report["verified_samples"], 128)
+            for name in ("generic", "Bad_borrow", "via_bad", "capture", "stored",
+                         "guarded", "effect", "computed"):
+                self.assertTrue(items[name]["todo"], name)
+            (out / "direct.blood").write_text("""namespace baport
+test "direct, specialized and in-place loans share one owner" {
+    let owner: [Acc; 1] = [Acc { v: 1 }]
+    let a = borrow<Acc>(mut owner)
+    Lease_____T__touch<Acc>(mut a[0], 6)
+    let b = loan<Acc>(mut owner)
+    through<Acc>(mut b[0])
+    let c = borrow__Acc(mut owner)
+    Lease_____T__touch__Acc(mut c[0], 7)
+    assert owner[0].v == 16837
+    assert run(1) == owner[0].v
+    let d = loan__Acc(mut owner)
+    generic__Acc(mut d[0])
+    assert owner[0].v == 168377
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", Path(root) / "fresh.db"],
+                cwd=out, capture_output=True, text=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+
     def test_partial_loan_adapters(self):
         source = r"""
 #![allow(dead_code)]

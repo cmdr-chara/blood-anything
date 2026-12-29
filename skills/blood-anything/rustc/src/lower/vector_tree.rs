@@ -474,9 +474,64 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
-    // Only a Box update or a shared snapshot consumed by a direct call
-    // can pass through the private representation. A mutable projection
-    // into a temporary would discard the caller's write.
+    // An explicit first-argument borrow starts before the remaining operands.
+    // Only open a real owned Box at a direct call, never a borrowed snapshot,
+    // a coerced argument, or an erased node from a branch projection.
+    pub(super) fn branch_argument(&self, site: &Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::Call(fun, [arg, rest @ ..]) = site.kind else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, edge) = arg.kind else {
+            return None;
+        };
+        let E::Field(base, field) = edge.kind else {
+            return None;
+        };
+        let node = self.check.expr_ty_adjusted(base);
+        self.program.types.binary_edge(node, field.name)?;
+        let root = self.expr_local(base)?;
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Fn, id) = self.check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        if !id.is_local()
+            || self.erased_box_local(base)
+            || self.program.types.boxed_value(self.check.expr_ty(base)) != Some(node)
+            || self.check.expr_ty(arg) != self.check.expr_ty_adjusted(arg)
+            || !self.owns_call_result(site)
+        {
+            return None;
+        }
+        // A generic by-value parameter could retain the reference. Require
+        // an actual mutable Option parameter before substituting a local.
+        let sig = normalized_signature(self.tcx, Key::original(id)).ok()?;
+        let ty::Ref(_, option, hir::Mutability::Mut) = *sig.inputs().first()?.kind() else {
+            return None;
+        };
+        self.program.types.option_payload(option)?;
+        let mut scan = KeyUseScan {
+            check: &self.check,
+            key: root,
+            found: false,
+        };
+        for other in rest {
+            // Even a disjoint sibling read would see an empty Box. Scalar
+            // operands cannot carry a reference into the branch out of scope.
+            if !self
+                .check
+                .expr_ty_adjusted(other)
+                .peel_refs()
+                .is_primitive()
+            {
+                return None;
+            }
+            scan.visit_expr(other);
+        }
+        (!scan.found).then_some(edge)
+    }
+
     fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
         if self.expr_local(base).is_none() {
             return false;
@@ -486,6 +541,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         match parent.kind {
+            E::AddrOf(_, hir::Mutability::Mut, _) => {
+                matches!(parents.next(), Some((_, hir::Node::Expr(site)))
+                    if self.branch_argument(site).is_some_and(|arg| arg.hir_id == edge.hir_id))
+            }
             E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
             E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
                 if self.cursor_child(edge, base) {

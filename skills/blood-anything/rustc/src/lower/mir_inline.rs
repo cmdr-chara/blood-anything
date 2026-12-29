@@ -3,6 +3,7 @@ mod chunks;
 mod cells;
 mod formatting;
 mod panic_format;
+mod unit_result;
 
 use super::*;
 use crate::LangItem;
@@ -11,6 +12,13 @@ use rustc_abi::{Size, TagEncoding};
 use rustc_middle::mir;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 use rustc_middle::ty::TypeFoldable;
+
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum MutCall {
+    External,
+    Local,
+    UnwrapUnit,
+}
 
 pub(super) struct SliceReborrow<'a, 'tcx> {
     pub wrapper: Ty<'tcx>,
@@ -1122,7 +1130,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             values.push(value);
         }
         let variant_name = ident(variant_def.name);
-        let text = if def.is_struct() {
+        let text = if self.tcx().is_lang_item(def.did(), LangItem::Range) {
+            format!("({}, {})", values[0].text, values[1].text)
+        } else if def.is_struct() {
             format!("{type_name} {{ {} }}", rendered.join(", "))
         } else {
             format!(
@@ -5187,7 +5197,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine mutable view write type".into());
         }
         if let Some(witness) = projection {
-            if !matches!(wrapper.kind(), ty::Param(_)) {
+            // A projected Copy type has the same witness as a named
+            // parameter once the signature carries its associated type.
+            if !matches!(wrapper.kind(), ty::Param(_))
+                && !(matches!(wrapper.kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { .. }))
+                    && self.lower.program.types.is_copy(wrapper))
+            {
                 return Err("machine projected write type".into());
             }
             lines.push(format!("{witness}.put(mut {base}, {start}, {end}, move {})", value.text));
@@ -5389,14 +5405,28 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // has no Blood type and therefore no declaration.
     fn eval_machine_seeded(
         &mut self,
+        env: HashMap<mir::Local, MirValue<'tcx>>,
+        declarations: Vec<String>,
+        cells: Option<&cells::Cells<'tcx>>,
+    ) -> Result<String, String> {
+        self.eval_machine_with_result(env, declarations, cells, None)
+    }
+
+    fn eval_machine_with_result(
+        &mut self,
         mut env: HashMap<mir::Local, MirValue<'tcx>>,
         mut declarations: Vec<String>,
         cells: Option<&cells::Cells<'tcx>>,
+        plan: Option<&unit_result::Plan>,
     ) -> Result<String, String> {
         if self.body.basic_blocks.len() > 220 {
             return Err("machine expansion limit".into());
         }
-        let machine_return = self.instantiate_ty(self.body.return_ty());
+        let machine_return = if plan.is_some() {
+            self.tcx().types.bool
+        } else {
+            self.instantiate_ty(self.body.return_ty())
+        };
         let machine_return_data = match machine_return.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => machine_return,
@@ -5430,10 +5460,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if env.contains_key(&local) || metadata_sources.contains_key(&local) {
                 continue;
             }
-            let ty = self.instantiate_ty(self.body.local_decls[local].ty);
+            if plan.is_some_and(|p| p.erased.contains(&local)) {
+                continue;
+            }
+            let ty = if local == mir::RETURN_PLACE { machine_return } else { self.local_ty(local) };
             // Mutable borrows are never materialised: they live in the alias
             // table and any value use is rejected later. Closures likewise
             // live in the closure table.
+            // rustc can omit the initialization of a zero-sized closure.
+            // Its type uniquely identifies the body and it has no state.
+            if let ty::Closure(id, args) = *ty.kind()
+                && args.as_closure().upvar_tys().is_empty()
+                && self.assignments(local) == 0
+            {
+                self.closures.borrow_mut().insert(local, (id, args, Vec::new()));
+                continue;
+            }
             if matches!(ty.kind(), ty::RawPtr(..))
                 || matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
                 || matches!(ty.kind(), ty::Closure(..))
@@ -5593,6 +5635,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     mir::StatementKind::Assign(assign) => {
                         let (dest, rvalue) = &**assign;
+                        if let Some(plan) = plan {
+                            if dest.local == mir::RETURN_PLACE {
+                                let tag = self.unit_result_tag(rvalue).ok_or("unproven result")?;
+                                lines.push(format!("{result_name} = {tag}"));
+                                continue;
+                            }
+                            if plan.erased.contains(&dest.local) {
+                                continue;
+                            }
+                        }
                         if metadata_sources.contains_key(&dest.local) {
                             continue;
                         }
@@ -5894,6 +5946,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("machine indirect call".into());
                     };
                     let nested_args = nested_args.skip_binder();
+                    if plan.is_some_and(|p| p.erased.contains(&destination.local)) {
+                        lines.push(format!("baMbb = {}u32", next.as_u32()));
+                        arms.push(format!("if baMbb == {}u32 {{\n{}\n}}", bb.as_u32(), lines.join("\n")));
+                        continue;
+                    }
                     if let Some(cells) = cells {
                         let mut values = Vec::new();
                         for arg in args {
@@ -6284,7 +6341,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         // The result leaves the machine scope: a view borrow cannot escape,
         // so a non-Copy result moves out (the variable is dead afterwards).
-        let return_ty = self.instantiate_ty(self.body.return_ty());
+        let return_ty = machine_return;
         let return_data = match return_ty.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => return_ty,
@@ -8049,10 +8106,25 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         if let Some(indexed) = self.mir_slice_index(id, &inputs, inputs.len() + self.depth)? {
             return Ok(indexed);
         }
-        if let Some(operation) = self.mir_trait_operation(id, nested_args, &inputs, dest_ty)? {
+        let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+        // An erased trait call on an external ADT cannot name the
+        // local blanket impl. Only cross this boundary with a single
+        // receiver loan and Copy inputs and output.
+        let blanket = self.body.source.def_id().is_local()
+            && resolved != id
+            && resolved.is_local()
+            && id.is_local()
+            && self.tcx().trait_of_assoc(id).is_some()
+            && matches!(nested_args.type_at(0).kind(), ty::Adt(def, _) if !def.did().is_local())
+            && inputs.first().is_some_and(|receiver| {
+                matches!(receiver.ty.kind(), ty::Ref(_, inner, _) if *inner == nested_args.type_at(0))
+            })
+            && inputs[1..].iter().all(|arg| self.machine_erased_copy(arg.ty, 0))
+            && self.machine_erased_copy(dest_ty, 0);
+        if !blanket
+            && let Some(operation) = self.mir_trait_operation(id, nested_args, &inputs, dest_ty)? {
             return Ok(operation);
         }
-        let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
         if let Some(next) = self.machine_numeric_chain_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
@@ -8065,6 +8137,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
         // Local helpers can cross this boundary by value only. A reference
         // or a destructor requires the caller's normal alias and drop tracking.
         if resolved.is_local()
+            && !blanket
             && (!inputs.iter().all(|arg| arg.ty.is_numeric() || arg.ty.is_bool() || arg.ty.is_char())
                 || !self.machine_erased_copy(dest_ty, 0))
         {
@@ -8433,6 +8506,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         bound_receiver: Option<(&str, Ty<'tcx>)>,
         slice: Option<SliceReborrow<'_, 'tcx>>,
     ) -> Result<Option<String>, String> {
+        self.mir_mut_call(id, args, site, hir_args, bound_receiver, slice, MutCall::External)
+    }
+
+    pub(super) fn mir_mut_call(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        site: &'tcx Expr<'tcx>,
+        hir_args: &[&'tcx Expr<'tcx>],
+        bound_receiver: Option<(&str, Ty<'tcx>)>,
+        slice: Option<SliceReborrow<'_, 'tcx>>,
+        mode: MutCall,
+    ) -> Result<Option<String>, String> {
         // An unsafe trait-method contract is a caller precondition, not an
         // effect. Inputs satisfying it must be exact; violations are already
         // Rust UB and may become traps in the checked representation below.
@@ -8446,7 +8532,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
             owner.is_some()
         };
-        if id.is_local()
+        if id.is_local() != (mode == MutCall::Local)
             || !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
             || (self.tcx.fn_sig(id).skip_binder().safety().is_unsafe() && !unsafe_trait_method)
@@ -8533,6 +8619,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         }) {
             return Ok(None);
         }
+        // Complete the tag proof before lowering any HIR arguments.
+        let plan = if mode == MutCall::UnwrapUnit {
+            let mut probe = MirInline::structured(self, body, args);
+            // Falling back to capture_result(...).ok() would also discard
+            // the error, bypassing the checks for Debug and drop effects.
+            Some(probe.unit_result_plan().ok_or("unproven unit result error effects")?)
+        } else {
+            None
+        };
         let mut lines = Vec::new();
         let (receiver_ty, receiver_place) = if let Some((place, receiver_ty)) = bound_receiver {
             (receiver_ty, place.to_owned())
@@ -8615,7 +8710,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 },
             );
         }
-        let result = machine.eval_machine_seeded(env, declarations, None)?;
+        let result = machine.eval_machine_with_result(env, declarations, None, plan.as_ref())?;
+        if plan.is_some() {
+            lines.push(format!("let baSucceeded: bool = {result}"));
+            lines.push("assert baSucceeded".into());
+            return Ok(Some(block(&lines)));
+        }
         if let Some(reborrow) = slice {
             let SliceReborrow { wrapper, element, project, args, bounds, statements, at_access } = reborrow;
             let base = machine.aliases.borrow_mut().remove(&mir::RETURN_PLACE)

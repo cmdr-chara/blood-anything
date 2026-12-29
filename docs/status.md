@@ -325,25 +325,31 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.66% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,227 bodies (18.34%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 81.90% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 1,211 bodies (18.10%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,162 | 175 | 86.91% | 486 |
-| imageproc | 504 | 380 | 124 | 75.40% | 93 |
-| itertools | 914 | 669 | 245 | 73.19% | 63 |
+| Rust | 1,337 | 1,168 | 169 | 87.36% | 486 |
+| imageproc | 504 | 381 | 123 | 75.60% | 93 |
+| itertools | 914 | 675 | 239 | 73.85% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
-| regex | 311 | 226 | 85 | 72.67% | 73 |
+| regex | 311 | 228 | 83 | 73.31% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 931 | 78 | 92.27% | 621 |
-| image | 1,441 | 921 | 520 | 63.91% | 229 |
+| image | 1,441 | 922 | 519 | 63.98% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,465** | **1,227** | **81.66%** | **2,603** |
+| **Total** | **6,692** | **5,481** | **1,211** | **81.90%** | **2,603** |
 
-The two new `image` bodies are `GifEncoder::new` and `GifEncoder::new_with_speed`. Twenty Rust and Blood ABI comparisons covered the writer token, speed bounds and initial repeat state.
+Compared with `d4dca919`, the driver translates 16 more bodies and retains all previous function signatures, bodies and 1,141 implementation blocks. Sequential translation took 16.97 seconds. Rust oracle generation and native testing took 18.57 seconds. The [AVL tests](../tests/test_recursive_branch_argument.py) check that `take_min` and `merge` restore borrowed branches. The [const trait tests](../tests/test_const_generic_trait_hmac.py) call four generic HMAC methods with a test hasher and reject ambiguous implementations.
+
+The [image view tests](../tests/test_image_shared_result.py) compare `try_view` on a copyable image. The [drawing tests](../tests/test_imageproc_unit_result.py) exercise `draw_cross` and check five expected traps, including four dimension mismatches in the underlying copy operation. Handwritten implementations of the generated imageproc `GenericImageView` trait now supply `pixel_CHANNEL_COUNT`.
+
+The [iterator tests](../tests/test_key_table.py) cover construction and size hints for `Unique` and `UniqueBy`. Their `next`, `next_back` and `count` methods remain blocked. The [regex tests](../tests/test_regex_reborrow.py) alternate byte and text `Replacer::by_ref` calls on the same receiver.
+
+The two earlier `image` bodies are `GifEncoder::new` and `GifEncoder::new_with_speed`. Twenty Rust and Blood ABI comparisons covered the writer token, speed bounds and initial repeat state.
 
 The [mutable slice tests](../tests/test_witness_error_bridge.py) split the first or last element from the remaining slice and pass the remainder to a reader. The BMP decoder's generic `read_scanline` matched Rust in 375 cases covering the destination bytes, current row, reader position, operation order and partial reads. The [callback tests](../tests/test_field_callbacks.py) reborrow the same mutable slice on each invocation. The generic BMP loop `with_rows_resumable` matched Rust in 300 cases covering callback order, resumption and partial writes on error.
 

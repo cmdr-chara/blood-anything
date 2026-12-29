@@ -232,6 +232,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "pub struct TinyContains { width: u32, height: u32, data: Vec<u32> }",
                 "",
                 "impl BaTrait_image_GenericImageView<Ext_image__Luma<u32>> for TinyContains {",
+                "    fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }",
                 "    fn dimensions(arg0: TinyContains) -> (u32, u32) { (arg0.width, arg0.height) }",
                 "    fn get_pixel(arg0: TinyContains, move arg1: u32, move arg2: u32) -> Ext_image__Luma<u32> {",
                 "        Ext_image__Luma<u32> { field0: [arg0.data[(arg2 * arg0.width + arg1).to_u64()]] }",

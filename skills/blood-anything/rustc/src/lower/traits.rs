@@ -3103,6 +3103,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
+        // A value-returning trait operation cannot express a reborrow.
+        // Only a statically resolved binding can preserve its provenance.
+        if self.program.functions.get(&Key::original(method)).is_some_and(|f| f.wrapper_reborrow) {
+            return Err("loan wrapper requires a resolved receiver".into());
+        }
         let snapshot_conversion = self.snapshot_slice_conversions.contains(&e.hir_id);
         // The receiver itself can be an anonymous projection when calls
         // are chained. Check it before deriving witness parameter names.
@@ -3468,8 +3473,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && encode_trait_parameters
                 && index < parents
                 && index != 0
-                && identity.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
-                    matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
+                && identity.get(index).is_some_and(|arg| {
+                    arg.as_type().is_some_and(|ty| {
+                        matches!(ty.kind(), ty::Param(param) if param.name != rustc_span::kw::SelfUpper)
+                    }) || arg.as_const().is_some_and(|value| {
+                        matches!(value.kind(), ty::ConstKind::Param(_))
+                    })
                 })
         };
         let mixed = tcx.mk_args_from_iter(identity.iter().enumerate().map(|(index, arg)| {
@@ -4856,6 +4865,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 witness: None,
                 byte_buffer_args: Vec::new(),
             });
+        }
+        if tr.is_local()
+            && self.program.types.encodes_trait_type_parameters(tr)
+            && site.iter().skip(1).any(|arg| arg.as_const().is_some())
+        {
+            self.propagated_refs
+                .borrow_mut()
+                .push(ty::TraitRef::from_assoc(tcx, tr, site));
         }
         self.operations.push(operation);
         // A projected receiver already supplies the outer implementor.
