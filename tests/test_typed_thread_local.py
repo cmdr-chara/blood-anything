@@ -1754,6 +1754,169 @@ pub fn shared_write(token: u64, mode: i32) {{
         self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
                             ["shared_write", "start_write", "finish_write"])
 
+    def test_owned_vector_transfer(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any, cell::RefCell, rc::Rc};
+type Bytes = Rc<RefCell<Vec<u8>>>;
+pub struct Item {
+    id: u8,
+    log: Bytes,
+    data: Vec<u8>,
+    fail: bool,
+}
+impl Drop for Item {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.id);
+        assert!(!self.fail);
+    }
+}
+pub struct Wrapped {
+    item: Item,
+}
+pub struct Slots {
+    entries: Vec<Item>,
+    other: Vec<Item>,
+    wrapped: Vec<Wrapped>,
+    hidden: Vec<Rc<dyn Any>>,
+}
+pub struct Sink {
+    slots: Slots,
+    marker: u8,
+}
+pub fn put<T: Copy>(sink: &mut Sink, item: Item, _tag: T) {
+    sink.slots.entries.push(item);
+}
+pub fn inner(sink: &mut Sink, item: Item) {
+    put(sink, item, 7u8);
+}
+pub fn outer(sink: &mut Sink, item: Item) {
+    inner(sink, item);
+}
+pub fn second(sink: &mut Sink, item: Item) {
+    sink.slots.other.push(item);
+}
+pub fn wrap(sink: &mut Sink, item: Item) {
+    sink.slots.wrapped.push(Wrapped { item });
+}
+pub fn hidden(sink: &mut Sink, item: Rc<dyn Any>) {
+    sink.slots.hidden.push(item);
+}
+pub fn coerce(sink: &mut Sink, item: Rc<Item>) {
+    sink.slots.hidden.push(item);
+}
+pub fn effect(sink: &mut Sink, item: Item) {
+    sink.marker = 17;
+    sink.slots.entries.push(item);
+}
+pub fn alias(sink: &mut Sink, item: Item) {
+    let slot = &mut sink.slots.entries;
+    slot.push(item);
+}
+pub fn wrong(sink: &mut Sink, item: Item, other: Item) {
+    sink.slots.entries.push(other);
+}
+#[track_caller]
+pub fn tracked(sink: &mut Sink, item: Item) {
+    sink.slots.entries.push(item);
+}
+pub struct Buf(Vec<Item>);
+impl std::ops::Deref for Buf {
+    type Target = Vec<Item>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+pub struct Proxy {
+    v: Buf,
+}
+pub fn adjusted(p: &mut Proxy, item: Item) {
+    p.v.push(item);
+}
+pub struct Custom {
+    v: Vec<Item>,
+}
+impl Custom {
+    pub fn push(&mut self, item: Item) {
+        self.v.insert(0, item);
+    }
+}
+pub struct Store {
+    v: Custom,
+}
+pub fn custom(p: &mut Store, item: Item) {
+    p.v.push(item);
+}
+pub struct Ref<'a> {
+    r: &'a Bytes,
+}
+pub struct Refs<'a> {
+    v: Vec<Ref<'a>>,
+}
+pub fn borrowed<'a>(p: &mut Refs<'a>, item: Ref<'a>) {
+    p.v.push(item);
+}
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("put", "inner", "outer", "second", "wrap", "hidden"):
+            self.assertIsNone(funcs[name]["todo"], name)
+            self.assertEqual(funcs[name]["mut_params"], [0])
+        for name in ("coerce", "effect", "wrong", "alias", "tracked", "adjusted", "custom", "borrowed"):
+            self.assertTrue(funcs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "put"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], funcs["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        sink = re.search(r"fn put<.*?mut sink: (BaSharedInput\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn put_item(token: u64, ticket: u64, slot: i32) -> i32 = "store_item"
+}
+"""]
+        services = []
+        for i, (name, field) in enumerate(zip(
+                ("put", "second", "wrap", "hidden"), ("entries", "other", "wrapped", "hidden"))):
+            service, = funcs[name]["needs"]
+            services.append(service)
+            self.assertIn(f"service {service} {{\n    // Sink::slots -> Slots::{field}.", code)
+            bridge.append(f"""
+layer Push{i}: {service} needs {{ Host }} {{
+    fn push(token: u64, move value: {service}Value) -> bool {{
+        let {service}Value {{ ticket: ticket }} = move value
+        Host.put_item(token, ticket, {i}) == 1
+    }}
+}}""")
+        self.assertEqual(len(set(services)), 4)
+        self.assertIn("Construct Wrapped::item", code)
+        bridge.append(f"""
+@export("deposit")
+pub fn deposit(token: u64, ticket: u64, mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Push0, Push1, Push2, Push3 }} {{
+            let s = {sink} {{ token: token }}
+            if mode == 0 {{ put<u8>(mut s, move {services[0]}Value {{ ticket: ticket }}, move 7u8) }}
+            else if mode == 1 {{ {instance["name"]}(mut s, move {services[0]}Value {{ ticket: ticket }}, 7u8) }}
+            else if mode == 2 {{ inner(mut s, move {services[0]}Value {{ ticket: ticket }}) }}
+            else if mode == 3 {{ outer(mut s, move {services[0]}Value {{ ticket: ticket }}) }}
+            else if mode == 4 {{ second(mut s, move {services[1]}Value {{ ticket: ticket }}) }}
+            else if mode == 5 {{ wrap(mut s, move {services[2]}Value {{ ticket: ticket }}) }}
+            else {{ hidden(mut s, move {services[3]}Value {{ ticket: ticket }}) }}
+            assert s.token == token
+            assert fail == 0
+            19
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "vec_push_host.rs", ["deposit", "store_item"])
+
     def test_borrowed_field_arguments(self):
         source = r"""
 #![allow(dead_code)]

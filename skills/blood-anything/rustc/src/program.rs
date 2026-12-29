@@ -4665,6 +4665,9 @@ impl<'tcx> Function<'tcx> {
                 && let Some(write) = crate::lower::SharedWrite::prove(types, body)
             {
                 self.params.push((name, write.path.input(types)));
+                if write.exclusive() {
+                    self.effects.mutable.insert(index);
+                }
                 self.erased_borrows = true;
                 self.shared_write = Some(write);
                 continue;
