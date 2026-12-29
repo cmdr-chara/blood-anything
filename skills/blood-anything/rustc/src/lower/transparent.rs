@@ -1,9 +1,9 @@
 use super::{Lower, block};
 use crate::program::{Key, inherent_slice_method, local_path_binding, strip_trivial_hir};
-use crate::types::{array_len, ident};
+use crate::types::{Types, array_len, ident};
 use hir::{Expr, ExprKind as E, Mutability, UnOp};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::def_id::DefId;
 
 #[derive(Clone, Copy)]
@@ -168,7 +168,117 @@ fn array_regroup<'tcx>(
     })
 }
 
-pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -> bool {
+
+pub(crate) struct VirtualSliceConversion<'tcx> {
+    pub call: hir::HirId,
+    pub element: Ty<'tcx>,
+}
+
+// A trait operation returning a shared slice is already virtual dispatch:
+// using its witness does not assume how an implementation produces the
+// slice. When that slice is immediately copied into owned Copy elements,
+// the immutable input cannot change during the copy and the result is the
+// same sequence a Rust shared reader would observe. This snapshots only a
+// conversion returned directly by the enclosing function.
+pub(crate) fn virtual_slice_conversion<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+) -> Option<VirtualSliceConversion<'tcx>> {
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let check = super::Checked {
+        tcx,
+        raw: tcx.typeck_body(body.id()),
+        args: key.args,
+    };
+    let E::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    let tail = strip_trivial_hir(block.expr?);
+    let E::Call(fun, args) = tail.kind else {
+        return None;
+    };
+    let [_input] = args else {
+        return None;
+    };
+    let ty::FnDef(method, method_args) = *check.expr_ty(fun).kind() else {
+        return None;
+    };
+    tcx.trait_of_assoc(method)?;
+    let declared = tcx
+        .fn_sig(method)
+        .instantiate_identity()
+        .skip_normalization()
+        .skip_binder();
+    let [declared_input] = declared.inputs() else {
+        return None;
+    };
+    let ty::Ref(input_region, _, hir::Mutability::Not) = *declared_input.kind() else {
+        return None;
+    };
+    let ty::Ref(output_region, declared_output, hir::Mutability::Not) = declared.output().kind()
+    else {
+        return None;
+    };
+    if input_region != *output_region || !declared_output.is_slice() {
+        return None;
+    }
+    let instantiated = tcx
+        .fn_sig(method)
+        .instantiate(tcx, method_args.skip_binder())
+        .skip_normalization()
+        .skip_binder();
+    let ty::Ref(_, output_inner, hir::Mutability::Not) = instantiated.output().kind() else {
+        return None;
+    };
+    let ty::Slice(element) = output_inner.kind() else {
+        return None;
+    };
+    let ty::Ref(_, formal_input, hir::Mutability::Not) = instantiated.inputs()[0].kind() else {
+        return None;
+    };
+    let ty::Slice(input_element) = formal_input.kind() else {
+        return None;
+    };
+    let input_immutable = if let ty::Param(param) = input_element.kind() {
+        types.sealed_scalar_param(key.id, param.index)
+    } else if input_element.has_non_region_param()
+        || matches!(input_element.kind(), ty::Alias(..))
+    {
+        types.sealed_scalar_type(*input_element)
+    } else {
+        types.snapshot_cloneable_data(*input_element)
+    };
+    if !input_immutable {
+        return None;
+    }
+    let function_sig = match key.args {
+        Some(args) => tcx.fn_sig(key.id).instantiate(tcx, args),
+        None => tcx.fn_sig(key.id).instantiate_identity(),
+    }
+    .skip_normalization()
+    .skip_binder();
+    if function_sig.output().peel_refs() != instantiated.output().peel_refs() {
+        return None;
+    }
+    let env = ty::TypingEnv::post_analysis(tcx, key.id);
+    if !tcx.type_is_copy_modulo_regions(env, *element)
+        || !types.snapshot_cloneable_data(*element)
+        || crate::types::contains_opaque_trait_return(tcx, *element)
+    {
+        return None;
+    }
+    Some(VirtualSliceConversion {
+        call: tail.hir_id,
+        element: *element,
+    })
+}
+
+pub(crate) fn returns_regrouped_slice<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+) -> bool {
     // A caller returning this value cannot declare a borrowed result
     // either. Follow direct forwarding calls, including resolved trait
     // methods, and stop on recursive or external definitions.
@@ -176,7 +286,9 @@ pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -
     let mut visited = std::collections::HashSet::new();
     let env = ty::TypingEnv::post_analysis(tcx, key.id);
     while visited.insert(current.id) && current.id.is_local() {
-        if array_regroup(tcx, current, env).is_some() {
+        if array_regroup(tcx, current, env).is_some()
+            || virtual_slice_conversion(tcx, types, current).is_some()
+        {
             return true;
         }
         let Some(body) = tcx.hir_maybe_body_owned_by(current.id.expect_local()) else {
@@ -265,6 +377,51 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             format!(
                 "while {index} < {limit} {}",
                 block(&[push, format!("{index} = {index} + 1")])
+            ),
+            result,
+        ])))
+    }
+
+    pub(super) fn virtual_slice_conversion_return(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(conversion) = virtual_slice_conversion(
+            self.tcx,
+            &self.program.types,
+            self.key,
+        ) else {
+            return Ok(None);
+        };
+        if strip_trivial_hir(expr).hir_id != conversion.call {
+            return Ok(None);
+        }
+        let converted = self.direct_value(expr)?;
+        let element = self.ty(conversion.element)?;
+        let view = self.unique_local("baVirtualSlice".into());
+        let output = &self.program.functions[&self.key].output;
+        let input = format!("let {view}: [{element}] = {converted}");
+        if !conversion.element.has_non_region_param()
+            && !matches!(conversion.element.kind(), ty::Alias(..))
+        {
+            // A monomorphic structural Copy value already has Blood's bitwise
+            // slice snapshot; no virtual Copy witness is needed in the
+            // specialized body.
+            return Ok(Some(block(&[input, format!("{view}.to_vec()")])));
+        }
+        let copy = self.copy_witness(conversion.element)?;
+        let result = self.unique_local("baVirtualSliceItems".into());
+        let at = self.unique_local("baVirtualSliceAt".into());
+        Ok(Some(block(&[
+            input,
+            format!("let {result}: {output} = []"),
+            format!("let {at}: u64 = 0"),
+            format!(
+                "while {at} < {view}.len() {}",
+                block(&[
+                    format!("{result}.push({copy}.copy_value({view}[{at}]))"),
+                    format!("{at} = {at} + 1"),
+                ])
             ),
             result,
         ])))

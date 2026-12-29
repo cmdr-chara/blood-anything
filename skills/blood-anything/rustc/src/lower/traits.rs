@@ -3069,59 +3069,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
-    // A shared view may change the receiver type to a slice of its own
-    // associated element. Keep the actual trait dispatch and prove the
-    // provenance at each local implementation, including generic ones.
-    fn shared_field_view(&self, method: DefId, receiver: &Expr<'tcx>, target: Ty<'tcx>) -> bool {
-        let tcx = self.tcx;
-        let ty::Slice(element) = target.kind() else {
-            return false;
-        };
-        let ty::Alias(_, alias) = element.kind() else {
-            return false;
-        };
-        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
-            return false;
-        };
-        let owner = tcx.parent(def_id);
-        let actual = self.check.expr_ty(receiver);
-        let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        if tcx.trait_of_assoc(method) != Some(owner)
-            || tcx.generics_of(method).count() != 1
-            || alias.args.len() != 1
-            || alias.args.type_at(0) != tcx.types.self_param
-        {
-            return false;
-        }
-        // External providers implement the trait operation in Blood. Its
-        // borrowed result must be tied to the receiver and its element type
-        // must be the provider's own associated type.
-        if !owner.is_local() {
-            return matches!(actual.peel_refs().kind(), ty::Param(_))
-                && tcx.type_is_copy_modulo_regions(env, actual.peel_refs())
-                && crate::types::projection_copy(tcx, def_id);
-        }
-        if !matches!(actual.kind(), ty::Param(_))
-            || !self.fixed_local(receiver)
-            || !matches!(self.check.expr_adjustments(receiver), [borrow]
-                if matches!(borrow.kind, Adjust::Borrow(_)))
-            || !tcx.type_is_copy_modulo_regions(env, actual)
-            || !crate::types::projection_copy(tcx, def_id)
-        {
-            return false;
-        }
-        let Some(impls) = self.program.types.all_trait_impls.get(&owner) else {
-            return false;
-        };
-        !impls.is_empty() && impls.iter().all(|&imp| {
-            tcx.impl_item_implementor_ids(imp)
-                .get(&method)
-                .is_some_and(|&target| {
-                    crate::program::slice_field(tcx, target, hir::Mutability::Not).is_some()
-                })
-        })
-    }
-
     // Only an immediate autoref of an owned associated iterator may
     // borrow a fresh local. An indexed place or a dereference could need
     // writeback, and a borrowed result could outlive the temporary.
@@ -4741,17 +4688,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
-            let ty::Ref(region, source, hir::Mutability::Not) = *input.kind() else {
+            let ty::Ref(region, _source, hir::Mutability::Not) = *input.kind() else {
                 return Err("expected shared trait view input".into());
             };
-            // Reinterpreting a slice of T as bytes needs a representation
-            // guarantee which an unconstrained Blood witness cannot provide.
+            // The operation is virtual: its witness contract is exactly the
+            // Rust trait method, not an assumption that the implementor
+            // reinterprets memory. When the output lifetime is the sole
+            // input lifetime, carrying that provenance in the row is enough;
+            // implementations that cannot be represented in Blood simply do
+            // not receive an automatic row. Other output lifetimes stay
+            // conservative.
             if !as_ref_view
                 && !snapshot_conversion
-                && !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                    if region == out && (deref_view || target == source
-                        || method_has_receiver && source == tcx.types.self_param
-                            && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
+                && !matches!(*declared.output().kind(), ty::Ref(out, _, hir::Mutability::Not)
+                    if region == out)
+            {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"
@@ -4781,6 +4732,48 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("shared trait operation view provenance".into());
                 }
             }
+        }
+        // A foreign aggregate whose Rust type still carries a lifetime can
+        // encode a real borrow in its opaque representation. Feeding it a
+        // temporary owned slice snapshot would silently turn that borrow into
+        // a dangling Blood view. Detect the snapshot call structurally here;
+        // callee metadata is not yet reliable while translation is ordered.
+        let snapshot_input = args.iter().any(|arg| {
+            if !crate::types::shared_slice(self.check.expr_ty(arg)) {
+                return false;
+            }
+            let arg = crate::program::strip_trivial_hir(arg);
+            let (id, args) = match arg.kind {
+                E::Call(fun, _) => {
+                    let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                        return false;
+                    };
+                    (id, args.skip_binder())
+                }
+                E::MethodCall(..) => {
+                    let Some(id) = self.check.type_dependent_def_id(arg.hir_id) else {
+                        return false;
+                    };
+                    (id, self.check.node_args(arg.hir_id))
+                }
+                _ => return false,
+            };
+            crate::lower::virtual_slice_conversion(
+                tcx,
+                &self.program.types,
+                Key {
+                    id,
+                    args: Some(args),
+                    array_views: 0,
+                },
+            )
+            .is_some()
+        });
+        if snapshot_input
+            && matches!(sig.output().kind(), ty::Adt(def, output_args)
+                if !def.did().is_local() && output_args.regions().next().is_some())
+        {
+            return Err("borrowed aggregate from temporary slice snapshot".into());
         }
         let operation = Operation {
             owner,
