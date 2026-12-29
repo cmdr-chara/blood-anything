@@ -3474,6 +3474,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 }
                                 format!("({})", fields.join(", "))
                             } else {
+                                let map_fnptr = match dest_ty.kind() {
+                                    ty::Adt(_, map_args)
+                                        if crate::types::std_iter_adaptor(self.tcx(), dest_ty) == Some("map")
+                                            && matches!(map_args.type_at(1).kind(), ty::FnPtr(..)) =>
+                                    {
+                                        Some(map_args.type_at(1))
+                                    }
+                                    _ => None,
+                                };
+                                let map_wrapper = map_fnptr
+                                    .and_then(|fp| self.lower.program.types.map_fnptr_wrapper(fp));
                                 let mut fields = Vec::new();
                                 for (field, value) in variant_def
                                     .fields
@@ -3486,6 +3497,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     .zip(&values)
                                 {
                                     let text = self.machine_duplicated_text(value)?;
+                                    // The map closure field is typed as the
+                                    // wrapper struct in every signature, so the
+                                    // construction wraps the fn pointer value in
+                                    // the same nominal struct.
+                                    let text = if field.name.as_str() == "f"
+                                        && let Some(wrapper) = &map_wrapper
+                                    {
+                                        format!("{wrapper} {{ f: {text} }}")
+                                    } else {
+                                        text
+                                    };
                                     fields.push(format!("{}: {}", ident(field.name), text));
                                 }
                                 format!("{type_name} {{ {} }}", fields.join(", "))
