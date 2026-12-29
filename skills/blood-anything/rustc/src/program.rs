@@ -12946,7 +12946,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 let terminal_default = iterator_terminal_trait_default(tcx, operation, &operations).is_some();
                 if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_size_hint_trait_default(tcx, operation).is_some()
+                    || terminal_default)
                     && !tcx
                         .impl_item_implementor_ids(imp)
                         .contains_key(&operation.method)
