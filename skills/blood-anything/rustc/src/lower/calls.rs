@@ -3698,18 +3698,79 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         }
         let body = self.tcx.optimized_mir(target);
+        // Borrow-chain tracking: seed with every argument of reference type,
+        // then propagate through assignments — a local assigned from a place
+        // rooted at a borrowed local (through any projection) or reborrowing
+        // it joins the set, to a fixpoint. Locals never touching the chain
+        // are owned frame state.
+        let mut borrowed_locals: std::collections::HashSet<rustc_middle::mir::Local> =
+            std::collections::HashSet::new();
+        for (index, decl) in body.local_decls.iter_enumerated().take(body.arg_count + 1).skip(1) {
+            if matches!(decl.ty.kind(), ty::Ref(..)) {
+                borrowed_locals.insert(index);
+            }
+        }
+        loop {
+            let mut grew = false;
+            for data in body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    if borrowed_locals.contains(&assign.0.local) {
+                        continue;
+                    }
+                    let operand_place = match &assign.1 {
+                        Rvalue::Use(operand, _) | Rvalue::Cast(_, operand, _) => operand.place(),
+                        Rvalue::Ref(_, _, place) => Some(*place),
+                        _ => None,
+                    };
+                    let from_borrowed = operand_place
+                        .is_some_and(|place| borrowed_locals.contains(&place.local));
+                    if from_borrowed {
+                        borrowed_locals.insert(assign.0.local);
+                        grew = true;
+                    }
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
         let mut mutations = Vec::new();
         let mut traps = Vec::new();
         for (bb, data) in rustc_middle::mir::traversal::reverse_postorder(body) {
-            let mutated = data.statements.iter().any(|statement| {
+            let stmt_mutation = data.statements.iter().any(|statement| {
                 let StatementKind::Assign(assign) = &statement.kind else {
                     return false;
                 };
-                // A write through a dereference reaches state outside the
-                // frame: exactly the mutations the writeback reproduces.
+                // A write through a dereference of a borrow chain rooted in
+                // a function argument reaches state outside the frame:
+                // exactly the mutations the writeback reproduces. Writes
+                // through owned locals (fresh Boxes, temporaries) never
+                // escape and do not count.
                 assign.0.projection.iter().any(|elem| matches!(elem, PlaceElem::Deref))
+                    && borrowed_locals.contains(&assign.0.local)
             });
-            if mutated {
+            // A call receiving a borrow-chain reference hands the callee
+            // the same mutable reach: method mutations like `node.rebalance()`
+            // never appear as writes in this frame's MIR, but they commit in
+            // memory before any later trap exactly as direct writes do.
+            let call_mutation = match &data.terminator().kind {
+                TerminatorKind::Call { args: call_args, .. } => call_args.iter().any(|operand| {
+                    operand.node.place().is_some_and(|place| {
+                        if !borrowed_locals.contains(&place.local) {
+                            return false;
+                        }
+                        // Only a mutable borrow hands the callee write reach;
+                        // shared reads (comparators, inspectors) never mutate.
+                        let ty = place.ty(&body.local_decls, self.tcx).ty;
+                        matches!(ty.kind(), ty::Ref(_, _, rustc_middle::mir::Mutability::Mut))
+                    })
+                }),
+                _ => false,
+            };
+            if stmt_mutation || call_mutation {
                 mutations.push(bb);
             }
             let stmt_trap = data.statements.iter().any(|statement| {
@@ -3722,15 +3783,55 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             });
             let term_trap = match &data.terminator().kind {
-                TerminatorKind::Assert { .. } => true,
+                // Compiler-inserted UB guards for raw-pointer dereferences
+                // are unreachable in any UB-free execution — the translated
+                // program originates in safe Rust whose pointers carry their
+                // alignment — and blood has no raw-pointer model reproducing
+                // them. Arithmetic overflow assertions instead are real
+                // traps and stay.
+                TerminatorKind::Assert { msg, .. } => {
+                    // Typed by rustc's assertion kind: only the assertions
+                    // reachable in defined behavior count as traps —
+                    // arithmetic overflow, division by zero, bounds checks.
+                    // Everything else is a compiler-inserted UB guard
+                    // (misaligned or null provenance, resume unwinding)
+                    // unreachable in any UB-free execution of the safe
+                    // source, with no raw-pointer model in blood reproducing
+                    // it.
+                    use rustc_middle::mir::AssertMessage;
+                    matches!(
+                        **msg,
+                        AssertMessage::BoundsCheck { .. }
+                            | AssertMessage::Overflow(..)
+                            | AssertMessage::OverflowNeg(..)
+                            | AssertMessage::DivisionByZero(..)
+                            | AssertMessage::RemainderByZero(..)
+                    )
+                }
                 TerminatorKind::Call { func, .. } => {
                     let func_ty = func.ty(&body.local_decls, self.tcx);
                     match func_ty.kind() {
+                        ty::FnDef(id, _) if *id == target => {
+                            // Self-recursion is neutral: the property is
+                            // coinductive over frames of the same shape —
+                            // any trap inside the recursion is covered by
+                            // this same per-frame analysis.
+                            false
+                        }
                         // A call is trap-free only when its own ordering is
-                        // proven, transitively.
-                        ty::FnDef(id, _) => {
-                            id.is_local() && !self.rows_ordering_proven(*id, depth - 1)
-                                || !id.is_local()
+                        // proven, transitively. MIR for static dispatch
+                        // carries the trait method, not the impl — resolve
+                        // through rustc's instance resolution first, so a
+                        // concrete local impl like `Side::not` is analyzed
+                        // by its body rather than refused as opaque.
+                        ty::FnDef(id, fargs) => {
+                            let env = ty::TypingEnv::post_analysis(self.tcx, target);
+                            let resolved = ty::Instance::try_resolve(self.tcx, env, *id, fargs.skip_binder())
+                                .ok()
+                                .flatten()
+                                .map(|instance| instance.def_id())
+                                .unwrap_or(*id);
+                            !self.rows_ordering_proven(resolved, depth - 1)
                         }
                         _ => true,
                     }
