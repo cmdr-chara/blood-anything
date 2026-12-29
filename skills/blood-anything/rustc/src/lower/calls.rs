@@ -3657,6 +3657,99 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // The standard Vec<T> -> &[T] borrow preserves the entire sequence.
+
+    // Structural writeback ordering proof for the rows conversion boundary.
+    // The copy representation applies the callee's mutations only when the
+    // invocation returns; a trap bypasses the writeback and the host can
+    // observe the pre-call state through the blood ABI, while Rust mutates
+    // the borrow directly. The conversion is exact only when no mutation of
+    // borrowed state anywhere in the callee graph can be followed by a
+    // trap-reachable operation. Proven here with bounded transitive
+    // expansion; anything unproven is rejected.
+    fn rows_ordering_proven(&self, target: DefId, depth: usize) -> bool {
+        use rustc_middle::mir::{BinOp, PlaceElem, Rvalue, StatementKind, TerminatorKind};
+        if depth == 0 || !self.tcx.is_mir_available(target) {
+            return false;
+        }
+        let body = self.tcx.optimized_mir(target);
+        let mut mutations = Vec::new();
+        let mut traps = Vec::new();
+        for (bb, data) in rustc_middle::mir::traversal::reverse_postorder(body) {
+            let mutated = data.statements.iter().any(|statement| {
+                let StatementKind::Assign(assign) = &statement.kind else {
+                    return false;
+                };
+                // A write through a dereference reaches state outside the
+                // frame: exactly the mutations the writeback reproduces.
+                assign.0.projection.iter().any(|elem| matches!(elem, PlaceElem::Deref))
+            });
+            if mutated {
+                mutations.push(bb);
+            }
+            let stmt_trap = data.statements.iter().any(|statement| {
+                let StatementKind::Assign(assign) = &statement.kind else {
+                    return false;
+                };
+                matches!(
+                    assign.1,
+                    Rvalue::BinaryOp(BinOp::Div | BinOp::Rem, _)
+                )
+            });
+            let term_trap = match &data.terminator().kind {
+                TerminatorKind::Assert { .. } => true,
+                TerminatorKind::Call { func, .. } => {
+                    let func_ty = func.ty(&body.local_decls, self.tcx);
+                    match func_ty.kind() {
+                        // A call is trap-free only when its own ordering is
+                        // proven, transitively.
+                        ty::FnDef(id, _) => {
+                            id.is_local() && !self.rows_ordering_proven(*id, depth - 1)
+                                || !id.is_local()
+                        }
+                        _ => true,
+                    }
+                }
+                _ => false,
+            };
+            if stmt_trap || term_trap {
+                traps.push(bb);
+            }
+        }
+        for &m in &mutations {
+            for &t in &traps {
+                // Within one block statements precede the terminator, so a
+                // same-block trap after a mutation is reachable; across
+                // blocks use successor reachability.
+                if m == t || self.block_reaches(body, m, t) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn block_reaches(
+        &self,
+        body: &rustc_middle::mir::Body<'tcx>,
+        from: rustc_middle::mir::BasicBlock,
+        to: rustc_middle::mir::BasicBlock,
+    ) -> bool {
+        let mut stack = vec![from];
+        let mut visited = std::collections::HashSet::new();
+        while let Some(bb) = stack.pop() {
+            if bb == to && bb != from {
+                return true;
+            }
+            if !visited.insert(bb) {
+                continue;
+            }
+            for successor in body.basic_blocks[bb].terminator().kind.successors() {
+                stack.push(successor);
+            }
+        }
+        false
+    }
+
     // Custom Borrow or Deref could change the view or run arbitrary code.
     fn borrowed_vector(
         &self,
@@ -4907,6 +5000,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if !function.effects.fails.is_empty() {
                         return Err("branch rows boundary across unproven exit".into());
                     }
+                    if !self.rows_ordering_proven(key.id, 8) {
+                        return Err("branch rows boundary mutation before trap".into());
+                    }
                     if values.len() != index {
                         // Argument representations can expand or collapse
                         // (wide pairs, forwarded objects): positional
@@ -4975,6 +5071,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // the callee are equally exposed through the blood ABI.
                 if !function.effects.fails.is_empty() {
                     return Err("branch rows boundary across unproven exit".into());
+                }
+                if !self.rows_ordering_proven(key.id, 8) {
+                    return Err("branch rows boundary mutation before trap".into());
                 }
 
                 // The place text is emitted twice — at the extraction and
