@@ -678,7 +678,9 @@ struct GridState<'tcx> {
     env: HashMap<mir::Local, GridSym<'tcx>>,
     fields: HashMap<usize, GridSym<'tcx>>,
     branch: Option<(GridSym<'tcx>, bool)>,
-    asserts: usize,
+    asserts: Vec<(GridSym<'tcx>, usize)>,
+    clock: usize,
+    next_clock: Option<usize>,
     nexts: usize,
     maps: usize,
     advanced_field: Option<usize>,
@@ -690,7 +692,9 @@ impl<'tcx> GridState<'tcx> {
             env: HashMap::new(),
             fields: HashMap::new(),
             branch: None,
-            asserts: 0,
+            asserts: Vec::new(),
+            clock: 0,
+            next_clock: None,
             nexts: 0,
             maps: 0,
             advanced_field: None,
@@ -933,7 +937,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if expected || !matches!(condition, GridSym::Overflow(_)) {
                     return Err("grid assertion".into());
                 }
-                state.asserts += 1;
+                state.clock += 1;
+                state.asserts.push((condition, state.clock));
                 self.grid_walk(target, state, paths, depth + 1)
             }
             TerminatorKind::Call { func, args, destination, target: Some(target), .. } => {
@@ -952,6 +957,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if state.nexts != 0 || inputs.len() != 1 {
                         return Err("grid cursor advance".into());
                     }
+                    state.clock += 1;
+                    state.next_clock = Some(state.clock);
                     state.nexts += 1;
                     state.advanced_field = Some(*field);
                     GridSym::InnerNext
@@ -1149,7 +1156,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     1,
                 )
             };
-            if path.asserts != asserts
+            let expected_asserts = if taken {
+                vec![final_y.clone(), final_x.clone()]
+            } else {
+                vec![final_x.clone()]
+            };
+            let ordered_asserts = path.next_clock.is_some_and(|next_clock| {
+                path.asserts.iter().zip(expected_asserts.iter()).all(
+                    |((condition, clock), expected)| {
+                        *clock < next_clock
+                            && *condition == GridSym::Overflow(Box::new(expected.clone()))
+                    },
+                )
+            });
+            if path.asserts.len() != asserts
+                || !ordered_asserts
                 || path.field(x) != final_x
                 || path.field(*y) != final_y
                 || path.field(width) != GridSym::Field(width)

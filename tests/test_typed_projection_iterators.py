@@ -1010,6 +1010,52 @@ impl<'a, P: Pix + 'a> Iterator for EnumPx<'a, P> {
         self.pixels.next().map(|pixel| (x, y, pixel))
     }
 }
+pub struct EnumEarlyPx<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumEarlyPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            let early = self.pixels.next();
+            self.y += 1;
+            let x = self.x;
+            let y = self.y;
+            self.x += 1;
+            return early.map(|pixel| (x, y, pixel));
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+}
+pub struct EnumNestedPx<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumNestedPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| {
+            let nested = move || (x, y, pixel);
+            nested()
+        })
+    }
+}
 pub struct EnumPxForEach<'a, P: Pix> {
     pixels: Px<'a, P>,
     x: u32,
@@ -1074,6 +1120,18 @@ impl<P: Pix> EnumStore<P> {
         let y = self.y;
         let width = self.width;
         EnumPx { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_early_pixels_mut(&mut self) -> EnumEarlyPx<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumEarlyPx { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_nested_pixels_mut(&mut self) -> EnumNestedPx<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumNestedPx { pixels: self.pixels_mut(), x, y, width }
     }
     pub fn enum_override_for_each(&mut self) -> EnumPxForEach<'_, P> {
         let x = self.x;
@@ -1190,6 +1248,12 @@ pub fn loop_direct_caller<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: Dire
 }
 pub fn loop_direct_outer<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: DirectStore<P>, f: F) -> DirectStore<P> {
     loop_direct_caller(store, f)
+}
+pub fn map_enum_early<P: Pix<Sub = u8>>(store: &mut EnumStore<P>) {
+    store.enum_early_pixels_mut().for_each(|(x, y, pixel)| *pixel = *pixel);
+}
+pub fn map_enum_nested_capture<P: Pix<Sub = u8>>(store: &mut EnumStore<P>) {
+    store.enum_nested_pixels_mut().for_each(|(x, y, pixel)| *pixel = *pixel);
 }
 pub fn map_enum_override_for_each(store: &mut EnumStore<u8>) {
     store.enum_override_for_each().for_each(|(_, _, pixel)| *pixel = 9);
@@ -1538,6 +1602,8 @@ dep = {{ path = {json.dumps(str(dep))} }}
             self.assertIsNone(items["loop_direct_caller"]["todo"], items["loop_direct_caller"]["todo"])
             self.assertIsNone(items["loop_direct_outer"]["todo"], items["loop_direct_outer"]["todo"])
             for name in [
+                "map_enum_early",
+                "map_enum_nested_capture",
                 "map_enum_override_for_each",
                 "map_enum_override_fold",
                 "map_enum_callback_return",
@@ -1551,6 +1617,8 @@ dep = {{ path = {json.dumps(str(dep))} }}
                 "map_method_write",
             ]:
                 self.assertIsNotNone(items[name]["todo"], name)
+            self.assertEqual(items["map_enum_early"]["todo"], "grid coordinate transition")
+            self.assertEqual(items["map_enum_nested_capture"]["todo"], "grid closure assignment")
             for name in ["map_field_write_panic", "map_nested_field_write_panic"]:
                 self.assertEqual(items[name]["todo"], "mutable projection callback write in rhs", name)
 
