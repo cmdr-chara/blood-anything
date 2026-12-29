@@ -460,6 +460,9 @@ pub struct Lower<'a, 'tcx> {
     slice_owners: HashSet<hir::HirId>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     transparent_reference_places: HashSet<hir::HirId>,
+    // Shared scans of these live vector places may snapshot the Copy items
+    // so their read view ends before the next write to the slot.
+    indexed_vec_aliases: HashSet<hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     local_fn_closures: HashSet<hir::HirId>,
     pub default_reductions: HashSet<(DefId, u32)>,
@@ -847,6 +850,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             slice_owners: HashSet::new(),
             aliases: HashMap::new(),
             transparent_reference_places: HashSet::new(),
+            indexed_vec_aliases: HashSet::new(),
             local_closures: HashMap::new(),
             local_fn_closures: HashSet::new(),
             default_reductions: HashSet::new(),
@@ -6632,6 +6636,67 @@ let {pair} = {value}[{at}].clone()
         Ok(true)
     }
 
+    // Preserve the original storage for a local reborrow of a selected
+    // slot or its vector field. The index and any getter run at the let.
+    fn indexed_place_alias(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = init.kind else {
+            return Ok(false);
+        };
+        let ty = self.check.expr_ty(place);
+        if !crate::program::builtin_reborrow(self.check.expr_adjustments(init))
+            || self.check.expr_ty(init).peel_refs() != ty
+        {
+            return Ok(false);
+        }
+        let mut base = place;
+        while let E::Field(parent, _) = base.kind {
+            base = parent;
+        }
+        let owner = match base.kind {
+            E::Index(owner, ..) => owner,
+            _ if let Some((_, owner)) = self.loan_source(base) => owner,
+            _ => return Ok(false),
+        };
+        let Some(root) = self.place_root(owner) else {
+            return Ok(false);
+        };
+        let mut scan = IndexedAliasUses { lower: self, key, escaped: false };
+        intravisit::Visitor::visit_block(&mut scan, block);
+        if scan.escaped {
+            return Ok(false);
+        }
+        let target = if let E::Index(..) = place.kind
+            && ty.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
+            && let Some((view, _)) = self.index_mut_view(place, true)?
+        {
+            let binding = self.local_name(key);
+            lines.push(format!("let {binding} = {view}"));
+            format!("{binding}[0]")
+        } else if let Some(item) = self.program.types.vec_element(ty)
+            && let ty::Adt(_, args) = ty.kind()
+            && self.program.types.global_allocator(args)
+            && self.closed_copy(item)
+            && self.program.types.owned_snapshot_data(item)
+            && let Some((binding, field)) = self.projected_slot_field(place, &[])?
+        {
+            self.indexed_vec_aliases.insert(key);
+            lines.push(binding);
+            field
+        } else {
+            return Ok(false);
+        };
+        self.bindings.insert(key, target);
+        self.transparent_reference_places.insert(key);
+        self.aliases.insert(key, root);
+        Ok(true)
+    }
+
     // Indexed loans are live one-element views. Bind the call once and
     // write through element zero, including in returns and before a fail.
     fn indexed_loan_alias(
@@ -11130,6 +11195,7 @@ let {pair} = {value}[{at}].clone()
                             if mode == hir::BindingMode::NONE
                                 && (self.try_slice_alias(init, key, &mut lines)?
                                     || self.indexed_loan_alias(init, key, &mut lines)?
+                                    || self.indexed_place_alias(b, init, key, &mut lines)?
                                     || self.optional_field_alias(init, key, &mut lines)?)
                             {
                                 continue;
@@ -17115,6 +17181,52 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
             _ => (),
         }
         intravisit::walk_expr(self, e);
+    }
+}
+
+// A method receiver can reborrow the live slot, and direct field
+// assignments write through it. Other uses can transfer the alias into
+// another binding, a closure or a return value.
+struct IndexedAliasUses<'a, 'b, 'tcx> {
+    lower: &'a Lower<'b, 'tcx>,
+    key: hir::HirId,
+    escaped: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for IndexedAliasUses<'_, '_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        if self.escaped {
+            return;
+        }
+        if let E::Closure(closure) = expr.kind {
+            self.escaped = self.lower.tcx.upvars_mentioned(closure.def_id)
+                .is_some_and(|captures| captures.contains_key(&self.key));
+            return;
+        }
+        if self.lower.expr_local(expr) == Some(self.key) {
+            let tcx = self.lower.tcx;
+            if let hir::Node::Expr(parent) = tcx.parent_hir_node(expr.hir_id) {
+                match parent.kind {
+                    E::MethodCall(_, receiver, ..) if receiver.hir_id == expr.hir_id
+                        && self.lower.program.types.vec_element(self.lower.check.expr_ty(expr).peel_refs()).is_some()
+                        && self.lower.check.type_dependent_def_id(parent.hir_id).is_some_and(|id| {
+                            tcx.trait_of_assoc(id).is_none()
+                                && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                                    let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                                    ty.is_slice() || self.lower.program.types.vec_element(ty).is_some()
+                                })
+                        }) => return,
+                    E::Field(..) if crate::program::builtin_reborrow(self.lower.check.expr_adjustments(expr))
+                        && let hir::Node::Expr(assign) = tcx.parent_hir_node(parent.hir_id)
+                        && let E::Assign(lhs, ..) = assign.kind
+                        && lhs.hir_id == parent.hir_id => return,
+                    _ => {}
+                }
+            }
+            self.escaped = true;
+            return;
+        }
+        intravisit::walk_expr(self, expr);
     }
 }
 

@@ -1191,8 +1191,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         // Bind both expressions once, in order, even when the slice is empty.
         let ty = self.ty(elem)?;
+        let source = self.expr(receiver)?;
+        let data = if self.expr_local(receiver).is_some_and(|k| self.indexed_vec_aliases.contains(&k)) {
+            format!("let {haystack}: Vec<{ty}> = ({source}).clone()")
+        } else {
+            format!("let {haystack}: [{ty}] = {source}")
+        };
         Ok(block(&[
-            format!("let {haystack}: [{ty}] = {}", self.expr(receiver)?),
+            data,
             format!("let {needle}: {ty} = {}", self.expr(value)?),
             format!("let {found} = false"),
             format!("for {item} in {haystack} {{ if {equal} {{ {found} = true; break }} }}"),
@@ -6695,6 +6701,96 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // Follow value flow through a generic replacement, including temporaries
+    // and gotos. Only the selected Default call may have effects. Until it
+    // returns, the caller's place must still hold its original value.
+    fn replaces_with_default(&self, id: DefId) -> bool {
+        use rustc_middle::mir::{self, Operand, StatementKind, TerminatorKind};
+
+        #[derive(Clone, Copy, PartialEq)]
+        enum Value {
+            Original,
+            Default,
+        }
+
+        let tcx = self.tcx;
+        if id.is_local() || tcx.def_kind(id) != DefKind::Fn || !tcx.is_mir_available(id) {
+            return false;
+        }
+        let body = tcx.optimized_mir(id);
+        let input = mir::Local::from_u32(1);
+        if body.arg_count != 1
+            || !matches!(body.local_decls[input].ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == body.return_ty())
+        {
+            return false;
+        }
+
+        let slot = |place: mir::Place<'tcx>| {
+            place.local == input && matches!(place.projection.as_slice(), [mir::PlaceElem::Deref])
+        };
+        let mut locals = HashMap::new();
+        let mut called = false;
+        let mut read = false;
+        let mut replaced = false;
+        let mut at = mir::START_BLOCK;
+        let mut visited = HashSet::new();
+        while visited.insert(at) {
+            for statement in &body[at].statements {
+                match &statement.kind {
+                    StatementKind::StorageLive(local) | StatementKind::StorageDead(local) => {
+                        locals.remove(local);
+                    }
+                    StatementKind::Nop => {}
+                    StatementKind::Assign(assign) => {
+                        let (dest, mir::Rvalue::Use(Operand::Move(src) | Operand::Copy(src), _)) =
+                            &**assign else { return false };
+                        let value = if slot(*src) && called && !read {
+                            read = true;
+                            Value::Original
+                        } else if let Some(local) = src.as_local()
+                            && let Some(value) = locals.remove(&local)
+                        {
+                            value
+                        } else {
+                            return false;
+                        };
+                        if slot(*dest) && read && !replaced && value == Value::Default {
+                            replaced = true;
+                        } else if let Some(local) = dest.as_local() && local != input {
+                            locals.insert(local, value);
+                        } else {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            match &body[at].terminator().kind {
+                TerminatorKind::Goto { target } => at = *target,
+                TerminatorKind::Call {
+                    func, args, destination, target: Some(next),
+                    unwind: mir::UnwindAction::Continue, ..
+                } if !called && args.is_empty()
+                    && let Some(local) = destination.as_local()
+                    && local != input
+                    && let ty::FnDef(callee, types) = *func.ty(&body.local_decls, tcx).kind()
+                    && tcx.is_diagnostic_item(sym::default_fn, callee)
+                    && types.skip_binder().type_at(0) == body.return_ty() =>
+                {
+                    locals.insert(local, Value::Default);
+                    called = true;
+                    at = *next;
+                }
+                TerminatorKind::Return => {
+                    return replaced && locals.get(&mir::RETURN_PLACE) == Some(&Value::Original);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -8601,18 +8697,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         // derived/builtin defaults are exact; a handwritten Default stays
         // out because invoking it is user code the gate cannot see here.
         if let [dest] = args
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "core::mem::take" | "std::mem::take"
-            )
+            && matches!(self.check.expr_ty_adjusted(dest).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == self.check.expr_ty(e))
+            && self.replaces_with_default(id)
         {
-            let inner = self.check.expr_ty(dest).peel_refs();
+            let inner = self.check.expr_ty(e);
+            if self.check.expr_ty(dest).peel_refs() != inner
+                || !crate::program::builtin_reborrow(self.check.expr_adjustments(dest))
+            {
+                return Err("mem::take adjusted place".into());
+            }
             let Some(default) = self.derived_default(inner) else {
                 return Err("mem::take default".into());
             };
             let mut lines = Vec::new();
-            let Some(place) = self.exclusive_place(dest, &mut lines)? else {
-                return Err("mem::take place".into());
+            let place = if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, field) = dest.kind
+                && self.check.expr_ty(field) == inner
+                && self.program.types.vec_element(inner).is_some()
+                && let ty::Adt(_, args) = inner.kind()
+                && self.program.types.global_allocator(args)
+                && let Some((binding, projected)) = self.projected_slot_field(field, &[])?
+            {
+                lines.push(binding);
+                projected
+            } else {
+                self.exclusive_place(dest, &mut lines)?.ok_or("mem::take place")?
             };
             lines.push(format!("std.mem.replace(mut {place}, {default})"));
             return Ok(block(&lines));

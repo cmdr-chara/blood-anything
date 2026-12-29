@@ -152,6 +152,71 @@ pub fn through(i: u8) -> u32 {
     let x = &a.data[pos as usize];
     x.values[1] + x.serial + 1000 * a.bias
 }
+fn mutate(a: &mut Slots<Data>, k: Key<Data>, fail: bool) -> Result<u32, u8> {
+    let values = &mut a[k].values;
+    values.push(33);
+    if fail { return Err(9); }
+    let index = values.iter().position(|&x| x == 33).unwrap();
+    values.insert(index, 19);
+    Ok(values.remove(0))
+}
+fn route(a: &mut Slots<Data>, k: Key<Data>, fail: bool) -> Result<u32, u8> {
+    let n = mutate(a, k, fail)?;
+    return Ok({
+        let values = &mut project(a, k).values;
+        if !values.contains(&19) { values.push(55); }
+        values.push(13);
+        n
+    });
+}
+pub fn aliases(i: u8) -> u32 {
+    let mut a = initial();
+    let p = (i % 2) as u32;
+    let k = Key { pos: p, tag: PhantomData };
+    let got = match route(&mut a, k, i % 5 == 0) { Ok(n) => n, Err(e) => e as u32 };
+    let mut v = got;
+    for &x in &a.data[p as usize].values { v = v * 64 + x; }
+    v + 10000000 * a.bias
+}
+pub fn transfer(i: u8) -> u32 {
+    use std::mem::take as drain;
+    let mut a = initial();
+    let pos = (i % 2) as u32;
+    let mut steps = 0u32;
+    let old = drain(&mut a[Key { pos: { steps += 1; pos }, tag: PhantomData }].values);
+    let k = Key { pos, tag: PhantomData };
+    let again = drain(&mut project(&mut a, k).values);
+    let row = &mut a[Key { pos: { steps *= 3; pos }, tag: PhantomData }];
+    row.serial = i as u32;
+    row.values = vec![i as u32, 2];
+    old[0] + again.len() as u32 * 100 + steps * 1000 + a.bias * 10000
+        + a.data[0].serial + 100000 * a.data[1].serial + 100 * a.data[pos as usize].values[0]
+}
+pub fn refused(a: &mut Slots<Indirect>, k: Key<Indirect>) {
+    let v = &mut a[k].values;
+    v.push(5);
+}
+pub fn moved(a: &mut Slots<Indirect>, k: Key<Indirect>) -> Vec<u32> {
+    std::mem::take(&mut a[k].values)
+}
+pub fn escape(a: &mut Slots<Data>, k: Key<Data>) {
+    let v = &mut a[k].values;
+    let moved = v;
+    moved.push(5);
+}
+pub fn captured(a: &mut Slots<Data>, k: Key<Data>) {
+    let v = &mut a[k].values;
+    let mut f = || v.push(5);
+    f();
+}
+pub struct Trick { pub x: u32 }
+impl Default for Trick {
+    fn default() -> Self { panic!("must run") }
+}
+pub struct HoldsTrick { pub inner: Trick }
+pub fn take_trick(a: &mut Slots<HoldsTrick>, k: Key<HoldsTrick>) -> Trick {
+    std::mem::take(&mut a[k].inner)
+}
 """
 
 
@@ -164,8 +229,11 @@ class IndexedSlice(unittest.TestCase):
             port = Path(tmp) / "port"
             subprocess.run([*CLI, source, port, "--verify", "--edges", "--count", "256"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_symbols"], ["evaluate", "flow", "pushes", "receiver", "through"])
-            self.assertEqual(report["verified_samples"], 1280)
+            self.assertEqual(
+                report["verified_symbols"],
+                ["evaluate", "flow", "pushes", "receiver", "through", "aliases", "transfer"],
+            )
+            self.assertEqual(report["verified_samples"], 1792)
             self.assertEqual(
                 {f["name"]: f["todo"] for f in report["functions"] if f["todo"]},
                 {
@@ -173,6 +241,11 @@ class IndexedSlice(unittest.TestCase):
                     "Indirect_deref_mut": "mutable loan projection",
                     "adjusted": "overloaded index",
                     "detached": "overloaded index",
+                    "refused": "local mutable reference alias",
+                    "moved": "mem::take place",
+                    "escape": "local mutable reference alias",
+                    "captured": "local mutable reference alias",
+                    "take_trick": "mem::take default",
                 },
             )
             module = (port / "module.blood").read_text()

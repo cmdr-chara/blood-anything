@@ -2018,6 +2018,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::AddrOf(_, _, array) if matches!(array.kind, E::Array(_)) => array,
             _ => recv,
         };
+        if self.expr_local(recv).is_some_and(|k| self.indexed_vec_aliases.contains(&k))
+            && matches!(self.check.expr_ty_adjusted(recv).kind(), ty::Ref(_, _, hir::Mutability::Not))
+        {
+            return Ok(format!("({}).clone()", self.expr(recv)?));
+        }
         if let Some(view) = self.byte_text_view(recv)? {
             return Ok(view);
         }
