@@ -314,6 +314,13 @@ impl<'tcx> SharedRead<'tcx> {
                 .is_some_and(|arg| self.forward == Some((id, arg.hir_id)))
     }
 
+    pub(crate) fn cloned_owner(&self, types: &Types<'tcx>) -> bool {
+        matches!(self.access, Access::Guarded { method, ticket: true, .. }
+            if types.tcx.opt_associated_item(method)
+                .and_then(|item| item.trait_item_def_id())
+                .is_some_and(|id| types.tcx.is_lang_item(id, crate::LangItem::CloneFn)))
+    }
+
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         let name = match self.access {

@@ -1,6 +1,7 @@
 //! Observe a field of the live payload, keeping the Ref through the
 //! operation. An accessor may transfer that same Ref to its caller.
 use super::*;
+use crate::lower::cell_path::releases_in_order;
 
 // A derived Clone preserves all Rc fields, including two handles to the
 // same allocation with different trait-object metadata.
@@ -25,13 +26,7 @@ pub(super) fn owner<'tcx>(types: &Types<'tcx>, item: Ty<'tcx>) -> bool {
     {
         return false;
     }
-    let Some(clone) = tcx.lang_items().clone_fn() else {
-        return false;
-    };
-    let args = tcx.mk_args(&[tcx.erase_and_anonymize_regions(item).into()]);
-    let env = ty::TypingEnv::fully_monomorphized();
-    matches!(ty::Instance::try_resolve(tcx, env, clone, args), Ok(Some(instance))
-        if tcx.impl_of_assoc(instance.def_id()).is_some_and(|imp| types.derived_clone(imp, clone)))
+    derived_payload(types, item)
 }
 
 fn handles<'tcx>(types: &Types<'tcx>, value: Ty<'tcx>) -> bool {
@@ -99,6 +94,27 @@ pub(super) fn prove<'tcx>(
     ))
 }
 
+// A derived outer clone may run arbitrary code in a field's Clone or Drop.
+// Keep the complete result at the host, including in the optional case:
+// the operation is Option::clone on the original value under the Ref.
+fn derived_payload<'tcx>(types: &Types<'tcx>, result: Ty<'tcx>) -> bool {
+    let item = types.option_payload(result).unwrap_or(result);
+    let ty::Adt(def, _) = *item.kind() else {
+        return false;
+    };
+    if def.is_union() || item.has_non_region_param() || item.has_escaping_bound_vars() {
+        return false;
+    }
+    let tcx = types.tcx;
+    let Some(clone) = tcx.lang_items().clone_fn() else {
+        return false;
+    };
+    let args = tcx.mk_args(&[tcx.erase_and_anonymize_regions(item).into()]);
+    let env = ty::TypingEnv::fully_monomorphized();
+    matches!(ty::Instance::try_resolve(tcx, env, clone, args), Ok(Some(instance))
+        if tcx.impl_of_assoc(instance.def_id()).is_some_and(|imp| types.derived_clone(imp, clone)))
+}
+
 // Invoke the resolved instance on the original place. In particular, a
 // mutating collection method can run arbitrary destructors under RefMut.
 // The provider consumes the guard on both normal and unwind paths.
@@ -154,16 +170,26 @@ pub(super) fn guarded<'tcx>(
     }
     let method = check.type_dependent_def_id(call.hir_id)?;
     let args = check.node_args(call.hir_id);
-    let ticket = handles(types, result);
-    if tcx.is_lang_item(method, crate::LangItem::CloneFn) {
+    let cloning = tcx.is_lang_item(method, crate::LangItem::CloneFn);
+    let mut ticket = handles(types, result);
+    if cloning {
         // Existing projection and direct clone services retain their ABI.
-        if !ticket
-            || field.is_some()
+        if field.is_some()
             || cloneable(types, result)
             || args.type_at(0) != target
             || result != target
         {
             return None;
+        }
+        if !ticket {
+            let borrow = check.type_dependent_def_id(base.hir_id)?;
+            let caller = body.value.hir_id.owner.def_id.to_def_id();
+            if !derived_payload(types, result)
+                || !releases_in_order(tcx, caller, None, borrow, method)
+            {
+                return None;
+            }
+            ticket = true;
         }
     } else {
         // Non-generic scalar reads already use the shared method service.

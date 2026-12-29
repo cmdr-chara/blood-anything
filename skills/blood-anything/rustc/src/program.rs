@@ -4939,12 +4939,16 @@ impl<'tcx> Function<'tcx> {
                         input
                     }
                     ref mapped if index == 0
-                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        // Even a fully mapped receiver can contain a RefCell
+                        // whose derived Clone needs the original allocation.
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs())
+                            || sig.output().is_adt() && ty.is_ref())
                         // A validated partial view can already expose the immutable
                         // pointee. Keep that ABI for its existing callers.
                         && !(mapped.is_ok() && types.rc_target(sig.output().peel_refs()).is_some()
                             && types.snapshot_ref(sig.output()))
-                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
+                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output())
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()) || read.cloned_owner(types)) =>
                     {
                         self.erased_borrows = true;
                         self.params.push((name, read.path.input(types)));

@@ -2,81 +2,7 @@
 //! The host borrows the supplied allocation (never a new lookup of the key),
 //! performs the resolved operation and drops the Ref before the Rc.
 use super::*;
-use rustc_middle::mir::{TerminatorKind as Term, UnwindAction};
-
-// The HIR proves there are no sibling effects. Check every normal and
-// unwinding exit of the operation using MIR locals, not block numbers.
-fn releases_in_order(
-    tcx: TyCtxt<'_>,
-    id: DefId,
-    getter: DefId,
-    borrow: DefId,
-    method: DefId,
-) -> bool {
-    if !tcx.is_mir_available(id) {
-        return false;
-    }
-    let body = tcx.optimized_mir(id);
-    let unique_call = |callee| {
-        let mut calls = body.basic_blocks.iter().filter_map(|block| {
-            let term = block.terminator();
-            if let Term::Call {
-                func,
-                destination,
-                unwind,
-                ..
-            } = &term.kind
-                && func.const_fn_def()?.0 == callee
-            {
-                Some((term, destination.as_local()?, *unwind))
-            } else {
-                None
-            }
-        });
-        let call = calls.next()?;
-        calls.next().is_none().then_some(call)
-    };
-    let Some((_, owner, _)) = unique_call(getter) else {
-        return false;
-    };
-    let Some((_, guard, borrow_unwind)) = unique_call(borrow) else {
-        return false;
-    };
-    let Some((call, _, method_unwind)) = unique_call(method) else {
-        return false;
-    };
-    // A failed borrow has no guard. A failed method has both temporaries.
-    let mut exits = call.successors().map(|bb| (bb, false)).collect::<Vec<_>>();
-    if let UnwindAction::Cleanup(block) = borrow_unwind {
-        exits.push((block, true));
-    }
-    if exits.is_empty()
-        || matches!(borrow_unwind, UnwindAction::Continue)
-        || matches!(method_unwind, UnwindAction::Continue)
-    {
-        return false;
-    }
-    // Follow each exit up to the owner's drop. Shared cleanup suffixes
-    // are common, but a cycle cannot prove eventual release.
-    for (mut block, mut dropped) in exits {
-        let mut seen = HashSet::new();
-        loop {
-            if !seen.insert(block) {
-                return false;
-            }
-            match &body.basic_blocks[block].terminator().kind {
-                Term::Drop { place, target, .. } if place.as_local() == Some(guard) && !dropped => {
-                    dropped = true;
-                    block = *target;
-                }
-                Term::Drop { place, .. } if place.as_local() == Some(owner) && dropped => break,
-                Term::Goto { target } => block = *target,
-                _ => return false,
-            }
-        }
-    }
-    true
-}
+use crate::lower::cell_path::releases_in_order;
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(in crate::lower) fn thread_owner_method(
@@ -207,7 +133,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .type_dependent_def_id(guard.hir_id)
                 .ok_or("unresolved guard")?;
             if !resolves(tcx, self.check.raw, guard.hir_id, borrow)
-                || !releases_in_order(tcx, self.id, id, borrow, method)
+                || !releases_in_order(tcx, self.id, Some(id), borrow, method)
             {
                 return Err("unproven temporary guard cleanup".into());
             }

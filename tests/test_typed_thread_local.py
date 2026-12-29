@@ -4842,6 +4842,110 @@ pub fn query(token: u64, mode: i32, index: i32, i: u64) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "guarded_lookup_host.rs",
                             ["query", "start_query", "select_query", "copy_query"])
 
+    def test_derived_guard_clone(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::{Rc, Weak}};
+
+type Log = Rc<RefCell<Vec<(u8, bool)>>>;
+struct Observe {
+    owner: Weak<Store>,
+    log: Log,
+    id: u8,
+    fail: bool,
+}
+impl Observe {
+    fn record(&self, event: u8) {
+        let busy = self.owner.upgrade().is_some_and(|s| s.item.try_borrow_mut().is_err());
+        self.log.borrow_mut().push((event + self.id, busy));
+    }
+}
+impl Clone for Observe {
+    fn clone(&self) -> Self {
+        self.record(10);
+        assert!(!self.fail);
+        Observe {
+            owner: self.owner.clone(),
+            log: self.log.clone(),
+            id: self.id,
+            fail: false,
+        }
+    }
+}
+impl Drop for Observe {
+    fn drop(&mut self) { self.record(20); }
+}
+#[derive(Clone)]
+enum Entry {
+    Empty,
+    Data(Observe, Rc<str>, Vec<u8>, Observe),
+}
+struct Store { item: RefCell<Option<Entry>> }
+fn snapshot<T: Copy>(s: &Store, _tag: T) -> Option<Entry> { s.item.borrow().clone() }
+fn forward(s: &Store) -> Option<Entry> { snapshot(s, 5u8) }
+fn outer(s: &Store) -> Option<Entry> { forward(s) }
+fn exclusive(s: &Store) -> Option<Entry> { s.item.borrow_mut().clone() }
+fn effect(s: &Store) -> Option<Entry> { println!("read"); s.item.borrow().clone() }
+#[derive(Clone)]
+pub struct Descriptor { pub name: Rc<str>, pub width: u32 }
+pub struct Source(pub RefCell<Descriptor>, pub &'static str);
+pub fn direct(s: &Source) -> Descriptor { s.0.borrow().clone() }
+struct Fake;
+#[automatically_derived]
+impl Clone for Fake { fn clone(&self) -> Self { panic!("fake") } }
+struct Decoy(RefCell<Option<Fake>>);
+fn fake(s: &Decoy) -> Option<Fake> { s.0.borrow().clone() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("exclusive", "effect", "fake"):
+            self.assertTrue(functions[name]["todo"], name)
+        for name in ("direct", "snapshot", "forward", "outer"):
+            self.assertIsNone(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "snapshot"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        self.assertRegex(code, r"fn direct\(s: BaSharedInput\w+\) -> BaGuardResult")
+        store, result = re.search(r"fn outer\(s: (\w+)\) -> Option<(\w+)>", code).groups()
+        service, = functions["snapshot"]["needs"]
+        lease = service + "Lease"
+        bridge = f"""
+namespace baport
+extern service Host {{
+    fn lock(token: u64) -> bool = "lock_entry"
+    fn duplicate(token: u64) -> i32 = "duplicate"
+}}
+layer Access: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> Option<{lease}> {{
+        if Host.lock(token) {{ .Some(move {lease} {{ ticket: token }}) }} else {{ .None }}
+    }}
+    fn read(move guard: {lease}) -> Option<{result}> {{
+        let {lease} {{ ticket: token }} = move guard
+        let value = Host.duplicate(token)
+        assert value >= 0
+        if value == 0 {{ .None }} else {{ .Some(move {result} {{ ticket: value.to_u64() }}) }}
+    }}
+}}
+@export("copy_entry")
+pub fn copy_entry(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Access }} {{
+            let s = {store} {{ token: token }}
+            let found = if mode == 0 {{ snapshot<u8>(s, move 5u8) }}
+                else if mode == 1 {{ {instance["name"]}(s, 5u8) }}
+                else if mode == 2 {{ forward(s) }}
+                else {{ outer(s) }}
+            match move found {{
+                .None => 0,
+                .Some(v) => {{ let {result} {{ ticket: id }} = move v; id.to_i32() }}
+            }}
+        }}
+    }}
+}}
+"""
+        self.run_owner_host(source, bridge, "guard_clone_host.rs",
+                            ["lock_entry", "duplicate", "copy_entry"])
+
     def test_guarded_calls(self):
         source = r"""
 #![allow(dead_code)]
