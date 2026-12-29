@@ -2449,6 +2449,111 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(None)
     }
 
+    fn chain_slice(&self, source: &'tcx Expr<'tcx>) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::MethodCall(_, place, [], _) = source.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(source.hir_id)?;
+        let item = self.program.types.slice_iter_element(self.check.expr_ty(source))?;
+        let owner = self.check.expr_ty(place).peel_refs();
+        if !self.inherent_slice_method(id, &["iter"])
+            || !self.local_field_place(place)
+            || !(matches!(*owner.kind(), ty::Slice(t) | ty::Array(t, _) if t == item)
+                || matches!(owner.kind(), ty::Adt(_, args)
+                    if self.program.types.vec_element(owner) == Some(item)
+                        && self.program.types.global_allocator(args)))
+        {
+            return None;
+        }
+        Some((place, item))
+    }
+
+    // Only turn shared items into values at copied() or a by-value &pattern.
+    // Advance each cursor on demand. In particular a short circuit need never
+    // touch the tail, and neither index has to hold the sum of both lengths.
+    fn copied_chain(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        copy_pattern: bool,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<(String, Ty<'tcx>)>, String> {
+        let copied = |expr: &'tcx Expr<'tcx>| match expr.kind {
+            E::MethodCall(_, iter, [], _) if self.iterator_method(expr, "copied") => Some(iter),
+            _ => None,
+        };
+        let (chain, by_ref) = if let Some(chain) = copied(source) {
+            (chain, true)
+        } else {
+            (source, copy_pattern)
+        };
+        let E::MethodCall(_, left, [right], _) = chain.kind else {
+            return Ok(None);
+        };
+        if !self.iterator_method(chain, "chain") {
+            return Ok(None);
+        }
+        let right_iter = if by_ref { Some(right) } else { copied(right) };
+        let Some((tail, item)) = right_iter.and_then(|iter| self.chain_slice(iter)) else {
+            return Ok(None);
+        };
+        if !self.closed_copy(item)
+            || item.is_ref()
+            || !(matches!(item.kind(), ty::Param(_))
+                || self.program.types.snapshot_cloneable_data(item))
+        {
+            return Ok(None);
+        }
+        let n = chain.hir_id.local_id.as_u32();
+        let left_iter = if by_ref { Some(left) } else { copied(left) };
+        let (head, singleton) = if let Some((head, element)) = left_iter.and_then(|iter| self.chain_slice(iter))
+            && element == item
+        {
+            (head, false)
+        } else if !by_ref
+            && let E::Call(fun, [value]) = left.kind
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && crate::types::iter_export(self.tcx, "once") == Some(id)
+            && self.check.expr_ty(value) == item
+            && self.check.expr_adjustments(value).is_empty()
+        {
+            (value, true)
+        } else {
+            return Ok(None);
+        };
+        let witness = matches!(item.kind(), ty::Param(_))
+            .then(|| self.copy_witness(item))
+            .transpose()?;
+        let element = self.ty(item)?;
+        let mut arms = Vec::new();
+        for (side, place) in [head, tail].into_iter().enumerate() {
+            let index = self.unique_local(format!("baChainAt{n}_{side}"));
+            setup.push(format!("let {index}: u64 = 0"));
+            let data = self.expr(place)?;
+            let (len, read) = if side == 0 && singleton {
+                // once(value) evaluates value before taking the second borrow.
+                let first = self.unique_local(format!("baChainHead{n}"));
+                setup.push(format!("let {first}: {element} = {data}"));
+                ("1".into(), first)
+            } else {
+                (format!("{data}.len()"), format!("{data}[{index}]"))
+            };
+            let copy = match &witness {
+                Some(witness) => format!("{witness}.copy_value({read})"),
+                None => read,
+            };
+            let value = self.unique_local(format!("baChainValue{n}_{side}"));
+            let advance = block(&[
+                format!("let {value}: {element} = {copy}"),
+                format!("{index} += 1"),
+                format!("Option<{element}>.Some({value})"),
+            ]);
+            arms.push(format!("if {index} < {len} {advance}"));
+        }
+        let next = format!("{} else {{ Option<{element}>.None }}", arms.join(" else "));
+        Ok(Some((next, item)))
+    }
+
     fn direct_chain(
         &mut self,
         recv: &'tcx Expr<'tcx>,
@@ -7673,7 +7778,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep callable parameters on the trait dispatch path so custom
         // terminals receive the callback unchanged.
-        let direct_opaque = if name == "try_fold"
+        let direct_opaque = if matches!(name, "collect" | "find" | "any" | "all")
+            && self.iterator_method(e, name)
+            && let Some((next, element)) = self.copied_chain(recv, false, &mut setup)?
+        {
+            if name == "collect" {
+                // A local item can implement a different FromIterator conversion.
+                if !matches!(out.kind(), ty::Adt(_, args)
+                    if self.program.types.vec_element(out) == Some(element)
+                        && self.program.types.global_allocator(args))
+                {
+                    return Err("chain collection".into());
+                }
+                self.owned_move_items.insert(recv.hir_id);
+            }
+            Ok(Some(next))
+        } else if name == "try_fold"
             && self.iterator_method(e, "try_fold")
             && self.expr_local(recv).is_some()
             && crate::types::is_std_iter_fuse(self.tcx, self.check.expr_ty(recv))
@@ -11185,6 +11305,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     return Ok(block(&setup));
                 }
             }
+        }
+        let copy_pattern = matches!(field.pat.kind, PatKind::Ref(inner, ..)
+            if matches!(inner.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)));
+        if let Some((next, _)) = self.copied_chain(source, copy_pattern, &mut setup)? {
+            self.bind_pattern(field.pat, &binder, &mut steps)?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(Self::opaque_loop(&next, &binder, &steps));
+            return Ok(block(&setup));
         }
         // Only direct shared iteration visits the whole set without running
         // an adapter that could select or mutate an order-dependent subset.

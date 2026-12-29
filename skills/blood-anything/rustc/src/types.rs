@@ -613,7 +613,7 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
 
 // Resolve public exports from the Iterator lang item's defining module tree.
 // This includes reexports and imports under another name at the call site.
-fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
+pub(crate) fn iter_export(tcx: TyCtxt<'_>, name: &str) -> Option<DefId> {
     let root = tcx.lang_items().iterator_trait()?.krate.as_def_id();
     if root.is_local() {
         return None;
