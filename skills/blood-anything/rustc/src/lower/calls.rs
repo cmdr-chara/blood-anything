@@ -4534,6 +4534,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut values = Vec::new();
         let mut uninit_writebacks = Vec::new();
         let mut rows_writebacks: Vec<(String, String, String)> = Vec::new();
+        let mut branch_writebacks: Vec<(String, String)> = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
             if function.byte_cursor_input == Some(index) {
@@ -4749,6 +4750,60 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     arg
                 };
+                // A conditional branch projection `receiver.child_mut(sel)`
+                // passed as the rows argument: the selected child field IS
+                // rows in the node representation, so the borrow converts
+                // through a scoped extraction — replace the selected field's
+                // rows before the call, pass them as the rows parameter, and
+                // restore them into the same field after. The selector is
+                // materialized once so extraction and restore agree, and the
+                // two fields are distinct by the projection proof.
+                if let Some((proj_receiver, selector, pairs)) = self.branch_choice_projection(place_expr) {
+                    if !self.inert_place(proj_receiver) || !self.inert_place(selector) {
+                        return Err("branch projection argument with effects".into());
+                    }
+                    if !function.effects.fails.is_empty()
+                        || args
+                            .iter()
+                            .enumerate()
+                            .any(|(position, other)| position != index && self.has_try_desugar(other))
+                    {
+                        return Err("branch rows boundary across unproven exit".into());
+                    }
+                    let serial = arg.hir_id.local_id.as_u32();
+                    let sel_name = self.unique_local(format!("baProjSel{serial}"));
+                    let rows_name = self.unique_local(format!("baProjRows{serial}"));
+                    let sel_text = self.expr(selector)?;
+                    let base = self.branch_receiver(proj_receiver)?;
+                    let mut extract_arms = Vec::new();
+                    let mut restore_arms = Vec::new();
+                    for (variant, field) in pairs.iter() {
+                        extract_arms.push(format!(
+                            ".{variant} => std.mem.replace(mut ({base}).{field}, [])",
+                            variant = variant,
+                            field = ident(field),
+                        ));
+                        restore_arms.push(format!(
+                            ".{variant} => {{ ({base}).{field} = {rows_name} }}",
+                            variant = variant,
+                            field = ident(field),
+                        ));
+                    }
+                    if extract_arms.len() != 2 {
+                        return Err("branch choice arity".into());
+                    }
+                    setup.push(format!("let {sel_name} = {sel_text}"));
+                    setup.push(format!(
+                        "let {rows_name} = match {sel_name} {{ {}, {} }}",
+                        extract_arms[0], extract_arms[1],
+                    ));
+                    branch_writebacks.push((
+                        sel_name.clone(),
+                        format!("match {sel_name} {{ {}, {} }}", restore_arms[0], restore_arms[1]),
+                    ));
+                    values.push(format!("mut {rows_name}"));
+                    continue;
+                }
                 // The place is evaluated once for extraction and once for the
                 // restore, so it must be observationally pure: inert places
                 // only, and the conversion is rejected when anything between
@@ -5294,7 +5349,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(name.clone(), function.component_body.clone());
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
-        if !rows_writebacks.is_empty() {
+        if !rows_writebacks.is_empty() || !branch_writebacks.is_empty() {
             if !uninit_writebacks.is_empty() {
                 // Both writeback disciplines on one invocation would need
                 // interleaved restoration ordering; reject conservatively.
@@ -5304,6 +5359,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("let baRowsResult = {invocation}"));
             for (place, open_expr, _) in rows_writebacks {
                 lines.push(format!("{place} = {open_expr}"));
+            }
+            for (_, restore_match) in branch_writebacks {
+                lines.push(restore_match);
             }
             lines.push("baRowsResult".into());
             return Ok(block(&lines));

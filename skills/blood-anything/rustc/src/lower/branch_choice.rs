@@ -43,7 +43,7 @@ impl<'v> Visitor<'v> for UseScan<'_, '_> {
 impl<'b, 'tcx> Lower<'b, 'tcx> {
     // A method call of the shape `receiver.projection(selector)` where the
     // callee body is the proven branch projection.
-    fn branch_choice_projection(
+    pub(super) fn branch_choice_projection(
         &self,
         expr: &Expr<'tcx>,
     ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Vec<(String, String)>)> {
@@ -711,7 +711,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     // Emit the projection receiver. A builtin Box autoderef adjustment on
     // it denotes the boxed content in Rust; the materialized representation
     // is already the content, so the box-copy path must not fire.
-    fn branch_receiver(&mut self, receiver: &'tcx Expr<'tcx>) -> Code {
+    pub(super) fn branch_receiver(&mut self, receiver: &'tcx Expr<'tcx>) -> Code {
         if !self.inert_place(receiver) {
             return Err("branch projection receiver with effects".into());
         }
