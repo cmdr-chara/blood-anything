@@ -9841,13 +9841,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
-    while cursor < ids.len() {
-        // Implementor methods demanded by admitted parametric rows join the
-        // inventory one per round, through the same creation path as
-        // requests; a body that never completes leaves its row unemittable.
-        if let Some(key) = program.demand_queue.borrow_mut().pop()
-            && !program.functions.contains_key(&key)
-        {
+    // The queue must drain completely: methods demanded while processing
+    // the last inventory item still join the worklist, and a duplicate or
+    // already-present key never consumes the round that another demand
+    // needed. Processing therefore continues while either source has work.
+    while cursor < ids.len() || !program.demand_queue.borrow().is_empty() {
+        while let Some(key) = program.demand_queue.borrow_mut().pop() {
+            if program.functions.contains_key(&key) {
+                continue;
+            }
             if !program.types.names.contains_key(&key.id) {
                 let base = program.types.external_name(key.id);
                 let unique = unique_name(base, &mut program.global_names);
@@ -9864,6 +9866,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             program.functions.insert(key, f);
             depths.push(0);
             ids.push(key);
+        }
+        if cursor >= ids.len() {
+            break;
         }
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
@@ -9907,6 +9912,42 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lowered = program.body(id);
         }
         let (body, lower) = lowered;
+        // Only the methods a completed body actually dispatches through a
+        // parametric row are demanded: scanning the recorded operations
+        // keeps unused implementor methods and the demands of discarded
+        // bodies out of the inventory entirely.
+        if body.is_ok() && !lower.operations.is_empty() {
+            let rows: Vec<_> = program.parametric_rows.borrow().clone();
+            for operation in &lower.operations {
+                for (row_trait, row_ty, _) in &rows {
+                    if *row_trait != operation.owner {
+                        continue;
+                    }
+                    let Some((imp, _)) = program.resolve_carrying_impl(*row_trait, *row_ty) else {
+                        continue;
+                    };
+                    let target = tcx
+                        .impl_item_implementor_ids(imp)
+                        .get(&operation.method)
+                        .copied()
+                        .unwrap_or(operation.method);
+                    if target.is_local()
+                        || !tcx.is_mir_available(target)
+                        || tcx.intrinsic(target).is_some()
+                    {
+                        continue;
+                    }
+                    let key = Key::original(target);
+                    if program.functions.contains_key(&key) {
+                        continue;
+                    }
+                    let mut queue = program.demand_queue.borrow_mut();
+                    if !queue.contains(&key) {
+                        queue.push(key);
+                    }
+                }
+            }
+        }
         if let Some(key) = lower.request {
             // External bodies join the inventory on demand, so no name was
             // minted for them upfront: derive one from the rustc path and
