@@ -231,7 +231,15 @@ pub fn escapes(s: &State) -> &i32 { &s.config.bias }
 pub fn unique(s: &mut State) -> bool { Rc::get_mut(&mut s.config).is_some() }
 """)
         self.assertIsNone(todos["add"], todos)
-        for name in ("hidden", "alias", "replace", "escapes", "unique"):
+        # Accesses that require Rc identity must bypass the snapshot.
+        for name in ("hidden", "alias"):
+            self.assertIsNone(todos[name], name)
+        port = (self.port / "port.blood").read_text()
+        self.assertRegex(port, r"fn hidden\(s: BaCellSlots\w+\) -> i32 needs \{ BaCellSlots\w+Get \}")
+        self.assertIn("// State::config -> Config::counter", port)
+        self.assertRegex(port, r"fn alias\(s: BaSharedInput\w+\) -> BaRcFieldOwner\w+ needs \{ BaGetRcFieldOwner\w+ \}")
+        self.assertIn("pub linear struct BaRcFieldOwner", port)
+        for name in ("replace", "escapes", "unique"):
             self.assertTrue(todos[name], name)
         (self.port / "shared_test.blood").write_text("""
 namespace baport

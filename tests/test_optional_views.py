@@ -222,7 +222,12 @@ impl Owner {
 """
         todos = self.translate(source)
         self.assertIsNone(todos["Owner_read"])
-        for name in ("Owner_hidden", "Owner_count", "Owner_state"):
+        self.assertIsNone(todos["Owner_state"])
+        port = (self.port / "port.blood").read_text()
+        self.assertIn("fn Owner_read(this: OwnerView)", port)
+        self.assertRegex(port, r"fn Owner_state\(this: BaSharedInput\w+\) -> BaCellGuardShared\w+ needs \{ BaGetCellGuardShared\w+ \}")
+        self.assertIn("pub linear struct BaCellGuardShared", port)
+        for name in ("Owner_hidden", "Owner_count"):
             self.assertTrue(todos[name], name)
         self.compare(source, r'''
 fn main() {
