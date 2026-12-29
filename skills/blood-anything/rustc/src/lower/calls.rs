@@ -1773,7 +1773,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // of the unique real impl (notably when the clause also fixes an
     // associated type). In that closed case, resolve the coherent impl after
     // proving the trait obligation in the caller environment.
-    fn external_coherent_impl_method(
+    pub(super) fn coherent_impl_item(
         &self,
         tr: DefId,
         id: DefId,
@@ -1784,26 +1784,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         use rustc_middle::traits::ObligationCause;
         use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
 
-        if tr.is_local() || args.is_empty() {
+        if args.is_empty() {
             return None;
         }
         let actual = args.type_at(0);
         let implementor = actual.ty_adt_def()?;
-        if implementor.did().is_local() {
+        // For a local trait and local wrapper the crate also knows all
+        // applicable impls. Only extend this to scalar associated constants.
+        let local_const = tr.is_local() && implementor.did().is_local()
+            && self.tcx.def_kind(id) == hir::def::DefKind::AssocConst
+            && args.len() == 1;
+        if !local_const && (tr.is_local() || implementor.did().is_local()) {
             return None;
         }
+        let param_env = self.tcx.param_env(if local_const { self.inline_root } else { self.id });
         let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
         let obligation = Obligation::new(
             self.tcx,
             ObligationCause::dummy(),
-            self.tcx.param_env(self.id),
+            param_env,
             ty::TraitRef::from_assoc(self.tcx, tr, args),
         );
         if !infcx.predicate_must_hold_modulo_regions(&obligation) {
             return None;
         }
         let actual_trait = ty::TraitRef::from_assoc(self.tcx, tr, args);
-        let param_env = self.tcx.param_env(self.id);
         let mut found = Vec::new();
         for imp in self.tcx.all_impls(tr) {
             if self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
@@ -1852,6 +1857,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
                 !infcx.predicate_must_hold_modulo_regions(&obligation)
             });
+            if missing_bound && local_const {
+                continue;
+            }
             if missing_bound
                 && !self.unique_shared_impl(actual_trait, id, imp, impl_args)
                 && !self.unique_slice_provider(tr, id, actual, imp, impl_args)
@@ -1928,7 +1936,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
                 return (instance.def_id(), instance.args);
             }
-            if let Some(resolved) = self.external_coherent_impl_method(tr, id, args) {
+            if !tr.is_local() && let Some(resolved) = self.coherent_impl_item(tr, id, args) {
                 return resolved;
             }
         }
@@ -2238,6 +2246,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             // arguments are all scalars rather than asking Blood for an
             // unavailable external blanket implementation.
             ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
+                // Finite concrete buffer arguments allow rustc to dispatch
+                // dependency blanket impls on borrowed owners.
+                if let [wrapper, storage] = params.as_slice()
+                    && let Some(layout) = wrapper.as_type()
+                        .and_then(|w| super::transparent::transparent_array(self.tcx, w))
+                    && scalar(layout.element)
+                    && let Some(storage) = storage.as_type()
+                    && let ty::Adt(vec, items) = storage.kind()
+                    && self.tcx.is_diagnostic_item(sym::Vec, vec.did())
+                    && self.program.types.global_allocator(items)
+                    && items.type_at(0) == layout.element
+                    && self.program.types.snapshot_cloneable_data(t)
+                    && normalized_signature(self.tcx, Key::original(target)).is_ok_and(|sig| {
+                        sig.inputs().iter().any(|input| {
+                            matches!(input.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                                if matches!(inner.kind(), ty::Param(param)
+                                    if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t)))
+                        })
+                    })
+                {
+                    return true;
+                }
                 let projects_from_actual = |part: Ty<'tcx>| {
                     let ty::Alias(_, alias) = part.kind() else { return false };
                     let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
@@ -4749,10 +4779,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if function.variant_output.is_some() {
             let caller = &self.program.functions[&self.key];
-            if caller.output != function.output
-                || !caller_site.is_some_and(|(site, _)| caller.variant_output.as_ref()
-                    .is_some_and(|proof| proof.forwards(site, key.id)))
-            {
+        // A narrowed result may only be forwarded at a proven return site
+        // or consumed at the verified node constructor inside Box::new.
+            let node = caller.tree_insert.is_some()
+                && caller_site.is_some_and(|(site, _)| Some(site) == self.tree_constructor);
+            let forwarded = caller.output == function.output
+                && caller_site.is_some_and(|(site, _)| caller.variant_output.as_ref()
+                    .is_some_and(|proof| proof.forwards(site, key.id)));
+            if !node && !forwarded {
                 return Err("unproved output-only variant call".into());
             }
         } else if function.output_constructor.is_some() {
@@ -4944,7 +4978,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.link_view.is_some() && self.program.functions[&self.key].link_view.is_none() {
             return Err("missing pointer identity snapshot".into());
         }
-        if function.tree_write.is_some() && self.program.functions[&self.key].tree_write.is_none() {
+        let caller = &self.program.functions[&self.key];
+        if function.tree_delete.is_some() && caller.tree_delete.is_none() {
+            return Err("missing tree reclamation snapshot".into());
+        }
+        if function.tree_insert.is_some() && caller.tree_insert.is_none() {
+            return Err("missing tree insertion snapshot".into());
+        }
+        if function.tree_write.is_some()
+            && caller.tree_write.is_none()
+            && caller.tree_insert.is_none()
+            && caller.tree_delete.is_none()
+        {
             return Err("missing mutable pointer table".into());
         }
         if function.pointer_lookup.is_some() && self.program.functions[&self.key].pointer_lookup.is_none() {
@@ -7443,6 +7488,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
+        if args.is_empty()
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.item_name(id).as_str() == "new"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && let Some(owner) = self.tcx.impl_of_assoc(id)
+            && let state = self.check.expr_ty(e)
+            && self.tcx.type_of(owner).instantiate_identity().skip_normalization() == state
+            && self.program.types.standard_random_state(state)
+        {
+            // Each call draws the next pair from the caller's thread-local key
+            // stream. Cloning the resulting record must never draw again.
+            let name = self.ty(state)?;
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "BaHashKeys".into(),
+                "pub service BaHashKeys {\n    fn random_state() -> (u64, u64);\n}".into(),
+            );
+            self.effects.needs.insert("BaHashKeys".into());
+            return Ok(block(&[
+                "let baKeys: (u64, u64) = BaHashKeys.random_state()".into(),
+                format!("{name} {{ k0: baKeys.0, k1: baKeys.1 }}"),
+            ]));
+        }
         let function = &self.program.functions[&self.key];
         if let Some(op) = &function.shared_operation
             && op.call == e.hir_id
@@ -7626,6 +7694,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty() && matches!(fun.kind, E::Path(_)) && atomic::spin_hint(tcx, id) {
             // A processor hint carries no Rust memory or scheduling effects.
             return Ok("()".into());
+        }
+        // Blood identifiers erase Rust module paths. A formatter can take
+        // the original name from a witness on a direct type argument of
+        // its borrowed record. Concrete calls still use rustc constants.
+        if function.display_fmt
+            && args.is_empty()
+            && matches!(fun.kind, E::Path(_))
+            && tcx.lang_items().sized_trait().is_some_and(|sized| sized.krate == id.krate)
+            && matches!(tcx.def_path_str(id).as_str(), "core::any::type_name" | "std::any::type_name")
+            && let [arg] = generic_args.skip_binder().as_slice()
+            && let Some(owner) = arg.as_type()
+            && matches!(owner.kind(), ty::Param(_))
+            && let ty::Ref(_, record, hir::Mutability::Not) =
+                *normalized_signature(tcx, self.key)?.inputs().first().ok_or("format receiver")?.kind()
+            && let ty::Adt(_, params) = *record.kind()
+            && params.types().any(|ty| ty == owner)
+        {
+            let parameter = self.ty(owner)?;
+            let name = "BaRustTypeName";
+            self.method_witnesses.push((rustc_span::Symbol::intern(name), generic_args.skip_binder()));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                name.into(), format!("pub trait {name} {{ fn rust_type_name() -> str }}"),
+            );
+            return Ok(format!("{name}.rust_type_name<{parameter}>()"));
         }
         // The out-parameter proof excludes reads, aliasing and indirect uses.
         if tcx.is_diagnostic_item(rustc_span::Symbol::intern("ptr_write"), id)
@@ -9649,6 +9741,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut nested = Lower::new(self.program, key);
         nested.check.args = Some(types);
         nested.inline_depth = self.inline_depth + 1;
+        nested.inline_root = self.inline_root;
         // A return (including ? desugaring) cannot target the enclosing
         // function. Use the same early-exit restrictions as closure bodies.
         nested.in_closure = true;
@@ -9700,6 +9793,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&setup))
     }
 
+    fn primitive_vec(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, params)
+            if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && self.program.types.global_allocator(params)
+                && params.type_at(0).is_primitive())
+    }
+
     fn invoke_at(
         &mut self,
         site: &'tcx Expr<'tcx>,
@@ -9738,6 +9838,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(&(owner, _)) = function.traits.iter().find(|&&(owner, index)| {
                 types.get(index as usize).and_then(|t| t.as_type()) == Some(actual)
                     && self.program.concrete_local_witness(owner, actual).is_none()
+                    // Use HIR specialization for primitive Vec clones. The
+                    // standard library MIR accesses unrepresented raw storage.
+                    && !(Some(owner) == self.tcx.lang_items().clone_trait()
+                        && self.primitive_vec(actual))
             })
         {
             if function.callables.values().any(|cb| cb.exclusive) {
@@ -15019,6 +15123,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&[format!("let {local} = {init}"), call]));
         }
         if let Some(view) = &function.field_slice && view.borrow == e.hir_id {
+            if view.owned_prefix() {
+                return Err("slice prefix requires a proven consumer".into());
+            }
             if view.checked_projection() {
                 let E::MethodCall(_, field, [range], _) = receiver.kind else {
                     return Err("missing checked range".into());
@@ -15325,7 +15432,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> Option<rustc_span::def_id::DefId> {
         let erased = self.tcx.erase_and_anonymize_regions(actual);
-        // This lookup has only Self, unlike external_coherent_impl_method
+        // This lookup has only Self, unlike coherent_impl_item
         // which checks the whole trait reference. A blanket impl such as
         // Into<U> for T cannot determine U from the receiver alone.
         let candidates: Vec<_> = self
@@ -20390,14 +20497,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id) == tcx.lang_items().clone_trait()
             && self.clone_from_method() == Some(id)
             && (self.program.types.tree_map(ty)
-                || matches!(ty.kind(), ty::Adt(def, params)
-                    if tcx.is_diagnostic_item(sym::Vec, def.did())
-                        && self.program.types.global_allocator(params)
-                        && params.type_at(0).is_primitive()
-                        && self.check.expr_ty(receiver).peel_refs() == ty
-                        && self.check.expr_ty(source).peel_refs() == ty
-                        && Self::builtin_read(&self.check, receiver)
-                        && Self::builtin_read(&self.check, source)))
+                || (self.primitive_vec(ty)
+                    && self.check.expr_ty(receiver).peel_refs() == ty
+                    && self.check.expr_ty(source).peel_refs() == ty
+                    && Self::builtin_read(&self.check, receiver)
+                    && Self::builtin_read(&self.check, source)))
         {
             if !self.local_field_place(receiver)
                 || ty.has_param()
@@ -20833,6 +20937,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    pub(super) fn sin_cos(&mut self, ty: Ty<'tcx>, n: u32, recv: String) -> String {
+        // The receiver appears twice, so it is evaluated once into a
+        // typed local first — exactly Rust's single evaluation.
+        let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
+        let (sin, cos, fty) = if f32 {
+            ("sinf", "cosf", "f32")
+        } else {
+            ("sin", "cos", "f64")
+        };
+        let base = self.unique_local(format!("baSinCos{n}"));
+        self.effects.needs.insert("BaFfi".into());
+        block(&[
+            format!("let {base}: {fty} = {recv}"),
+            format!("(BaFfi.{sin}({base}), BaFfi.{cos}({base}))"),
+        ])
+    }
+
     fn float_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -20950,22 +21071,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             )
         {
             return Some((|| {
-                // The receiver appears twice, so it is evaluated once into a
-                // typed local first — exactly Rust's single evaluation.
-                let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
-                let (sin, cos, fty) = if f32 {
-                    ("sinf", "cosf", "f32")
-                } else {
-                    ("sin", "cos", "f64")
-                };
-                let n = e.hir_id.local_id.as_u32();
-                let base = self.unique_local(format!("baSinCos{n}"));
                 let recv = self.expr(receiver)?;
-                self.effects.needs.insert("BaFfi".into());
-                Ok(block(&[
-                    format!("let {base}: {fty} = {recv}"),
-                    format!("(BaFfi.{sin}({base}), BaFfi.{cos}({base}))"),
-                ]))
+                Ok(self.sin_cos(ty, e.hir_id.local_id.as_u32(), recv))
             })());
         }
         let blood = match (name, args.len()) {

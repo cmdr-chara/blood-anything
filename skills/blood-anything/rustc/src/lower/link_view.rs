@@ -1,20 +1,37 @@
-//! Shared reads of an externally supplied, immutable pointer graph.
+//! Reads and endpoint updates on an externally supplied pointer graph.
 //! One row per distinct live Node address. The first tuple component is
 //! the original header with dense row indices in place of pointer values.
 //! Each remaining component is a column of links in declaration order.
 //! Repeated indices preserve aliases, including cycles. Indexed reads also
-//! carry a final column of Copy payloads. No address bits or ownership.
+//! carry a final column of Copy payloads. Removal requires a closed, exclusively owned chain
+//! with a vacant payload slot for each released allocation.
 use super::*;
 use crate::types::{Types, owned_chain::binding};
 use hir::intravisit::Visitor;
 
 mod index;
+mod pop;
+mod push;
 
 #[derive(PartialEq, Eq)]
 enum Access {
     Links,
     Walk,
     Read,
+    Push,
+    Pop,
+    Drain,
+    Remove,
+}
+
+impl Access {
+    fn reclaims(&self) -> bool {
+        matches!(self, Access::Pop | Access::Drain | Access::Remove)
+    }
+
+    fn has_payload(&self) -> bool {
+        matches!(self, Access::Read | Access::Push) || self.reclaims()
+    }
 }
 
 pub(crate) struct LinkView<'tcx> {
@@ -24,6 +41,20 @@ pub(crate) struct LinkView<'tcx> {
     roots: Vec<String>,
     columns: Vec<usize>,
     access: Access,
+}
+
+impl LinkView<'_> {
+    pub(crate) fn pushes(&self) -> bool {
+        self.access == Access::Push
+    }
+
+    pub(crate) fn reclaims(&self) -> bool {
+        self.access.reclaims()
+    }
+
+    fn column(&self, field: usize) -> Option<usize> {
+        Some(1 + self.columns.iter().position(|&i| i == field)?)
+    }
 }
 
 impl<'tcx> LinkView<'tcx> {
@@ -107,11 +138,15 @@ impl<'tcx> LinkView<'tcx> {
             format!("{name}<{}>", params.join(", "))
         }];
         parts.extend(columns.iter().map(|_| "Vec<Option<u64>>".into()));
-        if access == Access::Read {
+        if access.has_payload() {
             let [element] = params.as_slice() else {
                 return None;
             };
-            parts.push(format!("Vec<{element}>"));
+            parts.push(if access.reclaims() {
+                format!("Vec<Option<{element}>>")
+            } else {
+                format!("Vec<{element}>")
+            });
         }
         Some((
             Self {
@@ -151,7 +186,7 @@ impl<'tcx> LinkView<'tcx> {
         if self.access == Access::Walk {
             lines = vec![check(format!("{owner}.0"))];
         }
-        if self.access == Access::Read {
+        if self.access.has_payload() {
             lines.push(format!(
                 "assert {owner}.{}.len() == {end}",
                 self.columns.len() + 1
@@ -337,6 +372,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let reason = "unproven pointer graph read";
         let root = binding(body.params[0].pat).ok_or(reason)?;
         let owner = self.program.functions[&self.key].params[0].0.clone();
+        if view.reclaims() {
+            return self
+                .pop_link_body(body, view, root)
+                .ok_or_else(|| "unproven link removal".into());
+        }
+        if view.pushes() {
+            return self
+                .push_link_body(body, view)
+                .ok_or_else(|| "unproven link insertion".into());
+        }
         if view.access != Access::Links {
             return self
                 .indexed_link_body(body, view)

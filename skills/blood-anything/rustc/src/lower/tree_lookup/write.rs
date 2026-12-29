@@ -1,9 +1,11 @@
 //! In-place rewiring within a caller-owned node table. Address equality
 //! becomes index equality, including aliases. A pointer local is a saved
 //! index, never a borrowed row, so later writes cannot change its value.
-//! Only raw links and fieldless Copy tags can be updated. No allocation,
-//! deallocation, payload writes or escaping borrows are admitted.
+//! Rewiring changes only raw links and fieldless Copy tags. The insertion
+//! proof separately handles a fresh allocation and duplicate replacement.
 use super::*;
+mod delete;
+mod insert;
 use crate::lower::pointer_cursor::statement;
 
 impl<'tcx> TreeLookup<'tcx> {
@@ -93,27 +95,54 @@ impl<'tcx> Lower<'_, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Option<()> {
         for stmt in steps.stmts {
-            if let StmtKind::Let(var) = stmt.kind {
-                let id = binding(var.pat)?;
-                if var.els.is_some() || self.check.pat_ty(var.pat) != edit.view.rows.pointer {
-                    return None;
-                }
-                // Rust checks definite initialization on every path. Blood
-                // requires an initializer even for a write-before-read slot.
-                let value = match var.init {
-                    None => "0u64".into(),
-                    Some(load) if self.direct_null_mut(load) => "0u64".into(),
-                    Some(load) => self.tree_link_place(edit, load)?,
-                };
-                let name = self.local_name(id);
-                lines.push(format!("let {name} = {value}"));
-                self.bindings.insert(id, name);
-            } else {
-                lines.push(self.tree_write_expr(edit, statement(stmt)?)?);
-            }
+            self.tree_write_statement(edit, stmt, lines)?;
         }
         if let Some(tail) = steps.expr {
             lines.push(self.tree_write_expr(edit, tail)?);
+        }
+        Some(())
+    }
+
+    fn tree_write_statement(
+        &mut self,
+        edit: &Update<'_, 'tcx>,
+        stmt: &'tcx hir::Stmt<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Option<()> {
+        if let StmtKind::Let(var) = stmt.kind {
+            let id = binding(var.pat)?;
+            if var.els.is_some() {
+                return None;
+            }
+            if self.check.pat_ty(var.pat) != edit.view.rows.pointer {
+                if self.program.functions[&self.key].tree_delete.is_none() || var.init.is_some() {
+                    return None;
+                }
+                // Rust requires a write before the first read of this tag.
+                let ty = self.check.pat_ty(var.pat);
+                let def = self.tree_tag_type(ty)?;
+                let first = def.variants().iter().next()?;
+                let name = self.local_name(id);
+                lines.push(format!(
+                    "let {name} = {}.{}",
+                    self.ty(ty).ok()?,
+                    ident(first.name)
+                ));
+                self.bindings.insert(id, name);
+                return Some(());
+            }
+            // Rust checks definite initialization on every path. Blood
+            // requires an initializer even for a write-before-read slot.
+            let value = match var.init {
+                None => "0u64".into(),
+                Some(load) if self.direct_null_mut(load) => "0u64".into(),
+                Some(load) => self.tree_link_place(edit, load)?,
+            };
+            let name = self.local_name(id);
+            lines.push(format!("let {name} = {value}"));
+            self.bindings.insert(id, name);
+        } else {
+            lines.push(self.tree_write_expr(edit, statement(stmt)?)?);
         }
         Some(())
     }
@@ -129,6 +158,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.tree_write_steps(edit, steps, &mut lines)?;
                 Some(block(&lines))
             }
+            E::Loop(body, None, LoopSource::While, _)
+                if edit.loop_id.is_none()
+                    && self.program.functions[&self.key].tree_delete.is_some() =>
+            {
+                let ([], test) = last(body)? else {
+                    return None;
+                };
+                let E::If(condition, yes, _) = test.kind else {
+                    return None;
+                };
+                let condition = self.tree_link_test(edit, strip(condition))?;
+                Some(format!(
+                    "while {condition} {}",
+                    self.tree_write_expr(edit, yes)?
+                ))
+            }
+            E::Call(_, _) if self.program.functions[&self.key].tree_delete.is_some() => {
+                self.delete_helper(edit, expr)
+            }
             E::Loop(body, None, LoopSource::Loop, _) if edit.loop_id.is_none() => {
                 let nested = Update {
                     loop_id: Some(expr.hir_id),
@@ -141,7 +189,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Break(dest, None) if dest.target_id.ok()? == edit.loop_id? => Some("break".into()),
             E::Continue(dest) if dest.target_id.ok()? == edit.loop_id? => Some("continue".into()),
             E::Call(fun, [owner, pointer])
-                if edit.loop_id.is_some()
+                if (edit.loop_id.is_some()
+                    || self.program.functions[&self.key].tree_insert.is_some())
                     && matches!(fun.kind, E::Path(_))
                     && self.expr_local(owner)? == edit.owner
                     && builtin_reborrow(self.check.expr_adjustments(owner)) =>
@@ -171,7 +220,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Some(format!("{target} = {pointer}"))
             }
             E::If(test, yes, no) => {
-                let condition = self.tree_link_test(edit, strip(test))?;
+                let condition = self
+                    .tree_link_test(edit, strip(test))
+                    .or_else(|| self.tree_key_less(edit, strip(test)))?;
                 let branch = self.tree_write_expr(edit, yes)?;
                 let mut code = format!("if {condition} {branch}");
                 if let Some(no) = no {
@@ -225,6 +276,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         expr: &'tcx Expr<'tcx>,
     ) -> Option<(String, ty::AdtDef<'tcx>)> {
         let tag = self.check.expr_ty(expr);
+        let def = self.tree_tag_type(tag)?;
+        if self.program.functions[&self.key].tree_delete.is_some()
+            && let Some(id) = self.expr_local(expr)
+        {
+            return Some((self.bindings.get(&id)?.clone(), def));
+        }
+        Some((self.tree_data(edit, expr, tag)?, def))
+    }
+
+    fn tree_tag_type(&self, tag: Ty<'tcx>) -> Option<ty::AdtDef<'tcx>> {
         let ty::Adt(def, args) = *tag.kind() else {
             return None;
         };
@@ -236,15 +297,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        let E::Field(base, _) = expr.kind else {
+        Some(def)
+    }
+
+    fn tree_data(
+        &self,
+        edit: &Update<'_, 'tcx>,
+        value: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Option<String> {
+        let E::Field(base, _) = value.kind else {
             return None;
         };
         let E::Unary(UnOp::Deref, pointer) = base.kind else {
             return None;
         };
+        if self.program.functions[&self.key].tree_delete.is_some()
+            && matches!(pointer.kind, E::Field(..))
+        {
+            let index = self.tree_link_place(edit, pointer)?;
+            let E::Field(_, field) = value.kind else {
+                return None;
+            };
+            if self.check.expr_ty(value) != ty || !self.check.expr_adjustments(base).is_empty() {
+                return None;
+            }
+            return Some(format!(
+                "{}.1[{index} - 1u64].{}",
+                edit.table,
+                ident(field.name)
+            ));
+        }
         let index = self.tree_pointer(edit, pointer)?;
-        let name = self.tree_field(expr, self.expr_local(pointer)?, tag)?;
-        Some((format!("{}.1[{index} - 1u64].{name}", edit.table), def))
+        let field = self.tree_field(value, self.expr_local(pointer)?, ty)?;
+        Some(format!("{}.1[{index} - 1u64].{field}", edit.table))
     }
 
     fn tree_tag_value(
@@ -299,17 +385,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             let lhs = self
                 .tree_pointer(edit, left)
                 .or_else(|| self.tree_link_place(edit, left))?;
-            let rhs = self.tree_pointer(edit, right)?;
+            let rhs = self.tree_pointer(edit, right).or_else(|| {
+                self.program.functions[&self.key].tree_delete.as_ref()?;
+                self.tree_link_place(edit, right)
+            })?;
             return Some(format!("{lhs} == {rhs}"));
         }
         let (null, op) = match test.kind {
             E::Unary(UnOp::Not, arg) => (arg, "!="),
             _ => (test, "=="),
         };
-        let E::MethodCall(_, base, [], _) = null.kind else {
-            return None;
-        };
-        self.raw_null_test(null, self.expr_local(base)?, edit.view.rows.pointer)?;
-        Some(format!("{} {op} 0u64", self.tree_pointer(edit, base)?))
+        let base = self.raw_null_receiver(null, edit.view.rows.pointer)?;
+        let index = self.tree_pointer(edit, base).or_else(|| {
+            self.program.functions[&self.key].tree_delete.as_ref()?;
+            self.tree_link_place(edit, base)
+        })?;
+        Some(format!("{index} {op} 0u64"))
     }
 }

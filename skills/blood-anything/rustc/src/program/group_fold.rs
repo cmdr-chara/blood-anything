@@ -9,15 +9,60 @@ use rustc_span::sym;
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     Aggregate,
+    Collect,
     Reduce,
+    Binary(Binary),
     FoldWith,
     Fold,
-    Compare { take_greater: bool },
+    Compare {
+        take_greater: bool,
+    },
+    Order {
+        take_greater: bool,
+        projection: Option<ty::ParamTy>,
+    },
 }
 
 impl Step {
     fn retains_item(self) -> bool {
-        matches!(self, Self::Reduce | Self::Compare { .. })
+        matches!(
+            self,
+            Self::Reduce | Self::Binary(_) | Self::Compare { .. } | Self::Order { .. }
+        )
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Binary {
+    Add,
+    Mul,
+}
+
+impl Binary {
+    fn lang_item(self) -> crate::LangItem {
+        match self {
+            Self::Add => crate::LangItem::Add,
+            Self::Mul => crate::LangItem::Mul,
+        }
+    }
+
+    fn witness(self) -> &'static str {
+        match self {
+            Self::Add => "BaGroupAdd",
+            Self::Mul => "BaGroupMul",
+        }
+    }
+
+    fn apply(self, generic: bool, checked: bool) -> String {
+        if generic {
+            return format!("{}.combine(old, value)", self.witness());
+        }
+        match (self, checked) {
+            (Self::Add, true) => "old + value".into(),
+            (Self::Mul, true) => "old * value".into(),
+            (Self::Add, false) => "old.wrapping_add(value)".into(),
+            (Self::Mul, false) => "old.wrapping_mul(value)".into(),
+        }
     }
 }
 
@@ -29,15 +74,57 @@ pub(crate) struct GroupFold {
     value: String,
     output: String,
     ordering: Option<String>,
+    projected: Option<String>,
     generic: bool,
 }
 
 impl GroupFold {
+    pub(super) fn represents_operator(&self, tcx: TyCtxt<'_>, id: DefId) -> bool {
+        matches!(self.step, Step::Binary(op) if tcx.is_lang_item(id, op.lang_item()))
+    }
+
     pub(super) fn signature(&self, f: &mut Function<'_>) {
         let (k, v, r) = (&self.key, &self.value, &self.output);
         f.owned.insert(0);
         f.params.push(("this".into(), self.receiver.clone()));
         f.output = format!("Map<{k}, {r}>");
+        if let Step::Order { projection, .. } = self.step {
+            if self.generic {
+                f.generics.push("K: Copy + Eq + Hash + BaEntryKey".into());
+                if projection.is_some() {
+                    f.generics.extend([
+                        "V: Copy".into(),
+                        "C: Copy + BaGroupOrder".into(),
+                        "F: Copy + BaFnMutRR<K, V, C>".into(),
+                    ]);
+                    f.owned.insert(1);
+                    f.params.push(("project".into(), "F".into()));
+                } else {
+                    f.generics.push("V: Copy + BaGroupOrder".into());
+                }
+            } else if let Some(result) = &self.projected {
+                f.params
+                    .push(("project".into(), format!("fn({k}, {v}) -> {result}")));
+            }
+            return;
+        }
+        if self.step == Step::Collect {
+            if self.generic {
+                f.generics.extend([
+                    "K: Copy + Eq + Hash + BaEntryKey".into(),
+                    "V: Copy".into(),
+                    "R: BaGroupCollect<V>".into(),
+                ]);
+            }
+            return;
+        }
+        if let Step::Binary(op) = self.step {
+            if self.generic {
+                f.generics.push("K: Copy + Eq + Hash + BaEntryKey".into());
+                f.generics.push(format!("V: Copy + {}", op.witness()));
+            }
+            return;
+        }
         let acc = if self.step == Step::Aggregate {
             format!("Option<{r}>")
         } else {
@@ -89,7 +176,7 @@ impl GroupFold {
         }
     }
 
-    pub(super) fn render(&self) -> String {
+    pub(super) fn render(&self, overflow_checks: bool) -> String {
         let op = if self.generic {
             "BaGroupOp.apply(mut operation, "
         } else {
@@ -103,19 +190,82 @@ impl GroupFold {
             "init(key, value)"
         };
         let update = match self.step {
+            Step::Collect => {
+                let (init, append) = if self.generic {
+                    (
+                        "BaGroupCollect.start<R>()",
+                        "BaGroupCollect.append(mut group, value)",
+                    )
+                } else {
+                    ("[]", "group.push(value)")
+                };
+                format!(
+                    "let group: {} = match move acc {{
+            .Some(previous) => move previous,
+            .None => {init}
+        }}
+        {append}
+        result.insert(move key, move group)",
+                    self.output
+                )
+            }
             Step::Aggregate => format!(
                 "match {op}acc, key, value) {{
             .Some(next) => {{ result.insert(move key, move next) }},
             .None => {{}}
         }}"
             ),
-            Step::Reduce => format!(
-                "let next = match acc {{
-            .Some(old) => {op}old, key, value),
+            Step::Reduce | Step::Binary(_) => {
+                let combine = if let Step::Binary(binary) = self.step {
+                    binary.apply(self.generic, overflow_checks)
+                } else {
+                    format!("{op}old, key, value)")
+                };
+                format!(
+                    "let next = match acc {{
+            .Some(old) => {combine},
             .None => value
         }}
         result.insert(move key, move next)"
-            ),
+                )
+            }
+            Step::Order {
+                take_greater,
+                projection,
+            } => {
+                // Keep both calls on the same mutable witness. Rust projects
+                // the saved value again for each comparison, even on ties.
+                let greater = match (projection, self.generic) {
+                    (None, true) => "BaGroupOrder.greater(old, value)",
+                    (None, false) => "old > value",
+                    (Some(_), true) => {
+                        "{
+                let left = BaFnMutRR.invoke(mut project, key, old)
+                let right = BaFnMutRR.invoke(mut project, key, value)
+                BaGroupOrder.greater(left, right)
+            }"
+                    }
+                    (Some(_), false) => {
+                        "{
+                let left = project(key, old)
+                let right = project(key, value)
+                left > right
+            }"
+                    }
+                };
+                let (yes, no) = if take_greater {
+                    ("old", "value")
+                } else {
+                    ("value", "old")
+                };
+                format!(
+                    "let next = match acc {{
+            .Some(old) => if {greater} {{ {yes} }} else {{ {no} }},
+            .None => value
+        }}
+        result.insert(move key, move next)"
+                )
+            }
             Step::Compare { take_greater } => {
                 let compare = if self.generic {
                     "BaGroupCompare.compare(mut operation, "
@@ -211,7 +361,7 @@ pub(super) fn prove<'tcx>(
         cursor: cursor.name,
         builder: builder.name,
     }
-    .method(key.id, 2)?;
+    .method(key.id, 3)?;
     let item = tcx
         .try_normalize_erasing_regions(
             ty::TypingEnv::post_analysis(tcx, key.id),
@@ -239,6 +389,11 @@ pub(super) fn prove<'tcx>(
         None
     };
     let generic = key.args.is_none();
+    let projection = match step {
+        Step::Order { projection, .. } => projection,
+        _ => None,
+    };
+    let mut projected = None;
     let default = tcx.generics_of(map.did()).param_at(2, tcx);
     let random = tcx
         .type_of(default.def_id)
@@ -246,6 +401,31 @@ pub(super) fn prove<'tcx>(
         .skip_normalization();
     let (key_name, value, output, receiver) = if generic {
         let mut inputs = vec![stream, state, k, v];
+        if let Some(param) = projection {
+            let &[callback] = callbacks else { return None };
+            let output = Ty::new_param(tcx, param.index, param.name);
+            inputs.push(output);
+            let heads = [
+                types.blood(k).ok()?,
+                types.blood(v).ok()?,
+                types.blood(output).ok()?,
+            ];
+            tcx.param_env(key.id).caller_bounds().find_map(|clause| {
+                let reference = tcx
+                    .instantiate_bound_regions_with_erased(clause.as_trait_clause()?)
+                    .trait_ref;
+                if reference.self_ty() != callback
+                    || !tcx.is_lang_item(reference.def_id, crate::LangItem::FnMut)
+                {
+                    return None;
+                }
+                let (_, _, args) = field_callback::witness(tcx, reference)?;
+                if !shared_pair(args, k, v) {
+                    return None;
+                }
+                field_callback::bound(types, key.id, reference, &heads)
+            })?;
+        }
         if !step.retains_item() {
             inputs.push(r);
         }
@@ -274,6 +454,26 @@ pub(super) fn prove<'tcx>(
         );
         declare_entry_key(types);
         let mut decls = types.witness_declarations.borrow_mut();
+        if matches!(step, Step::Order { .. }) {
+            decls.entry("BaGroupOrder".into()).or_insert_with(|| {
+                "pub trait BaGroupOrder { fn greater(left: Self, right: Self) -> bool }".into()
+            });
+        }
+        if step == Step::Collect {
+            decls.entry("BaGroupCollect".into()).or_insert_with(|| {
+                "pub trait BaGroupCollect<V> {
+    fn start() -> Self
+    fn append(mut group: Self, value: V)
+}"
+                .into()
+            });
+        }
+        if let Step::Binary(binary) = step {
+            let witness = binary.witness();
+            decls.entry(witness.into()).or_insert_with(|| {
+                format!("pub trait {witness} {{ fn combine(left: Self, right: Self) -> Self }}")
+            });
+        }
         if let Some(ordering) = &ordering {
             decls.entry("BaGroupCompare".into()).or_insert_with(|| {
                 format!(
@@ -310,14 +510,27 @@ pub(super) fn prove<'tcx>(
     } else {
         let scalar =
             |t: Ty<'tcx>| t.is_primitive() && !t.is_str() && !wide_int(t) && types.is_copy(t);
-        if state != random
+        if let Some(param) = projection {
+            let output = key.args?.type_at(param.index as usize);
+            if !output.is_integral() || wide_int(output) {
+                return None;
+            }
+            projected = Some(types.blood(output).ok()?);
+        }
+        let valid_output = if step == Step::Collect {
+            matches!(r.kind(), ty::Adt(_, args)
+                if types.vec_element(r) == Some(v) && types.global_allocator(args))
+        } else {
+            scalar(r) || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b))
+        };
+        if !valid_output
+            || state != random
             || !types.hash_map(sig.output())
             || types.vec_into_iter_item(stream) != Some(item)
             || stream.ty_adt_def()?.did().krate != tcx.get_diagnostic_item(sym::Vec)?.krate
             || !matches!(k.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_))
             || !scalar(k)
             || !scalar(v)
-            || !(scalar(r) || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b)))
             || !checked_pointers(tcx, step, callbacks, k, v, r)
         {
             return None;
@@ -337,8 +550,14 @@ pub(super) fn prove<'tcx>(
         value,
         output,
         ordering,
+        projected,
         generic,
     })
+}
+
+fn shared_pair<'tcx>(args: &[Ty<'tcx>], key: Ty<'tcx>, value: Ty<'tcx>) -> bool {
+    let shared = |arg: Ty<'tcx>, t| matches!(arg.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == t);
+    matches!(args, [a,b] if shared(*a, key) && shared(*b, value))
 }
 
 // Only shared borrows of scalar keys/values can use the snapshot fn ABI.
@@ -351,6 +570,20 @@ fn checked_pointers<'tcx>(
     value: Ty<'tcx>,
     result: Ty<'tcx>,
 ) -> bool {
+    if step == Step::Collect {
+        return callbacks.is_empty();
+    }
+    // A concrete user-defined operator must never become a primitive op.
+    if matches!(
+        step,
+        Step::Binary(_)
+            | Step::Order {
+                projection: None,
+                ..
+            }
+    ) {
+        return callbacks.is_empty() && value.is_integral();
+    }
     let Some((&op, init)) = callbacks.split_last() else {
         return false;
     };
@@ -370,9 +603,7 @@ fn checked_pointers<'tcx>(
             return false;
         }
         let sig = tcx.instantiate_bound_regions_with_erased(f.fn_sig(tcx));
-        if sig.output() != result
-            || !matches!(sig.inputs(), [k,v] if shared(*k,key) && shared(*v,value))
-        {
+        if sig.output() != result || !shared_pair(sig.inputs(), key, value) {
             return false;
         }
     } else if !init.is_empty() {
@@ -382,6 +613,16 @@ fn checked_pointers<'tcx>(
         return false;
     }
     let sig = tcx.instantiate_bound_regions_with_erased(op.fn_sig(tcx));
+    if matches!(
+        step,
+        Step::Order {
+            projection: Some(_),
+            ..
+        }
+    ) {
+        // Type checking ties the output of this callback to Ord::cmp's Self.
+        return sig.output().is_integral() && shared_pair(sig.inputs(), key, value);
+    }
     let &[acc, k, v] = sig.inputs() else {
         return false;
     };
@@ -416,11 +657,8 @@ impl<'tcx> Proof<'tcx> {
         let tcx = self.tcx;
         let body = tcx.hir_body_owned_by(id.as_local()?);
         let check = tcx.typeck(id.as_local()?);
-        let [receiver, init @ .., operation] = body.params else {
-            return None;
-        };
+        let (receiver, callbacks) = body.params.split_first()?;
         let this = by_value(receiver.pat)?;
-        let op = by_value(operation.pat)?;
         let local = |e| local_path_binding(check, e);
         if let Some(tail) = direct_tail(body.value) {
             let E::MethodCall(_, recv, args, _) = tail.kind else {
@@ -435,7 +673,20 @@ impl<'tcx> Proof<'tcx> {
             {
                 return None;
             }
-            return match (self.method(target, depth - 1)?, args) {
+            let step = self.method(target, depth - 1)?;
+            let Some((operation, init)) = callbacks.split_last() else {
+                let [action] = args else { return None };
+                return match step {
+                    Step::Reduce => self.binary(check, action),
+                    Step::Compare { take_greater } => self.order(check, action, take_greater),
+                    _ => None,
+                };
+            };
+            let op = by_value(operation.pat)?;
+            return match (step, args) {
+                (Step::Compare { take_greater }, [action]) if init.is_empty() => {
+                    self.projected_order(check, action, op, take_greater)
+                }
                 (Step::Reduce, [action]) if init.is_empty() && local(action) == Some(op) => {
                     Some(Step::Reduce)
                 }
@@ -486,8 +737,7 @@ impl<'tcx> Proof<'tcx> {
         };
         let method = check.type_dependent_def_id(visit.hir_id)?;
         let field = |e: &Expr<'_>, name| matches!(e.kind,E::Field(base,f) if f.name==name && local_path_binding(check,base)==Some(this));
-        if !init.is_empty()
-            || binding.els.is_some()
+        if binding.els.is_some()
             || local(block.expr?) != Some(result)
             || !matches!(ctor.kind, E::Path(_))
             || !self.inherent(new, "with_hasher")
@@ -515,6 +765,18 @@ impl<'tcx> Proof<'tcx> {
         let E::Block(block, _) = step.value.kind else {
             return None;
         };
+        if callbacks.is_empty() {
+            let [stmt] = block.stmts else { return None };
+            let hir::StmtKind::Semi(extend) = stmt.kind else {
+                return None;
+            };
+            if block.expr.is_some() {
+                return None;
+            }
+            return self.collect(check, extend, result, k, v);
+        }
+        let [operation] = callbacks else { return None };
+        let op = by_value(operation.pat)?;
         let [remove] = block.stmts else { return None };
         let hir::StmtKind::Let(acc) = remove.kind else {
             return None;
@@ -557,6 +819,202 @@ impl<'tcx> Proof<'tcx> {
             && local(index) == Some(k)
             && local(payload) == Some(next))
         .then_some(Step::Aggregate)
+    }
+
+    // A single Extend(Some(value)) on the slot returned by or_insert_with.
+    // In particular, the default function must only run on a vacant entry.
+    fn collect(
+        &self,
+        check: &TypeckResults<'tcx>,
+        extend: &Expr<'tcx>,
+        result: hir::HirId,
+        k: hir::HirId,
+        v: hir::HirId,
+    ) -> Option<Step> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, slot, [item], _) = extend.kind else {
+            return None;
+        };
+        let E::MethodCall(_, entry, [init], _) = slot.kind else {
+            return None;
+        };
+        let E::MethodCall(_, map, [index], _) = entry.kind else {
+            return None;
+        };
+        let E::Call(some, [payload]) = item.kind else {
+            return None;
+        };
+        let E::Path(ref path) = some.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, some.hir_id) else {
+            return None;
+        };
+        let ty::FnDef(default, args) = *check.expr_ty(init).kind() else {
+            return None;
+        };
+        let ty::Ref(_, group, hir::Mutability::Mut) = *check.expr_ty(slot).kind() else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(extend.hir_id)?;
+        let owner = tcx.trait_of_assoc(method)?;
+        (self.inherent(check.type_dependent_def_id(entry.hir_id)?, "entry")
+            && self.inherent(check.type_dependent_def_id(slot.hir_id)?, "or_insert_with")
+            && matches!(init.kind, E::Path(_))
+            && tcx.is_diagnostic_item(sym::Default, tcx.trait_of_assoc(default)?)
+            && tcx.item_name(default).as_str() == "default"
+            && args.skip_binder().type_at(0) == group
+            && matches!(group.kind(), ty::Param(_))
+            && owner.krate == tcx.lang_items().iterator_trait()?.krate
+            && tcx.item_name(owner).as_str() == "Extend"
+            && tcx.item_name(method).as_str() == "extend"
+            && check.node_args(extend.hir_id).type_at(0) == group
+            && check.node_args(extend.hir_id).type_at(1) == check.expr_ty(payload)
+            && tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome)
+            && local_path_binding(check, map)? == result
+            && local_path_binding(check, index)? == k
+            && local_path_binding(check, payload)? == v
+            && [index, payload, init, entry, item]
+                .iter()
+                .all(|e| check.expr_adjustments(e).is_empty()))
+        .then_some(Step::Collect)
+    }
+
+    fn projected_order(
+        &self,
+        check: &TypeckResults<'tcx>,
+        action: &Expr<'tcx>,
+        op: hir::HirId,
+        take_greater: bool,
+    ) -> Option<Step> {
+        let tcx = self.tcx;
+        let E::Closure(closure) = action.kind else {
+            return None;
+        };
+        let body = tcx.hir_body(closure.body);
+        let [key, left, right] = body.params else {
+            return None;
+        };
+        let cmp = strip_trivial_hir(body.value);
+        let E::MethodCall(_, a, [borrow], _) = cmp.kind else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, b) = borrow.kind else {
+            return None;
+        };
+        let ty::Param(param) = *check.expr_ty(a).kind() else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(cmp.hir_id)?;
+        if !tcx.is_diagnostic_item(sym::Ord, tcx.trait_of_assoc(method)?)
+            || tcx.item_name(method).as_str() != "cmp"
+            || !check.expr_adjustments(action).is_empty()
+            || !virtual_input::builtin_reborrow(check.expr_adjustments(borrow))
+            || !virtual_input::builtin_reborrow(check.expr_adjustments(a))
+            || !check.expr_adjustments(b).is_empty()
+            || check.expr_ty(a) != check.expr_ty(b)
+        {
+            return None;
+        }
+        for (call, item) in [(a, left), (b, right)] {
+            let E::Call(f, [k, v]) = call.kind else {
+                return None;
+            };
+            if !self.callback(check, call)
+                || local_path_binding(check, f)? != op
+                || local_path_binding(check, k)? != by_value(key.pat)?
+                || local_path_binding(check, v)? != by_value(item.pat)?
+                || ![f, k, v]
+                    .iter()
+                    .all(|e| virtual_input::builtin_reborrow(check.expr_adjustments(e)))
+            {
+                return None;
+            }
+        }
+        Some(Step::Order {
+            take_greater,
+            projection: Some(param),
+        })
+    }
+
+    // Only accept Ord::cmp itself. PartialOrd, an inherent method named cmp
+    // or a comparison after an overloaded dereference can have other effects.
+    fn order(
+        &self,
+        check: &TypeckResults<'tcx>,
+        action: &Expr<'tcx>,
+        take_greater: bool,
+    ) -> Option<Step> {
+        let tcx = self.tcx;
+        let E::Closure(closure) = action.kind else {
+            return None;
+        };
+        let body = tcx.hir_body(closure.body);
+        let [key, left, right] = body.params else {
+            return None;
+        };
+        let E::Call(cmp, [a, b]) = strip_trivial_hir(body.value).kind else {
+            return None;
+        };
+        let ty::FnDef(method, args) = *check.expr_ty(cmp).kind() else {
+            return None;
+        };
+        let value = args.skip_binder().types().next()?;
+        let shared = [a, b].iter().all(|e| {
+            matches!(check.expr_ty(e).kind(), ty::Ref(_, ty, hir::Mutability::Not) if *ty == value)
+                && virtual_input::builtin_reborrow(check.expr_adjustments(e))
+        });
+        (matches!(cmp.kind, E::Path(_))
+            && tcx.is_diagnostic_item(sym::Ord, tcx.trait_of_assoc(method)?)
+            && tcx.item_name(method).as_str() == "cmp"
+            && matches!(key.pat.kind, PatKind::Wild)
+            && matches!(value.kind(), ty::Param(_))
+            && local_path_binding(check, a)? == by_value(left.pat)?
+            && local_path_binding(check, b)? == by_value(right.pat)?
+            && check.expr_adjustments(action).is_empty()
+            && shared)
+            .then_some(Step::Order {
+                take_greater,
+                projection: None,
+            })
+    }
+
+    // Check a closed adapter of a proven reduction. The key is ignored,
+    // the first value seeds each group and the operands stay in Rust order.
+    fn binary(&self, check: &TypeckResults<'tcx>, action: &Expr<'tcx>) -> Option<Step> {
+        let tcx = self.tcx;
+        if !check.expr_adjustments(action).is_empty() {
+            return None;
+        }
+        let E::Closure(closure) = action.kind else {
+            return None;
+        };
+        let closure = tcx.hir_body(closure.body);
+        let [old, key, value] = closure.params else {
+            return None;
+        };
+        let expr = strip_trivial_hir(closure.value);
+        let E::Binary(op, left, right) = expr.kind else {
+            return None;
+        };
+        let binary = match op.node {
+            hir::BinOpKind::Add => Binary::Add,
+            hir::BinOpKind::Mul => Binary::Mul,
+            _ => return None,
+        };
+        let method = check.type_dependent_def_id(expr.hir_id)?;
+        if !tcx.is_lang_item(tcx.trait_of_assoc(method)?, binary.lang_item())
+            || !matches!(key.pat.kind, PatKind::Wild)
+            || local_path_binding(check, left)? != by_value(old.pat)?
+            || local_path_binding(check, right)? != by_value(value.pat)?
+            || !matches!(check.expr_ty(left).kind(), ty::Param(_))
+            || [left, right, expr].iter().any(|e| {
+                check.expr_ty(e) != check.expr_ty(left) || !check.expr_adjustments(e).is_empty()
+            })
+        {
+            return None;
+        }
+        Some(Step::Binary(binary))
     }
 
     fn inherent(&self, method: DefId, name: &str) -> bool {

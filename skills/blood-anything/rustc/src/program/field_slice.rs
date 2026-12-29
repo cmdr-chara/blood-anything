@@ -17,6 +17,7 @@ pub struct FieldSlice<'tcx> {
 
 pub enum ViewResult {
     Mutation,
+    OwnedPrefix,
     Read,
     Strided {
         constructor: hir::HirId,
@@ -66,6 +67,10 @@ pub enum ViewResult {
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn owned_prefix(&self) -> bool {
+        matches!(self.result, ViewResult::OwnedPrefix)
+    }
+
     pub fn strided(&self) -> bool {
         matches!(self.result, ViewResult::Strided { .. })
     }
@@ -964,6 +969,74 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .or_else(|| shared_read(types, key))
         .or_else(|| strided_slices(types, key))
         .or_else(|| projected_iteration(types, key))
+        .or_else(|| owned_prefix_call(types, key))
+}
+
+// A function consuming or constructing a record can lend a slice of its
+// Vec to a single operation. Keep the element generic.
+fn owned_prefix_call<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    use hir::ExprKind as E;
+    let tcx = types.tcx;
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let check = tcx.typeck_body(body.id());
+    let E::Block(block, None) = body.value.kind else { return None };
+    let (owner, stmt, storage_input) = match (body.params, block.stmts) {
+        ([owner], [stmt]) => (owner.pat, stmt, None),
+        ([width, height, storage], [binding, stmt]) => {
+            let hir::StmtKind::Let(local) = binding.kind else { return None };
+            let E::Match(head, _, hir::MatchSource::TryDesugar(_)) = local.init?.kind else {
+                return None;
+            };
+            let E::Call(_, [value]) = head.kind else { return None };
+            let E::Call(ctor, inputs) = value.kind else { return None };
+            let ty::FnDef(id, _) = *check.expr_ty(ctor).kind() else { return None };
+            if !id.is_local() || !check.pat_ty(width.pat).is_integral()
+                || !check.pat_ty(height.pat).is_integral() || inputs.len() != body.params.len()
+                || !inputs.iter().zip(body.params).all(|(arg, param)| {
+                    matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, key, _, None)
+                        if loan_path_local(check, arg) == Some(key) && check.expr_adjustments(arg).is_empty())
+                })
+                || !check.expr_ty(value).ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::Option))
+                || check.expr_ty(value) != check.expr_ty(block.expr?)
+            {
+                return None;
+            }
+            (local.pat, stmt, Some(check.pat_ty(storage.pat)))
+        }
+        _ => return None,
+    };
+    let PatKind::Binding(hir::BindingMode::MUT, root, _, None) = owner.kind else { return None };
+    let ty::Adt(def, params) = *check.pat_ty(owner).kind() else { return None };
+    if !def.is_struct() || !def.did().is_local() || def.has_dtor(tcx)
+        || tcx.generics_of(key.id).count() != 2
+    {
+        return None;
+    }
+    let hir::StmtKind::Semi(call) = stmt.kind else { return None };
+    let E::Call(callee, [slice]) = call.kind else { return None };
+    let E::Path(_) = callee.kind else { return None };
+    let ty::FnDef(operation, _) = *check.expr_ty(callee).kind() else { return None };
+    tcx.trait_of_assoc(operation)?;
+    let E::MethodCall(_, base, [], _) = slice.kind else { return None };
+    if loan_path_local(check, base) != Some(root) || !builtin_reborrow(check.expr_adjustments(base))
+        || !builtin_reborrow(check.expr_adjustments(slice))
+        || !check.expr_ty(call).is_unit()
+        || !crate::types::mutable_slice(check.expr_ty(slice))
+        || check.node_args(slice.hir_id) != params
+    {
+        return None;
+    }
+    let method = check.type_dependent_def_id(slice.hir_id)?;
+    if track_caller(tcx, method) { return None }
+    let lender = prove_view(types, Key::original(method), true)?;
+    let storage = params.type_at(lender.container);
+    if !lender.returns_slice() || storage_input.unwrap_or(check.expr_ty(block.expr?)) != storage {
+        return None;
+    }
+    let ty::Slice(element) = *check.expr_ty(slice).peel_refs().kind() else { return None };
+    let element = tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, key.id),
+        ty::Unnormalized::new_wip(element)).ok()?;
+    bind_container(types, key, params, storage, element, ViewResult::OwnedPrefix, slice.hir_id, None)
 }
 
 fn projected_iteration<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
@@ -1539,9 +1612,21 @@ fn prove_view<'tcx>(
                         ..view
                     });
                 }
-                if types.mutable_slice_iter_element(check.expr_ty(cursor)) != Some(target)
-                    || !inherent_slice_method(tcx, check.type_dependent_def_id(cursor.hir_id)?, &["iter_mut"])
-                {
+                let method = check.type_dependent_def_id(cursor.hir_id)?;
+                let result = check.expr_ty(cursor);
+                let sequential = types.mutable_slice_iter_element(result) == Some(target)
+                    && inherent_slice_method(tcx, method, &["iter_mut"]);
+                // Only the Rayon conversion on the slice itself preserves
+                // the complete region. A custom owner may mutate or narrow it.
+                let parallel = matches!(*result.kind(), ty::Adt(cursor, args)
+                    if crate::types::parallel_slice_loan(tcx, cursor.did())
+                        && args.types().next() == Some(target)
+                        && method.krate == cursor.did().krate
+                        && tcx.item_name(method).as_str() == "par_iter_mut"
+                        && tcx.trait_of_assoc(method).is_some_and(|tr|
+                            tcx.def_path_str(tr) == "rayon::iter::IntoParallelRefMutIterator")
+                        && check.expr_ty_adjusted(source).peel_refs().is_slice());
+                if !sequential && !parallel {
                     return None;
                 }
                 (source, cursor.hir_id, None)

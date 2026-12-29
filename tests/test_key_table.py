@@ -401,6 +401,96 @@ fn main() {
 }
 """
 
+FLAG_SOURCE = """
+use std::{collections::HashMap, hash::{BuildHasher, Hash, RandomState}};
+pub trait Split<K,V> {
+    fn view(&self) -> &K;
+    fn release(self) -> K;
+    fn output(self) -> V;
+}
+pub trait Op<K,V> {
+    type Row: Split<K,V>;
+    fn apply(&mut self, v: V) -> Self::Row;
+}
+pub struct State<F,K,B> { table: HashMap<K,bool,B>, op: F, n: usize }
+pub fn second<F: Op<K,V>, K: Eq+Hash, V, B: BuildHasher>(s: &mut State<F,K,B>, v: V) -> Option<V> {
+    let row = s.op.apply(v);
+    match s.table.get_mut(row.view()) {
+        None => { s.table.insert(row.release(), false); s.n += 1; None }
+        Some(true) => None,
+        Some(slot) => { *slot = true; s.n -= 1; Some(row.output()) }
+    }
+}
+pub struct Pair { k: u32, v: u32 }
+impl Split<u32,u32> for Pair {
+    fn view(&self) -> &u32 { &self.k }
+    fn release(self) -> u32 { self.k }
+    fn output(self) -> u32 { self.v + 15 }
+}
+pub struct Mod { count: u32 }
+impl Op<u32,u32> for Mod {
+    type Row = Pair;
+    fn apply(&mut self, v:u32) -> Pair {
+        self.count += 1;
+        Pair { k: v % 3, v }
+    }
+}
+pub fn step(s: &mut State<Mod,u32,RandomState>, v: u32) -> Option<u32> { second(s, v) }
+pub fn custom(s: &mut State<Mod,u32,std::hash::BuildHasherDefault<std::hash::DefaultHasher>>, v:u32)
+    -> Option<u32> { second(s, v) }
+"""
+
+FIND_SOURCE = FLAG_SOURCE.split("pub fn step(", 1)[0] + """
+impl<F,K: Eq+Hash,B: BuildHasher> State<F,K,B> {
+    pub fn hit<V>(&mut self, v: V) -> Option<V> where F: Op<K,V> {
+        let row = self.op.apply(v);
+        match self.table.get_mut(row.view()) {
+            None => { self.table.insert(row.release(), false); self.n += 1; None }
+            Some(true) => None,
+            Some(slot) => { *slot = true; self.n -= 1; Some(row.output()) }
+        }
+    }
+}
+pub fn twice<I: Iterator,F: Op<K,I::Item>, K: Eq+Hash, B: BuildHasher>(
+    w: &mut Window<I,F,K,B>
+) -> Option<I::Item> {
+    let Window { input, state } = w;
+    input.find_map(|x| { state.n += 1; state.hit(x) })
+}
+pub fn modified<I: Iterator<Item=u32>,F: Op<K,u32>, K: Eq+Hash, B: BuildHasher>(
+    w: &mut Window<I,F,K,B>
+) -> Option<u32> {
+    let Window { input, state } = w;
+    input.find_map(|x| state.hit(x + 1))
+}
+pub struct Window<I,F,K,B> { input: I, state: State<F,K,B> }
+pub fn first<I: Iterator,F: Op<K,I::Item>, K: Eq+Hash, B: BuildHasher>(
+    w: &mut Window<I,F,K,B>
+) -> Option<I::Item> {
+    let Window { input, state } = w;
+    input.find_map(|x| state.hit(x))
+}
+pub fn last<I: DoubleEndedIterator,F: Op<K,I::Item>, K: Eq+Hash, B: BuildHasher>(
+    w: &mut Window<I,F,K,B>
+) -> Option<I::Item> {
+    let Window { input, state } = w;
+    input.rev().find_map(|x| state.hit(x))
+}
+pub fn scan(w: &mut Window<std::vec::IntoIter<u32>,Mod,u32,RandomState>) -> Option<u32> {
+    first(w)
+}
+pub fn back(w: &mut Window<std::vec::IntoIter<u32>,Mod,u32,RandomState>) -> Option<u32> {
+    last(w)
+}
+pub fn other(w: &mut Window<std::ops::Range<u32>,Mod,u32,RandomState>) -> Option<u32> {
+    first(w)
+}
+pub fn custom(w: &mut Window<std::vec::IntoIter<u32>,Mod,u32,
+        std::hash::BuildHasherDefault<std::hash::DefaultHasher>>) -> Option<u32> {
+    last(w)
+}
+"""
+
 ITER_ORACLE = """
 use std::hash::RandomState;
 use itertools::Itertools;
@@ -545,18 +635,242 @@ def translate(source, out):
     return json.loads((out / "translation.json").read_text())
 
 
+def native(case, out, tests, count):
+    with (out / "port.blood").open("a") as port:
+        port.write("\n" + tests)
+    env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+    subprocess.run(["blood", "check", "--db", out.parent / "check.db"], cwd=out, check=True, env=env)
+    result = subprocess.check_output(
+        ["blood", "test", "port.blood", "--engine", "native", "--db", out.parent / "native.db"],
+        text=True, cwd=out, env=env,
+    )
+    case.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", result)
+
+
 @unittest.skipUnless(installed(), "requires Blood and rustc")
 class KeyTableTest(unittest.TestCase):
-    def native(self, out, tests, count):
-        with (out / "port.blood").open("a") as port:
-            port.write("\n" + tests)
-        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-        subprocess.run(["blood", "check", "--db", out.parent / "check.db"], cwd=out, check=True, env=env)
-        result = subprocess.check_output(
-            ["blood", "test", "port.blood", "--engine", "native", "--db", out.parent / "native.db"],
-            text=True, cwd=out, env=env,
-        )
-        self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", result)
+    def test_flag_search_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            source.write_text(FIND_SOURCE)
+            out = root / "port"
+            report = translate(source, out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("first", "last", "scan", "back"):
+                self.assertIsNone(todo[name], name)
+            for name in ("other", "custom", "twice", "modified"):
+                self.assertTrue(todo[name], name)
+            instances = {f["rust"] for f in report["instances"] if f["todo"] is None}
+            self.assertTrue({"first", "last"} <= instances)
+            for f in report["instances"]:
+                if "Range" in f["name"] or "BuildHasherDefault" in f["name"]:
+                    self.assertTrue(f["todo"], f["name"])
+            source.write_text(FIND_SOURCE + """
+fn main() {
+    let mut w = Window {
+        input: vec![4, 0, 7, 10, 9, 5, 3, 8, 2].into_iter(),
+        state: State { table: HashMap::new(), n: 0, op: Mod { count: 0 } },
+    };
+    for reverse in [false, true, false, true, false] {
+        let hit = if reverse { back(&mut w) } else { scan(&mut w) };
+        println!("{reverse} {} {} {} {} {}", hit.unwrap_or(0), w.state.n,
+                 w.state.op.count, w.state.table.len(), w.input.len());
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", source, "-o", binary], check=True)
+            tests = """
+test "specialized search calls the resolved update" {
+    let w = Window<Vec<u32>, Mod, u32, Ext_std__hash__RandomState> {
+        input: [4, 0, 7, 10, 9, 5, 3, 8, 2],
+        state: State<Mod, u32, Ext_std__hash__RandomState> {
+            table: (Map.new(), Ext_std__hash__RandomState { k0: 3, k1: 4 }), n: 0, op: Mod { count: 0 }
+        }
+    }
+"""
+            for row in subprocess.check_output([binary], text=True).splitlines():
+                reverse, hit, count, calls, length, left = row.split()
+                method = "back" if reverse == "true" else "scan"
+                tests += f"""
+    assert {method}(mut w).unwrap_or(0) == {hit}
+    assert w.state.n == {count} && w.state.op.count == {calls}
+    assert w.state.table.0.len() == {length} && w.input.len() == {left}
+"""
+            native(self, out, tests + "}\n", 1)
+
+    def test_flag_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            body = FLAG_SOURCE.split("pub fn second", 1)[1].split("pub struct Pair", 1)[0]
+            variants = {
+                "wrong_initial": body.replace("release(), false", "release(), true"),
+                "wrong_slot": body.replace("*slot = true", "*slot = false"),
+                "extra_effect": body.replace("let row", "s.n += 3; let row"),
+                "wrong_arm": body.replace("Some(true)", "Some(false)"),
+                "wrong_count": body.replace("s.n -= 1", "s.n += 1"),
+                "guarded": body.replace("Some(true)", "Some(true) if s.n > 0"),
+            }
+            source.write_text(FLAG_SOURCE + "".join(f"pub fn {name}{fn}" for name, fn in variants.items()))
+            out = root / "port"
+            report = translate(source, out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("second", "step"):
+                self.assertIsNone(todo[name], name)
+            for name in (*variants, "custom"):
+                self.assertTrue(todo[name], name)
+            self.assertTrue(any(f["name"].startswith("second__") and not f["todo"]
+                                for f in report["instances"]))
+            source.write_text(FLAG_SOURCE + """
+fn main() {
+    let mut state = State { table: HashMap::new(), n: 0, op: Mod { count: 0 } };
+    for v in [4, 7, 10, 0, 5, 3, 8, 2] {
+        let hit = step(&mut state, v).unwrap_or(0);
+        println!("{v} {hit} {} {} {}", state.n, state.op.count, state.table.len());
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", source, "-o", binary], check=True)
+            tests = """
+test "resolved key projection and both consuming operations" {
+    let state = State<Mod, u32, Ext_std__hash__RandomState> {
+        table: (Map.new(), Ext_std__hash__RandomState { k0: 3, k1: 4 }), n: 0, op: Mod { count: 0 }
+    }
+"""
+            for row in subprocess.check_output([binary], text=True).splitlines():
+                v, hit, count, calls, length = row.split()
+                tests += f"""
+    assert step(mut state, {v}).unwrap_or(0) == {hit}
+    assert state.n == {count} && state.op.count == {calls}
+    assert state.table.0.len() == {length} && state.table.1.k0 == 3 && state.table.1.k1 == 4
+"""
+            native(self, out, tests + "}\n", 1)
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_flag_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = ITERTOOLS.resolve() / "src"
+            source = root / "oracle.rs"
+            # Add the observer inside the module that owns the private fields.
+            observe = """
+    pub fn run() {
+        for data in [vec![], vec![1], vec![1, 2, 3, 4], vec![1, 1, 1, 1],
+                     vec![5, 6, 9, 10, 8, 7, 11, 13, 15], vec![5, 6, 9, 10, 8, 7, 5, 5, 5]] {
+            for start_back in [false, true] {
+                println!("cursor {data:?}");
+                let calls = std::cell::Cell::new(0);
+                let mut cursor = DuplicatesBy::new(data.clone().into_iter(), ByFn(|v: &i32| {
+                    calls.set(calls.get() + 1);
+                    *v - calls.get()
+                }), RandomState::new());
+                for step in 0..6 {
+                    let reverse = (step % 2 == 1) ^ start_back;
+                    let hit = if reverse { cursor.next_back() } else { cursor.next() };
+                    let m = &cursor.meta;
+                    print!("{reverse} {} {} {} {}", hit.unwrap_or(-1), m.pending, calls.get(), m.used.len());
+                    let mut flags: Vec<_> = m.used.iter().collect();
+                    flags.sort_unstable();
+                    for (k, flag) in flags { print!(" {k} {flag}"); }
+                    println!("|{:?}", cursor.iter.as_slice());
+                }
+            }
+        }
+        for data in [vec![1, 1, 1, 1], vec![4, 5, 5, 6, 9, 10, 11, 12], vec![3, 2, 1]] {
+            let calls = std::cell::Cell::new(0);
+            let mut cursor = DuplicatesBy::new(data.iter(), ByFn(|v: &i32| {
+                calls.set(calls.get() + 1);
+                *v - calls.get()
+            }), RandomState::new());
+            println!("start");
+            for &v in &data {
+                let m = &mut cursor.meta;
+                let hit = m.filter(v);
+                print!("{v} {} {} {} {}", hit.unwrap_or(-1), m.pending, calls.get(), m.used.len());
+                let mut flags: Vec<_> = m.used.iter().collect();
+                flags.sort_unstable();
+                for (k, flag) in flags { print!(" {k} {flag}"); }
+                println!();
+            }
+        }
+    }
+"""
+            source.write_text(f'#[macro_use] #[path="{src / "impl_macros.rs"}"] mod macros;\n'
+                              + (src / "duplicates_impl.rs").read_text().replace(
+                                  "mod private {", "mod private {" + observe, 1)
+                              + "\nfn main() { private::run() }\n")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", "-Awarnings",
+                            source, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 18 + 12 * 7)
+            out = root / "port"
+            report = translate(ITERTOOLS / "Cargo.toml", out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            op = "duplicates_impl__private__Meta_Key__F__S__filter"
+            self.assertIsNone(todo[op])
+            tests = """
+pub struct Counter { calls: i32 }
+impl BaFnMutR<i32, i32> for Counter {
+    fn invoke(mut this: Self, arg0: i32) -> i32 {
+        this.calls = this.calls + 1
+        arg0 - this.calls
+    }
+}
+impl BaEntryProject<i32, KeyValue<i32, i32>> for ByFn<Counter> {
+    fn pack(mut this: Self, item: i32) -> KeyValue<i32, i32> {
+        duplicates_impl__private__ByFn_F__make<i32, i32, Counter>(mut this, item)
+    }
+}
+impl BaEntryParts<i32, i32> for KeyValue<i32, i32> {
+    fn lookup(this: Self) -> i32 {
+        duplicates_impl__private__KeyValue_K__V__key_ref<i32, i32>(this)
+    }
+    fn into_key(move this: Self) -> i32 {
+        duplicates_impl__private__KeyValue_K__V__key<i32, i32>(move this)
+    }
+    fn into_value(move this: Self) -> i32 {
+        duplicates_impl__private__KeyValue_K__V__value<i32, i32>(move this)
+    }
+}
+"""
+            for i, row in enumerate(rows):
+                if row == "start" or row.startswith("cursor "):
+                    data = row.removeprefix("cursor ") if row != "start" else "[]"
+                    if i:
+                        tests += "}\n"
+                    tests += f"""
+test "flag table {i}" {{
+    let state = duplicates_by_with_hasher<Vec<i32>, i32, Counter, Ext_std__hash__RandomState>(
+        {data}, Counter {{ calls: 0 }}, Ext_std__hash__RandomState {{ k0: 5, k1: 8 }})
+"""
+                    continue
+                fields, sep, rest = row.partition("|")
+                v, hit, pending, calls, length, *bits = fields.split()
+                args = "<i32, i32, KeyValue<i32, i32>, ByFn<Counter>>"
+                call = f"{op}{args}(mut state.meta, {v})"
+                if sep:
+                    method = "next_back" if v == "true" else "next"
+                    target = f"duplicates_impl__private__DuplicatesBy_I__Key__F__S__{method}"
+                    self.assertIsNone(todo[target])
+                    call = f"{target}{args}(mut state)"
+                expected = "None" if hit == "-1" else f"Some({hit})"
+                tests += f"""
+    assert {call} == Option<i32>.{expected}
+    assert state.meta.pending == {pending} && state.meta.key_method.field0.calls == {calls}
+    assert state.meta.used.0.len() == {length} && state.meta.used.1.k0 == 5 && state.meta.used.1.k1 == 8
+"""
+                if sep:
+                    remaining = json.loads(rest)
+                    tests += f"    assert state.iter.len() == {len(remaining)}\n"
+                    for j, value in enumerate(remaining):
+                        tests += f"    assert state.iter[{j}] == {value}\n"
+                for k, flag in zip(bits[::2], bits[1::2]):
+                    tests += f"    assert (try state.meta.used.0.get({k})).ok() == Option<bool>.Some({flag})\n"
+            native(self, out, tests + "}\n", 15)
 
     def test_composed_reductions(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -647,7 +961,7 @@ test "mapped count {method}" {{
     assert (try counts.get(2u32)).ok().unwrap_or(0) == {second}
 }}
 """
-            self.native(out, tests, 12)
+            native(self, out, tests, 12)
 
     def test_storage_and_observation_only(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -715,7 +1029,7 @@ test "nested flags and builder {index}" {{
     assert s.inner.table.0.is_empty() && s.inner.table.1.field0 == {seed}
 }}
 """
-            self.native(out, tests, 8)
+            native(self, out, tests, 8)
 
     @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
     def test_real_constructors_and_size_hints(self):
@@ -884,4 +1198,4 @@ test "stateful mapping {i}" {{
                 for key, total in enumerate(totals):
                     tests += f"    assert (try counts.get({key}i32)).ok().unwrap_or(0) == {total}\n"
                 tests += "}\n"
-            self.native(out, tests, 65)
+            native(self, out, tests, 65)

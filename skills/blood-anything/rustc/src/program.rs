@@ -163,7 +163,7 @@ pub struct Function<'tcx> {
     pub name: String,
     pub mapped_item: Option<MappedItem<'tcx>>,
     pub field_slice: Option<field_slice::FieldSlice<'tcx>>,
-    pub(crate) entry_fold: Option<entry_fold::EntryFold>,
+    pub(crate) entry_fold: Option<entry_fold::EntryFold<'tcx>>,
     pub(crate) group_fold: Option<group_fold::GroupFold>,
     pub(crate) query: Option<query::Query>,
     pub reference_field: Option<String>,
@@ -291,6 +291,8 @@ pub struct Function<'tcx> {
     pub chain_view: Option<hir::Mutability>,
     pub chain_cursor: bool,
     pub link_view: Option<crate::lower::LinkView<'tcx>>,
+    pub tree_delete: Option<crate::lower::TreeLookup<'tcx>>,
+    pub tree_insert: Option<crate::lower::TreeLookup<'tcx>>,
     pub tree_write: Option<crate::lower::TreeLookup<'tcx>>,
     pub pointer_lookup: Option<crate::lower::PointerLookup<'tcx>>,
     pub pointer_cursor: Option<crate::lower::PointerCursor<'tcx>>,
@@ -3074,11 +3076,51 @@ pub struct ChunkSnapshot {
 
 pub struct SnapshotHolder {
     pub site: hir::HirId,
-    pub source: DefId,
+    pub source: SnapshotSource,
     pub field: hir::HirId,
 }
 
-// One owned chunk cursor and scalar metadata can cross the return boundary
+#[derive(Clone, Copy)]
+pub enum SnapshotSource {
+    Chunks(DefId),
+    ParallelSlice(DefId),
+}
+
+// Rayon borrows the full input slice. A regrouping expression already
+// produces an owned vector, so retain it in the returned cursor.
+fn parallel_snapshot<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    field: &Expr<'tcx>,
+    element: Ty<'tcx>,
+) -> Option<DefId> {
+    let tcx = types.tcx;
+    let ExprKind::MethodCall(_, input, [], _) = field.kind else { return None };
+    let ExprKind::MethodCall(_, owner, [], _) = input.kind else { return None };
+    let ty::Adt(cursor, args) = *check.expr_ty(field).kind() else { return None };
+    let method = check.type_dependent_def_id(field.hir_id)?;
+    let tr = tcx.trait_of_assoc(method)?;
+    let lender = check.type_dependent_def_id(input.hir_id)?;
+    if tr.is_local() || cursor.did().krate != tr.krate
+        || tcx.def_path_str(tr) != "rayon::iter::IntoParallelRefIterator"
+        || crate::types::parallel_slice_cursor(tcx, cursor.did()) != Some(hir::Mutability::Not)
+        || tcx.item_name(method).as_str() != "par_iter"
+        || args.types().next() != Some(element)
+        || !check.expr_adjustments(field).is_empty()
+        || !crate::types::shared_slice(check.expr_ty(input))
+        || !matches!(check.expr_ty(input).peel_refs().kind(), ty::Slice(t) if *t == element)
+        || !builtin_reborrow(check.expr_adjustments(input))
+        || !builtin_reborrow(check.expr_adjustments(owner))
+        || loan_path_local(check, owner).is_none()
+        || !lender.is_local()
+        || !crate::lower::returns_regrouped_slice(tcx, types, Key::original(lender))
+    {
+        return None;
+    }
+    Some(lender)
+}
+
+// One owned cursor and scalar metadata can cross the return boundary
 // together. Require the direct factory proof again on the producer so
 // forwarding chains cannot assume a different representation recursively.
 fn snapshot_holder<'tcx>(
@@ -3097,12 +3139,31 @@ fn snapshot_holder<'tcx>(
     }
     let check = tcx.typeck_body(body.id());
     let ty::Adt(_, outer) = *check.expr_ty(tail).kind() else { return None };
+    if outer.len() != 2 || !check.expr_adjustments(tail).is_empty() {
+        return None;
+    }
+    let element = types.blood(args[1].as_type()?).ok()?;
+    let name = types.name(def.did()).ok()?;
+    let holder = |field, source| {
+        Some((SnapshotHolder { site: tail.hir_id, source, field }, format!("BaOwned_{name}<{element}>")))
+    };
+    if let Some(field) = fields.iter().find(|f| !check.expr_ty(f.expr).is_integral())
+        && let Some(lender) = parallel_snapshot(types, check, field.expr, outer[1].as_type()?)
+        && fields.iter().all(|f| f.expr.hir_id == field.expr.hir_id
+            || (check.expr_ty(f.expr).is_integral() && check.expr_adjustments(f.expr).is_empty()))
+    {
+        let mut scan = HasReturn { found: false };
+        hir::intravisit::Visitor::visit_expr(&mut scan, tail);
+        if scan.found {
+            return None;
+        }
+        return holder(field.expr.hir_id, SnapshotSource::ParallelSlice(lender));
+    }
     let mut values = fields.iter().map(|f| f.expr).filter(|e| !scalar_capture(check, e));
     let field = values.next()?;
     let ExprKind::MethodCall(_, receiver, [], _) = field.kind else { return None };
     let ty::Adt(_, inner) = *check.expr_ty(field).kind() else { return None };
     if values.next().is_some() || !check.expr_adjustments(field).is_empty()
-        || !check.expr_adjustments(tail).is_empty()
         || !builtin_reborrow(check.expr_adjustments(receiver))
         || loan_path_local(check, receiver).is_none()
         || inner.len() != 2 || inner[1] != outer[1]
@@ -3116,10 +3177,7 @@ fn snapshot_holder<'tcx>(
     let callee = tcx.hir_maybe_body_owned_by(source.as_local()?)?;
     let sig = normalized_signature(tcx, Key::original(source)).ok()?;
     chunk_snapshot(types, callee, sig.output())?;
-    let element = types.blood(args[1].as_type()?).ok()?;
-    let name = types.name(def.did()).ok()?;
-    let holder = SnapshotHolder { site: tail.hir_id, source, field: field.hir_id };
-    Some((holder, format!("BaOwned_{name}<{element}>")))
+    holder(field.hir_id, SnapshotSource::Chunks(source))
 }
 
 // A converted shared slice lives in a temporary Vec. Validate the exact
@@ -5328,12 +5386,20 @@ impl<'tcx> Function<'tcx> {
                 return Ok(());
             }
         }
-        if let Some(view) = &self.tree_write {
+        self.tree_insert = crate::lower::TreeLookup::insert_input(types, sig);
+        self.tree_delete = crate::lower::TreeLookup::delete_input(types, sig);
+        let by_key = self.tree_insert.as_ref().or(self.tree_delete.as_ref());
+        if let Some(view) = by_key.or(self.tree_write.as_ref()) {
             for ty in [view.rows.key, view.rows.value] {
                 if let ty::Param(param) = *ty.kind() {
-                    self.copies.insert(param.index);
                     let name = type_param_name(param.name, param.index);
+                    self.copies.insert(param.index);
                     ensure_generic_bound(&mut self.generics, &name, "Copy");
+                    if by_key.is_some() && ty == view.rows.key {
+                        self.ordered.insert(param.index);
+                        ensure_generic_bound(&mut self.generics, &name, "Ord");
+                        ensure_generic_bound(&mut self.generics, &name, "Eq");
+                    }
                 }
             }
             for (i, param) in body.params.iter().enumerate() {
@@ -5342,7 +5408,17 @@ impl<'tcx> Function<'tcx> {
                 else {
                     return Err("pointer update parameter".into());
                 };
-                let ty = if i == 0 { view.layout.clone() } else { "u64".into() };
+                let ty = if i == 0 {
+                    if self.tree_delete.is_some() {
+                        format!("({}, Vec<bool>)", view.layout)
+                    } else {
+                        view.layout.clone()
+                    }
+                } else if by_key.is_some() {
+                    types.blood(sig.inputs()[i])?
+                } else {
+                    "u64".into()
+                };
                 self.params.push((ident(name), ty));
             }
             self.output = types.blood(sig.output())?;
@@ -5392,20 +5468,36 @@ impl<'tcx> Function<'tcx> {
             self.pointer_cursor = Some(cursor);
             return Ok(());
         }
-        if let [input, index] = sig.inputs()
-            && *index == tcx.types.i32
-            && let [first, second] = body.params
+        if let [input, rest @ ..] = sig.inputs()
+            && let [first, args @ ..] = body.params
             && let PatKind::Binding(hir::BindingMode::NONE, _, owner, None) = first.pat.kind
-            && let PatKind::Binding(hir::BindingMode::NONE, _, at, None) = second.pat.kind
+            && let Some(argument) = (match (rest, args) {
+                ([], []) => Some(None),
+                ([ty], [second])
+                    if let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = second.pat.kind =>
+                {
+                    Some(Some((*ty, name)))
+                }
+                _ => None,
+            })
             && let Some((view, parameter, result, copy)) =
-                crate::lower::LinkView::indexed(types, key, *input, sig.output())
+                crate::lower::LinkView::indexed(types, key, *input, argument.map(|(ty, _)| ty), sig.output())
         {
             if let Some(param) = copy {
                 self.copies.insert(param.index);
-                ensure_generic_bound(&mut self.generics, &type_param_name(param.name, param.index), "Copy");
+                let name = type_param_name(param.name, param.index);
+                ensure_generic_bound(&mut self.generics, &name, "Copy");
+                if view.reclaims() {
+                    ensure_generic_bound(&mut self.generics, &name, "std.Storable");
+                }
+            }
+            if view.pushes() || view.reclaims() {
+                self.effects.mutable.insert(0);
             }
             self.params.push((ident(owner), parameter));
-            self.params.push((ident(at), "i32".into()));
+            if let Some((ty, name)) = argument {
+                self.params.push((ident(name), types.blood(ty)?));
+            }
             self.output = result;
             self.link_view = Some(view);
             return Ok(());
@@ -6245,7 +6337,8 @@ impl<'tcx> Function<'tcx> {
             }
         }
         if let Some(view) = &self.field_slice && view_loan.is_none()
-            && !matches!(view.result, field_slice::ViewResult::Mutation | field_slice::ViewResult::Read)
+            && !matches!(view.result, field_slice::ViewResult::Mutation | field_slice::ViewResult::Read
+                | field_slice::ViewResult::OwnedPrefix)
             && !view.projected_write()
         {
             self.shared_view_input = Some(0);
@@ -6764,8 +6857,12 @@ impl<'tcx> Function<'tcx> {
         types: &Types<'tcx>,
         argument: ty::Ty<'tcx>,
     ) -> bool {
+        // Match emit_projected_trait. Only direct projections use the
+        // current witness environment. A composite like Option<I::Item>
+        // must render as a signature type without leaking the trait's T.
         self.structural_trait_type_argument(types, argument)
-            && self.blood_with_current_projections(types, argument).is_ok()
+            && (matches!(argument.kind(), ty::Alias(..))
+                || types.signature_type(argument).is_ok())
     }
 
     fn projected_trait_argument(
@@ -8512,7 +8609,14 @@ impl<'tcx> Program<'tcx> {
         // A cursor proof already accounts for every table use, including
         // moves on consumption and exclusive loans on short-circuit search.
         let table_uses = match self.functions[&key].entry_fold {
-            Some(entry_fold::EntryFold::Cursor(_)) => Ok(()),
+            Some(entry_fold::EntryFold::Cursor(_) | entry_fold::EntryFold::Flag(_) | entry_fold::EntryFold::FindFlag(_)) => Ok(()),
+            // A refused find_map substitution cannot fall back to the
+            // ordinary iterator ABI: the original accepts a Vec remainder.
+            None if !key.is_original() && self.functions.get(&Key::original(key.id))
+                .is_some_and(|f| matches!(f.entry_fold, Some(entry_fold::EntryFold::FindFlag(_)))) =>
+            {
+                Err("unsupported flag search substitution".into())
+            }
             _ => lower.check_key_tables(body),
         };
         let mut code = (if let Err(reason) = table_uses
@@ -8526,6 +8630,16 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if !self.functions[&key].callback_record.is_empty() {
             lower.local_effect_machine()
+        } else if let Some(view) = &self.functions[&key].tree_delete {
+            lower.tree_delete_body(body, view).ok_or_else(|| {
+                lower.fatal = true;
+                "unproved tree reclamation".to_string()
+            })
+        } else if let Some(view) = &self.functions[&key].tree_insert {
+            lower.tree_insert_body(body, view).ok_or_else(|| {
+                lower.fatal = true;
+                "unproven tree insertion".to_string()
+            })
         } else if let Some(view) = &self.functions[&key].tree_write {
             lower.tree_write_body(body, view).ok_or_else(|| {
                 lower.fatal = true;
@@ -8598,9 +8712,9 @@ impl<'tcx> Program<'tcx> {
         {
             lower.thread_notify_body(notify)
         } else if let Some(fold) = &self.functions[&key].entry_fold {
-            Ok(fold.render())
+            fold.render(self, &mut lower)
         } else if let Some(fold) = &self.functions[&key].group_fold {
-            Ok(fold.render())
+            Ok(fold.render(self.types.tcx.sess.overflow_checks()))
         } else if self.functions[&key].wrapper_reborrow {
             let owner = &self.functions[&key].params[0].0;
             // The generic cut keeps its provenance directly. After concrete
@@ -8802,7 +8916,8 @@ impl<'tcx> Program<'tcx> {
                 } else if callee.snapshot_holder.is_some()
                     || (callee.chunk_snapshot.is_some()
                         && !self.functions[&id].snapshot_holder.as_ref()
-                            .is_some_and(|holder| holder.source == target.id))
+                            .is_some_and(|holder| matches!(holder.source,
+                                SnapshotSource::Chunks(id) if id == target.id)))
                 {
                     Some("owned chunks require a matching consumer".into())
                 } else {
@@ -12549,6 +12664,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             };
             let tr = bound.skip_binder().trait_ref;
+            // A grouped operator already exposes its own typed witness.
+            // Avoid a second empty trait and unrelated primitive impls.
+            if f.group_fold.as_ref().is_some_and(|fold| fold.represents_operator(tcx, tr.def_id)) {
+                continue;
+            }
             if representable_caller_trait(tcx, tr) {
                 traits
                     .entry(trait_name(tcx, tr.def_id))

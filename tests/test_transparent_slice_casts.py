@@ -931,5 +931,95 @@ class SealedProjectionSliceConversion(unittest.TestCase):
             self.assertEqual(native.returncode, 0, output[-2500:])
             self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
 
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class MutableAlignment(unittest.TestCase):
+    def test_only_symbolic_pointer_checks(self):
+        # All three conversions see the same single-element slice. Only
+        # the first uses the pointer exclusively for the transparent write.
+        checks = {
+            "store": "",
+            "expose_alignment": "assert!(std::mem::align_of::<Lane<T>>() != 2);",
+            "expose_address": "assert!((src.as_mut_ptr() as usize) & 8 != 8);",
+        }
+        dep = """
+#[repr(transparent)]
+#[derive(Copy, Clone)]
+pub struct Lane<T>(pub [T; 1]);
+pub struct Buf<T> { pub data: Vec<T> }
+"""
+        app = ""
+        for name, check in checks.items():
+            dep += f"""
+// SAFETY: called only on the single element borrowed below.
+#[inline]
+fn {name}<T>(src: &mut [T]) -> &mut Lane<T> {{
+    {check}
+    unsafe {{ &mut *(src.as_mut_ptr() as *mut Lane<T>) }}
+}}
+impl<T: Copy> Buf<T> {{
+    #[inline]
+    pub fn {name}(&mut self, value: T) {{
+        assert!(self.data.len() == 1);
+        unsafe {{ *{name}(self.data.get_unchecked_mut(0..1)) = Lane([value]) }};
+    }}
+}}
+"""
+            app += f"""
+pub fn {name}<T: Copy>(data: Vec<T>, value: T) -> dep::Buf<T> {{
+    let mut buf = dep::Buf {{ data }};
+    buf.{name}(value);
+    buf
+}}
+"""
+        app += """
+pub fn specialized(data: Vec<u16>, value: u16) -> dep::Buf<u16> {
+    store(data, value)
+}
+"""
+        oracle = """
+fn main() {
+    println!("{}", app::store(vec![1u8], 255).data[0]);
+    println!("{}", app::specialized(vec![1], 65535).data[0]);
+    assert!(std::panic::catch_unwind(|| app::expose_alignment(vec![1u16], 2)).is_err());
+}
+"""
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            for name, source in [("app", app), ("dep", dep)]:
+                crate = root / name
+                (crate / "src").mkdir(parents=True)
+                manifest = MANIFEST.format(name)
+                if name == "app":
+                    manifest += '[dependencies]\ndep = { path = "../dep" }\n'
+                (crate / "Cargo.toml").write_text(manifest)
+                (crate / "src/lib.rs").write_text(source)
+            (root / "app/src/main.rs").write_text(oracle)
+            subprocess.run([*CLI, root / "app/Cargo.toml", port], env=env, check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            for name in ["store", "specialized", "store__u16"]:
+                self.assertIsNone(items[name])
+            self.assertIn("ALIGN", items["expose_alignment"])
+            self.assertIn("observable address", items["expose_address"])
+            rust = subprocess.run(["cargo", "run", "--quiet"], env=env, cwd=root / "app",
+                                  capture_output=True, text=True, check=True)
+            first, second = map(int, rust.stdout.splitlines())
+            (port / "alignment_test.blood").write_text(f"""
+namespace baport
+test "transparent mutable alignment" {{
+    let direct = store<u8>(move [1], move 255)
+    let concrete = specialized(move [1], 65535)
+    assert direct.data[0] == {first}
+    assert concrete.data[0] == {second}
+}}
+""")
+            run = subprocess.run(["blood", "test", "--engine", "native", "--db", root / "db"],
+                                 cwd=port, env=env, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", run.stdout + run.stderr)
+
 if __name__ == "__main__":
     unittest.main()

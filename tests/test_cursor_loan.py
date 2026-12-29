@@ -336,6 +336,140 @@ test "custom cursor through a shared handle" {
 }
 """, 1)
 
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_tagged_cursor(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "oracle.rs"
+            # Observe the shared queue and its owner inside the pinned module.
+            source.write_text(f"""
+extern crate alloc;
+#[path = "{(ITERTOOLS / 'src/size_hint.rs').resolve().as_posix()}"]
+mod size_hint;
+mod halves {{
+include!("{(ITERTOOLS / 'src/tee.rs').resolve().as_posix()}");
+""" + """
+struct Item(i32);
+impl Clone for Item {
+    fn clone(&self) -> Self { Item(self.0 + 100) }
+}
+pub fn run() {
+    for limit in [0, 1, 3, 6] {
+        for actions in ["abaaabbabbab", "bbbbbbbaaaaa", "aaaaaabbbbbb"] {
+            let (mut a, mut b) = new((0..limit).map(Item));
+            assert!(Rc::ptr_eq(&a.rcbuffer, &b.rcbuffer));
+            for action in actions.chars() {
+                let current = if action == 'a' { &mut a } else { &mut b };
+                let value = current.next().map(|x| x.0).unwrap_or(-1);
+                let (lo, hi) = current.size_hint();
+                let state = current.rcbuffer.borrow();
+                print!("{limit} {actions} {} {value} {lo} {} {} {}", current.id,
+                       hi.unwrap(), state.owner, limit - state.iter.len() as i32);
+                for x in &state.backlog { print!(" {}", x.0); }
+                println!();
+            }
+        }
+    }
+}
+}
+fn main() { halves::run() }
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", "-Awarnings",
+                            source, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 144)
+            items = self.translate(ITERTOOLS / "Cargo.toml", root)
+            for method in ("next", "size_hint"):
+                self.assertIsNone(items["tee__Tee_I__" + method])
+            fixtures, _ = self.group_fixtures()
+            start = fixtures.index("@derive(Copy)\npub struct RangeProbe")
+            probe = fixtures[start:fixtures.index("impl baport.BaTrait_std_iter_IntoIterator", start)]
+            tests = probe.replace("fn item_clone(arg0: i32) -> i32 { arg0 }",
+                                  "fn item_clone(arg0: i32) -> i32 { arg0 + 100 }")
+            for i, row in enumerate(rows):
+                limit, actions, tag, value, lo, hi, owner, at, *pending = row.split()
+                if i % len(actions) == 0:
+                    tests += f"""
+test "shared backlog {limit} {actions}" {{
+    let state = TeeBuffer<i32, RangeProbe> {{
+        iter: range_probe(0, {limit}), backlog: [], owner: false
+    }}
+"""
+                contents = "".join(f" && state.backlog[{j}] == {x}" for j, x in enumerate(pending))
+                tests += f"""
+    let loan{i} = Option<(TeeBuffer<i32, RangeProbe>, bool)>.Some((move state, {tag}))
+    assert tee__Tee_I__next<i32, RangeProbe>(mut loan{i}) == {option(value)}
+    assert tee__Tee_I__size_hint<i32, RangeProbe>(loan{i}) == ({lo}u64, Option<u64>.Some({hi}u64))
+    state = match move loan{i} {{
+        .Some(pair) => {{ assert pair.1 == {tag}; move pair.0 }},
+        .None => {{ assert false }},
+    }}
+    assert state.iter.at == {at} && state.owner == {owner}
+    assert state.backlog.len() == {len(pending)}u64{contents}
+"""
+                if (i + 1) % len(actions) == 0:
+                    tests += "}\n"
+            self.native(root, tests, 12)
+
+    def test_tagged_cursor_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text("""
+use std::{rc::Rc, cell::RefCell};
+pub struct Data<I> { cursor: I, owner: bool }
+pub struct Half<I> { side: bool, state: Rc<RefCell<Data<I>>> }
+pub fn read<I: Iterator>(h: &mut Half<I>) -> Option<I::Item> {
+    let mut cell = h.state.borrow_mut();
+    cell.owner = !h.side;
+    cell.cursor.next()
+}
+pub fn early<I: Iterator>(h: &mut Half<I>) -> Option<I::Item> {
+    let mut cell = h.state.borrow_mut();
+    if cell.owner == h.side { return cell.cursor.next(); }
+    None
+}
+pub fn reborrow<I: Iterator>(h: &mut Half<I>) -> Option<I::Item> {
+    let mut cell = h.state.borrow_mut();
+    if cell.owner == h.side { drop(h.state.borrow()); }
+    cell.cursor.next()
+}
+pub fn overwrite<I: Iterator>(h: &mut Half<I>) -> Option<I::Item> {
+    let mut cell = h.state.borrow_mut();
+    h.side = cell.owner;
+    cell.cursor.next()
+}
+pub fn captured<I: Iterator>(h: &mut Half<I>) -> Option<I::Item> {
+    let mut cell = h.state.borrow_mut();
+    cell.owner = !h.side;
+    (|| cell.cursor.next())()
+}
+pub struct Cursor(u8);
+impl Iterator for Cursor {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> { self.0 += 2; Some(self.0) }
+}
+pub fn call(h: &mut Half<Cursor>) -> Option<u8> { read(h) }
+""")
+            items = self.translate(src, root)
+            for name in ("read", "Cursor_next"):
+                self.assertIsNone(items[name])
+            for name in ("early", "reborrow", "overwrite", "captured", "call"):
+                self.assertTrue(items[name], name)
+            self.native(root, """
+test "local cursor in a tagged guard" {
+    let data = Data<Cursor> { cursor: Cursor { field0: 3u8 }, owner: false }
+    let loan = Option<(Data<Cursor>, bool)>.Some((move data, false))
+    assert read<u8, Cursor>(mut loan) == Option<u8>.Some(5u8)
+    assert read<u8, Cursor>(mut loan) == Option<u8>.Some(7u8)
+    assert match loan {
+        .Some(pair) => pair.0.owner && pair.0.cursor.field0 == 7u8 && !pair.1,
+        .None => false,
+    }
+}
+""", 1)
+
     def group_oracle(self, root, main):
         # Include the pinned module so the oracle can call the private methods
         # and inspect the actual RefCell after the guard goes out of scope.

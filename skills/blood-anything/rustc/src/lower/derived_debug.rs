@@ -191,6 +191,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return true;
         }
         let ty::Adt(def, args) = *ty.kind() else { return false };
+        if crate::types::parallel_slice_cursor(self.tcx, def.did()).is_some() {
+            return true;
+        }
         if !def.did().is_local() || !def.is_struct() || !args.types().any(adapter)
             || self.program.types.is_partial_view(ty)
         {

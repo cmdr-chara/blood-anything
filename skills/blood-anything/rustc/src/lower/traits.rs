@@ -4193,6 +4193,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut copied_elements = HashSet::new();
         let mut receiver_binding = None;
         let mut range_bounds = Vec::new();
+        let owned_prefix = args.len() == 1 && self.program.functions[&self.key].field_slice.as_ref()
+            .is_some_and(|view| view.owned_prefix() && view.borrow == args[0].hir_id);
         if let Some(write) = &self.program.functions[&self.key].reference_write
             && write.site == e.hir_id && write.owner == tr && site_override.is_none()
         {
@@ -4247,6 +4249,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .ok_or("raw byte buffer provenance")?;
                     let base = self.expr(source)?;
                     format!("({base})[..]")
+                } else if owned_prefix {
+                    self.owned_prefix_place(arg, &mut range_bounds)?
                 } else if let Some(alias) = self.mutable_range_alias(arg)
                     && matches!(declaration_sig.inputs()[index].kind(),
                         ty::Ref(_, slice, hir::Mutability::Mut) if slice.is_slice())
@@ -4425,7 +4429,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     _ => break,
                 }
             }
-            let place = byte_buffer_input
+            let place = byte_buffer_input || owned_prefix
                 || self.program.functions[&self.key].boxed_receiver == Some(peeled.hir_id)
                 || match peeled.kind {
                     E::Path(_) | E::Field(..) => true,

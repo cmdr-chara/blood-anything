@@ -1,7 +1,7 @@
 use super::{Lower, block};
 use crate::program::{Key, inherent_slice_method, local_path_binding, strip_trivial_hir};
 use crate::types::{Types, array_len, ident};
-use hir::{Expr, ExprKind as E, Mutability, UnOp};
+use hir::{Expr, ExprKind as E, Mutability, PatKind, UnOp};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt};
 use rustc_span::def_id::DefId;
@@ -355,7 +355,320 @@ pub(crate) fn returns_regrouped_slice<'tcx>(
     false
 }
 
+struct PackedReader<'tcx> {
+    owner: &'tcx Expr<'tcx>,
+    reader: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    layout: TransparentArray<'tcx>,
+}
+
+enum ZipLane {
+    Left(u64),
+    Right,
+}
+
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    // Prove the lender first, then the selected trait implementation. Only
+    // a whole-array cast can expose the original lanes in place of pixels.
+    fn packed_reader(&self, input: &'tcx Expr<'tcx>) -> Option<PackedReader<'tcx>> {
+        let E::MethodCall(_, owner, [], _) = input.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let id = self.check.type_dependent_def_id(input.hir_id)?;
+        let body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+        let [param] = body.params else { return None };
+        let E::Block(block, _) = body.value.kind else {
+            return None;
+        };
+        let [stmt] = block.stmts else { return None };
+        let hir::StmtKind::Let(local) = stmt.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind else {
+            return None;
+        };
+        let source = local.init?;
+        let E::MethodCall(_, receiver, [], _) = source.kind else {
+            return None;
+        };
+        let tail = block.expr?;
+        let E::Call(fun, [arg]) = tail.kind else {
+            return None;
+        };
+        let check = super::Checked {
+            tcx,
+            raw: tcx.typeck_body(body.id()),
+            args: Some(self.check.node_args(input.hir_id)),
+        };
+        let ty::FnDef(method, site) = *check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let channels = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(check.expr_ty(source)))
+            .ok()?;
+        if !matches!(fun.kind, E::Path(_))
+            || tcx.trait_of_assoc(method).is_none()
+            || local_path_binding(&check, receiver)? != param.pat.hir_id
+            || local_path_binding(&check, arg)? != key
+            || !crate::program::builtin_reborrow(check.expr_adjustments(receiver))
+            || !crate::program::builtin_reborrow(check.expr_adjustments(arg))
+            || !check.expr_adjustments(source).is_empty()
+            || !crate::program::builtin_reborrow(check.expr_adjustments(tail))
+            || !crate::types::shared_slice(channels)
+            || !crate::types::shared_slice(self.check.expr_ty(input))
+        {
+            return None;
+        }
+        let (implementation, args) = self.resolved(method, site.skip_binder());
+        let cast = Key {
+            id: implementation,
+            args: Some(args),
+            array_views: 0,
+        };
+        let group = array_regroup(tcx, cast, env, Mutability::Not)?;
+        let layout = group.layout;
+        let reader = check.type_dependent_def_id(source.hir_id)?;
+        if !group.pack
+            || !reader.is_local()
+            || crate::program::track_caller(tcx, reader)
+            || crate::program::track_caller(tcx, id)
+            || !matches!(channels.peel_refs().kind(), ty::Slice(t) if *t == layout.element)
+            || !matches!(self.check.expr_ty(input).peel_refs().kind(), ty::Slice(t) if *t == layout.wrapper)
+        {
+            return None;
+        }
+        Some(PackedReader {
+            owner,
+            reader,
+            args: check.node_args(source.hir_id),
+            layout,
+        })
+    }
+
+    fn flatten_site(&self, expr: &'tcx Expr<'tcx>, key: hir::HirId) -> Option<hir::HirId> {
+        match expr.kind {
+            E::Call(_, args) => args.iter().find_map(|arg| self.flatten_site(arg, key)),
+            E::MethodCall(_, receiver, [], _) if self.expr_local(receiver) == Some(key) => {
+                let method = self.check.type_dependent_def_id(expr.hir_id)?;
+                self.inherent_vec_method(method, &["into_flattened"])
+                    .then_some(expr.hir_id)
+            }
+            E::MethodCall(_, receiver, [], _) => self.flatten_site(receiver, key),
+            _ => None,
+        }
+    }
+
+    // A capture-free array projection only permutes or repeats scalar
+    // lanes. Resolve every output slot to one of the two input slices.
+    fn zip_lanes(
+        &self,
+        callback: &'tcx Expr<'tcx>,
+        layout: TransparentArray<'tcx>,
+    ) -> Option<Vec<ZipLane>> {
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        if !self.tcx.closure_captures(closure.def_id).is_empty() {
+            return None;
+        }
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else { return None };
+        let PatKind::Tuple([left, right], _) = param.pat.kind else {
+            return None;
+        };
+        let PatKind::Ref(left, ..) = left.kind else {
+            return None;
+        };
+        let PatKind::Ref(right, ..) = right.kind else {
+            return None;
+        };
+        let binding = |pat: &hir::Pat<'tcx>| match pat.kind {
+            PatKind::Binding(hir::BindingMode::NONE, id, _, None) => Some(id),
+            _ => None,
+        };
+        let scalar = binding(right)?;
+        let E::Array(items) = body.value.kind else {
+            return None;
+        };
+        items
+            .iter()
+            .map(|item| {
+                if self.check.expr_ty(item) != layout.element
+                    || !self.check.expr_adjustments(item).is_empty()
+                {
+                    return None;
+                }
+                if self.expr_local(item) == Some(scalar) {
+                    return Some(ZipLane::Right);
+                }
+                let lane = match left.kind {
+                    PatKind::TupleStruct(_, [array], _) => {
+                        let PatKind::Slice(parts, None, []) = array.kind else {
+                            return None;
+                        };
+                        let id = self.expr_local(item)?;
+                        parts.iter().position(|part| binding(part) == Some(id))? as u64
+                    }
+                    PatKind::Binding(..) => {
+                        let E::Index(array, index, _) = item.kind else {
+                            return None;
+                        };
+                        let E::Field(base, field) = array.kind else {
+                            return None;
+                        };
+                        let E::Lit(lit) = index.kind else { return None };
+                        let rustc_ast::LitKind::Int(n, _) = lit.node else {
+                            return None;
+                        };
+                        if field.name != layout.field
+                            || self.expr_local(base)? != binding(left)?
+                            || self.check.type_dependent_def_id(item.hir_id).is_some()
+                        {
+                            return None;
+                        }
+                        u64::try_from(n.get()).ok()?
+                    }
+                    _ => return None,
+                };
+                (lane < layout.width).then_some(ZipLane::Left(lane))
+            })
+            .collect()
+    }
+
+    // Fuse collect::<Vec<[T; N]>>() with its only use, into_flattened().
+    // Read both slices once in source order before copying the shorter prefix.
+    pub(super) fn flattened_slice_zip(
+        &mut self,
+        scope: &'tcx hir::Block<'tcx>,
+        local: &'tcx hir::LetStmt<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(collect) = local.init else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, map, [], _) = collect.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, zip, [callback], _) = map.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, iter, [right], _) = zip.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, input, [], _) = iter.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, other, [], _) = right.kind else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind else {
+            return Ok(None);
+        };
+        let ty::Adt(def, params) = *self.check.expr_ty(collect).kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            || !self.program.types.global_allocator(params)
+            || !self.check.expr_adjustments(collect).is_empty()
+        {
+            return Ok(None);
+        }
+        let ty::Array(element, size) = *params.type_at(0).kind() else {
+            return Ok(None);
+        };
+        if !self.iterator_method(collect, "collect")
+            || !self.iterator_method(map, "map")
+            || !self.iterator_method(zip, "zip")
+            || !self
+                .check
+                .type_dependent_def_id(iter.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(input))
+            || !crate::types::shared_slice(self.check.expr_ty(right))
+            || !self.check.expr_adjustments(right).is_empty()
+            || !self.single_local_use(scope, key)
+        {
+            return Ok(None);
+        }
+        let Some(site) = scope.expr.and_then(|e| self.flatten_site(e, key)) else {
+            return Ok(None);
+        };
+        let Some(PackedReader {
+            owner,
+            reader,
+            args,
+            layout,
+        }) = self.packed_reader(input)
+        else {
+            return Ok(None);
+        };
+        let Some(lanes) = self.zip_lanes(callback, layout) else {
+            return Ok(None);
+        };
+        let Some(second) = self.check.type_dependent_def_id(right.hir_id) else {
+            return Ok(None);
+        };
+        if lanes.is_empty()
+            || !second.is_local()
+            || element != layout.element
+            || array_len(self.tcx, size) != Some(lanes.len() as u64)
+            || !matches!(self.check.expr_ty(right).peel_refs().kind(), ty::Slice(t) if *t == layout.element)
+            || ![owner, other].iter().all(|e| {
+                self.expr_local(e).is_some()
+                    && matches!(self.check.expr_ty(e).kind(), ty::Ref(_, _, Mutability::Not))
+                    && crate::program::builtin_reborrow(self.check.expr_adjustments(e))
+            })
+        {
+            return Ok(None);
+        }
+        let (left, right) = if layout.element.has_non_region_param() {
+            (
+                self.inline_local_value(reader, args, &[owner])?,
+                self.inline_local_value(second, self.check.node_args(right.hir_id), &[other])?,
+            )
+        } else {
+            (
+                self.invoke(self.call_key(reader, args)?, &[owner], None)?,
+                self.expr(right)?,
+            )
+        };
+        let ty = self.ty(layout.element)?;
+        let packed = self.unique_local("baZipLeft".into());
+        let scalars = self.unique_local("baZipRight".into());
+        let count = self.unique_local("baZipCount".into());
+        let at = self.unique_local("baZipAt".into());
+        let out = self.local_name(key);
+        let width = layout.width;
+        let mut lines = vec![
+            format!("let {packed}: [{ty}] = {left}"),
+            format!("let {scalars}: [{ty}] = {right}"),
+            format!("let {count}: u64 = {packed}.len() / {width}u64"),
+            format!("if {scalars}.len() < {count} {{ {count} = {scalars}.len() }}"),
+            format!(
+                "let {out}: Vec<{ty}> = if {count} == 0 {{ [] }} else {{ Vec.filled<{ty}>({count} * {}u64, {scalars}[0].clone()) }}",
+                lanes.len()
+            ),
+        ];
+        let writes = lanes
+            .iter()
+            .enumerate()
+            .map(|(index, lane)| {
+                let src = match lane {
+                    ZipLane::Left(k) => format!("{packed}[{at} * {width}u64 + {k}u64]"),
+                    ZipLane::Right => format!("{scalars}[{at}]"),
+                };
+                format!(
+                    "{out}[{at} * {}u64 + {index}u64] = {src}.clone()",
+                    lanes.len()
+                )
+            })
+            .collect::<Vec<_>>();
+        lines.push(format!("for {at} in 0u64..{count} {}", block(&writes)));
+        self.expr_substitutions.insert(site, out);
+        Ok(Some(lines.join("\n")))
+    }
+
     pub(super) fn regrouped_slice_return(
         &mut self,
         expr: &'tcx Expr<'tcx>,

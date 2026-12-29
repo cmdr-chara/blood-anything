@@ -508,6 +508,7 @@ pub struct Lower<'a, 'tcx> {
     check: Checked<'tcx>,
     pub effects: Effects,
     inline_depth: usize,
+    inline_root: DefId,
     pub calls: Vec<Call<'tcx>>,
     external_element: Option<Ty<'tcx>>,
     pub external_impls: HashMap<(DefId, Ty<'tcx>), CallbackImpl<'tcx>>,
@@ -536,6 +537,7 @@ pub struct Lower<'a, 'tcx> {
     pattern_guards: RefCell<Vec<String>>,
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
+    tree_constructor: Option<hir::HirId>,
     expr_substitutions: HashMap<hir::HirId, String>,
     copied_capture: Option<DefId>,
     // Structured MIR getter whose Option<&T> is matched at the call site.
@@ -1080,7 +1082,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             },
             effects: program.functions[&key].effects.clone(),
             inline_depth: 0,
+            inline_root: id,
             bindings,
+            tree_constructor: None,
             expr_substitutions,
             copied_capture: None,
             borrowed_option_getter: None,
@@ -1213,6 +1217,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return false;
         };
         crate::types::shared_slice_through_refs(args.type_at(param.index as usize))
+    }
+
+    fn box_operation(&self, fun: &Expr<'tcx>, def: ty::AdtDef<'tcx>, name: &str) -> Option<()> {
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let imp = self.tcx.impl_of_assoc(id)?;
+        (matches!(fun.kind, E::Path(_))
+            && def.is_box()
+            && !id.is_local()
+            && id.krate == def.did().krate
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.type_of(imp).instantiate_identity().skip_normalization().is_box()
+            && self.tcx.item_name(id).as_str() == name)
+            .then_some(())
     }
 
     fn constructor_argument(&self, expr: &Expr<'tcx>) -> bool {
@@ -10870,6 +10889,14 @@ let {pair} = {value}[{at}].clone()
         let E::Block(root, _) = body.value.kind else {
             return Err("expected a scoped Rc loan".into());
         };
+        // The guard statement is skipped. Use its id for returns only,
+        // so an assignment through the guard cannot release it early.
+        if loan.exclusive && let Some(stmt) = loan.guard_stmt {
+            self.writebacks.push(ActiveWriteback {
+                key: stmt,
+                store: format!("{owner} = .Some(move {state})"),
+            });
+        }
         let mut lines = self.statement_lines(root)?;
         let mut result = None;
         if let Some(tail) = root.expr {
@@ -10883,6 +10910,9 @@ let {pair} = {value}[{at}].clone()
             }
         }
         let mode = if loan.exclusive {
+            if loan.guard_stmt.is_some() {
+                self.writebacks.pop();
+            }
             lines.push(format!("{owner} = .Some(move {state})"));
             lines.extend(result);
             "move "
@@ -11031,10 +11061,10 @@ let {pair} = {value}[{at}].clone()
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
                     && self.program.functions[&self.key].byte_cursor_input != Some(index)
                     && !(index == 0 && self.program.functions[&self.key].result_loan.is_some())
-                    // Keep a moved slice holder as the declared lender. A
+                    // Keep a moved owner as the declared lender. A
                     // shadow binding would end the input loan on early Err.
                     && !self.program.functions[&self.key].field_slice.as_ref()
-                        .is_some_and(|view| view.consumed())
+                        .is_some_and(|view| view.consumed() || view.owned_prefix())
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
                         self.check.raw.pat_ty(param.pat).kind(),
@@ -11079,6 +11109,10 @@ let {pair} = {value}[{at}].clone()
                         && let Some(code) = self.take_projected_slot(b, local, tail)?
                     {
                         self.expr_substitutions.insert(tail.hir_id, code);
+                        continue;
+                    }
+                    if let Some(code) = self.flattened_slice_zip(b, local)? {
+                        lines.push(code);
                         continue;
                     }
                     if let Some(code) = self.bound_projected_zip(b, statement_index, local)? {
@@ -16026,7 +16060,7 @@ let {pair} = {value}[{at}].clone()
                 if let Some(holder) = &self.program.functions[&self.key].snapshot_holder
                     && holder.site == e.hir_id
                 {
-                    return self.snapshot_holder_value(holder.field, fields, ty);
+                    return self.snapshot_holder_value(holder, fields, ty);
                 }
                 if let Some((constructor, lender)) = self.program.functions[&self.key].field_slice.as_ref()
                     .and_then(|view| view.projected_cursor())

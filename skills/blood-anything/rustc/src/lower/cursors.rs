@@ -267,23 +267,39 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     pub(super) fn snapshot_holder_value(
         &mut self,
-        cursor: hir::HirId,
+        holder: &crate::program::SnapshotHolder,
         fields: &'tcx [hir::ExprField<'tcx>],
         ty: Ty<'tcx>,
     ) -> Code {
+        use crate::program::SnapshotSource;
         let def = ty.ty_adt_def().ok_or("missing owned cursor record")?;
         let name = format!("BaOwned_{}", self.program.types.name(def.did())?);
         let mut declarations = Vec::new();
         let mut entries = Vec::new();
         for field in fields {
             let label = crate::types::ident(field.ident);
-            let field_ty = if field.expr.hir_id == cursor {
-                "BaOwnedChunks<T>".to_string()
+            let (field_ty, value) = if field.expr.hir_id == holder.field {
+                match holder.source {
+                    SnapshotSource::Chunks(_) => ("BaOwnedChunks<T>".to_string(), self.expr(field.expr)?),
+                    SnapshotSource::ParallelSlice(lender) => {
+                        let E::MethodCall(_, input, [], _) = field.expr.kind else {
+                            return Err("missing parallel cursor input".into());
+                        };
+                        let start = self.calls.len();
+                        let data = self.expr(input)?;
+                        if !self.calls[start..].iter().any(|call| call.target.id == lender
+                            && self.program.functions[&call.target].snapshot_borrows)
+                        {
+                            return Err("missing owned slice snapshot".into());
+                        }
+                        ("Vec<T>".to_string(), data)
+                    }
+                }
             } else {
-                self.ty(self.check.expr_ty_adjusted(field.expr))?
+                (self.ty(self.check.expr_ty_adjusted(field.expr))?, self.expr(field.expr)?)
             };
             declarations.push(format!("{label}: {field_ty}"));
-            entries.push(format!("{label}: {}", self.expr(field.expr)?));
+            entries.push(format!("{label}: {value}"));
         }
         self.program.types.witness_declarations.borrow_mut().insert(name.clone(),
             format!("pub struct {name}<T> {{ {} }}", declarations.join(", ")));

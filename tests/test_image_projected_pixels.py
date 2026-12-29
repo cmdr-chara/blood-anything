@@ -15,6 +15,84 @@ from test_pixel_alpha_callbacks import ALPHA_TEST
 
 
 CALLERS = r"""
+trait SkipFirst {
+    fn pixels_from_channels(channels: &[u8]) -> &[Self] where Self: Sized;
+}
+impl SkipFirst for Rgb<u8> {
+    fn pixels_from_channels(channels: &[u8]) -> &[Self] {
+        <Self as Pixel>::pixels_from_channels(&channels[3..])
+    }
+}
+impl ImageBuffer<Rgb<u8>, Vec<u8>> {
+    fn shortened(&self) -> &[Rgb<u8>] {
+        let channels = self.subpixels();
+        <Rgb<u8> as SkipFirst>::pixels_from_channels(channels)
+    }
+}
+/// A custom conversion can change the base index.
+pub fn shortened_mask(src: &RgbImage, mask: &GrayImage) -> Option<Vec<u8>> {
+    let data = src.shortened().iter().zip(mask.subpixels())
+        .map(|(&Rgb([r, g, b]), &a)| [r, g, b, a]).collect::<Vec<_>>();
+    Some(data.into_flattened())
+}
+/// Switching the lender requires evaluating the branch.
+pub fn indirect_mask(src: &RgbImage, first: &GrayImage, second: &GrayImage) -> Option<Vec<u8>> {
+    let data = src.pixels().iter().zip((if src.width() == 1 { first } else { second }).subpixels())
+        .map(|(&Rgb([r, g, b]), &a)| [r, g, b, a]).collect::<Vec<_>>();
+    Some(data.into_flattened())
+}
+/// A callback with a visible effect is not a lane projection.
+pub fn observed_mask(src: &RgbImage, mask: &GrayImage, counter: &mut u32) -> Option<Vec<u8>> {
+    let data = src.pixels().iter().zip(mask.subpixels()).map(|(&Rgb([r, g, b]), &a)| {
+        *counter += 1;
+        [r, g, b, a]
+    }).collect::<Vec<_>>();
+    Some(data.into_flattened())
+}
+/// A capture cannot be replaced with the corresponding mask element.
+pub fn fixed_mask(src: &RgbImage, mask: &GrayImage, fixed: u8) -> Option<Vec<u8>> {
+    let data = src.pixels().iter().zip(mask.subpixels())
+        .map(|(&Rgb([r, g, b]), _)| [r, g, b, fixed]).collect::<Vec<_>>();
+    Some(data.into_flattened())
+}
+/// Permute and repeat lanes up to the shorter input.
+pub fn swapped_mask(src: &RgbImage, mask: &GrayImage) -> Option<Vec<u8>> {
+    let data = src.pixels().iter().zip(mask.subpixels())
+        .map(|(&Rgb([r, g, b]), &a)| [b, a, g, r, a]).collect::<Vec<_>>();
+    Some(data.into_flattened())
+}
+
+impl<S: Primitive, C: std::ops::DerefMut<Target = [S]>> ImageBuffer<Rgb<S>, C>
+where Rgb<S>: PixelWithColorType<Subpixel = S> {
+    fn altered_prefix(&mut self) -> &mut [S] {
+        let data = self.subpixels_mut();
+        data.reverse();
+        data
+    }
+    /// A second operation inside the projection cannot be skipped.
+    pub fn altered_bgr(mut self) -> C {
+        S::swizzle_rgb_bgr(self.altered_prefix());
+        self.into_raw()
+    }
+    /// A conditional choice of slice is not a direct Vec prefix.
+    pub fn conditional_bgr(mut self) -> C {
+        S::swizzle_rgb_bgr(if self.height() == 1 { &mut [] } else { self.subpixels_mut() });
+        self.into_raw()
+    }
+    /// A successful constructor does not justify eliding a second mutation.
+    pub fn altered_constructor(w: u32, h: u32, data: C) -> Option<Self> {
+        let mut image = Self::from_raw(w, h, data)?;
+        S::swizzle_rgb_bgr(image.altered_prefix());
+        Some(image)
+    }
+    /// Keep the argument evaluation before the call to the constructor.
+    pub fn indirect_constructor(w: u32, h: u32, mut data: C) -> Option<Self> {
+        let mut image = Self::from_raw(w, h, { data.reverse(); data })?;
+        S::swizzle_rgb_bgr(image.subpixels_mut());
+        Some(image)
+    }
+}
+
 /// A nested write cannot be replaced with a copied channel.
 pub fn side_effect(dst: &mut GrayAlphaImage, src: &GrayImage) -> u32 {
     let mut count = 0;
@@ -72,6 +150,8 @@ pub fn indexed(img: &mut GrayImage, rgb: &mut RgbImage) {
     rgb.rows_mut();
     img.enumerate_pixels_mut();
     rgb.enumerate_pixels_mut();
+    img.par_enumerate_pixels_mut();
+    rgb.par_enumerate_pixels_mut();
     img.get_pixel_mut_checked(0, 0);
     rgb.get_pixel_mut_checked(0, 0);
     std::ops::IndexMut::index_mut(img, (0, 0));
@@ -91,6 +171,8 @@ pub fn both(img: &mut GrayImage, rgb: &mut RgbImage) {
 pub fn shared(img: &GrayImage, rgb: &RgbImage) {
     img.enumerate_rows();
     rgb.enumerate_rows();
+    img.par_enumerate_pixels();
+    rgb.par_enumerate_pixels();
 }
 /// Request a concrete shared reborrow.
 pub fn shared_flat(read: &flat::View<Vec<u8>, Luma<u8>>) {
@@ -240,6 +322,32 @@ impl BaTrait_num_traits_NumCast for u8 {
 """
 
 FLAT_ORACLE = r"""
+/// Call both crate-private constructors with the original sample buffers.
+pub fn add_mask<S: Primitive>(w: u32, h: u32, mw: u32, mh: u32, data: Vec<S>, mask: Vec<S>,
+                              bits: impl Fn(S) -> u32) {
+    let mask = ImageBuffer::<Luma<S>, _>::from_raw(mw, mh, mask).unwrap();
+    macro_rules! add {
+        ($pixel:ident) => {{
+            let img = ImageBuffer::<$pixel<S>, _>::from_raw(w, h, data.clone()).unwrap();
+            let before = |v: &[S]| v.iter().copied().map(&bits).collect::<Vec<_>>();
+            let outcome = match img.add_alpha_channel(&mask) {
+                Ok(buf) => {
+                    assert_eq!(buf.dimensions(), (w, h));
+                    assert_eq!(buf.color_space(), GrayImage::new(1, 1).color_space());
+                    assert_eq!(buf.as_raw().capacity(), buf.as_raw().len());
+                    format!("{:?}", before(buf.as_raw()))
+                }
+                Err(ImageError::Parameter(err)) => format!("{:?}", err.kind()),
+                Err(err) => panic!("{err}"),
+            };
+            println!("ADD {} {} {w} {h} {mw} {mh}|{:?}|{:?}|{outcome}", stringify!($pixel),
+                     std::any::type_name::<S>(), before(img.as_raw()), before(mask.as_raw()));
+        }};
+    }
+    add!(Luma);
+    add!(Rgb);
+}
+
 /// Collect all rows including overlaps and rejected layouts.
 pub fn read_windows() {
     for (w, h, cs, xs, ys) in [(2, 2, 1, 3, 6), (2, 2, 1, 3, 8), (2, 3, 1, 3, 1),
@@ -316,8 +424,49 @@ pub fn check_flat(width: u32, height: u32, samples: Vec<u8>) {
 }
 """
 
+PARALLEL_OVERRIDE = r"""
+mod custom {
+    use super::{Deref, DerefMut, EnumeratePixelsMutPar, ImageBuffer, IterMut, Pixel};
+    use super::EnumeratePixelsPar;
+    use rayon::slice::Iter;
+    trait PartialShared<P> {
+        fn par_iter(&self) -> Iter<'_, P>;
+    }
+    impl<P: Sync> PartialShared<P> for [P] {
+        fn par_iter(&self) -> Iter<'_, P> {
+            rayon::iter::IntoParallelRefIterator::par_iter(&self[1..])
+        }
+    }
+    trait PartialCursor<P> {
+        fn par_iter_mut(&mut self) -> IterMut<'_, P>;
+    }
+    impl<P: Send> PartialCursor<P> for [P] {
+        fn par_iter_mut(&mut self) -> IterMut<'_, P> {
+            self.reverse();
+            rayon::iter::IntoParallelRefMutIterator::par_iter_mut(self)
+        }
+    }
+    impl<P, C> ImageBuffer<P, C>
+    where P: Pixel + Send + Sync, P::Subpixel: Send + Sync,
+          C: Deref<Target=[P::Subpixel]> + DerefMut,
+    {
+        /// A local method with the same name and result can have effects.
+        pub fn custom_cursor(&mut self) -> EnumeratePixelsMutPar<'_, P> {
+            let width = self.width();
+            EnumeratePixelsMutPar { pixels: self.pixels_mut().par_iter_mut(), width }
+        }
+        /// This identically typed parallel cursor skips a pixel.
+        pub fn shorter(&self) -> EnumeratePixelsPar<'_, P> {
+            EnumeratePixelsPar { pixels: self.pixels().par_iter(), width: self.width() }
+        }
+    }
+}
+"""
+
+
 ORACLE = r"""
 use image::{ImageBuffer, Luma, Rgb};
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
@@ -331,6 +480,9 @@ fn main() {
             ($pixel:ident, $ty:ident, $samples:expr, $bits:expr) => {{
                 let samples: Vec<$ty> = $samples;
                 let data: Vec<$ty> = input!($ty, samples);
+                if stringify!($pixel) == "LumaA" {
+                    image::add_mask(w, h, mw, mh, data.clone(), samples.clone(), |x| ($bits)(x) as u32);
+                }
                 let mask = ImageBuffer::<Luma<$ty>, _>::from_raw(mw, mh, samples.clone()).unwrap();
                 let mut dst = ImageBuffer::<image::$pixel<$ty>, _>::from_raw(w, h, data.clone()).unwrap();
                 let result = match dst.set_alpha_channel(&mask) {
@@ -345,10 +497,52 @@ fn main() {
             }};
         }
         let bytes = vec![255, 9, 71, 0, 4, 1, 32];
+        let src: Vec<u8> = input!(u8, bytes);
+        let rgb = image::RgbImage::from_raw(w, h, src.clone()).unwrap();
+        let mask = image::GrayImage::from_raw(mw, mh, bytes.clone()).unwrap();
+        println!("SWAP {w} {h} {mw} {mh}|{src:?}|{bytes:?}|{:?}", image::swapped_mask(&rgb, &mask).unwrap());
+        if (w, h) == (3, 2) && (mw, mh) == (3, 1) {
+            let small = image::RgbImage::from_raw(mw, mh, src.clone()).unwrap();
+            let big = image::GrayImage::from_raw(w, h, bytes.clone()).unwrap();
+            println!("SWAP {mw} {mh} {w} {h}|{src:?}|{bytes:?}|{:?}", image::swapped_mask(&small, &big).unwrap());
+        }
         let words = vec![0xffff, 0x8000, 0x7fff, 0, 1, 0x12fe, 0xff00];
         // Both signs of zero, NaNs with payloads, a subnormal, infinity and a trailing sentinel.
         let floats = vec![0x80000000, 0, 0x7fc12345, 0xffc54321, 1, 0x7f800000, 0x3f000000]
             .into_iter().map(f32::from_bits).collect::<Vec<_>>();
+        macro_rules! bgr {
+            ($ty:ident, $samples:ident, $bits:expr) => {{
+                let data: Vec<$ty> = input!($ty, $samples);
+                let bits = |v: &[$ty]| v.iter().copied().map($bits).collect::<Vec<_>>();
+                let rgb = ImageBuffer::<image::Rgb<$ty>, _>::from_raw(w, h, data.clone()).unwrap();
+                let rgba = ImageBuffer::<image::Rgba<$ty>, _>::from_raw(w, h, data.clone()).unwrap();
+                println!("BGR {} {w} {h}|{:?}|{:?}|{:?}", stringify!($ty),
+                         bits(&data), bits(&rgb.into_raw_bgr()), bits(&rgba.into_raw_bgra()));
+                let mut shapes = vec![(w, h, data.len())];
+                if (w, h) == (3, 2) {
+                    shapes.extend([(w, h, 17), (w, h, 18), (w, h, 23), (w, h, 24),
+                                   (u32::MAX, u32::MAX, data.len())]);
+                }
+                for (width, height, len) in shapes {
+                    let src = data[..len].to_vec();
+                    let rgb = ImageBuffer::<image::Rgb<$ty>, _>::from_raw_bgr(width, height, src.clone());
+                    let rgba = ImageBuffer::<image::Rgba<$ty>, _>::from_raw_bgra(width, height, src.clone());
+                    let result = |dims, color, values: Vec<_>| {
+                        assert_eq!(dims, (width, height));
+                        assert_eq!(color, image::GrayImage::new(1, 1).color_space());
+                        format!("{values:?}")
+                    };
+                    println!("NEW {} {width} {height}|{:?}|{}|{}", stringify!($ty), bits(&src),
+                        rgb.map(|v| result(v.dimensions(), v.color_space(), bits(v.as_raw()))).unwrap_or_default(),
+                        rgba.map(|v| result(v.dimensions(), v.color_space(), bits(v.as_raw()))).unwrap_or_default());
+                }
+            }};
+        }
+        if (w, h) == (mw, mh) {
+            bgr!(u8, bytes, |x| x);
+            bgr!(u16, words, |x| x);
+            bgr!(f32, floats, f32::to_bits);
+        }
         check!(Luma, u8, bytes.clone(), |x| x);
         check!(LumaA, u8, bytes.clone(), |x| x);
         check!(Rgba, u8, bytes, |x| x);
@@ -437,6 +631,14 @@ fn main() {
                         pixel.0
                     })
                 }).collect();
+                let parallel = image.par_enumerate_pixels();
+                assert_eq!(parallel.len(), count);
+                assert_eq!(parallel.opt_len(), Some(count));
+                let indexed: Vec<_> = parallel.map(|(x, y, p)| (x, y, p.0)).collect();
+                for (i, (x, y, p)) in indexed.into_iter().enumerate() {
+                    assert_eq!((x, y), (i as u32 % width, i as u32 / width));
+                    assert_eq!(p, original[i * $channels..(i + 1) * $channels]);
+                }
                 let pixels = image.pixels_mut();
                 assert_eq!(pixels.len(), count);
                 for (index, item) in pixels.iter_mut().enumerate() {
@@ -447,6 +649,11 @@ fn main() {
                 for (x, y, pixel) in cursor {
                     pixel.0[$channels - 1] += (x + 3 * y + 5) as u8;
                 }
+                let parallel = image.par_enumerate_pixels_mut();
+                assert_eq!(parallel.len(), count);
+                parallel.for_each(|(x, y, pixel)| {
+                    pixel.0[0] += (2 * x + y + 1) as u8;
+                });
                 let mut rows = image.rows_mut();
                 let nrows = rows.len();
                 for i in 0..nrows {
@@ -681,6 +888,140 @@ impl BaTrait_traits_Pixel<{ty}> for {name}<{ty}> {{
 
 def float_samples(raw):
     return "[" + ", ".join(f"f32.from_bits({v}u32)" for v in json.loads(raw)) + "]"
+
+
+def bgr_constructors(expected, lines):
+    for row in expected:
+        dims, raw, rgb, rgba = row.split("|")
+        ty, w, h = dims.split()
+        data = float_samples(raw) if ty == "f32" else raw
+        bits = "u32" if ty == "f32" else ty
+        convert = ".to_bits()" if ty == "f32" else ""
+        for name, method, result in (("Rgb", "from_raw_bgr", rgb), ("Rgba", "from_raw_bgra", rgba)):
+            call = f"images__buffer__ImageBuffer_color__{name}_S___Container__{method}"
+            check = "assert false"
+            if result:
+                check = f"""
+            assert img.width == {w}u32 && img.height == {h}u32
+            assert match img.color.primaries {{ .SRgb => true, _ => false }}
+            assert match img.color.transfer {{ .SRgb => true, _ => false }}
+            assert match img.color.luminance {{ .NonConstant => true, _ => false }}
+            let expected: Vec<{bits}> = {result}
+            assert img.data.len() == expected.len()
+            for k in 0u64..expected.len() {{ assert img.data[k]{convert} == expected[k] }}"""
+            lines.append(f"""
+test "{method} {ty} {w} x {h} len {len(json.loads(raw))}" {{
+    let src: Vec<{ty}> = {data}
+    let actual = {call}<{ty}>({w}u32, {h}u32, move src)
+    match actual {{
+        .None => {{ assert {str(not result).lower()} }}
+        .Some(img) => {{ {check} }}
+    }}
+}}""")
+
+
+def bgr_outputs(expected, lines):
+    for row in expected:
+        dims, data, bgr, bgra = row.split("|")
+        ty, w, h = dims.split()
+        bits = "u32" if ty == "f32" else ty
+        convert = ".to_bits()" if ty == "f32" else ""
+        if ty == "f32":
+            data = float_samples(data)
+        for name, method, result in (("Rgb", "into_raw_bgr", bgr), ("Rgba", "into_raw_bgra", bgra)):
+            call = f"images__buffer__ImageBuffer_color__{name}_S___Container__{method}"
+            lines.append(f"""
+test "{method} {ty} {w} x {h}" {{
+    let src = ImageBuffer<{name}<{ty}>, Vec<{ty}>> {{
+        width: {w}, height: {h}, _phantom: (),
+        color: CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }},
+        data: {data}
+    }}
+    let actual = {call}<{ty}>(move src)
+    let expected: Vec<{bits}> = {result}
+    assert actual.len() == expected.len()
+    for k in 0u64..expected.len() {{ assert actual[k]{convert} == expected[k] }}
+}}""")
+
+
+def alpha_additions(expected, lines):
+    for row in expected:
+        dims, data, mask, result = row.split("|")
+        name, ty, w, h, mw, mh = dims.split()
+        call = f"images__buffer__ImageBuffer_color__{name}_S___std__vec__Vec_S___add_alpha_channel"
+        source = float_samples(data) if ty == "f32" else data
+        samples = float_samples(mask) if ty == "f32" else mask
+        bits, convert = ("u32", ".to_bits()") if ty == "f32" else (ty, "")
+        if result == "DimensionMismatch":
+            check = """
+    match outcome {
+        .Ok(_) => { assert false },
+        .Err(err) => {
+            match err.value {
+                .Parameter { field0 } => {
+                    match field0.kind { .DimensionMismatch => (), _ => { assert false } }
+                },
+                _ => { assert false },
+            }
+        },
+    }"""
+        else:
+            check = f"""
+    match move outcome {{
+        .Ok(img) => {{
+            assert img.width == {w} && img.height == {h}
+            assert match img.color.primaries {{ .SRgb => true, _ => false }}
+            assert match img.color.transfer {{ .SRgb => true, _ => false }}
+            assert match img.color.luminance {{ .NonConstant => true, _ => false }}
+            let expected: Vec<{bits}> = {result}
+            assert img.data.len() == expected.len()
+            assert img.data.cap() == expected.len()
+            for k in 0u64..expected.len() {{ assert img.data[k]{convert} == expected[k] }}
+        }},
+        .Err(_) => {{ assert false }},
+    }}"""
+        for i, target in enumerate((f"{call}<{ty}>", f"add_{name.lower()}_{ty}")):
+            lines.append(f"""
+test "add alpha {name} {ty} {w} x {h} mask {mw} x {mh} {i}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+    let src = ImageBuffer<{name}<{ty}>, Vec<{ty}>> {{
+        width: {w}, height: {h}, _phantom: (), color: rgb, data: {source}
+    }}
+    let mask = ImageBuffer<Luma<{ty}>, Vec<{ty}>> {{
+        width: {mw}, height: {mh}, _phantom: (), color: rgb, data: {samples}
+    }}
+    let outcome = try {target}(src, mask)
+    {check}
+    let before: Vec<{bits}> = {data}
+    let original: Vec<{bits}> = {mask}
+    assert src.data.len() == before.len() && mask.data.len() == original.len()
+    for k in 0u64..before.len() {{ assert src.data[k]{convert} == before[k] }}
+    for k in 0u64..original.len() {{ assert mask.data[k]{convert} == original[k] }}
+}}""")
+
+
+def permuted_masks(expected, lines):
+    for row in expected:
+        dims, data, mask, result = row.split("|")
+        w, h, mw, mh = dims.split()
+        lines.append(f"""
+test "repeated mask {w} x {h} with {mw} x {mh}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+    let src = ImageBuffer<Rgb<u8>, Vec<u8>> {{
+        width: {w}, height: {h}, _phantom: (), color: rgb, data: {data}
+    }}
+    let mask = ImageBuffer<Luma<u8>, Vec<u8>> {{
+        width: {mw}, height: {mh}, _phantom: (), color: rgb, data: {mask}
+    }}
+    let expected: Vec<u8> = {result}
+    match swapped_mask(src, mask) {{
+        .Some(values) => {{
+            assert values.len() == expected.len()
+            for k in 0u64..expected.len() {{ assert values[k] == expected[k] }}
+        }},
+        .None => {{ assert false }},
+    }}
+}}""")
 
 
 def alpha_updates(expected, lines):
@@ -1016,8 +1357,19 @@ class ProjectedPixels(unittest.TestCase):
                 (crate / name).symlink_to((IMAGE / name).resolve(), target_is_directory=True)
             with (crate / "src/lib.rs").open("a") as output:
                 output.write(CALLERS)
+                for pixel, dest in (("Luma", "LumaA"), ("Rgb", "Rgba")):
+                    for ty in ("u8", "u16", "f32"):
+                        output.write(f"""
+/// Call the concrete alpha constructor.
+pub fn add_{pixel.lower()}_{ty}(src: &ImageBuffer<{pixel}<{ty}>, Vec<{ty}>>,
+    mask: &ImageBuffer<Luma<{ty}>, Vec<{ty}>>) -> ImageResult<ImageBuffer<{dest}<{ty}>, Vec<{ty}>>> {{
+    src.add_alpha_channel(mask)
+}}
+""")
             with (crate / "src/images/flat.rs").open("a") as output:
                 output.write(VALIDATORS)
+            with (crate / "src/images/buffer_par.rs").open("a") as output:
+                output.write(PARALLEL_OVERRIDE)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             port = root / "port"
             subprocess.run([*CLI, crate / "Cargo.toml", port], check=True, env=env,
@@ -1027,8 +1379,26 @@ class ProjectedPixels(unittest.TestCase):
             self.assertTrue(items["read_external"])
             self.assertTrue(items["partial"])
             self.assertTrue(items["escaping_mask"])
+            self.assertTrue(items["indirect_mask"])
+            self.assertTrue(items["observed_mask"])
+            self.assertTrue(items["fixed_mask"])
+            self.assertTrue(items["shortened_mask"])
+            self.assertIsNone(items["swapped_mask"])
+            instances = {f["name"]: f["todo"] for f in report["instances"]}
+            for pixel in ("Luma", "Rgb"):
+                add = f"images__buffer__ImageBuffer_color__{pixel}_S___std__vec__Vec_S___add_alpha_channel"
+                self.assertIsNone(items[add])
+                for ty in ("u8", "u16", "f32"):
+                    self.assertIsNone(instances[f"{add}__{ty}"])
+                    self.assertIsNone(items[f"add_{pixel.lower()}_{ty}"])
             self.assertTrue(items["side_effect"])
             self.assertTrue(items["other_channel"])
+            self.assertTrue(items["images__buffer__ImageBuffer_P__C__custom_cursor"])
+            self.assertTrue(items["images__buffer__ImageBuffer_P__C__shorter"])
+            for suffix in ("__altered_bgr", "__conditional_bgr", "__altered_constructor", "__indirect_constructor"):
+                blocked = [reason for name, reason in items.items() if name.endswith(suffix)]
+                self.assertEqual(len(blocked), 1)
+                self.assertTrue(blocked[0])
             self.assertIsNone(items["images__buffer__ImageBuffer_P__Container__set_alpha_channel"])
             self.assertIsNone(items["ordered_mask"])
             self.assertIsNone(items["images__buffer__ImageBuffer_P__Container__to_alpha_mask"])
@@ -1048,13 +1418,21 @@ class ProjectedPixels(unittest.TestCase):
                 ["cargo", "+" + TOOLCHAIN, "run", "--quiet", "--bin", "projection"],
                 cwd=crate, env=env, text=True,
             ).splitlines()
-            self.assertEqual(len(expected), 122)
+            self.assertEqual(len(expected), 204)
             prelude = [NATIVE.split('\ntest "', 1)[0], FROM_FN_LUMA_WITNESS, FROM_FN_RGB_IMPLS,
                        item_witness("Luma", 1), item_witness("Rgb", 3), NUMERIC_WITNESSES]
             lines = prelude.copy()
             traps = prelude.copy()
-            alpha_updates(expected[:42], lines)
-            expected = expected[42:]
+            permuted_masks([row[5:] for row in expected if row.startswith("SWAP ")], lines)
+            expected = [row for row in expected if not row.startswith("SWAP ")]
+            alpha_additions([row[4:] for row in expected if row.startswith("ADD ")], lines)
+            expected = [row for row in expected if not row.startswith("ADD ")]
+            bgr_constructors([row[4:] for row in expected if row.startswith("NEW ")], lines)
+            expected = [row for row in expected if not row.startswith("NEW ")]
+            updates = expected[:54]
+            bgr_outputs([row[4:] for row in updates if row.startswith("BGR ")], lines)
+            alpha_updates([row for row in updates if not row.startswith("BGR ")], lines)
+            expected = expected[54:]
             alpha_masks(expected[:15], lines)
             expected = expected[15:]
             strided_windows(expected[:8], lines)
@@ -1096,6 +1474,8 @@ test "limited {count}" {{
                     if mode == "concrete":
                         shared = f"""
     let shared = {call.replace("pixels_mut", "enumerate_rows")}(img)
+    let indexed = {call.replace("pixels_mut", "par_enumerate_pixels")}(img)
+    assert indexed.width == {w} && indexed.pixels.len() == {length}
     assert shared.width == {w} && shared.y == 0
     assert shared.rows.width == {max(1, int(w))}
     assert shared.rows.front == 0 && shared.rows.back == 0
@@ -1103,6 +1483,7 @@ test "limited {count}" {{
     let original: Vec<u8> = {original}
     for i in 0u64..original.len() {{
         assert shared.rows.data[i / {channels}u64].field0[i % {channels}u64] == original[i]
+        assert indexed.pixels[i / {channels}u64].field0[i % {channels}u64] == original[i]
     }}"""
                     writes = ""
                     if int(length):
@@ -1196,6 +1577,17 @@ test "pixels {mode} {i}" {{
         cursor.pixels.1 += 1
         cursor.x += 1
     }}
+    let parallel = {call.replace("pixels_mut", "par_enumerate_pixels_mut")}(mut img)
+    assert parallel.width == {w}
+    assert parallel.pixels.0.len == {length}
+    assert parallel.pixels.0.data.len() == end
+    assert parallel.pixels.1 == 0
+    let stride = parallel.width.to_u64()
+    for i in 0u64..parallel.pixels.0.len {{
+        let p: {pixel}<u8> = {witness}.get(parallel.pixels.0.data, 0u64, end, i)
+        p.field0[0] += (2u64 * (i % stride) + i / stride + 1u64).to_u8()
+        {witness}.put(mut parallel.pixels.0.data, 0u64, end, i, move p)
+    }}
     let rows = {rows_mut}(mut img)
     assert rows.width == {max(int(w), 1)}
     assert rows.data.len == {length}
@@ -1249,7 +1641,7 @@ test "pixels {mode} {i}" {{
                                   root / "test.db", test.name], cwd=port, env=env,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("executed=215 passed=215 failed=0 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=372 passed=372 failed=0 skipped=0 refused=0", run.stdout)
             # A read from the returned slice after mutating its lender must be rejected.
             conflict = "\n".join(lines).replace(
                 "assert view.inner.layout == layout",

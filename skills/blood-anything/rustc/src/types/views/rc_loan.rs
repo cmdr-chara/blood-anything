@@ -252,6 +252,9 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn rc_loan(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, RcLoan)> {
+        if let Some(loan) = self.tagged_loan(body) {
+            return Some(loan);
+        }
         if let Some(loan) = self.cell_forward(body) {
             return Some(loan);
         }
@@ -417,5 +420,185 @@ impl<'tcx> Types<'tcx> {
             self.view_type(state.did(), payload).ok()?
         };
         Some((format!("Option<{snapshot}>"), proof.loan))
+    }
+}
+
+// A tagged handle can read the guarded record and its own scalar tag.
+// Rust keeps the Rc, the tag and the guard. The host supplies the pair
+// only for the duration of this call. Neither handle can be forwarded.
+struct TaggedLoan<'tcx> {
+    check: &'tcx ty::TypeckResults<'tcx>,
+    tcx: ty::TyCtxt<'tcx>,
+    owner: HirId,
+    guard: HirId,
+    payload: Ty<'tcx>,
+    tag: rustc_span::Symbol,
+    projections: Vec<(HirId, String)>,
+    reads_tag: bool,
+    uses_guard: bool,
+    invalid: bool,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for TaggedLoan<'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        match expr.kind {
+            E::Field(base, field) if local_path(base, self.owner) && field.name == self.tag => {
+                // The handle's tag is read-only even for a mutable poll.
+                self.invalid |= !matches!(
+                    self.tcx.parent_hir_node(expr.hir_id),
+                    hir::Node::Expr(hir::Expr {
+                        kind: E::Binary(..) | E::Unary(hir::UnOp::Not, _),
+                        ..
+                    })
+                );
+                self.reads_tag = true;
+                self.projections.push((expr.hir_id, "1".into()));
+            }
+            E::Field(base, _)
+                if local_path(base, self.guard)
+                    && self.check.expr_ty_adjusted(base) == self.payload =>
+            {
+                self.uses_guard = true;
+                self.projections.push((base.hir_id, "0".into()));
+            }
+            // An early return writes the state back before reading the
+            // result. Only a detached local can be returned in that order.
+            E::Ret(Some(value))
+                if matches!(value.kind,
+                E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+                    && self.check.expr_adjustments(value).is_empty() =>
+            {
+                self.visit_expr(value)
+            }
+            E::Match(_, _, hir::MatchSource::Normal) => hir::intravisit::walk_expr(self, expr),
+            E::Closure(_) | E::Ret(_) | E::Loop(..) | E::Match(..) => self.invalid = true,
+            _ if local_path(expr, self.owner) || local_path(expr, self.guard) => {
+                self.invalid = true
+            }
+            _ => hir::intravisit::walk_expr(self, expr),
+        }
+    }
+}
+
+impl<'tcx> Types<'tcx> {
+    fn tagged_loan(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, RcLoan)> {
+        use hir::intravisit::Visitor;
+        let [first] = body.params else { return None };
+        let PatKind::Binding(BindingMode::NONE, owner, _, None) = first.pat.kind else {
+            return None;
+        };
+        let E::Block(block, None) = body.value.kind else {
+            return None;
+        };
+        let [stmt, rest @ ..] = block.stmts else {
+            return None;
+        };
+        let StmtKind::Let(local) = stmt.kind else {
+            return None;
+        };
+        let PatKind::Binding(BindingMode::NONE | BindingMode::MUT, guard, _, None) = local.pat.kind
+        else {
+            return None;
+        };
+        let init = local.init?;
+        let E::MethodCall(_, handle, [], _) = init.kind else {
+            return None;
+        };
+        let E::Field(base, slot) = handle.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        let ty::Ref(_, record, mutability) = *check.expr_ty(base).kind() else {
+            return None;
+        };
+        let def = record.ty_adt_def()?;
+        let rc = check.expr_ty(handle);
+        let exclusive = mutability.is_mut();
+        let borrow = if exclusive { "borrow_mut" } else { "borrow" };
+        let payload = self.rc_guard_payload(check, init, rc, borrow)?;
+        let data = payload.ty_adt_def()?;
+        let result = check.expr_ty(body.value);
+        if exclusive {
+            let item = self.option_payload(result)?;
+            let ty::Alias(_, alias) = item.kind() else {
+                return None;
+            };
+            let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                return None;
+            };
+            if !tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || !matches!(alias.args.type_at(0).kind(), ty::Param(_))
+            {
+                return None;
+            }
+        } else {
+            let ty::Tuple(parts) = *result.kind() else {
+                return None;
+            };
+            if parts.len() != 2
+                || !parts[0].is_usize()
+                || self.option_payload(parts[1])? != parts[0]
+            {
+                return None;
+            }
+        }
+        if !local_path(base, owner)
+            || check.expr_ty_adjusted(base) != record
+            || check.expr_ty_adjusted(handle).peel_refs() != self.rc_target(rc)?
+            || !check.expr_adjustments(init).is_empty()
+            || local.els.is_some()
+            || !def.did().is_local()
+            || !def.is_struct()
+            || def.has_dtor(tcx)
+            || def.all_fields().count() != 2
+            || !data.did().is_local()
+            || !data.is_struct()
+            || data.has_dtor(tcx)
+            || !self.names.contains_key(&data.did())
+            || !check.expr_adjustments(body.value).is_empty()
+            || !check.expr_adjustments(block.expr?).is_empty()
+        {
+            return None;
+        }
+        let tag = def.all_fields().find(|f| f.name != slot.name)?;
+        if !tcx
+            .type_of(tag.did)
+            .instantiate_identity()
+            .skip_normalization()
+            .is_bool()
+        {
+            return None;
+        }
+        let mut uses = TaggedLoan {
+            tcx,
+            check,
+            owner,
+            guard,
+            payload,
+            tag: tag.name,
+            projections: Vec::new(),
+            reads_tag: false,
+            uses_guard: false,
+            invalid: false,
+        };
+        for statement in rest {
+            uses.visit_stmt(statement);
+        }
+        uses.visit_expr(block.expr?);
+        if uses.invalid || !uses.reads_tag || !uses.uses_guard {
+            return None;
+        }
+        let state = self.signature_type(payload).ok()?;
+        Some((
+            format!("Option<({state}, bool)>"),
+            RcLoan {
+                exclusive,
+                guard_stmt: Some(stmt.hir_id),
+                projections: uses.projections,
+                iterator_call: None,
+                forwarded_guard: None,
+            },
+        ))
     }
 }

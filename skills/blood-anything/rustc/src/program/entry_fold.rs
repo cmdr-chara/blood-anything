@@ -18,30 +18,36 @@ enum Update {
     PushBy,
 }
 
-pub(crate) enum EntryFold {
+pub(crate) enum EntryFold<'tcx> {
     Build(Build),
     Extend(extend::Extend),
     Cursor(cursor::Cursor),
+    Flag(cursor::flag::Flag),
+    FindFlag(cursor::flag::FindFlag<'tcx>),
     AllInserted(set::AllInserted),
 }
 
-impl EntryFold {
+impl<'tcx> EntryFold<'tcx> {
     pub(super) fn signature(&self, function: &mut Function<'_>) {
         match self {
             Self::Build(fold) => fold.signature(function),
             Self::Extend(fold) => fold.signature(function),
             Self::Cursor(fold) => fold.signature(function),
+            Self::Flag(fold) => fold.signature(function),
+            Self::FindFlag(fold) => fold.signature(function),
             Self::AllInserted(fold) => fold.signature(function),
         }
     }
 
-    pub(super) fn render(&self) -> String {
-        match self {
+    pub(super) fn render(&self, program: &Program<'tcx>, lower: &mut Lower<'_, 'tcx>) -> Code {
+        Ok(match self {
             Self::Build(fold) => fold.render(),
             Self::Extend(fold) => fold.render(),
             Self::Cursor(fold) => fold.render(),
             Self::AllInserted(fold) => fold.render(),
-        }
+            Self::Flag(fold) => return fold.render(program, &mut lower.calls),
+            Self::FindFlag(fold) => return fold.render(program, lower),
+        })
     }
 }
 
@@ -138,13 +144,16 @@ pub(super) fn prove<'tcx>(
     types: &Types<'tcx>,
     key: Key<'tcx>,
     sig: ty::FnSig<'tcx>,
-) -> Option<EntryFold> {
+) -> Option<EntryFold<'tcx>> {
     let tcx = types.tcx;
     if sig.output() == tcx.types.bool {
         return set::prove(types, key, sig).map(EntryFold::AllInserted);
     }
     if types.option_payload(sig.output()).is_some() {
-        return cursor::prove(types, key, sig).map(EntryFold::Cursor);
+        return cursor::prove(types, key, sig)
+            .map(EntryFold::Cursor)
+            .or_else(|| cursor::flag::prove(types, key, sig).map(EntryFold::Flag))
+            .or_else(|| cursor::flag::find(types, key, sig).map(EntryFold::FindFlag));
     }
     if sig.output() == tcx.types.usize {
         return extend::prove(types, key, sig)

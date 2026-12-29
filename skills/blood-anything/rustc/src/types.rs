@@ -112,6 +112,34 @@ pub fn is_char_indices(tcx: TyCtxt<'_>, id: DefId) -> bool {
         && matches!(tcx.def_path_str(id).as_str(), "std::str::CharIndices" | "core::str::CharIndices")
 }
 
+// Indexed Rayon cursors expose only the borrowed slice. Derived formatters
+// and read-only methods can inspect that field without cloning the cursor.
+pub fn parallel_slice_cursor(tcx: TyCtxt<'_>, id: DefId) -> Option<hir::Mutability> {
+    if id.is_local() || tcx.crate_name(id.krate).as_str() != "rayon" {
+        return None;
+    }
+    let access = match tcx.def_path_str(id).as_str() {
+        "rayon::slice::IterMut" => hir::Mutability::Mut,
+        "rayon::slice::Iter" => hir::Mutability::Not,
+        _ => return None,
+    };
+    let def = tcx.adt_def(id);
+    if !def.is_struct() || def.has_dtor(tcx) || def.non_enum_variant().fields.len() != 1 {
+        return None;
+    }
+    let field = def.all_fields().next()?;
+    let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+    let valid = match access {
+        hir::Mutability::Mut => mutable_slice(ty),
+        hir::Mutability::Not => shared_slice(ty),
+    };
+    valid.then_some(access)
+}
+
+pub fn parallel_slice_loan(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    parallel_slice_cursor(tcx, id) == Some(hir::Mutability::Mut)
+}
+
 pub fn is_chunks_exact_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
     tcx.crate_name(id.krate).as_str() == "core"
         && matches!(
@@ -4073,6 +4101,30 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // Bind the builder by rustc identity and check the pinned field layout
+    // before exposing the keys in the generated record.
+    pub fn standard_random_state(&self, state: Ty<'tcx>) -> bool {
+        let Some(map) = self.tcx.get_diagnostic_item(sym::HashMap) else {
+            return false;
+        };
+        let ty::Adt(def, args) = *state.kind() else {
+            return false;
+        };
+        let builder = self.tcx.generics_of(map).param_at(2, self.tcx);
+        if !def.is_struct()
+            || !args.is_empty()
+            || self.tcx.type_of(builder.def_id).instantiate_identity().skip_normalization() != state
+        {
+            return false;
+        }
+        let fields = &def.non_enum_variant().fields;
+        fields.len() == 2
+            && fields.iter().zip(["k0", "k1"]).all(|(field, key)| {
+                field.name.as_str() == key
+                    && field.ty(self.tcx, args).skip_normalization() == self.tcx.types.u64
+            })
+    }
+
     pub fn hash_map(&self, ty: Ty<'tcx>) -> bool {
         self.hash_container(ty, sym::HashMap, 2)
     }
@@ -4348,6 +4400,14 @@ impl<'tcx> Types<'tcx> {
             types: self,
             projections,
         }
+    }
+
+    // Replacing a node allocation with table growth cannot reproduce
+    // callbacks from a custom allocator linked into the translated crate.
+    pub(crate) fn default_node_allocator(&self) -> bool {
+        let tcx = self.tcx;
+        !tcx.has_global_allocator(hir::def_id::LOCAL_CRATE)
+            && !tcx.crates(()).iter().any(|&krate| tcx.has_global_allocator(krate))
     }
 
     pub(crate) fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
@@ -4683,6 +4743,7 @@ impl<'tcx> Types<'tcx> {
             )
         });
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
+        let parallel_loan = parallel_slice_loan(tcx, id);
         let copy = (self.is_copy(declared) || self.conditional_copy_impl(def))
             && !text_snapshot
             && !self.contains_static_text(declared);
@@ -4721,7 +4782,7 @@ impl<'tcx> Types<'tcx> {
                 }
                 // A named field can own a snapshot of immutable text. Blood
                 // cannot derive Copy on a struct containing an owned string.
-                if ty
+                if !parallel_loan && ty
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
@@ -4731,7 +4792,9 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if self.key_tables.contains(&(id, field.name))
+                let storage = if parallel_loan {
+                    self.mutable_view_type(ty)?
+                } else if self.key_tables.contains(&(id, field.name))
                     && let ty::Adt(_, args) = ty.kind()
                 {
                     let key = self.blood(args.type_at(0))?;

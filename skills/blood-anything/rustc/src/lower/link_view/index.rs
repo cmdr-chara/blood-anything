@@ -8,10 +8,28 @@ impl<'tcx> LinkView<'tcx> {
         types: &Types<'tcx>,
         key: Key<'tcx>,
         input: Ty<'tcx>,
+        argument: Option<Ty<'tcx>>,
         output: Ty<'tcx>,
     ) -> Option<(Self, String, String, Option<ty::ParamTy>)> {
         let tcx = types.tcx;
         let (header, access) = match *input.kind() {
+            ty::Ref(_, header, hir::Mutability::Mut) if argument.is_some() && output.is_unit() => {
+                (header, Access::Push)
+            }
+            ty::Ref(_, header, hir::Mutability::Mut)
+                if argument.is_none() && types.option_payload(output).is_some() =>
+            {
+                (header, Access::Pop)
+            }
+            ty::Ref(_, header, hir::Mutability::Mut) if argument.is_none() && output.is_unit() => {
+                (header, Access::Drain)
+            }
+            ty::Ref(_, header, hir::Mutability::Mut)
+                if argument == Some(tcx.types.u32) && types.option_payload(output).is_some() =>
+            {
+                (header, Access::Remove)
+            }
+            _ if argument != Some(tcx.types.i32) => return None,
             ty::Ref(_, header, hir::Mutability::Not) => (header, Access::Read),
             _ if input == output
                 && types.option_payload(input).is_some()
@@ -49,6 +67,18 @@ impl<'tcx> LinkView<'tcx> {
         if fields.next()? != element || fields.next().is_some() || node.has_dtor(tcx) {
             return None;
         }
+        if view.pushes() || view.reclaims() {
+            if (view.pushes() && argument != Some(element))
+                || (matches!(view.access, Access::Pop | Access::Remove)
+                    && types.option_payload(output)? != element)
+                || view.columns.len() != 2
+                || view.roots.len() != 2
+                || !types.default_node_allocator()
+            {
+                return None;
+            }
+            return Some((view, parameter, types.blood(output).ok()?, copy));
+        }
         if view.access == Access::Walk {
             return (input == view.link).then_some((view, parameter, "Option<u64>".into(), None));
         }
@@ -66,7 +96,7 @@ impl<'tcx> LinkView<'tcx> {
 impl<'tcx> Lower<'_, 'tcx> {
     // No overloaded dereference, transformed pointer, statement, call
     // through a trait, or capture in the projection.
-    fn link_field(
+    pub(super) fn link_field(
         &self,
         view: &LinkView<'tcx>,
         field: &'tcx Expr<'tcx>,

@@ -263,6 +263,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             .try_to_bool()
     }
 
+    pub(super) fn local_impl_constant(
+        &self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<ConstValue> {
+        let tr = self.tcx.trait_of_assoc(id)?;
+        if !tr.is_local() {
+            return None;
+        }
+        let (item, site) = self.coherent_impl_item(tr, id, args)?;
+        if !self.tcx.defaultness(item).is_final() {
+            return None;
+        }
+        let value = rustc_middle::mir::UnevaluatedConst::new(item, site);
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.inline_root);
+        self.tcx.const_eval_resolve(env, value, self.tcx.def_span(item)).ok()
+    }
+
     pub(super) fn associated_constant(&mut self, id: DefId, expr: &'tcx Expr<'tcx>) -> Code {
         let args = self.check.node_args(expr.hir_id);
         if args.has_non_region_param() || args.has_escaping_bound_vars() {
@@ -278,9 +296,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(value.to_string());
                 }
                 if self.inline_depth > 0 && ty.is_integral() {
-                    let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                    // Substitution puts generic arguments in the outer caller's
+                    // parameter space, even through several layers of helpers.
+                    let env = ty::TypingEnv::post_analysis(self.tcx, self.inline_root);
                     let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
                     if let Ok(value) = self.tcx.const_eval_resolve(env, constant, expr.span) {
+                        return self.render_constant(ty, value);
+                    }
+                    if let Some(value) = self.local_impl_constant(id, args) {
                         return self.render_constant(ty, value);
                     }
                 }

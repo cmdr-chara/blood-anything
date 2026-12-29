@@ -34,9 +34,33 @@ impl BaTrait_traits_Pixel<u8> for u8 {
 
 
 ORACLE = r"""
-use image::{GrayImage, ImageBuffer, LumaA, Rgba};
+use image::{GrayImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+use image::metadata::CicpTransferCharacteristics;
+use rayon::iter::{IndexedParallelIterator, ParallelIterator};
 
 fn main() {
+    macro_rules! format_buffer {
+        ($pixel:ident, $channel:ty) => {{
+            let mut img = ImageBuffer::<$pixel<$channel>, _>::from_raw(
+                2, 1, vec![7 as $channel; 9],
+            ).unwrap();
+            let before = format!("{img:?}");
+            img.set_transfer_function(CicpTransferCharacteristics::Bt709);
+            println!("format {} {} {}|{before}|{img:?}", stringify!($pixel), stringify!($channel),
+                     std::any::type_name::<$pixel<$channel>>());
+        }};
+    }
+    macro_rules! format_pixels {
+        ($channel:ty) => {{
+            format_buffer!(Luma, $channel);
+            format_buffer!(LumaA, $channel);
+            format_buffer!(Rgb, $channel);
+            format_buffer!(Rgba, $channel);
+        }};
+    }
+    format_pixels!(u8);
+    format_pixels!(u16);
+    format_pixels!(f32);
     macro_rules! pixel_case {
         ($pixel:ident, $channel:ty, $channels:expr) => {{
             let data = (1..=6 * $channels + 1).map(|v| v as $channel).collect::<Vec<_>>();
@@ -90,6 +114,26 @@ fn main() {
         println!("buffer {:?}", a.into_raw());
     }
     for (width, height) in [(0, 3), (3, 0), (1, 1), (1, 4), (3, 2), (5, 3)] {
+        macro_rules! parallel {
+            ($pixel:ident, $ty:ty, $channels:expr) => {{
+                let size = (width * height) as usize * $channels;
+                let mut img = ImageBuffer::<$pixel<$ty>, _>::from_raw(
+                    width, height, vec![7; size + $channels],
+                ).unwrap();
+                let shared = format!("{:?}", img.par_enumerate_pixels());
+                let cursor = img.par_enumerate_pixels_mut();
+                let exclusive = format!("{cursor:?}");
+                let len = cursor.len();
+                let hint = cursor.opt_len().unwrap();
+                assert_eq!(len, cursor.len());
+                cursor.for_each(|(x, y, pixel)| pixel.0[0] = (x + y + 11) as $ty);
+                let after = format!("{:?}", img.par_enumerate_pixels());
+                println!("parallel {} {} {width} {height} {len} {hint} {:?}|{shared}|{exclusive}|{after}",
+                         stringify!($pixel), stringify!($ty), img.into_raw());
+            }};
+        }
+        parallel!(LumaA, u8, 2);
+        parallel!(Rgba, u16, 4);
         let image = GrayImage::from_fn(width, height, |x, y| image::Luma([(y * width + x + 7) as u8]));
         let mut numbered = image.enumerate_rows();
         let mut copy = image.clone();
@@ -200,6 +244,32 @@ def bmp_cases(root):
     subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2021", "bmp.rs"],
                    cwd=root, check=True)
     return subprocess.check_output([root / "bmp"], text=True)
+
+
+def format_case(line):
+    header, before, after = line.split("|")
+    _, pixel, channel, rust_name = header.split()
+    item = f"{pixel}<{channel}>"
+    debug = "images__buffer__ImageBuffer_P__Container__fmt_debug"
+    generic = f"{debug}<{item}, Vec<{channel}>>"
+    concrete = f"{debug}__color__{pixel}_{channel}__std__vec__Vec_{channel}_"
+    data = ", ".join(["7.0f32" if channel == "f32" else f"7{channel}"] * 9)
+    return f"""
+impl BaRustTypeName for {item} {{
+    fn rust_type_name() -> str {{ {json.dumps(rust_name)} }}
+}}
+test "borrowed buffer Debug {item}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+    let img = ImageBuffer<{item}, Vec<{channel}>> {{
+        width: 2, height: 1, color: rgb, _phantom: (), data: [{data}]
+    }}
+    assert {generic}(img) == {json.dumps(before)}
+    assert {concrete}(img) == {json.dumps(before)}
+    images__buffer__ImageBuffer_P__Container__set_transfer_function<{item}, Vec<{channel}>>(mut img, .Bt709)
+    assert {generic}(img) == {json.dumps(after)}
+    assert {concrete}(img) == {json.dumps(after)}
+}}
+"""
 
 
 def constructor_case(line):
@@ -403,6 +473,14 @@ test "numbered rows {width} by {height}" {{
     assert shared.rows.width == owned.width
     assert shared.rows.front == 0 && shared.rows.back == 0
     assert shared.rows.data == expected
+    let indexed = images__buffer__ImageBuffer_P__Container__par_enumerate_pixels<u8, u8, Vec<u8>>(img)
+    assert indexed.width == {width} && indexed.pixels == expected
+    let cursor = EnumeratePixelsPar<u8> {{
+        pixels: Ext_rayon__slice__Iter<u8> {{ slice: indexed.pixels[..] }},
+        width: indexed.width
+    }}
+    assert images__buffer_par__EnumeratePixelsPar__a__P__len<u8>(cursor) == {width * height}u64
+    assert images__buffer_par__EnumeratePixelsPar__a__P__opt_len<u8>(cursor) == Option<u64>.Some({width * height}u64)
     let raw: Vec<Luma<u8>> = [{data}]
     let pending = images__buffer__RowsMut__a__P__with_image<Luma<u8>>(
         mut raw[..{width * height}], {width}u32, {height}u32
@@ -416,6 +494,39 @@ test "numbered rows {width} by {height}" {{
 {chr(10).join(checks)}
 }}
 """
+
+
+def parallel_case(line):
+    line, shared, exclusive, after = line.split("|")
+    _, pixel, ty, width, height, size, hint, result = line.split(" ", 7)
+    channels = {"LumaA": 2, "Rgba": 4}[pixel]
+    item = f"{pixel}<{ty}>"
+    call = "images__buffer_par__EnumeratePixelsMutPar__a__P__"
+    debug = "images__buffer_par__EnumeratePixelsPar_____P__fmt_debug"
+    read = f"""EnumeratePixelsPar<{item}> {{
+        pixels: Ext_rayon__slice__Iter<{item}> {{ slice: raw[0u64..{size}u64] }},
+        width: {width}u32
+    }}"""
+    return f"""
+test "parallel {item} {width} x {height}" {{
+    let raw = Vec.filled<{item}>({int(size) + 1}u64, {item} {{ field0: [{', '.join(['7' + ty] * channels)}] }})
+    assert {debug}<{item}>({read}) == "{shared}"
+    let cursor = parallel_pixels<{item}>(mut raw[0u64..{size}u64], {width}u32)
+    assert {debug.replace('PixelsPar', 'PixelsMutPar')}<{item}>(cursor) == "{exclusive}"
+    assert {call}len<{item}>(cursor) == {size}u64
+    let count = {call}opt_len<{item}>(cursor)
+    match count {{ .Some(v) => {{ assert v == {hint}u64 }}, .None => {{ assert false }} }}
+    assert {call}len<{item}>(cursor) == {size}u64
+    let w = cursor.width.to_u64()
+    for i in 0u64..{size}u64 {{
+        cursor.pixels.slice[i].field0[0] = (i % w + i / w + 11u64).to_{ty}()
+    }}
+    assert {debug}<{item}>({read}) == "{after}"
+    let expected: Vec<{ty}> = {result}
+    for k in 0u64..expected.len() {{
+        assert raw[k / {channels}u64].field0[k % {channels}u64] == expected[k]
+    }}
+}}"""
 
 
 def pixel_case(line, painted):
@@ -586,7 +697,8 @@ name = "image-row-counts"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
+image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false, features = ["rayon"] }}
+rayon = "1.12"
 """)
             lines = subprocess.check_output(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True
@@ -596,7 +708,11 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
             self.assertEqual(len(painted), 6)
             numbered = [json.loads(line.removeprefix("numbered ")) for line in lines if line.startswith("numbered ")]
             self.assertEqual(len(numbered), 6)
-            lines = [line for line in lines if not line.startswith(("buffer ", "painted ", "numbered "))]
+            parallel = [line for line in lines if line.startswith("parallel ")]
+            self.assertEqual(len(parallel), 12)
+            formatted = [line for line in lines if line.startswith("format ")]
+            self.assertEqual(len(formatted), 12)
+            lines = [line for line in lines if not line.startswith(("buffer ", "painted ", "numbered ", "parallel ", "format "))]
             self.assertEqual(len(lines), 37)
             self.assertEqual(len(buffers), 5)
             writable_rows = []
@@ -612,9 +728,15 @@ image = {{ path = "{IMAGE.resolve().as_posix()}", default-features = false }}
                 if entry["rust"] == "images::buffer::ImageBuffer::<P, Container>::rows"
             ]
             self.assertEqual(snapshots, [None] * 4)
+            methods = {entry["name"]: entry["todo"] for entry in report["functions"]}
+            for name in ("drive", "drive_unindexed", "with_producer"):
+                self.assertTrue(methods["images__buffer_par__EnumeratePixelsMutPar__a__P__" + name])
             fixture = port / "rows_test.blood"
             fixture.write_text("""namespace baport
 """ + GRAY_PIXEL + """
+fn parallel_pixels<P>(mut raw: [P], width: u32) -> EnumeratePixelsMutPar<P> from { raw } {
+    EnumeratePixelsMutPar<P> { pixels: Ext_rayon__slice__IterMut<P> { slice: raw[..] }, width: width }
+}
 fn writable_pixels<P>(mut raw: [P], width: u32) -> EnumeratePixelsMut<P> from { raw } {
     EnumeratePixelsMut<P> { pixels: (raw[..], (0u64, raw.len())), width: width, x: 0, y: 0 }
 }
@@ -624,7 +746,15 @@ impl BaTrait_std_marker_Copy for Luma<u8> {
 impl BaTrait_std_fmt_Debug for Luma<u8> {
     fn debug_text(value: Luma<u8>) -> str { color__Luma_T__fmt_debug<u8>(value) }
 }
+impl BaTrait_std_fmt_Debug for LumaA<u8> {
+    fn debug_text(value: LumaA<u8>) -> str { color__LumaA_T__fmt_debug<u8>(value) }
+}
+impl BaTrait_std_fmt_Debug for Rgba<u16> {
+    fn debug_text(value: Rgba<u16>) -> str { color__Rgba_T__fmt_debug<u16>(value) }
+}
 """ + bmp_cases(root)
+                + "".join(map(format_case, formatted))
+                + "".join(map(parallel_case, parallel))
                 + "".join(map(constructor_case, lines[:4]))
                 + "".join(writable_rows)
                 + "".join(map(numbered_case, lines[25::2], numbered))
@@ -644,4 +774,4 @@ impl BaTrait_std_fmt_Debug for Luma<u8> {
             )
             output = native.stdout + native.stderr
             self.assertEqual(native.returncode, 0, output)
-            self.assertIn("picked=57 executed=57 passed=57 failed=0 skipped=0 refused=0", output)
+            self.assertIn("picked=81 executed=81 passed=81 failed=0 skipped=0 refused=0", output)

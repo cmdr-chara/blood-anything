@@ -486,7 +486,7 @@ pub fn collide<I: Deref>(
         self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["collide"])
 
     def test_mutable_deref_is_not_a_shared_view(self):
-        report = self.translate(DEREF + r"""
+        source = DEREF + r"""
 pub trait Edit: Read {
     fn set(&mut self, x: u32, value: Self::Item);
 }
@@ -494,8 +494,37 @@ pub fn write<I: std::ops::DerefMut>(w: &mut Wrapper<I>, x: u32, v: <I::Target as
 where I::Target: Edit {
     w.inner.set(x + w.offset, v)
 }
-""")
-        self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], ["write"])
+"""
+        self.check_native(source, r"""
+impl std::ops::DerefMut for PtrA {
+    fn deref_mut(&mut self) -> &mut A { &mut self.node }
+}
+impl Edit for A {
+    fn set(&mut self, x: u32, value: u16) { self.value += (x + value as u32) as u8; }
+}
+fn main() {
+    let mut w = Wrapper { inner: PtrA { node: A { value: 1 } }, offset: 3 };
+    println!(r#"namespace baport
+impl BaTrait_Edit<u16> for A {{
+    fn set(mut arg0: Self, move arg1: u32, move arg2: u16) {{
+        arg0.value += (arg1 + arg2.to_u32()).to_u8()
+    }}
+}}
+priv fn lend(mut nodes: Vec<A>) -> Wrapper<[A]> from {{ nodes }} {{
+    Wrapper<[A]> {{ inner: nodes[..1], offset: 3u32 }}
+}}
+test "mutable deref writes through the same target" {{
+    let nodes: Vec<A> = [A {{ value: 1u8 }}]
+    let w = lend(mut nodes)"#);
+    for (x, v) in [(2, 7), (8, 11)] {
+        write(&mut w, x, v);
+        println!("    write<A, u16>(mut w, {x}u32, move {v}u16)");
+        println!("    assert w.inner[0].value == {}u8 && w.offset == 3u32", w.inner.value);
+    }
+    println!("    assert nodes[0].value == {}u8", w.inner.value);
+    println!("}}");
+}
+""", 1)
 
     def test_shared_receiver_keeps_reference_impl_distinct(self):
         self.check_native(RECEIVER, RECEIVER_ORACLE, 3, blocked={

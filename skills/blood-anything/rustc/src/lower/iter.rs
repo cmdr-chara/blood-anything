@@ -1407,6 +1407,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             {
                 match (name.as_str(), names) {
+                    ("sin_cos", [item]) => {
+                        let ty = tcx.type_of(imp).skip_binder();
+                        let n = expr.hir_id.local_id.as_u32();
+                        return Ok(self.sin_cos(ty, n, item.to_string()));
+                    }
                     ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
                     // Keep the numeric operand on NaN and select the right
                     // operand on ties, including opposite signed zeroes.

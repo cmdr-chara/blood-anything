@@ -842,10 +842,9 @@ fn main() {
             self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::pixels"])
             self.assertIsNone(functions["images::buffer::ImageBuffer::<P, Container>::enumerate_pixels"])
             self.assertIsNone(functions["imageops::resize::has_constant_alpha_f32"])
-            self.assertEqual(
-                functions["images::buffer_par::<impl images::buffer::ImageBuffer<P, Container>>::par_enumerate_pixels"],
-                "method rayon::iter::IntoParallelRefIterator::par_iter",
-            )
+            parallel = "images::buffer_par::<impl images::buffer::ImageBuffer<P, Container>>::"
+            self.assertIsNone(functions[parallel + "par_enumerate_pixels"])
+            self.assertIsNone(functions[parallel + "par_enumerate_pixels_mut"])
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
             positive = port / "pixels_test.blood"

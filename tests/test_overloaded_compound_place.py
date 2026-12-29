@@ -166,7 +166,7 @@ pub struct Pair<T>(pub [T; 2]);
 impl<T: Copy> Parts for Pair<T> {
     type Item = T;
     fn parts(&self) -> &[T] { &self.0 }
-    fn checked(&self) -> &[T] { assert!(std::mem::size_of::<T>() != 0); &self.0 }
+    fn checked(&self) -> &[T] { assert!(std::mem::size_of::<T>() != 0); &self.0[1..] }
 }
 
 fn identity<T: Copy>(val: T) -> T { val }
@@ -200,17 +200,24 @@ pub fn repeat<T: Channel>(v: T::Acc) -> T::Acc { T::Acc::cast(v) }
             self.translate(fixture, port)
             report = json.loads((port / "translation.json").read_text())
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            for name in ("effect", "mutable"):
-                self.assertEqual(todos[name], "unproven trait slice conversion")
+            self.assertEqual(todos["Pair_T__checked"], "size_of of a generic type")
+            self.assertIsNone(todos["effect"])
+            self.assertIsNone(todos["mutable"])
             self.assertEqual(todos["repeat"], "ambiguous projected operation argument")
             self.assertIsNone(todos["widen"])
             self.assertIsNone(todos["accumulate"])
             self.assertIsNone(todos["apply"])
             self.check_clean(port, root, "check.db")
-            self.assertEqual(self.oracle(root, source, 'fn main() { println!("{}", apply(3, 7)); }'), ["1678"])
+            self.assertEqual(self.oracle(root, source, r'''
+fn main() {
+    let src = Pair([3u32, 7]);
+    println!("{} {} {}", apply(3, 7), effect(src), mutable(src));
+}
+'''), ["1678 1 2"])
             self.native(port, "parts_test.blood", r'''namespace baport
 
 impl BaTrait_Parts<u32> for Pair<u32> {
+    fn checked(arg0: Self) -> [u32] { arg0.field0[1..2] }
     fn parts(arg0: Self) -> [u32] { Pair_T__parts<u32>(arg0) }
 }
 impl BaTrait_Channel<u32> for u8 {
@@ -220,6 +227,8 @@ test "shared items are copied before compound assignment" {
     assert widen<u32, u8>(move 255u8) == 255u32
     let dst = [5u32, 10u32, 15u32]
     let src = Pair<u32> { field0: [3u32, 7u32] }
+    assert effect<u32, Pair<u32>>(move src) == 1
+    assert mutable<u32, Pair<u32>>(move src) == 2
     accumulate<u32, Pair<u32>>(mut dst, move src)
     assert dst[0] == 8 && dst[1] == 17 && dst[2] == 15
     let short = [1u32]

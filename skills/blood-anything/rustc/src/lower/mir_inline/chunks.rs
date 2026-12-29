@@ -1384,6 +1384,30 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
 
     // Keep the same view used by a fused loop alive across a function
     // boundary. The conversion runs once before returning the descriptor.
+    pub(in crate::lower) fn owned_prefix_place(
+        &mut self,
+        arg: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let function = &self.program.functions[&self.key];
+        let lender = self.check.type_dependent_def_id(arg.hir_id).ok_or("missing slice method")?;
+        let E::MethodCall(_, base, [], _) = arg.kind else { return Err("missing prefix owner".into()) };
+        let place = self.expr(base)?;
+        let args = self.check.node_args(arg.hir_id);
+        let mut factory = MirInline::chunk_body(self, lender, args, 0)?;
+        let slice = factory.local_ty(mir::RETURN_PLACE);
+        let owner = factory.local_ty(mir::Local::from_usize(1));
+        let mut input = factory.value(place, owner);
+        input.shape = MirShape::MutablePlace;
+        let value = factory.chunk_source(input, setup, slice)?;
+        let MirShape::MutSliceAddress { element, start, end, setup: None, projection: None, .. } =
+            value.shape else { return Err("unproven mutable prefix".into()) };
+        if start != "0u64" || !function.field_slice.as_ref().is_some_and(|v| v.element == element) {
+            return Err("unproven prefix element".into());
+        }
+        Ok(format!("{}[{start}..{end}]", value.text))
+    }
+
     pub(crate) fn projected_slice_body(&mut self, args: ty::GenericArgsRef<'tcx>) -> Code {
         self.projected_slice_value(self.id, args)
     }

@@ -4,6 +4,7 @@
 use super::*;
 use rustc_span::Symbol;
 
+pub(super) mod flag;
 mod search;
 
 type Path = Vec<Symbol>;

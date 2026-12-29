@@ -65,12 +65,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         cursor: hir::HirId,
         pointer: Ty<'tcx>,
     ) -> Option<()> {
+        let link = self.raw_null_receiver(null, pointer)?;
+        (self.expr_local(link)? == cursor).then_some(())
+    }
+
+    pub(super) fn raw_null_receiver(
+        &self,
+        null: &Expr<'tcx>,
+        pointer: Ty<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
         let E::MethodCall(_, link, [], _) = null.kind else {
             return None;
         };
         let method = self.check.type_dependent_def_id(null.hir_id)?;
-        if self.expr_local(link)? != cursor
-            || self.check.expr_ty(link) != pointer
+        if self.check.expr_ty(link) != pointer
             || method.is_local()
             || self.tcx.crate_name(method.krate).as_str() != "core"
             || self.tcx.trait_of_assoc(method).is_some()
@@ -78,7 +86,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        Some(())
+        Some(link)
     }
 
     pub(crate) fn pointer_cursor_body(

@@ -1,5 +1,6 @@
 """Owned grouping with stateful calls, conditional deletion and panic."""
 
+import ast
 import os
 from pathlib import Path
 import re
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from test_key_table import ITERTOOLS, native, translate
 
 SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
 TOOLCHAIN = re.search(
@@ -262,6 +265,470 @@ ANSWERS = """
 
 @unittest.skipUnless(shutil.which("blood"), "requires Blood")
 class GroupFoldTest(unittest.TestCase):
+    def test_collect_dispatch(self):
+        method = """
+    pub fn buckets<C: Default + Extend<V>>(self) -> HashMap<K, C, S> {
+        let mut out = HashMap::with_hasher(self.seed);
+        self.data.for_each(|(k, v)| {
+            out.entry(k).or_insert_with(C::default).extend(Some(v));
+        });
+        out
+    }
+"""
+        methods = method
+        for name, before, after in [
+            ("eager", "or_insert_with(C::default)", "or_insert(C::default())"),
+            ("noisy", "C::default)", '|| { println!("init"); C::default() })'),
+            ("empty", "Some(v)", "{ drop(v); None::<V> }"),
+            ("redirect", "Some(v)", '{ println!("item"); Some(v) }'),
+        ]:
+            methods += method.replace("buckets", name).replace(before, after)
+        source = SOURCE.replace("    pub fn twice", methods + "    pub fn twice") + """
+pub fn lists(b: Input) -> HashMap<i32,Vec<i32>> { b.buckets() }
+pub fn sets(b: Input) -> HashMap<i32,std::collections::HashSet<i32>> { b.buckets() }
+pub fn custom_key(b: Batch<std::vec::IntoIter<(Key,i32)>,RandomState>) -> HashMap<Key,Vec<i32>> {
+    b.buckets()
+}
+pub fn custom_seed(b: Batch<std::vec::IntoIter<(i32,i32)>,std::hash::BuildHasherDefault<std::hash::DefaultHasher>>)
+    -> HashMap<i32,Vec<i32>,std::hash::BuildHasherDefault<std::hash::DefaultHasher>> { b.buckets() }
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text(source)
+            out = root / "port"
+            report = translate(src, out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("eager", "noisy", "empty", "redirect"):
+                self.assertTrue(todo[f"Batch_I__S__{name}"], name)
+            for name in ("sets", "custom_key", "custom_seed"):
+                self.assertTrue(todo[name], name)
+            self.assertIsNone(todo["lists"])
+            instances = [f["name"] for f in report["instances"] if not f["todo"]
+                         and f["name"].startswith("Batch_I__S__buckets__")]
+            self.assertEqual(len(instances), 1)
+            src.write_text(source + """
+fn main() {
+    let m = lists(Batch {
+        data: vec![(1,3),(2,4),(1,0),(2,-5),(1,6),(3,0),(2,1)].into_iter(),
+        seed: RandomState::new(),
+    });
+    println!("{m:?}");
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", src, "-o", binary], check=True)
+            groups = ast.literal_eval(subprocess.check_output([binary], text=True))
+            tests = ""
+            for fun in ["lists", *instances]:
+                tests += f'test "vectors {fun}" {{\n{BATCH}\n    let m = {fun}(move b)\n'
+                tests += self.check_groups(groups)
+            native(self, out, tests, 2)
+
+    @staticmethod
+    def check_groups(groups):
+        checks = f"    assert m.len() == {len(groups)}\n"
+        for i, (key, values) in enumerate(groups.items()):
+            checks += f"    let g{i} = m.remove({key}i32).unwrap_or([])\n"
+            checks += f"    assert g{i}.len() == {len(values)}\n"
+            for j, value in enumerate(values):
+                checks += f"    assert g{i}[{j}] == {value}\n"
+        return checks + "}\n"
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_real_collect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="group_list"\nversion="0.1.0"\nedition="2021"\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+            )
+            (root / "src/main.rs").write_text("""
+use itertools::Itertools;
+struct Trace(Vec<i32>);
+impl Default for Trace {
+    fn default() -> Self { Trace(vec![17]) }
+}
+impl Extend<i32> for Trace {
+    fn extend<I: IntoIterator<Item=i32>>(&mut self, items: I) {
+        self.0.push(31);
+        self.0.extend(items);
+    }
+}
+fn main() {
+    for data in [vec![], vec![(3,-1)], vec![(2,1),(2,2),(2,3)],
+                 vec![(-1,3),(2,4),(-1,0),(2,-5),(0,2),(-1,6),(3,0),(2,1)]] {
+        let mut stream = data.into_iter();
+        loop {
+            let m = stream.clone().into_grouping_map().collect::<Trace>();
+            let groups: std::collections::HashMap<_,_> = m.into_iter().map(|(k,v)| (k,v.0)).collect();
+            println!("{:?}|{groups:?}", stream.as_slice());
+            if stream.next().is_none() { break; }
+        }
+    }
+}
+""")
+            rows = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True,
+            ).splitlines()
+            self.assertEqual(len(rows), 16)
+            out = root / "port"
+            report = translate(ITERTOOLS / "Cargo.toml", out)
+            name = "grouping_map__GroupingMap_I__S__collect"
+            self.assertIsNone({f["name"]: f["todo"] for f in report["functions"]}[name])
+            tests = """
+impl BaGroupCollect<i32> for Vec<i32> {
+    fn start() -> Self { [17] }
+    fn append(mut group: Self, value: i32) {
+        group.push(31)
+        group.push(value)
+    }
+}
+"""
+            for i, row in enumerate(rows):
+                pairs, expected = row.split("|")
+                tests += f"""
+test "collect groups {i}" {{
+    let batch = GroupingMap<Vec<(i32, i32)>, Ext_std__hash__RandomState> {{
+        iter: {pairs}, hash_builder: Ext_std__hash__RandomState {{ k0: 7, k1: 8 }}
+    }}
+    let m = {name}<i32, i32, Vec<i32>>(move batch)
+"""
+                tests += self.check_groups(ast.literal_eval(expected))
+            native(self, out, tests, 16)
+
+    def binary_source(self):
+        methods = """
+    pub fn joined(self) -> HashMap<K, V, S> where V: std::ops::Add<Output=V> {
+        self.combine(|a, _, v| a + v)
+    }
+    pub fn multiplied(self) -> HashMap<K, V, S> where V: std::ops::Mul<Output=V> {
+        self.combine(|a, _, v| a * v)
+    }
+    pub fn biggest<F: FnMut(&K,&V)->T, T: Ord>(self, mut project: F) -> HashMap<K,V,S> {
+        self.larger(|k, a, b| project(k, a).cmp(&project(k, b)))
+    }
+    pub fn littlest<F: FnMut(&K,&V)->T, T: Ord>(self, mut project: F) -> HashMap<K,V,S> {
+        self.smaller(|k, a, b| project(k, a).cmp(&project(k, b)))
+    }
+    pub fn invert<F: FnMut(&K,&V)->T, T: Ord>(self, mut project: F) -> HashMap<K,V,S> {
+        self.smaller(|k, a, b| project(k, b).cmp(&project(k, a)))
+    }
+    pub fn extra<F: FnMut(&K,&V)->T, T: Ord>(self, mut project: F) -> HashMap<K,V,S> {
+        self.larger(|k, a, b| { project(k,a); project(k, a).cmp(&project(k, b)) })
+    }
+    pub fn greatest(self) -> HashMap<K,V,S> where V: Ord {
+        self.larger(|_, a, b| V::cmp(a, b))
+    }
+    pub fn least(self) -> HashMap<K,V,S> where V: Ord {
+        self.smaller(|_, a, b| V::cmp(a, b))
+    }
+    pub fn reversed(self) -> HashMap<K,V,S> where V: Ord {
+        self.larger(|_, a, b| V::cmp(b, a))
+    }
+    pub fn shadow(self) -> HashMap<K,V,S> where V: Fake {
+        self.smaller(|_, a, b| V::cmp(a, b))
+    }
+    pub fn switched(self) -> HashMap<K, V, S> where V: std::ops::Add<Output=V> {
+        self.combine(|a, _, v| v + a)
+    }
+    pub fn effect(self) -> HashMap<K, V, S> where V: std::ops::Mul<Output=V> {
+        self.combine(|a, _, v| { println!("mul"); a * v })
+    }
+"""
+        source = SOURCE.replace("    pub fn twice", methods + "    pub fn twice") + """
+pub trait Fake { fn cmp(a: &Self, b: &Self) -> std::cmp::Ordering; }
+type Project = fn(&i32,&i32) -> i32;
+pub fn score(k:&i32, v:&i32) -> i32 { (*k + *v) * -1 }
+pub fn ranked(b: Input, f: Project) -> HashMap<i32,i32> { b.biggest(f) }
+pub fn reverse_ranked(b: Input, f: Project) -> HashMap<i32,i32> { b.littlest(f) }
+pub fn captured_rank(b: Input, mut n: i32) -> HashMap<i32,i32> {
+    b.biggest(|_, v| { n += 1; *v + n })
+}
+pub fn record_rank(b: Input, f: fn(&i32,&i32)->Score) -> HashMap<i32,i32> { b.biggest(f) }
+pub fn top(b: Input) -> HashMap<i32,i32> { b.greatest() }
+pub fn bottom(b: Input) -> HashMap<i32,i32> { b.least() }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Score(i32);
+pub fn record(b: Batch<std::vec::IntoIter<(i32,Score)>,RandomState>) -> HashMap<i32,Score> {
+    b.least()
+}
+pub fn plus(b: Input) -> HashMap<i32,i32> { b.joined() }
+pub fn times(b: Input) -> HashMap<i32,i32> { b.multiplied() }
+impl std::ops::Add for Loud {
+    type Output = Self;
+    fn add(self, _: Self) -> Self { panic!("observable") }
+}
+pub fn overloaded(b: Batch<std::vec::IntoIter<(i32,Loud)>,RandomState>) -> HashMap<i32,Loud> {
+    b.joined()
+}
+pub fn backwards(b: Batch<std::iter::Rev<std::vec::IntoIter<(i32,i32)>>,RandomState>) -> HashMap<i32,i32> {
+    b.multiplied()
+}
+pub fn rebuilt(b: Batch<std::vec::IntoIter<(i32,i32)>,std::hash::BuildHasherDefault<std::hash::DefaultHasher>>)
+    -> HashMap<i32,i32,std::hash::BuildHasherDefault<std::hash::DefaultHasher>> { b.joined() }
+"""
+        return source
+
+    def test_binary_wrapping(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            crate = root / "crate"
+            (crate / "src").mkdir(parents=True)
+            manifest = crate / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname="groups"\nversion="0.1.0"\nedition="2021"\n'
+                '[profile.dev]\noverflow-checks=false\n'
+            )
+            source = self.binary_source()
+            (crate / "src/lib.rs").write_text(source)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source + """
+fn main() {
+    for operation in [plus, times] {
+        let m = operation(Batch {
+            data: vec![(1, i32::MAX), (1, 2)].into_iter(),
+            seed: RandomState::new(),
+        });
+        println!("{}", m[&1]);
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", "-C", "overflow-checks=off",
+                            oracle, "-o", binary], check=True)
+            expected = subprocess.check_output([binary], text=True).splitlines()
+            out = root / "port"
+            translate(manifest, out)
+            tests = ""
+            for operation, value in zip(("plus", "times"), expected, strict=True):
+                tests += f'''
+test "wrapping {operation}" {{
+    let xs: Vec<(i32,i32)> = [(1,2147483647),(1,2)]
+    let b = Batch<Vec<(i32,i32)>, Ext_std__hash__RandomState> {{
+        data: move xs, seed: Ext_std__hash__RandomState {{ k0: 7, k1: 8 }}
+    }}
+    let m = {operation}(move b)
+    assert (try m.get(1i32)).ok() == Option<i32>.Some({value})
+}}
+'''
+            native(self, out, tests, 2)
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_real_projected_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="project_order"\nversion="0.1.0"\nedition="2021"\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+            )
+            (root / "src/main.rs").write_text("""
+use itertools::Itertools;
+fn main() {
+    for data in [vec![], vec![(1, 3)], vec![(1, 2), (1, 7), (1, 1)],
+                 vec![(1, 3), (2, 4), (1, 5), (2, 6), (1, 1), (0, 2), (2, 8), (0, 3)]] {
+        let mut stream = data.into_iter();
+        loop {
+            for max in [false, true] {
+                let mut trace = Vec::<i32>::new();
+                let rank = |k: &i32, v: &i32| {
+                    trace.push(k * 10 + v);
+                    (k + v + trace.len() as i32) % 4
+                };
+                let groups = stream.clone().into_grouping_map();
+                let m = if max { groups.max_by_key(rank) } else { groups.min_by_key(rank) };
+                println!("{:?}|{trace:?}|{m:?}", stream.as_slice());
+            }
+            if stream.next().is_none() { break; }
+        }
+    }
+}
+""")
+            rows = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True,
+            ).splitlines()
+            self.assertEqual(len(rows), 32)
+            out = root / "port"
+            report = translate(ITERTOOLS / "Cargo.toml", out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            tests = """
+@derive(Copy)
+pub struct Project { at: u64, expected: [i32; 12] }
+impl BaFnMutRR<i32, i32, i32> for Project {
+    fn invoke(mut this: Self, key: i32, value: i32) -> i32 {
+        assert this.expected[this.at] == key * 10 + value
+        this.at = this.at + 1
+        (key + value + this.at.to_i32()) % 4
+    }
+}
+impl BaGroupOrder for i32 {
+    fn greater(left: Self, right: Self) -> bool { left > right }
+}
+"""
+            for i, row in enumerate(rows):
+                pairs, trace, groups = map(ast.literal_eval, row.split("|"))
+                self.assertEqual(len(trace), 2 * (len(pairs) - len(groups)))
+                trace += [-1] * (12 - len(trace))
+                method = ("min_by_key", "max_by_key")[i % 2]
+                name = f"grouping_map__GroupingMap_I__S__{method}"
+                self.assertIsNone(todo[name])
+                tests += f"""
+test "mutable group {method} {i}" {{
+    let batch = GroupingMap<Vec<(i32, i32)>, Ext_std__hash__RandomState> {{
+        iter: {pairs}, hash_builder: Ext_std__hash__RandomState {{ k0: 7, k1: 8 }}
+    }}
+    let op = Project {{ at: 0, expected: {trace} }}
+    let m = {name}<i32, i32, i32, Project>(move batch, move op)
+    assert m.len() == {len(groups)}
+"""
+                for key, value in groups.items():
+                    tests += f"    assert (try m.get({key}i32)).ok() == Option<i32>.Some({value})\n"
+                tests += "}\n"
+            native(self, out, tests, 32)
+
+    def test_binary_dispatch(self):
+        source = self.binary_source()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            src.write_text(source)
+            out = root / "port"
+            report = translate(src, out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in (
+                "Batch_I__S__switched", "Batch_I__S__effect", "Batch_I__S__reversed",
+                "Batch_I__S__invert", "Batch_I__S__extra", "captured_rank", "record_rank",
+                "Batch_I__S__shadow", "record", "overloaded", "backwards", "rebuilt",
+            ):
+                self.assertTrue(todo[name], name)
+            src.write_text(source + """
+fn main() {
+    let ops: [fn(Input) -> HashMap<i32,i32>; 6] = [
+        plus, times, top, bottom, |b| ranked(b, score), |b| reverse_ranked(b, score),
+    ];
+    for operation in ops {
+        let m = operation(Batch {
+            data: vec![(1,3),(2,4),(1,0),(2,-5),(1,6),(3,0),(2,1)].into_iter(),
+            seed: RandomState::new(),
+        });
+        println!("{} {} {} {}", m.len(), m[&1], m[&2], m[&3]);
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", src, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            tests = ""
+            calls = [("plus", "joined"), ("times", "multiplied"), ("top", "greatest"), ("bottom", "least")]
+            calls.extend([("ranked", "biggest"), ("reverse_ranked", "littlest")])
+            self.assertEqual(len(rows), len(calls))
+            for (caller, method), row in zip(calls, rows):
+                self.assertIsNone(todo[caller])
+                instances = [f["name"] for f in report["instances"] if not f["todo"]
+                             and f["name"].startswith(f"Batch_I__S__{method}__std__vec__IntoIter__i32__i32")]
+                self.assertEqual(len(instances), 1)
+                length, *values = row.split()
+                arg = ", score" if method in ("biggest", "littlest") else ""
+                for fun in [caller, *instances]:
+                    tests += f'test "resolved {fun}" {{\n{BATCH}\n    let m = {fun}(move b{arg})\n'
+                    tests += f"    assert m.len() == {length}\n"
+                    for i, value in enumerate(values, 1):
+                        tests += f"    assert (try m.get({i}i32)).ok() == Option<i32>.Some({value})\n"
+                    tests += "}\n"
+            native(self, out, tests, 12)
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_real_binary_groups(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="group_ops"\nversion="0.1.0"\nedition="2021"\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+            )
+            (root / "src/main.rs").write_text("""
+use itertools::Itertools;
+#[derive(Clone, Copy)]
+struct Trace(i32);
+impl PartialEq for Trace {
+    fn eq(&self, other: &Self) -> bool { self.cmp(other).is_eq() }
+}
+impl Eq for Trace {}
+impl PartialOrd for Trace {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Trace {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { (self.0 / 10).cmp(&(other.0 / 10)) }
+}
+impl std::ops::Add for Trace {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self { Trace(self.0 * 10 + rhs.0) }
+}
+impl std::ops::Mul for Trace {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self { Trace(self.0 * 10 - rhs.0) }
+}
+fn main() {
+    for data in [vec![], vec![(1, -3)], vec![(2, 0), (2, 4), (1, -7)],
+                 vec![(1, 3), (-2, 4), (1, 5), (-2, -6), (1, -1), (0, 2)],
+                 vec![(1, 31), (1, 23), (1, 27), (1, 32), (2, 14), (2, 13)]] {
+        for skip in 0..=data.len() {
+            let mut stream = data.clone().into_iter();
+            for _ in 0..skip { stream.next(); }
+            let pairs = stream.as_slice();
+            let values: Vec<_> = pairs.iter().map(|&(k,v)| (k,Trace(v))).collect();
+            let groups = || values.clone().into_iter().into_grouping_map();
+            for map in [groups().sum(), groups().product(), groups().max(), groups().min()] {
+                print!("{pairs:?}|{}", map.len());
+                for (k, v) in map { print!(" {k} {}", v.0); }
+                println!();
+            }
+        }
+    }
+}
+""")
+            rows = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True,
+            ).splitlines()
+            self.assertEqual(len(rows), 84)
+            out = root / "port"
+            report = translate(ITERTOOLS / "Cargo.toml", out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            tests = """
+@derive(Copy)
+pub struct Trace { n: i32 }
+impl BaGroupOrder for Trace {
+    fn greater(left: Self, right: Self) -> bool { left.n / 10 > right.n / 10 }
+}
+impl BaGroupAdd for Trace {
+    fn combine(left: Self, right: Self) -> Self { Trace { n: left.n * 10 + right.n } }
+}
+impl BaGroupMul for Trace {
+    fn combine(left: Self, right: Self) -> Self { Trace { n: left.n * 10 - right.n } }
+}
+"""
+            for i, row in enumerate(rows):
+                pairs, expected = row.split("|")
+                length, *values = expected.split()
+                data = ", ".join(f"({key}, Trace {{ n: {value} }})" for key, value in ast.literal_eval(pairs))
+                method = ("sum", "product", "max", "min")[i % 4]
+                name = f"grouping_map__GroupingMap_I__S__{method}"
+                self.assertIsNone(todo[name])
+                tests += f"""
+test "group {method} {i}" {{
+    let batch = GroupingMap<Vec<(i32, Trace)>, Ext_std__hash__RandomState> {{
+        iter: [{data}], hash_builder: Ext_std__hash__RandomState {{ k0: 7, k1: 8 }}
+    }}
+    let m = {name}<i32, Trace>(move batch)
+    assert m.len() == {length}
+"""
+                for k, v in zip(values[::2], values[1::2]):
+                    tests += f"    assert (try m.get({k}i32)).ok().unwrap_or(Trace {{ n: -9999 }}).n == {v}\n"
+                tests += "}\n"
+            native(self, out, tests, 84)
+
     def test_group_state_and_instances(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -318,9 +785,10 @@ class GroupFoldTest(unittest.TestCase):
             )
             text += case("panic", "direct", "stopHere", "    assert m.len() > 0\n}\n")
             port.write_text(text)
-            subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=out, check=True)
+            subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                           cwd=out, check=True)
             run = subprocess.run(
-                ["blood", "test", "--engine", "native", "port.blood"], cwd=out,
+                ["blood", "test", "--engine", "native", "port.blood", "--db", root / "native.db"], cwd=out,
                 env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             )

@@ -162,6 +162,17 @@ fn main() {
 """
 
 
+def check_tree(root, expected):
+    body = [f"assert tree.0.root == {root}u64", f"assert tree.1.len() == {len(expected)}u64"]
+    for i, (key, value, red, parent, left, right) in enumerate(expected):
+        at = f"tree.1[{i}]"
+        body.extend([f"assert {at}.key == {key}i32", f"assert {at}.value == {value}u32",
+                     f"assert {at}.color is .{'Red' if red else 'Black'}",
+                     f"assert {at}.parent == {parent}u64", f"assert {at}.left == {left}u64",
+                     f"assert {at}.right == {right}u64"])
+    return body
+
+
 def cases(rows, full_port=False):
     tests = []
     for line in rows:
@@ -177,14 +188,8 @@ def cases(rows, full_port=False):
                 entries.append("rebalance")
         arguments = ", ".join(f"{n}u64" for n in args)
         for entry in entries:
-            body = [graph(root, nodes), f"{entry}(mut tree, {arguments})",
-                    f"assert tree.0.root == {new_root}u64", f"assert tree.1.len() == {len(nodes)}u64"]
-            for i, (key, value, red, parent, left, right) in enumerate(expected):
-                at = f"tree.1[{i}]"
-                body.extend([f"assert {at}.key == {key}i32", f"assert {at}.value == {value}u32",
-                             f"assert {at}.color is .{'Red' if red else 'Black'}",
-                             f"assert {at}.parent == {parent}u64", f"assert {at}.left == {left}u64",
-                             f"assert {at}.right == {right}u64"])
+            body = [graph(root, nodes), f"{entry}(mut tree, {arguments})"]
+            body.extend(check_tree(new_root, expected))
             tests.append('test "tree write %d %d" {\n    %s\n}' % (kind, len(tests), "\n    ".join(body)))
     return tests
 

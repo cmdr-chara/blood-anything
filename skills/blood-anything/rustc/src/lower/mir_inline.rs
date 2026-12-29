@@ -582,7 +582,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         match shape {
             MirShape::BoxAddress { align, .. }
             | MirShape::SliceAddress { align, .. } => Some(*align),
-            MirShape::MutSliceAddress { align, .. } => *align,
+            // Even a generic slice has a non-null address with at least
+            // byte alignment. This only proves a literal mask of zero.
+            MirShape::MutSliceAddress { align, .. } => Some(align.unwrap_or(1)),
             _ => None,
         }
     }
@@ -780,7 +782,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     // The only generic alignment constants mirrored symbolically are those
-    // inside a shared-slice-to-transparent-wrapper conversion body. Outside
+    // inside a slice-to-transparent-wrapper conversion body. Outside
     // that shape there is no Blood representation for a type-dependent
     // alignment, so const evaluation remains conservative.
     fn transparent_slice_conversion_body(&self, wrapper: Ty<'tcx>) -> bool {
@@ -789,12 +791,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         let input = self.instantiate_ty(self.body.local_decls[mir::Local::from_usize(1)].ty);
         let output = self.instantiate_ty(self.body.return_ty());
-        let (ty::Ref(_, input_inner, hir::Mutability::Not), ty::Ref(_, output_inner, hir::Mutability::Not)) =
+        let (ty::Ref(_, input_inner, input_mode), ty::Ref(_, output_inner, output_mode)) =
             (input.kind(), output.kind())
         else {
             return false;
         };
-        if *output_inner != wrapper {
+        if input_mode != output_mode || *output_inner != wrapper {
             return false;
         }
         let ty::Slice(element) = input_inner.kind() else {
@@ -815,6 +817,50 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(Some(format!("Option<view {}>", self.lower.ty(payload.peel_refs())?)));
         }
         Ok(None)
+    }
+
+    // Generic alignment and address locals have no Blood value. Allow
+    // only the operators whose symbolic operands eval_rvalue checks,
+    // plus the compiler's associated diagnostic. In particular a switch
+    // must never read the zero-initialized machine slot.
+    fn only_alignment_operand(&self, local: mir::Local) -> bool {
+        use mir::visit::{PlaceContext, Visitor};
+        struct Check {
+            local: mir::Local,
+            valid: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Check {
+            fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _: mir::Location) {
+                if local == self.local && context.is_use() && !context.is_place_assignment() {
+                    self.valid = false;
+                }
+            }
+
+            fn visit_assert_message(&mut self, msg: &mir::AssertMessage<'tcx>, location: mir::Location) {
+                if !matches!(msg, mir::AssertMessage::MisalignedPointerDereference { .. }) {
+                    self.super_assert_message(msg, location);
+                }
+            }
+
+            fn visit_rvalue(&mut self, rv: &mir::Rvalue<'tcx>, location: mir::Location) {
+                use mir::BinOp::{BitAnd, Eq, Ne, Sub};
+                if let mir::Rvalue::BinaryOp(Sub | BitAnd | Eq | Ne, pair) = rv {
+                    for operand in [&pair.0, &pair.1] {
+                        if operand.place().and_then(|p| p.as_local()) != Some(self.local) {
+                            self.visit_operand(operand, location);
+                        }
+                    }
+                } else {
+                    self.super_rvalue(rv, location);
+                }
+            }
+        }
+        let mut check = Check {
+            local,
+            valid: local != mir::RETURN_PLACE,
+        };
+        check.visit_body(self.body);
+        check.valid
     }
 
     fn eval_constant(
@@ -1242,6 +1288,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .iter()
             .find_map(|arg| arg.as_type())
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
+        if ty.is_integral() && self_ty.is_adt()
+            && let Some(value) = self.lower.local_impl_constant(id, args)
+        {
+            return self.const_value(value, ty);
+        }
         if self.lower.component_ops.is_some() {
             let value = self.lower.component_arg(id, self_ty, ComponentKind::Constant)?;
             return Ok(self.value(value, ty));
@@ -2073,7 +2124,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 if matches!(op, mir::BinOp::BitAnd) {
                     for (address, mask) in [(&left, &right), (&right, &left)] {
-                        if let MirShape::SliceAddress { element, .. } = address.shape
+                        if let MirShape::SliceAddress { element, .. }
+                            | MirShape::MutSliceAddress { element, .. } = address.shape
                             && let MirShape::AlignMask(wrapper) = mask.shape
                             && let Some(layout) = super::transparent::transparent_array(self.tcx(), wrapper)
                             && layout.element == element
@@ -2573,15 +2625,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         Ok(MirValue { ty: target, ..operand })
                     }
                     mir::CastKind::Transmute
-                        if let MirShape::MutSliceAddress { align: Some(align), .. } = operand.shape
+                        if let MirShape::MutSliceAddress { align, .. } = operand.shape
+                            && matches!(operand.ty.kind(), ty::RawPtr(..))
                             && target == self.tcx().types.usize =>
                     {
-                        // The address itself is unrepresentable. Keep only a
-                        // non-zero aligned token; binary-address reasoning
-                        // folds the alignment/null proofs and rejects any
-                        // observable use of the numeric address.
+                        // Numeric addresses cannot be observed. For generic
+                        // alignment the shape alone proves the pointer checks
+                        // and no numeric token is emitted.
                         Ok(MirValue {
-                            text: format!("{align}u64"),
+                            text: align.map(|n| format!("{n}u64")).unwrap_or_default(),
                             ty: target,
                             ..operand
                         })
@@ -6254,6 +6306,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         } else {
                             self.eval_rvalue(rvalue, ty, &env)?
                         };
+                        if ty == self.tcx().types.usize
+                            && matches!(value.shape, MirShape::AlignMask(_) | MirShape::AlignConst(_)
+                                | MirShape::MutSliceAddress { align: None, .. })
+                        {
+                            if !dest.projection.is_empty() || self.assignments(dest.local) != 1
+                                || !self.only_alignment_operand(dest.local)
+                            {
+                                return Err("machine observable layout constant".into());
+                            }
+                            env.insert(dest.local, value);
+                            continue;
+                        }
                         if self.machine_mut_view_write(*dest, &value, &env, &mut lines)? {
                             continue;
                         }
@@ -6343,6 +6407,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 mir::TerminatorKind::SwitchInt { discr, targets } => {
                     let discr = self.eval_operand(discr, &env)?;
+                    if Self::shape_has_address(&discr.shape) {
+                        return Err("machine observable switch operand".into());
+                    }
                     let width = self
                         .lower
                         .scalar_width(discr.ty)
@@ -7708,7 +7775,10 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
             && matches!(dest_ty.kind(), ty::RawPtr(_, hir::Mutability::Mut))
         {
             let (element, align, start, end) = self.mutable_slice_base(input)?;
-            if align.is_none() || !matches!(dest_ty.kind(), ty::RawPtr(inner, hir::Mutability::Mut) if *inner == element) {
+            if !matches!(dest_ty.kind(), ty::RawPtr(inner, hir::Mutability::Mut) if *inner == element)
+                || (align.is_none()
+                    && !self.transparent_slice_conversion_body(self.local_ty(mir::RETURN_PLACE).peel_refs()))
+            {
                 return Err("machine mutable slice pointer type".into());
             }
             return Ok(Some(MirValue {
@@ -10136,6 +10206,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let shared_local = |lower: &Self, input: Ty<'tcx>, arg: &Expr<'tcx>| {
             matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Not))
                 && (lower.temporary_loan_roots.contains_key(&arg.hir_id)
+                    || (hir_args.len() == 1 && output == lower.tcx.types.usize
+                        && lower.check.expr_ty(arg).ty_adt_def()
+                            .is_some_and(|d| crate::types::parallel_slice_loan(lower.tcx, d.did()))
+                        && lower.local_field_place(arg)
+                        && Self::builtin_read(&lower.check, arg))
                     || matches!(arg.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, path))
                         if matches!(path.res, Res::Local(_))))
         };
@@ -10217,8 +10292,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (
                     name.clone(),
+                    // A str-to-bytes transmute preserves a caller's loan.
+                    // Outside query adapters only accept direct &str inputs.
                     if crate::types::shared_slice(input_ty)
-                        || (self.program.functions[&self.key].query.is_some() && crate::types::shared_str(input_ty))
+                        || (crate::types::shared_str(input_ty)
+                            && (self.program.functions[&self.key].query.is_some()
+                                || (crate::types::shared_str(self.check.expr_ty(arg))
+                                    && Self::builtin_read(&self.check, arg)
+                                    && self.expr_local(arg).is_some_and(|binding| {
+                                        matches!(self.tcx.parent_hir_node(binding), hir::Node::Param(_))
+                                    }))))
                     {
                         self.external_shared_slice_shape(arg, 0)
                     } else if self.program.types.is_partial_view(input_ty)

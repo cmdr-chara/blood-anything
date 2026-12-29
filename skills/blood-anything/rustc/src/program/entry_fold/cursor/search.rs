@@ -3,8 +3,16 @@
 //! true precisely when the insertion created an entry.
 use super::*;
 
+pub(super) struct Search<'tcx> {
+    pub(super) items: Path,
+    pub(super) test: &'tcx Expr<'tcx>,
+    pub(super) item: hir::HirId,
+    pub(super) mapped: bool,
+    pub(super) reverse: bool,
+}
+
 impl<'tcx> Flow<'tcx> {
-    fn loan(&self, expr: &Expr<'tcx>) -> Option<Path> {
+    pub(super) fn loan(&self, expr: &Expr<'tcx>) -> Option<Path> {
         if !builtin_reborrow(self.check.expr_adjustments(expr)) {
             return None;
         }
@@ -46,11 +54,11 @@ impl<'tcx> Flow<'tcx> {
         Some(())
     }
 
-    fn method(&self, expr: &Expr<'tcx>) -> Option<DefId> {
+    pub(super) fn method(&self, expr: &Expr<'tcx>) -> Option<DefId> {
         self.check.type_dependent_def_id(expr.hir_id)
     }
 
-    fn map_call(&self, expr: &Expr<'tcx>, name: &str) -> Option<Path> {
+    pub(super) fn map_call(&self, expr: &Expr<'tcx>, name: &str) -> Option<Path> {
         let E::MethodCall(_, table, _, _) = expr.kind else {
             return None;
         };
@@ -74,6 +82,28 @@ impl<'tcx> Flow<'tcx> {
         types: &Types<'tcx>,
         block: &'tcx hir::Block<'tcx>,
     ) -> Option<Access> {
+        let Search {
+            items,
+            test,
+            item,
+            mapped,
+            reverse,
+        } = self.search_parts(block)?;
+        let (entries, project) = if mapped {
+            (self.vacancy(test, item)?, None)
+        } else {
+            let (entries, callback) = self.fresh(types, test, item)?;
+            (entries, Some(callback))
+        };
+        Some(Access {
+            entries,
+            items,
+            project,
+            operation: Operation::Find { reverse },
+        })
+    }
+
+    pub(super) fn search_parts(&mut self, block: &'tcx hir::Block<'tcx>) -> Option<Search<'tcx>> {
         for stmt in block.stmts {
             let hir::StmtKind::Let(binding) = stmt.kind else {
                 return None;
@@ -125,17 +155,12 @@ impl<'tcx> Flow<'tcx> {
             (source, reverse)
         };
         let items = self.loan(source)?;
-        let (entries, project) = if mapped {
-            (self.vacancy(test, item)?, None)
-        } else {
-            let (entries, callback) = self.fresh(types, test, item)?;
-            (entries, Some(callback))
-        };
-        Some(Access {
-            entries,
+        Some(Search {
             items,
-            project,
-            operation: Operation::Find { reverse },
+            test,
+            item,
+            mapped,
+            reverse,
         })
     }
 
@@ -177,7 +202,7 @@ impl<'tcx> Flow<'tcx> {
         Some((entries, self.loan(callback)?))
     }
 
-    fn option_ctor(&self, expr: &Expr<'tcx>, lang: crate::LangItem) -> Option<()> {
+    pub(super) fn option_ctor(&self, expr: &Expr<'tcx>, lang: crate::LangItem) -> Option<()> {
         let E::Path(ref path) = expr.kind else {
             return None;
         };

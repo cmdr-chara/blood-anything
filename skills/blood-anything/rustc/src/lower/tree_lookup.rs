@@ -1,6 +1,6 @@
 //! Lookups and link updates on externally numbered nodes.
 //! Zero denotes null. Other pointers are 1-based indices into the same
-//! node vector, including back links. No allocation or address arithmetic.
+//! node vector, including back links. Fresh allocations append a row.
 use super::pointer_cursor::LevelSearch;
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail, loan_option_none, strip_trivial_hir as strip};
