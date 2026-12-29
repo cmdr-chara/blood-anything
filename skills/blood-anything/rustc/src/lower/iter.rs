@@ -4973,16 +4973,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let ty::Adt(_, types) = receiver_ty.kind() else { return Ok(None) };
         let inner = types.type_at(0);
-        let ty::Param(param) = inner.kind() else { return Ok(None) };
         let owner = self.tcx.lang_items().iterator_trait().ok_or("iterator trait")?;
         let fold = self.check.type_dependent_def_id(call.hir_id).ok_or("fold method")?;
         let next = self.tcx.lang_items().get(crate::LangItem::IteratorNext).ok_or("next method")?;
-        let try_fold = self.tcx.associated_items(owner).in_definition_order()
-            .find(|method| method.name().as_str() == "try_fold")
-            .ok_or("Iterator::try_fold")?;
-        self.default_reductions.insert((fold, param.index));
-        self.default_reductions.insert((try_fold.def_id, param.index));
-        self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [inner]));
+        // std::iter::Fuse never overrides fold or try_fold, so the reduction
+        // is always the default next-loop regardless of the inner type. For
+        // a concrete inner the witness dispatch resolves monomorphically to
+        // the local row; the row captures exactly the user's own next.
+        if let ty::Param(param) = inner.kind() {
+            let try_fold = self.tcx.associated_items(owner).in_definition_order()
+                .find(|method| method.name().as_str() == "try_fold")
+                .ok_or("Iterator::try_fold")?;
+            self.default_reductions.insert((fold, param.index));
+            self.default_reductions.insert((try_fold.def_id, param.index));
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [inner]));
+        } else {
+            if inner.has_non_region_param()
+                || self.tcx.trait_of_assoc(fold) != Some(owner)
+                || self.program.concrete_local_witness(owner, inner).is_none()
+            {
+                return Ok(None);
+            }
+        }
         let name = self.iterator_next_witness(owner, next);
         let source = self.direct_value(receiver)?;
         let cursor = self.unique_local("baFused".into());
