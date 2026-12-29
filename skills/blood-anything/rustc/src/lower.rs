@@ -13174,6 +13174,9 @@ let {pair} = {value}[{at}].clone()
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
             return code;
         }
+        if let Some(code) = self.rows_option_presence(e) {
+            return code;
+        }
         if let Some(code) = self.branch_rows_if_let(e) {
             return code;
         }

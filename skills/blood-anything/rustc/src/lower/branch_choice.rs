@@ -358,6 +358,31 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         })(self))
     }
 
+    // `rows_param.is_some()` / `.is_none()` on a rows-represented place:
+    // the empty rows vector is exactly the absent branch, so the presence
+    // test is a length comparison with no extraction and no writeback.
+    pub(super) fn rows_option_presence(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, receiver, [], _) = e.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(e.hir_id)?;
+        let positive = if self.real_option_method(id, "is_none") {
+            false
+        } else if self.real_option_method(id, "is_some") {
+            true
+        } else {
+            return None;
+        };
+        if !self.rows_represented_place(receiver) {
+            return None;
+        }
+        Some((|this: &mut Self| {
+            let place = this.expr(receiver)?;
+            let test = if positive { "!= 0u64" } else { "== 0u64" };
+            Ok(format!("({place}).len() {test}"))
+        })(self))
+    }
+
     pub(super) fn branch_take_unwrap_emission(
         &mut self,
         e: &Expr<'tcx>,
