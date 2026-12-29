@@ -767,6 +767,61 @@ impl<'tcx> Types<'tcx> {
             .then(|| args.type_at(0))
     }
 
+    // Identify Weak by the return ADT of Rc::downgrade, and require its
+    // inherent upgrade. Callers also prove the adjustments to this receiver.
+    pub(crate) fn weak_upgrade<'a>(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        call: &'a hir::Expr<'tcx>,
+        rc: Ty<'tcx>,
+    ) -> Option<(&'a hir::Expr<'tcx>, Ty<'tcx>)> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, field, [], _) = call.kind else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(call.hir_id)?;
+        if tcx.trait_of_assoc(method).is_some()
+            || tcx.item_name(method).as_str() != "upgrade"
+            || self.option_payload(check.expr_ty(call))? != rc
+            || !check.expr_adjustments(call).is_empty()
+        {
+            return None;
+        }
+        let ty::Ref(_, weak, hir::Mutability::Not) = *check.expr_ty_adjusted(field).kind() else {
+            return None;
+        };
+        let ty::Adt(def, args) = *weak.kind() else {
+            return None;
+        };
+        if !self.global_allocator(args)
+            || tcx
+                .type_of(tcx.impl_of_assoc(method)?)
+                .skip_binder()
+                .ty_adt_def()?
+                != def
+        {
+            return None;
+        }
+        let downgrade = tcx
+            .inherent_impls(rc.ty_adt_def()?.did())
+            .iter()
+            .flat_map(|&imp| tcx.associated_items(imp).in_definition_order())
+            .map(|item| item.def_id)
+            .find(|&id| {
+                tcx.def_kind(id) == DefKind::AssocFn && tcx.item_name(id).as_str() == "downgrade"
+            })?;
+        let output = tcx
+            .fn_sig(downgrade)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder()
+            .output();
+        if output.ty_adt_def()? != def || args.type_at(0) != self.rc_target(rc)? {
+            return None;
+        }
+        Some((field, weak))
+    }
+
     fn rc_cell(&self, ty: Ty<'tcx>) -> bool {
         self.rc_target(ty)
             .and_then(|target| target.ty_adt_def())

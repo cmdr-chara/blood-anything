@@ -1,8 +1,11 @@
-//! Read a scalar from a short-lived, opaque enum. The host performs the
+//! Read a scalar or owned text through a shared, opaque input.
+//! For a scalar read from an owned enum the host performs the
 //! resolved indexed method and the immediate borrowed conversion together.
 //! It owns the temporary through the conversion (including unwind), and
 //! returns None on panic. Only inert scalar operations can follow the read
 //! before the Rust temporary's drop point.
+mod keyed;
+mod text;
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
@@ -12,6 +15,8 @@ use hir::intravisit::Visitor;
 pub(crate) struct IndexedRead<'tcx> {
     owner: DefId,
     pub(super) operation: Option<Operation<'tcx>>,
+    pub(super) keyed: Option<keyed::KeyedRead<'tcx>>,
+    pub(super) text: HashMap<HirId, text::TextRead<'tcx>>,
     forwarded: HashSet<(DefId, HirId)>,
 }
 
@@ -175,12 +180,20 @@ impl<'tcx> Proof<'_, 'tcx> {
         };
         match parent.kind {
             E::MethodCall(_, receiver, [index], _) if receiver.hir_id == expr.hir_id => {
-                self.read.operation = Some(self.operation(parent, index)?);
+                if let Some(keyed) = self.keyed_read(parent, index) {
+                    self.read.keyed = Some(keyed);
+                } else {
+                    self.read.operation = Some(self.operation(parent, index)?);
+                }
             }
             E::Call(fun, [first, ..]) if first.hir_id == expr.hir_id => {
                 let target = direct_function(self.check, fun)?;
-                if tcx.trait_of_assoc(target).is_some() {
+                if tcx.trait_of_assoc(target).is_some() || track_caller(tcx, target) {
                     return None;
+                }
+                if let Some((site, op)) = self.text_read(target, parent) {
+                    self.read.text.insert(site, op);
+                    return Some(());
                 }
                 if !self.read.forwarded.iter().any(|(id, _)| *id == target) {
                     let nested = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
@@ -235,7 +248,7 @@ impl<'tcx> IndexedRead<'tcx> {
         if !def.is_struct()
             || args.types().next().is_some()
             || args.consts().next().is_some()
-            || !types.is_partial_view(target)
+            || !(types.is_partial_view(target) || types.rc_identity_input(ty))
         {
             return None;
         }
@@ -256,7 +269,10 @@ impl<'tcx> IndexedRead<'tcx> {
         let ty::Ref(_, ty, hir::Mutability::Not) = *check.pat_ty(param).kind() else {
             return None;
         };
-        if ty.ty_adt_def()?.did() != owner || !chain.insert(body.id()) {
+        if ty.ty_adt_def()?.did() != owner
+            || track_caller(types.tcx, binding.owner.def_id.to_def_id())
+            || !chain.insert(body.id())
+        {
             return None;
         }
         let mut proof = Proof {
@@ -269,13 +285,20 @@ impl<'tcx> IndexedRead<'tcx> {
             read: Self {
                 owner,
                 operation: None,
+                keyed: None,
+                text: HashMap::new(),
                 forwarded: HashSet::new(),
             },
         };
         proof.visit_expr(body.value);
         proof.chain.remove(&body.id());
         let read = proof.read;
-        (!proof.invalid && (read.operation.is_some() || !read.forwarded.is_empty())).then_some(read)
+        (!proof.invalid
+            && (read.operation.is_some()
+                || read.keyed.is_some()
+                || !read.text.is_empty()
+                || !read.forwarded.is_empty()))
+        .then_some(read)
     }
 
     pub(super) fn forwards(&self, next: &Self, target: DefId, args: &[&Expr<'_>]) -> bool {

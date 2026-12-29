@@ -158,8 +158,8 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertTrue(any(item["rust"].endswith("::from_pixel") and item["todo"]
-                                for item in report["functions"]))
+            fill, = [item for item in report["functions"] if item["rust"].endswith("::from_pixel")]
+            self.assertIsNone(fill["todo"])
             for name in [
                 "metadata__cicp__CicpTransform_clamp_rgb",
                 "metadata__cicp__CicpTransform_clamp_rgba",

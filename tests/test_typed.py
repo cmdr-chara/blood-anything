@@ -506,7 +506,12 @@ impl Owner {
 }
 """)
         _, items = self.translate(source, output)
-        for name in ("st", "hidden", "effect", "changed", "changed_label", "exclusive",
+        for name, mode in (("st", "Shared"), ("loan", "Mut")):
+            getter = items["Owner_" + name]
+            self.assertIsNone(getter["todo"])
+            service, = getter["needs"]
+            self.assertRegex(service, rf"^BaGetCellGuard{mode}\w+$")
+        for name in ("hidden", "effect", "changed", "changed_label", "exclusive",
                      "forward", "indirect", "side_effect", "overflow"):
             self.assertTrue(items["Owner_" + name]["todo"])
         runner = self.root / "oracle.rs"
@@ -6101,6 +6106,27 @@ pub fn read_constant(x: u32) -> u32 {
         self.assertEqual(report["verified_symbols"], ["read_constant"])
         self.assertIsNone(items["read_constant"]["todo"])
 
+    def test_deferred_copy_enum_with_sparse_discriminants(self):
+        source = self.root / "enum_local.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+enum State { Ready = -3, Busy = 11 }
+pub fn select(n: i32) -> i32 {
+    let state;
+    match n {
+        0 => return 42,
+        1 => state = State::Ready,
+        _ => state = State::Busy,
+    }
+    match state { State::Ready => -3, State::Busy => 11 }
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertIsNone(items["select"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["select"])
+        self.assertIn("let state: State = State.Ready", (port / "port.blood").read_text())
+
     def test_deferred_wide_locals(self):
         source = self.root / "wide_locals.rs"
         source.write_text("""
@@ -6123,6 +6149,13 @@ pub fn signed_high(n: i32) -> i32 {
         source = self.root / "blocked.rs"
         source.write_text("""
 struct Pair(i32);
+#[derive(Clone, Copy)]
+enum Payload { Number(i32), Flag(bool) }
+pub fn enum_local(n: i32) -> i32 {
+    let p: Payload;
+    p = Payload::Number(n);
+    match p { Payload::Number(v) => v, Payload::Flag(_) => 0 }
+}
 pub fn struct_local(n: i32) -> i32 {
     let p: Pair;
     p = Pair(n);
@@ -6143,6 +6176,7 @@ pub fn reference_local(n: i32) -> i32 {
         report, items = self.translate(source, self.root / "port")
         self.assertEqual(report["translated"], 0)
         self.assertIn("uninitialized non-scalar", items["struct_local"]["todo"])
+        self.assertIn("uninitialized non-scalar", items["enum_local"]["todo"])
         self.assertIn("uninitialized non-scalar", items["vec_local"]["todo"])
         self.assertIn("uninitialized non-scalar", items["reference_local"]["todo"])
 

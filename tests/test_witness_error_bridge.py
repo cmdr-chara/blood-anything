@@ -110,6 +110,78 @@ pub fn write_header<W: Write>(w: &mut W, n: u32) -> Result<u32, ImageError> {
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class WitnessErrorBridge(unittest.TestCase):
+    def test_owned_field_as_exclusive_object(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "packet.rs"
+            source.write_text("""
+use std::io::{self, Write};
+pub struct Packet { a: u8, b: u8 }
+pub struct Out<W> { writer: W }
+impl Packet {
+    pub fn emit(&self, w: &mut dyn Write) -> io::Result<()> {
+        w.write_all(&[self.a, self.b])
+    }
+}
+pub fn send<W: Write>(mut out: Out<W>, data: Packet) -> io::Result<Out<W>> {
+    data.emit(&mut out.writer)?;
+    data.emit(&mut out.writer)?;
+    Ok(out)
+}
+pub fn forward<W: Write>(out: Out<W>, data: Packet) -> io::Result<Out<W>> {
+    send(out, data)
+}
+pub fn twice<W: Write>(out: Out<W>, data: Packet) -> io::Result<Out<W>> {
+    forward(out, data)
+}
+pub fn borrowed<W: Write>(out: &mut Out<W>, data: Packet) -> io::Result<()> {
+    data.emit(&mut out.writer)
+}
+pub fn nested<W: Write>(mut out: Out<Out<W>>, data: Packet) -> io::Result<()> {
+    data.emit(&mut out.writer.writer)
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True, text=True)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {f["name"]: f["todo"] for f in report["functions"]}
+            for name in ("Packet_emit", "send", "forward", "twice"):
+                self.assertIsNone(functions[name], name)
+            for name in ("borrowed", "nested"):
+                self.assertTrue(functions[name], name)
+            (port / "packet_test.blood").write_text("""
+namespace baport
+priv struct Sink { calls: u64, stop: u64 }
+impl BaTrait_std_io_Write for Sink {
+    fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError> {
+        assert arg1.len() == 2 && arg1[0] == 7 && arg1[1] == 12
+        arg0.calls = arg0.calls + 1u64
+        if arg0.calls == arg0.stop {
+            return .Err(BaIoError { kind: .BrokenPipe, message: "pipe" })
+        }
+        .Ok(())
+    }
+}
+test "both writes advance the same owned field" {
+    let out = Out<Sink> { writer: Sink { calls: 0, stop: 0 } }
+    let result = try send<Sink>(move out, move Packet { a: 7, b: 12 })
+    assert match result { .Ok(v) => v.writer.calls == 2, _ => false }
+}
+test "the second error reaches both callers" {
+    let out = Out<Sink> { writer: Sink { calls: 0, stop: 2 } }
+    let result = try twice<Sink>(move out, move Packet { a: 7, b: 12 })
+    assert match result {
+        .Err(e) => e.value.kind == BaIoErrorKind.BrokenPipe && e.value.message == "pipe",
+        _ => false
+    }
+}
+""")
+            subprocess.run(["blood", "check", "--all-errors", "--db", root / "check"], cwd=port, check=True)
+            subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "native"],
+                cwd=port, env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"}, check=True,
+            )
+
     def test_shared_object_forwarded_to_static_operation(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -374,10 +446,11 @@ class ReborrowWitnessTest(unittest.TestCase):
         port = Path(out, "port.blood").read_text()
         self.assertIn("fill_prefix", names)
         self.assertIn("fill_middle", names)
+        self.assertIn("fill_header", names)
         self.assertIn("fill_window", names)
         self.assertIn("forward_window", names)
         self.assertIn("indirect_window", names)
-        for name in ("fill_custom", "fill_computed", "fill_effect", "nested_effect"):
+        for name in ("fill_custom", "fill_computed", "fill_effect", "nested_effect", "fill_borrowed"):
             self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
         test = """namespace baport
 
@@ -437,6 +510,17 @@ test "a bounded mutable view leaves the tail intact" {
     assert match (try fill_window<Feed>(mut f, mut buf, 0, 3)) { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
     assert f.pos == 2 && buf[0] == 8 && buf[1] == 7 && buf[2] == 8
 }
+test "owned header fields bound the exclusive read" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 1 }
+    let buf: [u8; 4] = [11, 12, 13, 14]
+    let h = Bounds { start: 1, end: 3 }
+    assert match (try fill_header<Feed>(mut f, mut buf, h)) { .Ok(_) => true, _ => false }
+    assert buf == [11u8, 8u8, 9u8, 14u8] && f.pos == 3
+    let short = Bounds { start: 2, end: 4 }
+    let result = try fill_header<Feed>(mut f, mut buf, short)
+    assert match result { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
+    assert buf == [11u8, 8u8, 9u8, 14u8] && f.pos == 3
+}
 test "full slices write into the original array and caller slice" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
     let a = try fill_array<Feed>(mut f)
@@ -477,11 +561,11 @@ test "reborrow read_exact fills place and short read fails" {
         if not os.path.exists(pkg):
             open(pkg, "w").write("package\n")
         r = subprocess.run(
-            ["blood", "test", "--db", os.path.join(root, "db")],
+            ["blood", "test", "--engine", "native", "--db", os.path.join(root, "db")],
             cwd=out, capture_output=True,
         )
         output = r.stdout + r.stderr
-        self.assertIn(b"picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0", output, output[-1000:])
+        self.assertIn(b"listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0", output, output[-1000:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
@@ -545,6 +629,14 @@ pub fn fill_prefix<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<(
 }
 pub fn fill_middle<R: Read>(r: &mut R, buf: &mut [u8], n: u8) -> io::Result<()> {
     r.read_exact(&mut buf[1..n as usize])
+}
+#[derive(Clone, Copy)]
+pub struct Bounds { pub start: u8, pub end: u8 }
+pub fn fill_header<R: Read>(r: &mut R, buf: &mut [u8], h: Bounds) -> io::Result<()> {
+    r.read_exact(&mut buf[h.start as usize..h.end as usize])
+}
+pub fn fill_borrowed<R: Read>(r: &mut R, buf: &mut [u8], h: &Bounds) -> io::Result<()> {
+    r.read_exact(&mut buf[..h.end as usize])
 }
 pub fn fill_window<R: Read>(r: &mut R, buf: &mut [u8], offset: usize, n: usize) -> io::Result<()> {
     r.read_exact(&mut buf[offset..][..n])

@@ -902,7 +902,18 @@ pub trait Pix: Copy {
     type Sub: Copy;
     const WIDTH: u8;
     fn write(items: &mut [Self::Sub]) -> &mut Self;
+    fn write_slice(items: &mut [Self::Sub]) -> &mut [Self] {
+        panic!("write_slice not implemented")
+    }
     fn inc(&mut self);
+}
+impl Pix for u16 {
+    type Sub = u16;
+    const WIDTH: u8 = 1;
+    fn inc(&mut self) { *self += 1; }
+    fn write(items: &mut [u16]) -> &mut Self { &mut items[0] }
+    #[inline]
+    fn write_slice(items: &mut [u16]) -> &mut [u16] { items }
 }
 impl Pix for u8 {
     type Sub = u8;
@@ -913,6 +924,15 @@ impl Pix for u8 {
         items[0] = items[0].wrapping_add(1);
         assert!(items[0] != 100);
         &mut items[0]
+    }
+    fn write_slice(items: &mut [u8]) -> &mut [u8] {
+        let len = items.len();
+        if len != 0 {
+            items[len - 1] = items[len - 1].wrapping_add(1);
+            assert!(items[len - 1] != 100);
+        }
+        let keep = len.saturating_sub(1);
+        &mut items[..keep]
     }
 }
 pub struct Px<'a, P: Pix> {
@@ -979,6 +999,130 @@ impl<P: Pix> Store<P> {
     }
 }
 
+pub struct EnumPx<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+}
+pub struct EarlyPixel<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EarlyPixel<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        let pixel = self.pixels.next();
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        pixel.map(|p| (x, y, p))
+    }
+}
+pub struct EnumPxForEach<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPxForEach<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+    fn for_each<F: FnMut(Self::Item)>(self, mut f: F) {
+        let mut this = self;
+        let _ = this.next();
+        while let Some(item) = this.next() { f(item); }
+    }
+}
+pub struct EnumPxFold<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnumPxFold<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+    fn fold<B, F: FnMut(B, Self::Item) -> B>(mut self, init: B, mut f: F) -> B {
+        let mut acc = init;
+        let _ = self.next();
+        while let Some(item) = self.next() { acc = f(acc, item); }
+        acc
+    }
+}
+pub struct EnumStore<P: Pix> {
+    pub data: Vec<P::Sub>,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+}
+impl<P: Pix> EnumStore<P> {
+    pub fn pixels_mut(&mut self) -> Px<'_, P> {
+        Px { chunks: self.data.chunks_exact_mut(P::WIDTH as usize) }
+    }
+    pub fn enum_pixels_mut(&mut self) -> EnumPx<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPx { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn early_pixel(&mut self) -> EarlyPixel<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EarlyPixel { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_override_for_each(&mut self) -> EnumPxForEach<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPxForEach { pixels: self.pixels_mut(), x, y, width }
+    }
+    pub fn enum_override_fold(&mut self) -> EnumPxFold<'_, P> {
+        let x = self.x;
+        let y = self.y;
+        let width = self.width;
+        EnumPxFold { pixels: self.pixels_mut(), x, y, width }
+    }
+}
+
 #[repr(C)]
 #[derive(Copy, Clone)]
 pub struct RefPix {
@@ -997,13 +1141,123 @@ impl Pix for RefPix {
 '''
 
 MPF_APP_RS = r'''
-use dep::{Pair, Pix, Store};
+use dep::{EnumStore, Pair, Pix, Store};
 
 pub fn map<P: Pix<Sub = u8>, F: FnMut(P) -> P>(store: &mut Store<P>, mut f: F) {
     store.pixels_mut().for_each(|pixel| *pixel = f(*pixel));
 }
 pub fn map_caller<P: Pix<Sub = u8>, F: FnMut(P) -> P>(store: &mut Store<P>, f: F) {
     map(store, f);
+}
+
+pub fn map_enum<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, mut f: F) {
+    store.enum_pixels_mut().for_each(|(x, y, pixel)| *pixel = f(x, y, *pixel));
+}
+pub fn map_early<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, mut f: F) {
+    store.early_pixel().for_each(|(x, y, pixel)| *pixel = f(x, y, *pixel));
+}
+pub fn map_enum_caller<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, f: F) {
+    map_enum(store, f);
+}
+pub fn map_enum_outer<P: Pix<Sub = u8>, F: FnMut(u32, u32, P) -> P>(store: &mut EnumStore<P>, f: F) {
+    map_enum_caller(store, f);
+}
+
+pub fn loop_enum<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: &mut EnumStore<P>, mut f: F) {
+    for (x, y, pixel) in store.enum_pixels_mut() {
+        *pixel = f(x, y);
+    }
+}
+
+pub fn loop_enum_owned<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(mut store: EnumStore<P>, mut f: F) -> EnumStore<P> {
+    for (x, y, pixel) in store.enum_pixels_mut() {
+        *pixel = f(x, y);
+    }
+    store
+}
+
+pub struct DirectPx<'a, P: Pix> {
+    pixels: std::slice::IterMut<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for DirectPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+}
+pub struct DirectStore<P: Pix> {
+    pub data: Vec<P::Sub>,
+    pub len: usize,
+    pub width: u32,
+}
+impl<P: Pix> DirectStore<P> {
+    fn pixel_slice_mut(&mut self) -> &mut [P] {
+        let len = self.len;
+        P::write_slice(&mut self.data[..len])
+    }
+    pub fn direct_pixels_mut(&mut self) -> DirectPx<'_, P> {
+        let width = self.width;
+        DirectPx { pixels: self.pixel_slice_mut().iter_mut(), x: 0, y: 0, width }
+    }
+}
+pub fn fill_direct<P: Pix<Sub = S>, S: Copy>(mut store: DirectStore<P>, value: P) -> DirectStore<P> {
+    store.pixel_slice_mut().fill(value);
+    store
+}
+pub fn fill_caller<P: Pix<Sub = S>, S: Copy>(store: DirectStore<P>, value: P) -> DirectStore<P> {
+    fill_direct(store, value)
+}
+pub fn fill_outer<P: Pix<Sub = S>, S: Copy>(store: DirectStore<P>, value: P) -> DirectStore<P> {
+    fill_caller(store, value)
+}
+pub fn fill_order<P: Pix<Sub = S>, S: Copy, F: FnMut() -> P>(store: &mut DirectStore<P>, mut get: F) {
+    store.pixel_slice_mut().fill(get());
+}
+pub fn fill_concrete(store: DirectStore<u16>) -> DirectStore<u16> {
+    fill_outer(store, 513u16)
+}
+pub fn fill_effectful(store: DirectStore<u8>) -> DirectStore<u8> {
+    fill_outer(store, 27u8)
+}
+pub fn loop_direct<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(mut store: DirectStore<P>, mut f: F) -> DirectStore<P> {
+    for (x, y, pixel) in store.direct_pixels_mut() {
+        *pixel = f(x, y);
+    }
+    store
+}
+
+pub fn loop_direct_borrowed<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: &mut DirectStore<P>, mut f: F) {
+    for (x, y, pixel) in store.direct_pixels_mut() {
+        *pixel = f(x, y);
+    }
+}
+pub fn loop_direct_caller<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: DirectStore<P>, f: F) -> DirectStore<P> {
+    loop_direct(store, f)
+}
+pub fn loop_direct_outer<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: DirectStore<P>, f: F) -> DirectStore<P> {
+    loop_direct_caller(store, f)
+}
+pub fn map_enum_override_for_each(store: &mut EnumStore<u8>) {
+    store.enum_override_for_each().for_each(|(_, _, pixel)| *pixel = 9);
+}
+pub fn map_enum_override_fold(store: &mut EnumStore<u8>) {
+    store.enum_override_fold().for_each(|(_, _, pixel)| *pixel = 9);
+}
+pub fn map_enum_callback_return(store: &mut EnumStore<u8>) {
+    store.enum_pixels_mut().for_each(|(_, _, pixel)| *pixel = {
+        if (*pixel) == 0 { return; }
+        *pixel
+    });
 }
 pub fn map_two_writes(store: &mut Store<u8>) {
     store.pixels_mut().for_each(|pixel| {
@@ -1117,7 +1371,240 @@ fn main() {
 }
 """
 
+MPF_ENUM_ORACLE_RS = r"""
+fn enum_literal(data: &[u8], x: u32, y: u32, width: u32) -> String {
+    let data_text = data.iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ");
+    format!("Ext_dep__EnumStore<u8, u8> {{ data: [{data_text}], x: {x}u32, y: {y}u32, width: {width}u32 }}")
+}
+fn print_enum_assertions(prefix: &str, count: u8, store: &dep::EnumStore<u8>) {
+    println!("    assert {prefix}_count == {count}u8");
+    println!("    assert {prefix}.data.len() == {}u64", store.data.len());
+    for (index, value) in store.data.iter().enumerate() {
+        println!("    assert {prefix}.data[{index}] == {value}u8");
+    }
+}
+fn enum_call(function: &str, store: &mut dep::EnumStore<u8>, count: &mut u8) {
+    let mut f = |x: u32, y: u32, pixel: u8| {
+        *count = count.wrapping_add(1);
+        pixel.wrapping_add(x as u8).wrapping_add((y * 10) as u8).wrapping_add(*count)
+    };
+    match function {
+        "map_enum" => app::map_enum(store, &mut f),
+        "map_enum_caller" => app::map_enum_caller(store, &mut f),
+        _ => app::map_enum_outer(store, &mut f),
+    }
+}
+fn print_enum_case(case: usize, data: &[u8], x: u32, y: u32, width: u32) {
+    let literal = enum_literal(data, x, y, width);
+    for (suffix, function) in [("direct", "map_enum"), ("caller", "map_enum_caller"), ("outer", "map_enum_outer")] {
+        let mut store = dep::EnumStore::<u8> { data: data.to_vec(), x, y, width };
+        let mut count = 0u8;
+        enum_call(function, &mut store, &mut count);
+        let prefix = format!("enum_{suffix}{case}");
+        let count_name = format!("{prefix}_count");
+        println!("    let {prefix} = {literal}");
+        println!("    let {count_name}: u8 = 0u8");
+        println!("    {function}<u8>(mut {prefix}, {{ (x: u32, y: u32, p: u8) -> u8 => {{");
+        println!("        {count_name} = {count_name}.wrapping_add(1u8)");
+        println!("        p.wrapping_add(x.to_u8()).wrapping_add((y * 10u32).to_u8()).wrapping_add({count_name})");
+        println!("    }}}})");
+        print_enum_assertions(&prefix, count, &store);
+    }
+}
+fn main() {
+    println!("namespace baport");
+    println!("test \"enumerated mutable projection coordinates and callers\" {{");
+    print_enum_case(0, &[], 0, 0, 2);
+    print_enum_case(1, &[1, 2, 3, 4, 5, 6], 0, 0, 2);
+    print_enum_case(2, &[7, 8, 9, 10, 11, 12, 13], 0, 0, 3);
+    print_enum_case(3, &[21, 22, 23, 24], 1, 4, 2);
+    println!("}}");
+    let mut early = dep::EnumStore::<u8> { data: vec![17], x: 1, y: u32::MAX, width: 1 };
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app::map_early(&mut early, |_, _, pixel| pixel);
+    }));
+    assert!(panic.is_err());
+    assert_eq!(early.data, [18]);
+    for (label, data, x, y, width) in [
+        ("empty-row-overflow", &[][..], 0, u32::MAX, 0),
+        ("pre-conversion-overflow", &[1u8][..], 1, u32::MAX, 1),
+    ] {
+        let mut store = dep::EnumStore::<u8> { data: data.to_vec(), x, y, width };
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app::map_enum(&mut store, |_, _, pixel| pixel);
+        })).is_err();
+        println!("//enum-panic {label} {panicked} {:?}", store.data);
+    }
+}
+"""
+
+
+MPF_DIRECT_ORACLE_RS = r"""
+#[derive(Copy)]
+struct Mark(u8);
+impl Clone for Mark {
+    fn clone(&self) -> Self { Mark(self.0 + 1) }
+    fn clone_from(&mut self, other: &Self) {
+        self.0 += other.0;
+        assert_ne!(self.0, 100);
+    }
+}
+impl dep::Pix for Mark {
+    type Sub = Self;
+    const WIDTH: u8 = 1;
+    fn inc(&mut self) { self.0 += 1; }
+    fn write(items: &mut [Self]) -> &mut Self { &mut items[0] }
+    fn write_slice(items: &mut [Self]) -> &mut [Self] { items }
+}
+fn direct_literal(data: &[u8], width: u32) -> String {
+    let data_text = data.iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ");
+    format!("DirectStore<u8, u8> {{ data: [{data_text}], len: {}u64, width: {width}u32 }}", data.len())
+}
+fn print_direct_assertions(prefix: &str, count: u8, store: &app::DirectStore<u8>) {
+    println!("    assert {prefix}_count == {count}u8");
+    println!("    assert {prefix}_out.data.len() == {}u64", store.data.len());
+    for (index, value) in store.data.iter().enumerate() {
+        println!("    assert {prefix}_out.data[{index}] == {value}u8");
+    }
+}
+fn print_direct_case(case: usize, data: &[u8], width: u32) {
+    let literal = direct_literal(data, width);
+    let mut input = app::DirectStore::<u8> { data: data.to_vec(), len: data.len(), width };
+    let mut calls = 0u8;
+    app::fill_order(&mut input, || { calls += 1; calls });
+    println!("    let order{case} = {literal}");
+    println!("    let calls{case}: u8 = 0u8");
+    println!("    fill_order<u8, u8>(mut order{case}, {{ () -> u8 => {{ calls{case} = calls{case} + 1u8; calls{case} }} }})");
+    println!("    assert calls{case} == {calls}u8");
+    for (index, value) in input.data.iter().enumerate() {
+        println!("    assert order{case}.data[{index}] == {value}u8");
+    }
+    for function in ["fill_direct", "fill_caller", "fill_outer"] {
+        let store = app::DirectStore::<u8> { data: data.to_vec(), len: data.len(), width };
+        let out = match function {
+            "fill_direct" => app::fill_direct(store, 77),
+            "fill_caller" => app::fill_caller(store, 77),
+            _ => app::fill_outer(store, 77),
+        };
+        let prefix = format!("{function}{case}");
+        println!("    let {prefix} = {literal}");
+        println!("    let {prefix}_out = {function}<u8, u8>(move {prefix}, move 77u8)");
+        println!("    assert {prefix}_out.data.len() == {}u64", out.data.len());
+        for (index, value) in out.data.iter().enumerate() {
+            println!("    assert {prefix}_out.data[{index}] == {value}u8");
+        }
+    }
+    for (suffix, function) in [("direct", "loop_direct"), ("caller", "loop_direct_caller"), ("outer", "loop_direct_outer")] {
+        let store = app::DirectStore::<u8> { data: data.to_vec(), len: data.len(), width };
+        let mut count = 0u8;
+        let mut f = |x: u32, y: u32| {
+            count = count.wrapping_add(1);
+            (x as u8).wrapping_add((y * 10) as u8).wrapping_add(count)
+        };
+        let out = match function {
+            "loop_direct" => app::loop_direct(store, &mut f),
+            "loop_direct_caller" => app::loop_direct_caller(store, &mut f),
+            _ => app::loop_direct_outer(store, &mut f),
+        };
+        let prefix = format!("direct_{suffix}{case}");
+        let count_name = format!("{prefix}_count");
+        println!("    let {prefix} = {literal}");
+        println!("    let {count_name}: u8 = 0u8");
+        println!("    let {prefix}_out = {function}<u8>(move {prefix}, {{ (x: u32, y: u32) -> u8 => {{");
+        println!("        {count_name} = {count_name}.wrapping_add(1u8)");
+        println!("        x.to_u8().wrapping_add((y * 10u32).to_u8()).wrapping_add({count_name})");
+        println!("    }}}})");
+        print_direct_assertions(&prefix, count, &out);
+    }
+}
+fn main() {
+    println!("namespace baport");
+    println!("test \"direct whole slice projection coordinates and callers\" {{");
+    print_direct_case(0, &[], 2);
+    print_direct_case(1, &[9], 2);
+    print_direct_case(2, &[1, 2, 3, 4, 50], 2);
+    print_direct_case(3, &[7, 8], 5);
+    print_direct_case(4, &[1, 2, 3, 4], 1);
+    for len in 0..=3 {
+        let input = app::DirectStore::<u16> { data: vec![1, 2, 3], len, width: 3 };
+        let out = app::fill_concrete(input);
+        println!("    let prefix{len} = DirectStore<u16, u16> {{ data: [1u16, 2u16, 3u16], len: {len}u64, width: 3u32 }}");
+        println!("    let result{len} = fill_concrete(move prefix{len})");
+        for (index, value) in out.data.iter().enumerate() {
+            println!("    assert result{len}.data[{index}] == {value}u16");
+        }
+    }
+    let marked = app::DirectStore::<Mark> { data: vec![Mark(2), Mark(4), Mark(8)], len: 3, width: 3 };
+    let filled = app::fill_outer(marked, Mark(5));
+    assert_eq!(filled.data.iter().map(|m| m.0).collect::<Vec<_>>(), [7, 9, 5]);
+    println!("    let marks = DirectStore<Mark, Mark> {{ data: [Mark {{ n: 2u8 }}, Mark {{ n: 4u8 }}, Mark {{ n: 8u8 }}], len: 3u64, width: 3u32 }}");
+    println!("    let filled = fill_outer<Mark, Mark>(move marks, move Mark {{ n: 5u8 }})");
+    for (index, value) in filled.data.iter().enumerate() {
+        println!("    assert filled.data[{index}].n == {}u8", value.0);
+    }
+    let mut partial = app::DirectStore::<Mark> { data: vec![Mark(2), Mark(95), Mark(8)], len: 3, width: 3 };
+    let mut calls = 0;
+    let trapped = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app::fill_order(&mut partial, || { calls += 1; Mark(5) });
+    })).is_err();
+    assert!(trapped);
+    assert_eq!(calls, 1);
+    println!("//fill-panic {:?}", partial.data.iter().map(|m| m.0).collect::<Vec<_>>());
+    let data = [1u8, 2, 3, 4, 50];
+    let mut borrowed = app::DirectStore::<u8> { data: data.to_vec(), len: data.len(), width: 2 };
+    let mut borrowed_count = 0u8;
+    let mut borrowed_f = |x: u32, y: u32| {
+        borrowed_count = borrowed_count.wrapping_add(1);
+        (x as u8).wrapping_add((y * 10) as u8).wrapping_add(borrowed_count)
+    };
+    app::loop_direct_borrowed(&mut borrowed, &mut borrowed_f);
+    println!("    let direct_borrowed = {}", direct_literal(&data, 2));
+    println!("    let direct_borrowed_count: u8 = 0u8");
+    println!("    loop_direct_borrowed<u8>(mut direct_borrowed, {{ (x: u32, y: u32) -> u8 => {{");
+    println!("        direct_borrowed_count = direct_borrowed_count.wrapping_add(1u8)");
+    println!("        x.to_u8().wrapping_add((y * 10u32).to_u8()).wrapping_add(direct_borrowed_count)");
+    println!("    }}}})");
+    println!("    assert direct_borrowed_count == {}u8", borrowed_count);
+    println!("    assert direct_borrowed.data.len() == {}u64", borrowed.data.len());
+    for (index, value) in borrowed.data.iter().enumerate() {
+        println!("    assert direct_borrowed.data[{index}] == {value}u8");
+    }
+    println!("}}");
+    let mut conversion_panic = app::DirectStore::<u8> { data: vec![1, 99], len: 2, width: 2 };
+    let mut conversion_count = 0u8;
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app::loop_direct_borrowed(&mut conversion_panic, |_, _| {
+            conversion_count = conversion_count.wrapping_add(1);
+            7
+        });
+    })).is_err();
+    println!("//direct-conversion-panic {panicked} {:?} {conversion_count}", conversion_panic.data);
+}
+"""
+
 MPF_WITNESSES = r"""
+@derive(Copy)
+pub struct Mark { pub n: u8 }
+impl BaTrait_dep_Pix<Mark> for Mark {
+    fn WIDTH() -> u8 { 1u8 }
+}
+impl BaCloneFrom_BaSliceView_BaTrait_dep_Pix_write_slice<Mark> for Mark {
+    fn clone_from(mut data: [Mark], start: u64, end: u64, at: u64, value: Self) -> () {
+        data[start + at].n = data[start + at].n + value.n
+        if data[start + at].n == 100u8 {
+            assert at == 1u64 && data[0].n == 7u8 && data[2].n == 8u8
+            clone_panic()
+        }
+    }
+}
+priv fn clone_panic() -> () { assert false }
+impl BaSliceView_BaTrait_dep_Pix_write_slice<Mark> for Mark {
+    fn prepare(mut data: [Mark], start: u64, end: u64, tag: Option<Self>) -> u64 { end - start }
+    fn get(data: [Mark], start: u64, end: u64, at: u64) -> Self { data[start + at] }
+    fn put(mut data: [Mark], start: u64, end: u64, at: u64, move value: Self) -> () {
+        data[start + at] = value
+    }
+}
 impl BaTrait_dep_Pix<u8> for u8 {
     fn WIDTH() -> u8 { 1u8 }
 }
@@ -1131,6 +1618,32 @@ impl BaView_BaTrait_dep_Pix_write<u8> for u8 {
     fn get(data: [u8], start: u64, end: u64) -> Self { data[start] }
     fn put(mut data: [u8], start: u64, end: u64, move value: Self) -> () {
         data[start] = value
+    }
+}
+impl BaCloneFrom_BaSliceView_BaTrait_dep_Pix_write_slice<u8> for u8 {
+    fn clone_from(mut data: [u8], start: u64, end: u64, at: u64, value: Self) -> () {
+        assert at + 2u64 < end - start
+        data[start + at] = value
+    }
+}
+impl BaSliceView_BaTrait_dep_Pix_write_slice<u8> for u8 {
+    fn prepare(mut data: [u8], start: u64, end: u64, tag: Option<Self>) -> u64 {
+        assert end <= data.len()
+        if end > start {
+            data[end - 1u64] = data[end - 1u64].wrapping_add(1u8)
+            assert data[end - 1u64] != 100u8
+            end - start - 1u64
+        } else {
+            0u64
+        }
+    }
+    fn get(data: [u8], start: u64, end: u64, at: u64) -> Self {
+        assert at + 1u64 < end - start
+        data[start + at]
+    }
+    fn put(mut data: [u8], start: u64, end: u64, at: u64, move value: Self) -> () {
+        assert at + 1u64 < end - start
+        data[start + at] = value
     }
 }
 """
@@ -1170,7 +1683,26 @@ dep = {{ path = {json.dumps(str(dep))} }}
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["map"]["todo"], items["map"]["todo"])
             self.assertIsNone(items["map_caller"]["todo"], items["map_caller"]["todo"])
+            self.assertIsNone(items["map_enum"]["todo"], items["map_enum"]["todo"])
+            self.assertIn("grid overflow check order", items["map_early"]["todo"])
+            self.assertIsNone(items["map_enum_caller"]["todo"], items["map_enum_caller"]["todo"])
+            self.assertIsNone(items["map_enum_outer"]["todo"], items["map_enum_outer"]["todo"])
+            self.assertIsNone(items["loop_direct"]["todo"], items["loop_direct"]["todo"])
+            for name in ("fill_direct", "fill_caller", "fill_outer", "fill_order"):
+                self.assertIsNone(items[name]["todo"], items[name]["todo"])
+            self.assertIsNone(items["fill_concrete"]["todo"], items["fill_concrete"]["todo"])
+            self.assertEqual(
+                {f["rust"] for f in report["instances"] if f["rust"].startswith("fill_") and not f["todo"]},
+                {"fill_direct", "fill_caller", "fill_outer"},
+            )
+            self.assertIsNotNone(items["fill_effectful"]["todo"])
+            self.assertIsNone(items["loop_direct_borrowed"]["todo"], items["loop_direct_borrowed"]["todo"])
+            self.assertIsNone(items["loop_direct_caller"]["todo"], items["loop_direct_caller"]["todo"])
+            self.assertIsNone(items["loop_direct_outer"]["todo"], items["loop_direct_outer"]["todo"])
             for name in [
+                "map_enum_override_for_each",
+                "map_enum_override_fold",
+                "map_enum_callback_return",
                 "map_two_writes",
                 "map_override_for_each",
                 "map_override_fold",
@@ -1229,6 +1761,93 @@ dep = {{ path = {json.dumps(str(dep))} }}
             self.assertNotEqual(panic.returncode, 0, panic_output)
             self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", panic_output)
 
+            enum_body = generated[generated.index("pub fn map_enum<"):generated.index("pub fn map_enum_caller<")]
+            wrap = enum_body.index("if baMutGridX >= baMutGridWidth")
+            snapshot = enum_body.index("let baMutGridXValue")
+            increment = enum_body.index("baMutGridX = baMutGridX + 1u32")
+            enum_prepare = enum_body.index("BaView_BaTrait_dep_Pix_write.prepare")
+            self.assertLess(wrap, snapshot)
+            self.assertLess(snapshot, increment)
+            self.assertLess(increment, enum_prepare)
+
+            (app / "src/main.rs").write_text(MPF_ENUM_ORACLE_RS)
+            enum_oracle = subprocess.run(["cargo", "run", "--quiet"], cwd=app, capture_output=True, text=True)
+            self.assertEqual(enum_oracle.returncode, 0, enum_oracle.stdout + enum_oracle.stderr)
+            self.assertIn("//enum-panic empty-row-overflow true []\n", enum_oracle.stdout)
+            self.assertIn("//enum-panic pre-conversion-overflow true [1]\n", enum_oracle.stdout)
+            enum_source = "".join(line for line in enum_oracle.stdout.splitlines(keepends=True) if not line.startswith("//enum-panic"))
+            (port / "mutable_projection_enum_test.blood").write_text(enum_source)
+            enum_native = subprocess.run(
+                ["blood", "test", "mutable_projection_enum_test.blood", "--engine", "native", "--db", root / "enum-native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            enum_output = enum_native.stdout + enum_native.stderr
+            self.assertEqual(enum_native.returncode, 0, enum_output[-2500:])
+            self.assertIn("ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", enum_output)
+
+            direct_body = generated[generated.index("pub fn loop_direct<"):generated.index("pub fn loop_direct_caller<")]
+            fill = generated[generated.index("pub fn fill_order<"):generated.index("pub fn loop_direct<")]
+            self.assertLess(fill.index(".prepare("), fill.index("get()"))
+            self.assertLess(fill.index("get()"), fill.index(".clone_from("))
+            self.assertLess(fill.index(".clone_from("), fill.index(".put("))
+            self.assertIn("BaSliceView_BaTrait_dep_Pix_write_slice.prepare", direct_body)
+            self.assertIn("baMutProjectionAt", direct_body)
+            self.assertNotIn("BaView_BaTrait_dep_Pix_write.prepare", direct_body)
+            (app / "src/main.rs").write_text(MPF_DIRECT_ORACLE_RS)
+            direct_oracle = subprocess.run(["cargo", "run", "--quiet"], cwd=app, capture_output=True, text=True)
+            self.assertEqual(direct_oracle.returncode, 0, direct_oracle.stdout + direct_oracle.stderr)
+            (port / "mutable_projection_direct_test.blood").write_text(direct_oracle.stdout)
+            direct_native = subprocess.run(
+                ["blood", "test", "mutable_projection_direct_test.blood", "--engine", "native", "--db", root / "direct-native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            direct_output = direct_native.stdout + direct_native.stderr
+            self.assertEqual(direct_native.returncode, 0, direct_output[-2500:])
+            self.assertIn("ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", direct_output)
+            self.assertIn("//direct-conversion-panic true [1, 100] 0\n", direct_oracle.stdout)
+            self.assertIn("//fill-panic [7, 100, 8]\n", direct_oracle.stdout)
+            # Only the dedicated trap after checking the partially written
+            # buffer matches a Rust panic inside the second clone_from.
+            (port / "fill_panic.blood").write_text("""namespace baport
+test "clone_from panic after the second write" {
+    let input = DirectStore<Mark, Mark> { data: [Mark { n: 2u8 }, Mark { n: 95u8 }, Mark { n: 8u8 }], len: 3u64, width: 3u32 }
+    let calls: u8 = 0u8
+    fill_order<Mark, Mark>(mut input, { () -> Mark => {
+        calls = calls + 1u8
+        assert calls == 1u8
+        Mark { n: 5u8 }
+    }})
+}
+""")
+            trapped = subprocess.run(
+                ["blood", "test", "fill_panic.blood", "--engine", "native", "--db", root / "fill-panic.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            output = trapped.stdout + trapped.stderr
+            self.assertNotEqual(trapped.returncode, 0, output)
+            self.assertIn("executed=1 passed=0 failed=1 skipped=0 refused=0", output)
+            self.assertIn("blood trap: assertion_failed in baport:baport.clone_panic", output)
+
+            direct_panic_source = 'namespace baport\ntest "direct whole slice conversion panic" {\n    let input = DirectStore<u8, u8> { data: [1u8, 99u8], len: 2u64, width: 2u32 }\n    loop_direct_borrowed<u8>(mut input, { (x: u32, y: u32) -> u8 => { 7u8 }})\n}\n'
+            (port / "mutable_projection_direct_panic.blood").write_text(direct_panic_source)
+            direct_panic = subprocess.run(
+                ["blood", "test", "mutable_projection_direct_panic.blood", "--engine", "native", "--db", root / "direct-panic.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            direct_panic_output = direct_panic.stdout + direct_panic.stderr
+            self.assertNotEqual(direct_panic.returncode, 0, direct_panic_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", direct_panic_output)
+
+            enum_panic_source = 'namespace baport\ntest "enumerated mutable final coordinate overflow" {\n    let input = Ext_dep__EnumStore<u8, u8> { data: [], x: 0u32, y: 4294967295u32, width: 0u32 }\n    map_enum<u8>(mut input, { (x: u32, y: u32, p: u8) -> u8 => { p }})\n}\n'
+            (port / "mutable_projection_enum_panic.blood").write_text(enum_panic_source)
+            enum_panic = subprocess.run(
+                ["blood", "test", "mutable_projection_enum_panic.blood", "--engine", "native", "--db", root / "enum-panic.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            enum_panic_output = enum_panic.stdout + enum_panic.stderr
+            self.assertNotEqual(enum_panic.returncode, 0, enum_panic_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", enum_panic_output)
+
 
 
 
@@ -1255,12 +1874,60 @@ edition = "2021"
 dep = {{ path = {json.dumps(str(dep))} }}
 ''')
             (app / "src/lib.rs").write_text(r'''
-use dep::Store;
+use dep::{EnumStore, Pix, Store};
 pub fn map_callback_return(store: &mut Store<u8>) {
     store.pixels_mut().for_each(|pixel| *pixel = {
         if (*pixel) == 0 { return; }
         *pixel
     });
+}
+pub fn map_enum_callback_return<P: Pix<Sub = u8>>(store: &mut EnumStore<P>) {
+    store.enum_pixels_mut().for_each(|(x, y, pixel)| *pixel = {
+        return;
+    });
+}
+
+pub struct LoopPx<'a, P: Pix> {
+    pixels: std::slice::IterMut<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for LoopPx<'a, P> {
+    type Item = (u32, u32, &'a mut P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let x = self.x;
+        let y = self.y;
+        self.x += 1;
+        self.pixels.next().map(|pixel| (x, y, pixel))
+    }
+}
+pub struct LoopStore<P: Pix> {
+    data: Vec<P::Sub>,
+    len: usize,
+    width: u32,
+}
+impl<P: Pix> LoopStore<P> {
+    fn pixel_slice_mut(&mut self) -> &mut [P] {
+        let len = self.len;
+        P::write_slice(&mut self.data[..len])
+    }
+    fn loop_pixels_mut(&mut self) -> LoopPx<'_, P> {
+        let width = self.width;
+        LoopPx { pixels: self.pixel_slice_mut().iter_mut(), x: 0, y: 0, width }
+    }
+}
+pub fn loop_slice_callback_return<P: Pix<Sub = u8>>(store: &mut LoopStore<P>) {
+    for (x, y, pixel) in store.loop_pixels_mut() {
+        *pixel = (|| *pixel)();
+    }
+}
+pub fn fill_unsupported<P: Pix<Sub = u8>>(store: &mut LoopStore<P>, value: P) {
+    store.pixel_slice_mut().fill((|| value)());
 }
 ''')
             port = root / "port"
@@ -1271,8 +1938,13 @@ pub fn map_callback_return(store: &mut Store<u8>) {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["map_callback_return"]["todo"], "early return from iterator closure")
+            self.assertEqual(items["map_enum_callback_return"]["todo"], "early return from iterator closure")
+            self.assertEqual(items["loop_slice_callback_return"]["todo"], "mutable projection captured by nested callback")
+            self.assertIsNotNone(items["fill_unsupported"]["todo"])
             generated = (port / "port.blood").read_text()
+            self.assertNotIn("BaCloneFrom_", generated)
             self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
+            self.assertNotIn("BaSliceView_BaTrait_dep_Pix_write_slice", generated)
             self.assertNotIn("std.Storable", generated)
 
 
@@ -1315,6 +1987,568 @@ pub fn map_ref_target(store: &mut Store<RefPix>) {
             generated = (port / "port.blood").read_text()
             self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
             self.assertNotIn("std.Storable", generated)
+
+
+DEP_RS = r'''
+pub trait Pix: Copy {
+    type Sub: Copy;
+    const WIDTH: u8;
+    fn read(items: &[Self::Sub]) -> &Self;
+    fn first(&self) -> Self::Sub;
+}
+impl Pix for u8 {
+    type Sub = u8;
+    const WIDTH: u8 = 1;
+    fn read(items: &[u8]) -> &Self { &items[0] }
+    fn first(&self) -> u8 { *self }
+}
+#[repr(C)]
+#[derive(Copy, Clone)]
+pub struct Pair(pub u8, pub u8);
+impl Pix for Pair {
+    type Sub = u8;
+    const WIDTH: u8 = 2;
+    fn read(items: &[u8]) -> &Self {
+        assert!(items.len() == 2);
+        assert!(items[0] != 99);
+        unsafe { &*(items.as_ptr() as *const Pair) }
+    }
+    fn first(&self) -> u8 { self.0 }
+}
+pub struct Px<'a, P: Pix> {
+    chunks: std::slice::ChunksExact<'a, P::Sub>,
+}
+impl<'a, P: Pix + 'a> Iterator for Px<'a, P> {
+    type Item = &'a P;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chunks.next().map(|v| P::read(v))
+    }
+}
+pub struct En<'a, P: Pix> {
+    pixels: Px<'a, P>,
+    x: u32,
+    y: u32,
+    width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for En<'a, P> {
+    type Item = (u32, u32, &'a P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        self.pixels.next().map(|p| (x, y, p))
+    }
+}
+pub struct EnSwap<'a, P: Pix> {
+    pixels: Px<'a, P>, x: u32, y: u32, width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnSwap<'a, P> {
+    type Item = (u32, u32, &'a P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width { self.x = 0; self.y += 1; }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        self.pixels.next().map(|p| (y, x, p))
+    }
+}
+pub struct EnDouble<'a, P: Pix> {
+    pixels: Px<'a, P>, x: u32, y: u32, width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnDouble<'a, P> {
+    type Item = (u32, u32, &'a P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width { self.x = 0; self.y += 1; }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        let _ = self.pixels.next();
+        self.pixels.next().map(|p| (x, y, p))
+    }
+}
+pub struct EnWriteWidth<'a, P: Pix> {
+    pixels: Px<'a, P>, x: u32, y: u32, width: u32,
+}
+impl<'a, P: Pix + 'a> Iterator for EnWriteWidth<'a, P> {
+    type Item = (u32, u32, &'a P);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width { self.x = 0; self.y += 1; }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        self.width += 0;
+        self.pixels.next().map(|p| (x, y, p))
+    }
+}
+pub struct Store<P: Pix> {
+    pub data: Vec<P::Sub>,
+    pub width: u32,
+    pub height: u32,
+}
+impl<P: Pix> Store<P> {
+    pub fn pixels(&self) -> Px<'_, P> {
+        Px { chunks: self.data.chunks_exact(P::WIDTH as usize) }
+    }
+    pub fn enumerate(&self) -> En<'_, P> {
+        En { pixels: self.pixels(), x: 0, y: 0, width: self.width }
+    }
+    pub fn enumerate_swap(&self) -> EnSwap<'_, P> {
+        EnSwap { pixels: self.pixels(), x: 0, y: 0, width: self.width }
+    }
+    pub fn enumerate_double(&self) -> EnDouble<'_, P> {
+        EnDouble { pixels: self.pixels(), x: 0, y: 0, width: self.width }
+    }
+    pub fn enumerate_write_width(&self) -> EnWriteWidth<'_, P> {
+        EnWriteWidth { pixels: self.pixels(), x: 0, y: 0, width: self.width }
+    }
+}
+
+pub struct En8<'a> {
+    pixels: Px<'a, u8>,
+    x: u8,
+    y: u8,
+    width: u8,
+}
+impl<'a> Iterator for En8<'a> {
+    type Item = (u8, u8, &'a u8);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.x >= self.width {
+            self.x = 0;
+            self.y += 1;
+        }
+        let (x, y) = (self.x, self.y);
+        self.x += 1;
+        self.pixels.next().map(|p| (x, y, p))
+    }
+}
+pub struct Store8 {
+    pub data: Vec<u8>,
+    pub width: u8,
+    pub y0: u8,
+}
+impl Store8 {
+    pub fn pixels(&self) -> Px<'_, u8> {
+        Px { chunks: self.data.chunks_exact(1) }
+    }
+    pub fn enumerate(&self) -> En8<'_> {
+        En8 { pixels: self.pixels(), x: 0, y: self.y0, width: self.width }
+    }
+}
+'''
+
+APP_RS = r'''
+use dep::{Pix, Store};
+
+pub fn scan<P: Pix<Sub = u8>>(store: &Store<P>, out: &mut Vec<(u32, u32, u8)>) {
+    for (x, y, pixel) in store.enumerate() {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan_u8(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
+    scan(store, out)
+}
+pub fn scan_u8_outer(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
+    scan_u8(store, out)
+}
+pub fn filtered<P: Pix<Sub = u8>>(store: &Store<P>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| p.first() >= threshold)
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
+pub fn filtered_u8(store: &Store<u8>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    filtered(store, threshold)
+}
+pub fn filtered_effect<P: Pix<Sub = u8>>(store: &Store<P>, log: &mut Vec<u8>) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| {
+            log.push(1);
+            p.first() != 0
+        })
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
+pub fn filtered_effect_u8(store: &Store<u8>, log: &mut Vec<u8>) -> Vec<(u32, u32, u8)> {
+    filtered_effect(store, log)
+}
+pub fn filtered_panic<P: Pix<Sub = u8>>(store: &Store<P>) -> Vec<(u32, u32, u8)> {
+    store.enumerate()
+        .filter(|&(_, _, p)| if p.first() == 9 { panic!("pred") } else { true })
+        .map(|(x, y, p)| if p.first() == 8 { panic!("map") } else { (x, y, p.first()) })
+        .collect()
+}
+pub fn filtered_swap(store: &Store<u8>, threshold: u8) -> Vec<(u32, u32, u8)> {
+    store.enumerate_swap()
+        .filter(|&(_, _, p)| p.first() >= threshold)
+        .map(|(x, y, p)| (x, y, p.first()))
+        .collect()
+}
+pub fn scan_swap(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
+    for (x, y, pixel) in store.enumerate_swap() {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan_double(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
+    for (x, y, pixel) in store.enumerate_double() {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan_write_width(store: &Store<u8>, out: &mut Vec<(u32, u32, u8)>) {
+    for (x, y, pixel) in store.enumerate_write_width() {
+        out.push((x, y, pixel.first()));
+    }
+}
+
+pub fn scan8(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate() {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan8_take(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate().take(1) {
+        out.push((x, y, pixel.first()));
+    }
+}
+pub fn scan8_break(store: &dep::Store8, out: &mut Vec<(u8, u8, u8)>) {
+    for (x, y, pixel) in store.enumerate() {
+        out.push((x, y, pixel.first()));
+        break;
+    }
+}
+'''
+
+ORACLE_RS = r'''
+use dep::{Pair, Pix, Store};
+
+fn blood_vec(data: &[u8]) -> String {
+    data.iter().map(|value| format!("{value}u8")).collect::<Vec<_>>().join(", ")
+}
+fn print_out<P: Pix<Sub = u8>>(label: &str, store: &Store<P>) {
+    let mut out = Vec::new();
+    app::scan(store, &mut out);
+    println!("    assert {label}.len() == {}u64", out.len());
+    for (index, (x, y, value)) in out.iter().enumerate() {
+        println!("    assert {label}[{index}] == ({x}u32, {y}u32, {value}u8)");
+    }
+}
+fn print_u8_case(case: usize, width: u32, height: u32, data: &[u8]) {
+    let store: Store<u8> = Store { data: data.to_vec(), width, height };
+    println!("    let input{case} = Ext_dep__Store<u8, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    println!("    let direct{case}: Vec<(u32, u32, u8)> = []");
+    println!("    scan<u8>(input{case}, mut direct{case})");
+    print_out(&format!("direct{case}"), &store);
+    println!("    let instanced{case}: Vec<(u32, u32, u8)> = []");
+    println!("    scan__u8(input{case}, mut instanced{case})");
+    print_out(&format!("instanced{case}"), &store);
+    println!("    let caller{case}: Vec<(u32, u32, u8)> = []");
+    println!("    scan_u8(input{case}, mut caller{case})");
+    print_out(&format!("caller{case}"), &store);
+    println!("    let outer{case}: Vec<(u32, u32, u8)> = []");
+    println!("    scan_u8_outer(input{case}, mut outer{case})");
+    print_out(&format!("outer{case}"), &store);
+}
+fn print_pair_case(case: usize, width: u32, height: u32, data: &[u8]) {
+    let store: Store<Pair> = Store { data: data.to_vec(), width, height };
+    println!("    let pair_input{case} = Ext_dep__Store<Pair, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    println!("    let pair_out{case}: Vec<(u32, u32, u8)> = []");
+    println!("    scan<Pair>(pair_input{case}, mut pair_out{case})");
+    print_out(&format!("pair_out{case}"), &store);
+}
+
+fn print_vec(label: &str, values: &[(u32, u32, u8)]) {
+    println!("    assert {label}.len() == {}u64", values.len());
+    for (index, (x, y, value)) in values.iter().enumerate() {
+        println!("    assert {label}[{index}] == ({x}u32, {y}u32, {value}u8)");
+    }
+}
+fn print_filtered_case(case: usize, width: u32, height: u32, threshold: u8, data: &[u8]) {
+    let store: Store<u8> = Store { data: data.to_vec(), width, height };
+    let expected = app::filtered(&store, threshold);
+    println!("    let filter_input{case} = Ext_dep__Store<u8, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    println!("    let filter_direct{case} = filtered<u8>(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_direct{case}"), &expected);
+    println!("    let filter_instance{case} = filtered__u8(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_instance{case}"), &expected);
+    println!("    let filter_caller{case} = filtered_u8(filter_input{case}, {threshold}u8)");
+    print_vec(&format!("filter_caller{case}"), &expected);
+}
+fn print_effect_case(case: usize, width: u32, height: u32, data: &[u8]) {
+    let store: Store<u8> = Store { data: data.to_vec(), width, height };
+    let mut rust_log = Vec::new();
+    let expected = app::filtered_effect(&store, &mut rust_log);
+    println!("    let effect_input{case} = Ext_dep__Store<u8, u8> {{ data: [{}], width: {width}u32, height: {height}u32 }}", blood_vec(data));
+    for flavor in ["direct", "instance", "caller"] {
+        println!("    let {flavor}_log{case}: Vec<u8> = []");
+        let call = match flavor {
+            "direct" => "filtered_effect<u8>",
+            "instance" => "filtered_effect__u8",
+            _ => "filtered_effect_u8",
+        };
+        println!("    let {flavor}_out{case} = {call}(effect_input{case}, mut {flavor}_log{case})");
+        print_vec(&format!("{flavor}_out{case}"), &expected);
+        println!("    assert {flavor}_log{case}.len() == {}u64", rust_log.len());
+        for (index, value) in rust_log.iter().enumerate() {
+            println!("    assert {flavor}_log{case}[{index}] == {value}u8");
+        }
+    }
+}
+fn main() {
+    println!("namespace baport");
+    println!("test \u{22}enumerated chunk cursor coordinates\u{22} {{");
+    for (case, width, height, data) in [
+        (0usize, 0u32, 0u32, &[][..]),
+        (1, 2, 2, &[5u8, 6, 7, 8, 9][..]),
+        (2, 0, 3, &[4u8, 5][..]),
+        (3, 1, 4, &[3u8, 1, 4, 1][..]),
+        (4, 3, 1, &[8u8, 7, 6, 5][..]),
+    ] {
+        print_u8_case(case, width, height, data);
+    }
+    for (case, width, height, data) in [
+        (0usize, 2u32, 2u32, &[10u8, 11, 12, 13, 14, 15, 16, 17][..]),
+        (1, 0, 1, &[20u8, 21, 22, 23][..]),
+        (2, 1, 3, &[30u8, 31, 32, 33, 34, 35][..]),
+    ] {
+        print_pair_case(case, width, height, data);
+    }
+    for (case, width, height, threshold, data) in [
+        (0usize, 2u32, 2u32, 6u8, &[5u8, 6, 7, 8, 9][..]),
+        (1, 0, 3, 5u8, &[4u8, 5][..]),
+        (2, 3, 2, 8u8, &[8u8, 7, 9, 2, 10, 1][..]),
+        (3, 1, 4, 10u8, &[3u8, 1, 4, 1][..]),
+    ] {
+        print_filtered_case(case, width, height, threshold, data);
+    }
+    print_effect_case(0, 2, 2, &[0u8, 3, 0, 4, 5]);
+    print_effect_case(1, 0, 2, &[7u8, 8]);
+    println!("}}");
+
+    for data in [vec![1u8, 9], vec![1u8, 8]] {
+        let store: Store<u8> = Store { data, width: 1, height: 2 };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            app::filtered_panic(&store)
+        })).is_err());
+    }
+
+    let mut out = Vec::new();
+    let store: Store<Pair> = Store { data: vec![1u8, 2, 99, 4], width: 1, height: 2 };
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        app::scan::<Pair>(&store, &mut out)
+    })).is_err());
+    assert_eq!(out, vec![(0, 0, 1)]);
+    for (len, y0) in [(1usize, 255u8), (256, 0)] {
+        let store = dep::Store8 { data: vec![7u8; len], width: 1, y0 };
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut out = Vec::new();
+            app::scan8(&store, &mut out);
+        })).is_err());
+    }
+    for len in [1usize, 256] {
+        let store = dep::Store8 { data: vec![7u8; len], width: 1, y0: 255 };
+        let mut out = Vec::new();
+        app::scan8_take(&store, &mut out);
+        assert_eq!(out.len(), 1);
+        let mut out = Vec::new();
+        app::scan8_break(&store, &mut out);
+        assert_eq!(out.len(), 1);
+    }
+
+}
+'''
+
+WITNESSES = r'''
+@derive(Copy)
+struct Pair { first: u8, second: u8 }
+impl BaTrait_dep_Pix<u8> for u8 {
+    fn WIDTH() -> u8 { 1u8 }
+    fn read(data: [u8]) -> Self {
+        assert data.len() == 1
+        data[0]
+    }
+    fn first(value: Self) -> u8 { value }
+}
+impl BaTrait_dep_Pix<u8> for Pair {
+    fn WIDTH() -> u8 { 2u8 }
+    fn read(data: [u8]) -> Self {
+        assert data.len() == 2
+        assert data[0] != 99u8
+        Pair { first: data[0], second: data[1] }
+    }
+    fn first(value: Self) -> u8 { value.first }
+}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class EnumeratedChunkCursor(unittest.TestCase):
+    def test_enumerated_chunk_cursor_matches_rust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dep = root / "dep"
+            app = root / "app"
+            (dep / "src").mkdir(parents=True)
+            (app / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('''[package]
+name = "dep"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+''')
+            (dep / "src/lib.rs").write_text(DEP_RS)
+            (app / "Cargo.toml").write_text('''[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+[workspace]
+[dependencies]
+dep = { path = "../dep" }
+''')
+            (app / "src/lib.rs").write_text(APP_RS)
+            (app / "src/main.rs").write_text(ORACLE_RS)
+            oracle = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],
+                cwd=app, capture_output=True, text=True,
+            )
+            self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, app / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(functions["scan"]["todo"])
+            self.assertIsNone(functions["scan_u8"]["todo"])
+            self.assertIsNone(functions["scan_u8_outer"]["todo"])
+            self.assertIsNone(functions["filtered"]["todo"])
+            self.assertIsNone(functions["filtered_u8"]["todo"])
+            self.assertIsNone(functions["filtered_effect"]["todo"])
+            self.assertIsNone(functions["filtered_effect_u8"]["todo"])
+            self.assertIsNone(functions["filtered_panic"]["todo"])
+            self.assertIsNotNone(functions["filtered_swap"]["todo"])
+            self.assertIsNotNone(functions["scan_swap"]["todo"])
+            self.assertIsNotNone(functions["scan_double"]["todo"])
+            self.assertIsNotNone(functions["scan_write_width"]["todo"])
+            self.assertIsNone(functions["scan8"]["todo"])
+            self.assertIsNone(functions["scan8_take"]["todo"])
+            self.assertIsNone(functions["scan8_break"]["todo"])
+            instances = {item["name"]: item for item in report["instances"]}
+            self.assertIn("scan__u8", instances)
+            self.assertIsNone(instances["scan__u8"]["todo"])
+            self.assertIn("filtered__u8", instances)
+            self.assertIsNone(instances["filtered__u8"]["todo"])
+            self.assertIn("filtered_effect__u8", instances)
+            self.assertIsNone(instances["filtered_effect__u8"]["todo"])
+            generated = (port / "port.blood").read_text()
+            self.assertIn("let baGridX: u32 = 0u32", generated)
+            self.assertIn("BaTrait_dep_Pix.read<P>(baChunk)", generated)
+            function_body = generated[generated.index("pub fn scan<"):]
+            conversion = function_body.index("BaTrait_dep_Pix.read<P>(baChunk)")
+            increment = function_body.index("baGridX = baGridX + 1u32")
+            self.assertLess(increment, conversion)
+
+            blood = generated + WITNESSES
+            (port / "port.blood").write_text(blood)
+            (port / "enumerated_test.blood").write_text(oracle.stdout)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            verdict = json.loads(check.stdout)
+            self.assertTrue(verdict["ok"])
+            self.assertEqual(verdict["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "test", "enumerated_test.blood", "--engine", "native", "--db", root / "native.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            output = native.stdout + native.stderr
+            self.assertEqual(native.returncode, 0, output[-2500:])
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+            (port / "conversion_panic_test.blood").write_text('''namespace baport
+test "conversion panic before second body" {
+    let input = Ext_dep__Store<Pair, u8> { data: [1u8, 2u8, 99u8, 4u8], width: 1u32, height: 2u32 }
+    let out: Vec<(u32, u32, u8)> = []
+    scan<Pair>(input, mut out)
+}
+''')
+            trapped = subprocess.run(
+                ["blood", "test", "conversion_panic_test.blood", "--engine", "native", "--db", root / "panic.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            panic_output = trapped.stdout + trapped.stderr
+            self.assertNotEqual(trapped.returncode, 0, panic_output)
+            self.assertIn("blood trap:", panic_output)
+
+            for name, data in [
+                ("predicate panic after conversion", "[1u8, 9u8]"),
+                ("mapper panic after successful predicate", "[1u8, 8u8]"),
+            ]:
+                body = (
+                    'namespace baport\n'
+                    + f'test "{name}" {{\n'
+                    + f'    let input = Ext_dep__Store<u8, u8> {{ data: {data}, width: 1u32, height: 2u32 }}\n'
+                    + '    let _ = filtered_panic<u8>(input)\n'
+                    + '}\n'
+                )
+                (port / "callback_panic_test.blood").write_text(body)
+                trapped = subprocess.run(
+                    ["blood", "test", "callback_panic_test.blood", "--engine", "native", "--db", root / ("cb" + str(len(name)) + ".db")],
+                    cwd=port, env=env, capture_output=True, text=True,
+                )
+                callback_output = trapped.stdout + trapped.stderr
+                self.assertNotEqual(trapped.returncode, 0, (name, callback_output))
+                self.assertIn("blood trap:", callback_output)
+
+            data256 = "[" + ", ".join(["7u8"] * 256) + "]"
+            for name, data, y0 in [
+                ("final coordinate overflow after one item", "[7u8]", 255),
+                ("final coordinate overflow after 256 items", data256, 0),
+            ]:
+                body = (
+                    'namespace baport\n'
+                    + f'test "{name}" {{\n'
+                    + f'    let input = Ext_dep__Store8 {{ data: {data}, width: 1u8, y0: {y0}u8 }}\n'
+                    + '    let out: Vec<(u8, u8, u8)> = []\n'
+                    + '    scan8(input, mut out)\n'
+                    + '}\n'
+                )
+                (port / "coordinate_overflow_test.blood").write_text(body)
+                trapped = subprocess.run(
+                    ["blood", "test", "coordinate_overflow_test.blood", "--engine", "native", "--db", root / ("coord" + str(len(name)) + ".db")],
+                    cwd=port, env=env, capture_output=True, text=True,
+                )
+                coordinate_output = trapped.stdout + trapped.stderr
+                self.assertNotEqual(trapped.returncode, 0, (name, coordinate_output))
+                self.assertIn("blood trap:", coordinate_output)
+
+            early_body = (
+                'namespace baport\n'
+                'test "take and break stop before final coordinate overflow" {\n'
+                '    let input = Ext_dep__Store8 { data: [7u8], width: 1u8, y0: 255u8 }\n'
+                '    let taken: Vec<(u8, u8, u8)> = []\n'
+                '    scan8_take(input, mut taken)\n'
+                '    assert taken.len() == 1u64\n'
+                '    assert taken[0] == (0u8, 255u8, 7u8)\n'
+                '    let stopped: Vec<(u8, u8, u8)> = []\n'
+                '    scan8_break(input, mut stopped)\n'
+                '    assert stopped.len() == 1u64\n'
+                '    assert stopped[0] == (0u8, 255u8, 7u8)\n'
+                '}\n'
+            )
+            (port / "coordinate_early_test.blood").write_text(early_body)
+            early = subprocess.run(
+                ["blood", "test", "coordinate_early_test.blood", "--engine", "native", "--db", root / "early.db"],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            early_output = early.stdout + early.stderr
+            self.assertEqual(early.returncode, 0, early_output[-2500:])
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", early_output)
+
+
 
 
 if __name__ == "__main__":

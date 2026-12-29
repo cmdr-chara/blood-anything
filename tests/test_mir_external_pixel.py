@@ -238,17 +238,28 @@ class MirExternalPixel(unittest.TestCase):
             self.assertIn("BaTrait_dep_Pix", blood)
             self.assertIn("impl BaTrait_std_ops_Deref<[u8]> for Vec<u8>", blood)
 
-            ub_port = root / "ubport"
-            ub_env = os.environ.copy()
-            ub_env["RUSTFLAGS"] = "-Zub-checks=yes"
-            subprocess.run(
-                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
-                 str(root / "app/Cargo.toml"), str(ub_port), "--rustc"],
-                cwd=ROOT, check=True, capture_output=True, timeout=600, env=ub_env,
+            driver = ROOT / "skills/blood-anything/rustc/target/debug" / (
+                "ba-rustc.exe" if os.name == "nt" else "ba-rustc"
             )
-            ub_report = json.loads((ub_port / "translation.json").read_text())
-            ub_functions = {item["name"]: item for item in ub_report["functions"]}
-            self.assertIsNone(ub_functions["readgeneric"]["todo"])
+            built = driver.stat().st_mtime_ns
+            with (root / "app/src/lib.rs").open("a") as app:
+                app.write('\n#[cfg(target_probe)] pub fn flag_seen() -> bool { true }\n')
+            for variable, separator in [("RUSTFLAGS", " "), ("CARGO_ENCODED_RUSTFLAGS", "\x1f")]:
+                with self.subTest(variable=variable):
+                    ub_port = root / variable
+                    ub_env = os.environ.copy()
+                    ub_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
+                    ub_env[variable] = separator.join(["-Zub-checks=yes", "--cfg=target_probe"])
+                    subprocess.run(
+                        ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                         str(root / "app/Cargo.toml"), str(ub_port), "--rustc"],
+                        cwd=ROOT, check=True, capture_output=True, timeout=600, env=ub_env,
+                    )
+                    ub_report = json.loads((ub_port / "translation.json").read_text())
+                    ub_functions = {item["name"]: item for item in ub_report["functions"]}
+                    self.assertIsNone(ub_functions["readgeneric"]["todo"])
+                    self.assertIsNone(ub_functions["flag_seen"]["todo"])
+                    self.assertEqual(driver.stat().st_mtime_ns, built)
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"],
                 cwd=root / "app", check=True, capture_output=True, text=True, timeout=300,

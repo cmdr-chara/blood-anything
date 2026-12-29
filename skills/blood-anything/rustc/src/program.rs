@@ -182,10 +182,15 @@ pub struct Function<'tcx> {
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
+    pub callback_builder: Option<crate::lower::CallbackBuilder<'tcx>>,
+    pub field_dispatch: Option<crate::lower::FieldDispatch>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
+    pub shared_write: Option<crate::lower::SharedWrite>,
+    pub field_take: Option<crate::lower::FieldTake>,
+    pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
@@ -1644,6 +1649,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
         }
         match expr.kind {
             hir::ExprKind::MethodCall(_, receiver, args, _) => {
+                // An inherent method can borrow a generic writer even if
+                // the caller never invokes any of its methods directly.
+                if let [arg] = args
+                    && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && method.is_local()
+                    && self.tcx.trait_of_assoc(method).is_none()
+                    && let Some((owner, param, _)) = mutable_object_argument(self.check, arg)
+                {
+                    self.uses.insert((owner, param.index));
+                }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
@@ -2035,6 +2050,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    if crate::lower::is_size_of(self.tcx, method)
+                        && let Some(target) = args.skip_binder().types().next()
+                        && let ty::Alias(_, alias) = target.kind()
+                        && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                        && alias.args.len() == 1
+                        && let ty::Param(param) = alias.args.type_at(0).kind()
+                    {
+                        self.uses.insert((self.tcx.parent(def_id), param.index));
+                    }
                     if method.is_local()
                         && let [arg] = call_args
                         && let Some((owner, param, _)) = mutable_object_argument(self.check, arg)
@@ -4560,9 +4584,20 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
-            if index < 2 && let Some(hook) = &self.hook_dispatch {
-                self.params.push((name, hook.input(types, index)));
-                self.effects.mutable.insert(1);
+            if let Some(dispatch) = &self.field_dispatch
+                && let Some((input, exclusive)) = dispatch.argument(types, index)
+            {
+                self.params.push((name, input));
+                if exclusive {
+                    self.effects.mutable.insert(index);
+                }
+                continue;
+            }
+            if let Some(hook) = &self.hook_dispatch
+                && (hook.first()..hook.first()+2).contains(&index)
+            {
+                self.params.push((name, hook.input(types, index - hook.first())));
+                self.effects.mutable.insert(hook.first() + 1);
                 self.erased_borrows = true;
                 continue;
             }
@@ -4651,6 +4686,22 @@ impl<'tcx> Function<'tcx> {
                 self.params.push((name, mapped));
                 self.effects.mutable.insert(index);
                 self.cell_setter = Some(setter);
+                continue;
+            }
+            if index == 0 && sig.output().is_unit()
+                && let Some(write) = crate::lower::SharedWrite::prove(types, body)
+            {
+                self.params.push((name, write.path.input(types)));
+                if write.exclusive() {
+                    self.effects.mutable.insert(index);
+                }
+                self.erased_borrows = true;
+                self.shared_write = Some(write);
+                continue;
+            }
+            if index == 1 && let Some(write) = &self.shared_write && write.linear() {
+                self.params.push((name, write.value_type(types)));
+                self.owned.insert(index);
                 continue;
             }
             if index == 0
@@ -4809,7 +4860,7 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
-                    Err(_) if let Some(owner) = crate::lower::ThreadOwner::prove(types, body, index, ty) => {
+                    _ if let Some(owner) = crate::lower::ThreadOwner::prove(types, body, index, ty) => {
                         let mapped = owner.input(types);
                         self.thread_owner = Some(owner);
                         mapped
@@ -4862,6 +4913,62 @@ impl<'tcx> Function<'tcx> {
                         self.mutable_virtual_calls.extend(sites.into_iter().map(|site| (site, owner)));
                         self.erased_borrows = true;
                         parameter
+                    }
+                    ref mapped if index == 0
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        // A validated partial view can already expose the immutable
+                        // pointee. Keep that ABI for its existing callers.
+                        && !(mapped.is_ok() && types.rc_target(sig.output().peel_refs()).is_some()
+                            && types.snapshot_ref(sig.output()))
+                        && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
+                    {
+                        self.erased_borrows = true;
+                        self.params.push((name, read.path.input(types)));
+                        self.shared_read = Some(read);
+                        continue;
+                    }
+                    Err(_) if index == 0 && sig.output().is_unit()
+                        && let Some(builder) = crate::lower::CallbackBuilder::prove(types, body, ty) =>
+                    {
+                        self.erased_borrows = true;
+                        let input = builder.input(types);
+                        self.callback_builder = Some(builder);
+                        input
+                    }
+                    // A forwarder can still map its input to a partial view
+                    // even when the actual take requires a live host place.
+                    ref mapped if index == 0
+                        && matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(take) = crate::lower::FieldTake::prove(types, body, sig.output(), mapped.is_ok()) =>
+                    {
+                        self.erased_borrows = true;
+                        let input = take.input(types);
+                        self.field_take = Some(take);
+                        input
+                    }
+                    // Let the Copy retry choose an existing bound callback before
+                    // changing a partial receiver into a projection witness.
+                    ref mapped if index == 0 && !self.copy_relaxed
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(dispatch) = crate::lower::FieldDispatch::prove(types, body, ty, sig.output()) =>
+                    {
+                        self.erased_borrows = true;
+                        let input = dispatch.input(types);
+                        self.field_dispatch = Some(dispatch);
+                        input
+                    }
+                    ref mapped if index == 0
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(slots) = crate::lower::RcSlots::prove_fields(types, body, ty) =>
+                    {
+                        if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                            self.effects.mutable.insert(index);
+                        }
+                        self.erased_borrows = true;
+                        self.params.push((name, slots.input(types)));
+                        self.rc_slots = Some(slots);
+                        continue;
                     }
                     Ok(mapped) => mapped,
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
@@ -4966,11 +5073,26 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if self.field_dispatch.is_some() {
+            self.error_value = result_parts(tcx, output).is_some();
+            self.output = types.blood(output)?;
+            return Ok(());
+        }
+        if let Some(take) = &self.field_take {
+            self.output = take.output(types)?;
+            return Ok(());
+        }
+        if let Some(read) = &self.shared_read {
+            self.error_value = result_parts(tcx, output).is_some();
+            self.output = read.output(types)?;
+            return Ok(());
+        }
         if let Some(constructor) = &self.dynamic_output {
             self.output = constructor.output(types);
             return Ok(());
         }
         if let Some(field) = &self.dynamic_field {
+            self.error_value = result_parts(tcx, output).is_some();
             self.output = field.output(types)?;
             return Ok(());
         }
@@ -5045,7 +5167,9 @@ impl<'tcx> Function<'tcx> {
                 return Err("owned snapshot of borrowed parameter".into());
             }
         }
-        if let Some(view) = &self.field_slice && view_loan.is_none() {
+        if let Some(view) = &self.field_slice && view_loan.is_none()
+            && !matches!(view.result, field_slice::ViewResult::Mutation)
+        {
             self.shared_view_input = Some(0);
             self.error_value = view.fallible();
             self.output = view.output_type(types, output)?;
@@ -7098,6 +7222,16 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(write) = &self.functions[&key].shared_write {
+            lower.shared_write_body(body, write)
+        } else if let Some(builder) = &self.functions[&key].callback_builder {
+            lower.callback_builder_body(body, builder)
+        } else if let Some(dispatch) = &self.functions[&key].field_dispatch {
+            lower.field_dispatch_body(body, dispatch)
+        } else if let Some(take) = &self.functions[&key].field_take {
+            lower.field_take_body(body, take)
+        } else if let Some(read) = &self.functions[&key].shared_read {
+            lower.shared_read_body(body, read)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {
             lower.dynamic_output_body(body, constructor)
         } else if let Some(field) = &self.functions[&key].dynamic_field {
@@ -7136,7 +7270,7 @@ impl<'tcx> Program<'tcx> {
             let function = &self.functions[&key];
             read.render(&function.params[0].0, function.error.as_deref())
         } else if let Some(read) = self.types.field_summary(body) {
-            Ok(read.render(&self.functions[&key].params[0].0))
+            read.render(&self.functions[&key].params[0].0, |expr| lower.expr(expr))
         } else if self.functions[&key].loan_projection.is_none()
             && let Ok(sig) = normalized_signature(self.types.tcx, key)
             && let Some((field, _)) = self.types.nested_view_getter(body, sig.output())
@@ -11175,6 +11309,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         if dispatch_ty.has_non_region_param() {
                             supported = false;
                             break;
+                        }
+                        if operation.method == assoc {
+                            let Some(bytes) = crate::lower::layout_bytes(tcx, dispatch_ty) else {
+                                supported = false;
+                                break;
+                            };
+                            methods.push(format!("fn {}() -> u64 {{ {bytes}u64 }}", operation.name));
+                            continue;
                         }
                         let Some(method_trait) = tcx.trait_of_assoc(operation.method) else {
                             supported = false;

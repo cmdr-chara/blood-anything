@@ -7,7 +7,7 @@ import subprocess
 import tempfile
 import unittest
 
-from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
+from test_imageproc_mir_oracle import CLI, I32_NUM_CAST, IMAGEPROC, ROOT, installed
 
 
 COLOR = "Ext_image__metadata__cicp__CicpRgb { primaries: Ext_image__metadata__CicpColorPrimaries.SRgb, transfer: Ext_image__metadata__CicpTransferCharacteristics.Bt709, luminance: Ext_image__metadata__cicp__DerivedLuminance.Constant }"
@@ -150,18 +150,19 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 
             test_lines = [
                 "namespace baport",
-                "impl BaTrait_num_NumCast for i32 {",
-                "    fn baNumCastFromUsize(arg0: u64) -> Option<i32> {",
-                "        if arg0 < 2147483648u64 { Option<i32>.Some(arg0.to_i32()) } else { Option<i32>.None }",
-                "    }",
-                "}",
+                I32_NUM_CAST,
                 "impl BaTrait_num_NumCast for u64 {",
+                "    fn baNumCastFromF64(arg0: f64) -> Option<u64> {",
+                "        if arg0 > -1.0f64 && arg0 < 18446744073709551616.0f64 {",
+                "            Option<u64>.Some(arg0.to_u64())",
+                "        } else { Option<u64>.None }",
+                "    }",
                 "    fn baNumCastFromUsize(arg0: u64) -> Option<u64> { Option<u64>.Some(arg0) }",
                 "}",
             ]
             for name, (width, height, data) in cases.items():
                 test_lines.extend([
-                    f"fn {name}_image() -> Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{",
+                    f"priv fn {name}_image() -> Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{",
                     "    Ext_image__ImageBuffer {",
                     f"        width: {width}u32, height: {height}u32, _phantom: (), color: {COLOR},",
                     f"        data: {data_literal(data)}",

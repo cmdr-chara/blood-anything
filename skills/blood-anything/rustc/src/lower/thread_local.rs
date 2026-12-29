@@ -1,4 +1,5 @@
 mod access;
+mod deferred;
 mod owner;
 mod record;
 pub(crate) use owner::{ThreadLoad, ThreadOwner};

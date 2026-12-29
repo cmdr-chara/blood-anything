@@ -2990,7 +2990,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             self.check.expr_ty(bound) == self.tcx.types.usize
                 && self.check.expr_adjustments(input).is_empty()
-                && (self.expr_local(input).is_some() || matches!(input.kind, E::Lit(_)))
+                && (self.expr_local(input).is_some()
+                    || matches!(input.kind, E::Lit(_))
+                    || matches!(input.kind, E::Field(base, _)
+                        if self.expr_local(base).is_some()
+                            && self.check.expr_adjustments(base).is_empty()
+                            && matches!(self.check.expr_ty(base).kind(), ty::Adt(def, _)
+                                if def.did().is_local() && def.is_struct())
+                            && !self.program.types.is_partial_view(self.check.expr_ty(base))))
         })
     }
 
@@ -3138,6 +3145,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
+        let snapshot_conversion = self.snapshot_slice_conversions.contains(&e.hir_id);
         // The receiver itself can be an anonymous projection when calls
         // are chained. Check it before deriving witness parameter names.
         if site.types().any(|arg| crate::types::contains_opaque_trait_return(tcx, arg)) {
@@ -4698,7 +4706,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && method_name == "deref";
         let view_row = if slice_loan {
             " from { arg0 }"
-        } else if shared_slice_output || deref_view {
+        } else if shared_slice_output || deref_view || snapshot_conversion {
             let [input] = declared.inputs() else {
                 return Err("ambiguous trait view provenance".into());
             };
@@ -4707,10 +4715,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             // Reinterpreting a slice of T as bytes needs a representation
             // guarantee which an unconstrained Blood witness cannot provide.
-            if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
-                if region == out && (deref_view || target == source
-                    || method_has_receiver && source == tcx.types.self_param
-                        && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
+            if !snapshot_conversion
+                && !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
+                    if region == out && (deref_view || target == source
+                        || method_has_receiver && source == tcx.types.self_param
+                            && matches!(args, [receiver] if self.shared_field_view(method, receiver, target)))) {
                 return Err("unproven trait slice conversion".into());
             }
             " from { arg0 }"

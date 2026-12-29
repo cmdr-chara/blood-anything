@@ -460,7 +460,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // admitted iterator/captures carry no mutable or destructor state whose
     // drop order this shortcut could skip. This proof is needed only because
     // Blood has no closure-local early exit.
-    fn directly_propagated_result(&self, hir_id: hir::HirId) -> bool {
+    pub(super) fn directly_propagated_result(&self, hir_id: hir::HirId) -> bool {
         let mut parents = self.tcx.hir_parent_iter(hir_id);
         let Some((_, hir::Node::Expr(branch_call))) = parents.next() else {
             return false;
@@ -2638,6 +2638,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             source.to_string(),
             SealedPosition {
                 ordinal: positional.ordinal.clone(),
+                len: positional.len,
                 construction_len: steps.len() + 1,
             },
         );
@@ -2957,6 +2958,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         item: &mut String,
         prefer_indexed: bool,
     ) -> Result<(String, bool), String> {
+        if self.enumerated_chunk_candidate(x) {
+            // Row-major chunk cursors are finite positional sources. Prove the
+            // factory and transition once at the innermost end of an adapter
+            // chain, then let ordinary filter/map/terminal logic compose the
+            // per-item steps in pull order.
+            let mut chunk_setup = Vec::new();
+            let mut chunk_steps = Vec::new();
+            let mut chunk_item = item.clone();
+            if let Ok(range) = self.mapped_chunks(x, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                setup.extend(chunk_setup);
+                steps.extend(chunk_steps);
+                *item = chunk_item;
+                return Ok((range, false));
+            }
+        }
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
             && self.lazy_iterators.contains_key(&key)
@@ -7788,7 +7804,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         self.closure_result_value = previous_cr;
         self.hash_reduce = 0;
-        let (source, indexable) = pipelined?;
+        let (mut source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
         if let ("position" | "rposition", [f]) = (name, args) {
             if let E::Closure(closure) = f.kind {
@@ -8653,7 +8669,38 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     let mapped_text = (named && crate::types::shared_str(element))
                         || matches!(mapper.and_then(|f| self.text_callback(f)),
                             Some(TextCallback::Trim | TextCallback::Copy));
-                    if scalar {
+                    // A slice iterator mapped one-to-one has a trusted exact
+                    // length. Rust collects these rows with no spare capacity,
+                    // which is observable after Vec::into_flattened.
+                    if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        && self.program.types.global_allocator(args)
+                        && let ty::Array(lane, _) = element.kind()
+                        && scalar_default(*lane).is_some()
+                        && !wide_int(*lane)
+                        && let Some(zero) = self.plain_default(element)
+                        && mapper.is_some()
+                        && let E::MethodCall(_, iter, _, _) = recv.kind
+                        && let E::MethodCall(_, _, [], _) = iter.kind
+                        && self.check.type_dependent_def_id(iter.hir_id)
+                            .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+                        && opaque_loop.is_none()
+                    {
+                        // Chunk iterators loop over indices, so their exact
+                        // length belongs to the cursor, not the Blood range.
+                        let len = if let Some(cursor) = self.sealed_positions.get(&source) {
+                            cursor.len.clone()
+                        } else {
+                            let input = self.unique_local(format!("baCollectInput{n}"));
+                            setup.push(format!("let {input} = {source}"));
+                            source = input;
+                            format!("{source}.len()")
+                        };
+                        let row = self.ty(element)?;
+                        let seed = self.unique_local(format!("baRows{n}"));
+                        setup.push(format!("let {seed} = Vec.filled<{row}>({len}, {zero})"));
+                        setup.push(format!("{seed}.clear()"));
+                        (format!("move {seed}"), format!("{acc}.push(move {item})"))
+                    } else if scalar {
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if mapped_text {
                         ("[]".into(), format!("{acc}.push(move {item})"))
@@ -9635,6 +9682,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             }
             setup.push(format!("for {binder} in {source} {body}"));
             return Ok(block(&setup));
+        }
+        if let Some(code) = self.mutable_projected_for_loop(head, source, field.pat, some.body)? {
+            return Ok(code);
         }
         let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
         let mut item = binder.clone();
@@ -11004,7 +11054,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                             let mut chunk_setup = Vec::new();
                             let mut chunk_steps = Vec::new();
                             let mut chunk_item = binder.clone();
-                            if let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item) {
+                            if !self.enumerated_chunk_candidate(other)
+                                && let Ok(chunk_len) = self.chunk_loop(other, &mut chunk_setup, &mut chunk_steps, &mut chunk_item)
+                            {
                                 setup.extend(chunk_setup);
                                 setup.extend(place_setup);
                                 steps.extend(chunk_steps);

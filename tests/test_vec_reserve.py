@@ -113,6 +113,65 @@ pub fn index_overflow() {
 }
 '''
 
+FALLIBLE = r'''
+use std::collections::TryReserveError;
+pub fn allocate<T>(n: usize, calls: &mut u32) -> Result<Vec<T>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact({ *calls += 1; n + v.len() })?;
+    Ok(v)
+}
+pub fn words(n: usize, calls: &mut u32) -> Result<Vec<u32>, TryReserveError> {
+    allocate(n, calls)
+}
+pub fn indirect(n: usize, calls: &mut u32) -> Result<Vec<u32>, TryReserveError> {
+    words(n, calls)
+}
+pub fn stale(n: usize) -> Result<Vec<u32>, TryReserveError> {
+    let mut v = Vec::new();
+    v.push(1);
+    v.try_reserve_exact(n)?;
+    Ok(v)
+}
+pub fn non_scalar(n: usize) -> Result<Vec<String>, TryReserveError> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n)?;
+    Ok(v)
+}
+pub fn ignored(n: usize) -> Vec<u32> {
+    let mut v = Vec::new();
+    let _ = v.try_reserve_exact(n);
+    v
+}
+'''
+
+FALLIBLE_MAIN = r'''
+fn main() {
+    for n in [0, 1, 7, 32, usize::MAX / 4, usize::MAX] {
+        let mut calls = 0;
+        let result = indirect(n, &mut calls);
+        let capacity = result.map(|v| { assert!(v.is_empty()); v.capacity() }).unwrap_or(0);
+        println!("{n} {calls} {capacity}");
+    }
+}
+'''
+
+RESERVE_PROVIDER = r'''
+namespace baport
+layer Reserve: BaVecReserve_u32 {
+    fn exact(mut source: Vec<u32>, size: u64, align: u64, additional: u64) -> std.Result<(), Ext_std__collections__TryReserveError> {
+        assert size == 4 && align == 4
+        assert source.len() == 0 && source.cap() == 0
+        if additional > 2305843009213693951u64 {
+            return .Err(Ext_std__collections__TryReserveError { kind: .CapacityOverflow })
+        }
+        let items = std.buf.filled<u32>(additional, 0u32)
+        items.truncate(0)
+        source = std.Vec<u32> { items: items }
+        .Ok(())
+    }
+}
+'''
+
 NEGATIVE = r'''
 #![feature(allocator_api)]
 
@@ -195,6 +254,52 @@ def blood_run(arguments, cwd, env):
 
 @unittest.skipUnless(installed(), "requires Blood, cargo and the pinned rustc-dev nightly")
 class VecReserve(unittest.TestCase):
+    def test_fallible_reservation_transfers_storage_and_propagates_overflow(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(FALLIBLE)
+            oracle = root / "oracle.rs"
+            oracle.write_text(FALLIBLE + FALLIBLE_MAIN)
+            binary = root / "oracle"
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", oracle, "-o", binary],
+                check=True,
+            )
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 6)
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"allocate", "stale", "non_scalar", "ignored"})
+            tests = [RESERVE_PROVIDER]
+            for row in rows:
+                n, calls, cap = row.split()
+                for func in ("allocate__u32", "words", "indirect"):
+                    tests.append(f'''
+test "reserve {func} {n}" {{
+    provide {{ Reserve }} {{
+        let calls = 0u32
+        assert match (try {func}({n}u64, mut calls)) {{
+            .Ok(v) => v.len() == 0 && v.cap() == {cap}u64 && v.cap() >= {n}u64,
+            .Err(e) => {n}u64 > 0 && {cap}u64 == 0 && match e.value.kind {{
+                .CapacityOverflow => true,
+                _ => false
+            }}
+        }}
+        assert calls == {calls}u32
+    }}
+}}
+''')
+            (port / "reserve_test.blood").write_text("\n".join(tests))
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            checked = blood_run(["check", "--db", str(root / "check")], port, env)
+            self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+            native = blood_run(["test", "--engine", "native", "--db", str(root / "test")], port, env)
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+
     def test_reserve_methods_match_rust_and_evaluate_effects_once(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -201,6 +201,47 @@ test "generic shared unwrap" {
 """)
         subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
 
+    def test_lend_optional_slice_to_call(self):
+        source = self.root / "slice.rs"
+        source.write_text("""
+fn byte(input: &[u8]) -> u32 { input[0] as u32 }
+fn keep(input: &[u8]) -> &[u8] { input }
+pub fn escape(item: Option<&[u8]>) -> &[u8] { keep(item.unwrap()) }
+pub fn repeat(data: &[u8]) -> u32 {
+    let mut previous = None;
+    let mut result = 0;
+    for piece in data.chunks(2) {
+        if previous.is_some() {
+            result += byte(previous.unwrap());
+            result += byte(Option::unwrap(previous));
+        }
+        previous = Some(piece);
+    }
+    result + byte(previous.expect("nonempty"))
+}
+pub fn probe(x: u8, y: u8) -> u32 { repeat(&[x, 2, y, 3, 255]) }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "32")
+        self.assertIsNone(items["repeat"]["todo"])
+        self.assertIsNotNone(items["escape"]["todo"])
+        self.assertIn("probe", report["verified_symbols"])
+        with (port / "port.blood").open("a") as module:
+            module.write("""
+test "lend a slice twice" { assert repeat([1u8, 2u8, 4u8, 3u8, 255u8]) == 265 }
+test "missing previous slice" { assert repeat([]) == 0 }
+""")
+        for name, passed in (("lend a slice twice", 1), ("missing previous slice", 0)):
+            result = subprocess.run(
+                ["blood", "test", "--db", self.root / f"native-{passed}.db", "--engine", "native", "-k", name],
+                cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True, text=True,
+            )
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode == 0, bool(passed), output)
+            self.assertIn(f"listed=0 picked=1 executed=1 passed={passed} failed={1-passed} skipped=0 refused=0", output)
+            if not passed:
+                self.assertIn("assertion_failed", output)
+
     def test_reject_unsafe_unwrap(self):
         source = self.root / "invalid.rs"
         source.write_text("""

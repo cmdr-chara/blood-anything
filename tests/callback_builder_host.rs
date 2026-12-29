@@ -1,0 +1,128 @@
+// Appended to the builder fixture. The host keeps the actual Owner at a
+// stable address until the last operation succeeds or unwinds.
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+#[link(name = "owner", kind = "static")]
+unsafe extern "C" {
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn blood_last_trap_code() -> i32;
+    fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32;
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn start_builder(token: u64, local: bool) -> u64 {
+    let ctx = unsafe { &mut *(token as *mut Context) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        if local {
+            open(ctx, "B", None)
+        } else {
+            open(ctx, CLASS, Some("root"))
+        }
+    }));
+    result.map_or(0, |owner| Box::into_raw(Box::new(owner)) as u64)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn run_builder(ticket: u64, op: i32) -> bool {
+    let owner = unsafe { Box::from_raw(ticket as *mut Owner) };
+    catch_unwind(AssertUnwindSafe(move || {
+        match op {
+            0 => {
+                owner.add("ø\0", change);
+            }
+            1 => owner.seed(lower),
+            2 => {
+                owner.add("dup", |v| v ^ 1);
+            }
+            3 => {
+                owner.add("dup", |v| v ^ 2);
+            }
+            4 => wrap_again(&owner, "first", flip),
+            5 => wrap(&owner, "second", lower),
+            6 | 7 => {
+                let key = if op == 6 { "x" } else { "ø\0" };
+                wrap(&owner, key, move |v| v ^ key.len() as u8);
+            }
+            8 | 9 => {
+                owner.add(if op == 8 { "x" } else { "ø\0" }, change);
+            }
+            -1 => return drop(owner),
+            _ => unreachable!(),
+        }
+        assert_eq!(Box::into_raw(owner) as u64, ticket);
+    }))
+    .is_ok()
+}
+
+fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, Vec<Vec<u8>>) {
+    let hooks = Rc::new(RefCell::new(Vec::<Hook>::new()));
+    let events = Rc::new(RefCell::new(vec![]));
+    let mut ctx = Context {
+        hooks: hooks.clone(),
+        events: events.clone(),
+        fail,
+    };
+    let conflict = (fail == 5).then(|| hooks.borrow());
+    let ok = if port {
+        unsafe {
+            let result = build_callbacks(&mut ctx as *mut _ as u64, mode, i32::from(panic_after));
+            blood_last_trap_code() == 0 && result == 1
+        }
+    } else {
+        catch_unwind(AssertUnwindSafe(|| {
+            match mode {
+                0 | 1 => attach(&mut ctx, 1u8),
+                2 => inner(&mut ctx),
+                3 => outer(&mut ctx),
+                4 => local(&mut ctx),
+                5 | 6 => adapted(&mut ctx, 1u8),
+                7 => via(&mut ctx),
+                8 => via_outer(&mut ctx),
+                9 => repeated(&mut ctx),
+                10 | 11 => repeated_generic(&mut ctx, 1u8),
+                12 => repeat_inner(&mut ctx),
+                13 => repeat_outer(&mut ctx),
+                _ => unreachable!(),
+            }
+            assert!(!panic_after);
+        }))
+        .is_ok()
+    };
+    drop(conflict);
+    assert!(Rc::ptr_eq(&ctx.hooks, &hooks));
+    assert_eq!(Rc::strong_count(&hooks), 2);
+    assert_eq!(Rc::strong_count(&events), 2);
+    let out = hooks
+        .borrow()
+        .iter()
+        .map(|hook| {
+            assert_eq!(Rc::strong_count(hook), 1);
+            let alias = hook.clone();
+            assert!(Rc::ptr_eq(&alias, hook));
+            [0, 1, 128, 255].map(|n| alias(n)).to_vec()
+        })
+        .collect();
+    hooks.borrow_mut().clear();
+    drop(ctx);
+    (ok, events.take(), out)
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    unsafe {
+        assert_eq!(blood_thread_enter(), 0);
+    }
+    for mode in 0..14 {
+        for fail in 0..6 {
+            for panic_after in [true, false] {
+                let expected = run(false, mode, fail, panic_after);
+                let actual = run(true, mode, fail, panic_after);
+                assert_eq!(expected, actual, "{mode}/{fail}/{panic_after}");
+            }
+        }
+    }
+    unsafe {
+        blood_thread_leave();
+    }
+}

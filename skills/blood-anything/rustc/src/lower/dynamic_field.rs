@@ -10,13 +10,33 @@ use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 use hir::HirId;
 
-pub(crate) struct DynamicField<'tcx> {
-    input: DefId,
-    getter: Option<(DefId, &'tcx Expr<'tcx>)>,
-    variant: DefId,
+mod decode;
+mod lookup;
+
+#[derive(PartialEq)]
+struct Projection {
     method: DefId,
     target: DefId,
     field: DefId,
+}
+
+enum Source<'tcx> {
+    Variant {
+        getter: Option<(DefId, &'tcx Expr<'tcx>)>,
+        variant: DefId,
+        projection: Projection,
+    },
+    Lookup {
+        function: DefId,
+        error: DefId,
+        projection: Projection,
+    },
+    Decode(Box<decode::Decoded<'tcx>>),
+}
+
+pub(crate) struct DynamicField<'tcx> {
+    input: DefId,
+    source: Source<'tcx>,
     payload: Ty<'tcx>,
     forward: Option<(DefId, HirId)>,
 }
@@ -146,6 +166,23 @@ impl<'tcx> Proof<'_, 'tcx> {
         Some(method)
     }
 
+    fn downcast(&self, cast: &'tcx Expr<'tcx>, binding: HirId) -> Option<(DefId, Ty<'tcx>)> {
+        let E::MethodCall(_, any, [], _) = cast.kind else {
+            return None;
+        };
+        let tcx = self.types.tcx;
+        let method = self.check.type_dependent_def_id(cast.hir_id)?;
+        if tcx.trait_of_assoc(method).is_some()
+            || tcx.item_name(method).as_str() != "downcast_ref"
+            || !self.check.expr_adjustments(cast).is_empty()
+        {
+            return None;
+        }
+        let accessor = self.virtual_any(any, binding)?;
+        let target = self.check.node_args(cast.hir_id).types().last()?;
+        Some((accessor, target))
+    }
+
     fn project(&self, map: &'tcx Expr<'tcx>, target: Ty<'tcx>, payload: Ty<'tcx>) -> Option<DefId> {
         let tcx = self.types.tcx;
         let check = self.check;
@@ -259,20 +296,10 @@ impl<'tcx> Proof<'_, 'tcx> {
             return None;
         };
         let method = check.type_dependent_def_id(success.hir_id)?;
-        let E::MethodCall(_, any, [], _) = cast.kind else {
-            return None;
-        };
-        let downcast = check.type_dependent_def_id(cast.hir_id)?;
-        if !self.types.is_option_method(method)
-            || tcx.item_name(method).as_str() != "map"
-            || tcx.trait_of_assoc(downcast).is_some()
-            || tcx.item_name(downcast).as_str() != "downcast_ref"
-            || !check.expr_adjustments(cast).is_empty()
-        {
+        if !self.types.is_option_method(method) || tcx.item_name(method).as_str() != "map" {
             return None;
         }
-        let accessor = self.virtual_any(any, binding)?;
-        let target = check.node_args(cast.hir_id).types().last()?;
+        let (accessor, target) = self.downcast(cast, binding)?;
         let ty::Adt(dest, args) = *target.kind() else {
             return None;
         };
@@ -282,11 +309,15 @@ impl<'tcx> Proof<'_, 'tcx> {
         let field = self.project(map, target, payload)?;
         Some(DynamicField {
             input: owner.ty_adt_def()?.did(),
-            getter,
-            variant,
-            method: accessor,
-            target: dest.did(),
-            field,
+            source: Source::Variant {
+                getter,
+                variant,
+                projection: Projection {
+                    method: accessor,
+                    target: dest.did(),
+                    field,
+                },
+            },
             payload,
             forward,
         })
@@ -299,12 +330,15 @@ impl<'tcx> DynamicField<'tcx> {
         mut body: &'tcx hir::Body<'tcx>,
         output: Ty<'tcx>,
     ) -> Option<Self> {
-        let payload = types.option_payload(output)?;
-        if !scalar(payload) && types.rc_target(payload).is_none() || payload.has_non_region_param()
-        {
+        let tcx = types.tcx;
+        let (payload, error) = match result_parts(tcx, output) {
+            Some((payload, error)) => (payload, Some(error)),
+            None => (types.option_payload(output)?, None),
+        };
+        let projectable = scalar(payload) || types.rc_target(payload).is_some();
+        if payload.has_non_region_param() || (!projectable && error.is_none()) {
             return None;
         }
-        let tcx = types.tcx;
         let mut seen = HashSet::new();
         let mut forward = None;
         while seen.insert(body.id()) {
@@ -340,18 +374,31 @@ impl<'tcx> DynamicField<'tcx> {
                 if parameter(body, base) != Some(0)
                     || !builtin_reborrow(check.expr_adjustments(base))
                     || !check.expr_adjustments(tail).is_empty()
-                    || others.iter().any(|arg| {
-                        !check.expr_adjustments(arg).is_empty()
-                            || !(parameter(body, arg).is_some_and(|i| i > 0)
-                                || matches!(arg.kind, E::Lit(_)))
-                    })
+                    || track_caller(tcx, target)
                 {
+                    return None;
+                }
+                if projectable
+                    && let Some(error) = error
+                    && let [map] = others
+                    && matches!(map.kind, E::Closure(_))
+                {
+                    return Proof { types, body, check }
+                        .lookup(owner, payload, error, fun, map, forward);
+                }
+                if others.iter().any(|arg| {
+                    !check.expr_adjustments(arg).is_empty()
+                        || !(parameter(body, arg).is_some_and(|i| i > 0)
+                            || matches!(arg.kind, E::Lit(_)))
+                }) {
                     return None;
                 }
                 forward.get_or_insert((target, base.hir_id));
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
-            } else {
+            } else if error.is_none() {
                 return Proof { types, body, check }.resolve(owner, payload, forward);
+            } else {
+                return Proof { types, body, check }.decode(owner, payload, error?, forward);
             }
         }
         None
@@ -359,8 +406,36 @@ impl<'tcx> DynamicField<'tcx> {
 
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
         self.input == next.input
-            && self.field == next.field
-            && self.variant == next.variant
+            && match (&self.source, &next.source) {
+                (
+                    Source::Variant {
+                        variant: a,
+                        projection: x,
+                        ..
+                    },
+                    Source::Variant {
+                        variant: b,
+                        projection: y,
+                        ..
+                    },
+                ) => a == b && x == y,
+                (
+                    Source::Lookup {
+                        function: a,
+                        error: x,
+                        projection: u,
+                    },
+                    Source::Lookup {
+                        function: b,
+                        error: y,
+                        projection: v,
+                    },
+                ) => a == b && x == y && u == v,
+                (Source::Decode(a), Source::Decode(b)) => {
+                    a.subject.hir_id == b.subject.hir_id && self.payload == next.payload
+                }
+                _ => false,
+            }
             && args
                 .first()
                 .is_some_and(|arg| self.forward == Some((id, arg.hir_id)))
@@ -377,10 +452,15 @@ impl<'tcx> DynamicField<'tcx> {
     }
 
     fn result(&self, types: &Types<'tcx>) -> Code {
-        if scalar(self.payload) {
-            return types.blood(self.payload);
-        }
-        let name = format!("BaDynamicOwner{}", identity(self.field));
+        let projection = match &self.source {
+            Source::Variant { projection, .. } | Source::Lookup { projection, .. }
+                if !scalar(self.payload) =>
+            {
+                projection
+            }
+            _ => return types.blood(self.payload),
+        };
+        let name = format!("BaDynamicOwner{}", identity(projection.field));
         types
             .witness_declarations
             .borrow_mut()
@@ -390,7 +470,19 @@ impl<'tcx> DynamicField<'tcx> {
     }
 
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
-        Ok(format!("Option<{}>", self.result(types)?))
+        let result = self.result(types)?;
+        let error = match &self.source {
+            Source::Variant { .. } => return Ok(format!("Option<{result}>")),
+            Source::Lookup { error, .. } => *error,
+            Source::Decode(proof) => proof.error,
+        };
+        let name = format!("BaDynamicError{}", identity(error));
+        types
+            .witness_declarations
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| format!("pub linear struct {name} {{ ticket: u64 }}"));
+        Ok(format!("std.Result<{result}, {name}>"))
     }
 }
 
@@ -407,7 +499,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let (get, params, argument, source) = if let Some((method, index)) = proof.getter {
+        let (getter, variant, projection) = match &proof.source {
+            Source::Variant {
+                getter,
+                variant,
+                projection,
+            } => (*getter, *variant, projection),
+            Source::Lookup { .. } => return self.dynamic_lookup(proof),
+            Source::Decode(decoded) => return self.decode_body(decoded),
+        };
+        let (get, params, argument, source) = if let Some((method, index)) = getter {
             (
                 format!("Get{}", identity(method)),
                 ", index: u64",
@@ -419,9 +520,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let name = format!(
             "BaDynamic{get}Variant{}Via{}Field{}",
-            identity(proof.variant),
-            identity(proof.method),
-            identity(proof.field)
+            identity(variant),
+            identity(projection.method),
+            identity(projection.field)
         );
         let lease = format!("{name}Lease");
         if self.unique_local(name.clone()) != name {
@@ -442,10 +543,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     // {}. Release the lease before returning or trapping.
     fn {operation}(move object: {lease}) -> {result};
 }}",
-            self.tcx.def_path_str(proof.variant),
-            self.tcx.def_path_str(proof.method),
-            self.tcx.def_path_str(proof.target),
-            self.tcx.def_path_str(proof.field)
+            self.tcx.def_path_str(variant),
+            self.tcx.def_path_str(projection.method),
+            self.tcx.def_path_str(projection.target),
+            self.tcx.def_path_str(projection.field)
         );
         if self
             .program

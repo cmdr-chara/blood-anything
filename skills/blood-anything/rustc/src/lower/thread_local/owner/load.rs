@@ -7,6 +7,7 @@ enum Access {
     Direct,
     Shared,
     Optional,
+    Upgrade { optional: bool },
     Insert(Initializer),
 }
 
@@ -38,10 +39,11 @@ impl ThreadLoad {
         while seen.insert(body.id()) {
             let check = tcx.typeck_body(body.id());
             let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
-            if body
-                .params
-                .iter()
-                .any(|p| !tcx.type_is_copy_modulo_regions(env, check.pat_ty(p.pat)))
+            if track_caller(tcx, body.id().hir_id.owner.def_id.to_def_id())
+                || body
+                    .params
+                    .iter()
+                    .any(|p| !tcx.type_is_copy_modulo_regions(env, check.pat_ty(p.pat)))
             {
                 return None;
             }
@@ -74,7 +76,7 @@ impl ThreadLoad {
             if tcx.item_name(method).as_str() != "with" {
                 return None;
             }
-            let access = prove_clone(types, check, args.type_at(0), callback, output)?;
+            let access = prove_load(types, check, args.type_at(0), callback, output)?;
             return Some(Self {
                 key,
                 access,
@@ -86,7 +88,20 @@ impl ThreadLoad {
     }
 
     pub(crate) fn output(&self, types: &Types<'_>) -> String {
+        if let Access::Upgrade { .. } = self.access {
+            return self.strong_ticket(types, true);
+        }
         owner_type(types, self.key, self.access == Access::Optional)
+    }
+
+    // A setter on this same key takes a Weak ticket. The upgraded Rc
+    // must have a distinct type, even though both refer to one allocation.
+    fn strong_ticket(&self, types: &Types<'_>, optional: bool) -> String {
+        thread_ticket(
+            types,
+            format!("BaThreadStrong{}", self.key.index.as_u32()),
+            optional,
+        )
     }
 
     pub(crate) fn forwards(&self, next: &Self, id: DefId) -> bool {
@@ -94,10 +109,9 @@ impl ThreadLoad {
     }
 }
 
-// The selected Clone must be the standard operation on the Rc or Option
-// itself. Cloning a Ref, a custom wrapper or a projected payload may have
-// other observable behavior.
-fn prove_clone<'tcx>(
+// Only the standard Rc/Option clone or a proven Weak upgrade may retain
+// the original owner. A custom clone can have other observable effects.
+fn prove_load<'tcx>(
     types: &Types<'tcx>,
     check: &TypeckResults<'tcx>,
     cell_ty: Ty<'tcx>,
@@ -124,6 +138,11 @@ fn prove_clone<'tcx>(
     }
     if !unchanged(tcx, check, cloned) {
         return None;
+    }
+    if let Some(rc) = types.option_payload(output)
+        && let Some(access) = weak_slot(types, check, cell_ty, handle, cloned, rc)
+    {
+        return Some(access);
     }
     let source = match cloned.kind {
         E::Call(item, [arg]) if direct && clone_item(tcx, check, item, output) => arg,
@@ -190,6 +209,75 @@ fn prove_clone<'tcx>(
         return None;
     }
     Some(access)
+}
+
+// A TLS read cannot outlive LocalKey::with. Prove the Ref belongs to this
+// parameter and only an upgraded strong owner crosses the callback boundary.
+fn weak_slot<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    cell: Ty<'tcx>,
+    handle: hir::HirId,
+    tail: &'tcx Expr<'tcx>,
+    rc: Ty<'tcx>,
+) -> Option<Access> {
+    use crate::program::builtin_reborrow;
+    let tcx = types.tcx;
+    let (guard, weak, optional) = if let Some((guard, weak)) = types.weak_upgrade(check, tail, rc) {
+        (guard, weak, false)
+    } else {
+        // Option<Weak<T>>::as_ref().and_then(|w| w.upgrade())
+        let E::MethodCall(_, option, [callback], _) = tail.kind else {
+            return None;
+        };
+        let E::MethodCall(_, guard, [], _) = option.kind else {
+            return None;
+        };
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        for (call, name) in [(tail, "and_then"), (option, "as_ref")] {
+            let id = check.type_dependent_def_id(call.hir_id)?;
+            if !types.is_option_method(id) || tcx.item_name(id).as_str() != name {
+                return None;
+            }
+        }
+        let action = tcx.hir_body(closure.body);
+        let [param] = action.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+            return None;
+        };
+        let mut value = action.value;
+        while let E::Block(_, None) = value.kind {
+            value = direct_tail(value)?;
+        }
+        let (receiver, weak) = types.weak_upgrade(check, value, rc)?;
+        if !matches!(receiver.kind, E::Path(ref p) if check.qpath_res(p, receiver.hir_id) == Res::Local(binding))
+            || !builtin_reborrow(check.expr_adjustments(receiver))
+            || !check.expr_adjustments(option).is_empty()
+            || !check.expr_adjustments(callback).is_empty()
+        {
+            return None;
+        }
+        (guard, weak, true)
+    };
+    let E::MethodCall(_, target, [], _) = guard.kind else {
+        return None;
+    };
+    if !matches!(target.kind, E::Path(ref p) if check.qpath_res(p, target.hir_id) == Res::Local(handle))
+        || !builtin_reborrow(check.expr_adjustments(target))
+    {
+        return None;
+    }
+    let stored = types.cell_guard_payload(check, guard, cell, "borrow")?;
+    let payload = if optional {
+        types.option_payload(stored)?
+    } else {
+        stored
+    };
+    (payload == weak
+        && matches!(*check.expr_ty_adjusted(guard).kind(), ty::Ref(_, ty, hir::Mutability::Not) if ty == stored))
+        .then_some(Access::Upgrade { optional })
 }
 
 fn clone_item<'tcx>(
@@ -344,7 +432,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || !function.params.is_empty()
             || tcx.generics_of(id).count() != 0
             || track_caller(tcx, id)
-            || load.access == Access::Optional
+            || matches!(load.access, Access::Optional | Access::Upgrade { .. })
         {
             return Err("unproved temporary thread-local owner projection".into());
         }
@@ -400,6 +488,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let (prefix, insert) = match proof.access {
             Access::Direct => ("BaThreadRetain".into(), None),
+            Access::Upgrade { .. } => ("BaThreadUpgrade".into(), None),
             Access::Insert(Initializer::Default) => {
                 ("BaThreadDefault".into(), Some("insert_default".into()))
             }
@@ -418,6 +507,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         let service = format!("{prefix}{}", key.index.as_u32());
         if self.unique_local(service.clone()) != service {
             return Err("thread-local service name collision".into());
+        }
+        if let Access::Upgrade { optional } = proof.access {
+            let owner = proof.strong_ticket(&self.program.types, false);
+            let source = self.tcx.def_path_str(key);
+            let operation = if optional {
+                "as_ref().and_then(Weak::upgrade)"
+            } else {
+                "upgrade()"
+            };
+            let decl = format!(
+                "pub service {service} {{
+    // {source}.with(|cell| cell.borrow().{operation})
+    // Release the guard before returning. Outer None means unwind.
+    fn upgrade() -> Option<Option<{owner}>>;
+    fn release(move value: {owner});
+}}"
+            );
+            self.program
+                .types
+                .witness_declarations
+                .borrow_mut()
+                .entry(service.clone())
+                .or_insert(decl);
+            self.effects.needs.insert(service.clone());
+            return Ok(Some(format!(
+                "(match move {service}.upgrade() {{ .Some(v) => move v, .None => {{ assert false }} }})"
+            )));
         }
         let owner = owner_type(&self.program.types, key, false);
         // A conflict traps in borrow before a guard is installed. For

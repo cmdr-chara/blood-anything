@@ -18,6 +18,7 @@ struct MutableArrayConversion<'tcx> {
     start: Option<&'tcx Expr<'tcx>>,
     end: Option<&'tcx Expr<'tcx>>,
     count: u64,
+    whole_vec: bool,
 }
 
 fn structural_trait_implementation<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: Ty<'tcx>) -> bool {
@@ -4002,6 +4003,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
             target = inner;
         }
+        // `Vec::as_mut_slice` is the exact whole backing slice of the Vec.
+        // Keep the owner place rather than treating the temporary slice
+        // method result as an independent mutable alias.
+        let mut whole_vec = false;
+        if let E::MethodCall(_, owner, [], _) = target.kind
+            && let Some(method) = self.check.type_dependent_def_id(target.hir_id)
+            && self.inherent_vec_method(method, &["as_mut_slice"])
+        {
+            target = owner;
+            whole_vec = true;
+        }
         let (base, start, end) = if let E::Index(base, index, _) = target.kind {
             if self.range_full(index) {
                 (base, None, None)
@@ -4050,13 +4062,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("mutable array conversion source".into());
         }
-        Ok(Some(MutableArrayConversion { base, start, end, count }))
+        Ok(Some(MutableArrayConversion { base, start, end, count, whole_vec }))
     }
 
-    fn mutable_array_try_into_view(
+    pub(super) fn mutable_array_try_into_view(
         &mut self,
         e: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<(String, bool)>, String> {
         let Some(view) = self.mutable_array_conversion(e)? else {
             return Ok(None);
         };
@@ -4070,8 +4082,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             Some(end) => self.slice_bound(end)?,
             None => String::new(),
         };
-        Ok(Some(format!(
-            "baTryArrayMut({count}, mut {base}[{start}..{end}])"
+        Ok(Some((
+            format!("baTryArrayMut({count}, mut {base}[{start}..{end}])"),
+            view.whole_vec,
         )))
     }
 
@@ -4295,20 +4308,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
         }
-        let forwarded_object = if let [arg] = args
-            && !function.mutable_virtual_calls.is_empty()
+        let forwarded_object = if !function.mutable_virtual_calls.is_empty()
+            && function.virtual_calls.is_empty()
+            && function.getter_transforms.is_empty()
             && function.generics.len() == 1
             && payload.is_none() && bound_args.is_none()
             && self.key.is_original()
+            && let Some(arg) = args.last()
             && let Some((owner, param, place)) = crate::program::mutable_object_argument(&self.check, arg)
+            && !matches!(place.kind, E::Field(base, _) if self.program.types.is_partial_view(self.check.expr_ty(base)))
             && function.mutable_virtual_calls.values().all(|&tr| tr == owner)
             && self.program.functions[&self.key].traits.contains(&(owner, param.index))
+            && match args {
+                [_] => true,
+                [receiver, _] => {
+                    // The shared receiver is already a complete Blood value.
+                    // Reject a transformed getter, a partial view or a deref.
+                    let ty = self.check.expr_ty(receiver);
+                    self.expr_local(receiver).is_some()
+                        && crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+                        && matches!(ty.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
+                        && self.program.types.slice_snapshot_element(ty)
+                        && !self.program.types.is_partial_view(ty)
+                        && matches!(self.check.expr_ty_adjusted(receiver).kind(),
+                            ty::Ref(_, inner, hir::Mutability::Not) if *inner == ty)
+                        && function.params.len() == 2
+                        && function.params[0].1 == self.ty(ty)?
+                }
+                _ => false,
+            }
         {
-            Some(place)
+            Some((args.len() - 1, place))
         } else {
             None
         };
-        if let Some(constructor) = &function.dynamic_output {
+        if let Some(write) = &function.shared_write {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].shared_write.as_ref()
+                    .is_some_and(|caller| caller.forwards(write, key.id, args))
+            {
+                return Err("unproved shared cell assignment".into());
+            }
+        } else if let Some(builder) = &function.callback_builder {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].callback_builder.as_ref()
+                    .is_some_and(|caller| caller.forwards(builder, key.id, args))
+            {
+                return Err("unproved callback builder reborrow".into());
+            }
+        } else if let Some(dispatch) = &function.field_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].field_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(dispatch, key.id, args))
+            {
+                return Err("unproved trait field reborrow".into());
+            }
+        } else if let Some(take) = &function.field_take {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].field_take.as_ref()
+                    .is_some_and(|caller| caller.forwards(take, key.id, args))
+            {
+                return Err("unproved mutable field transfer".into());
+            }
+        } else if let Some(read) = &function.shared_read {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].shared_read.as_ref()
+                    .is_some_and(|caller| caller.forwards(read, key.id, args))
+            {
+                return Err("unproved shared cell receiver".into());
+            }
+        } else if let Some(constructor) = &function.dynamic_output {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].dynamic_output.as_ref()
                     .is_some_and(|caller| caller.forwards(constructor, key.id, args))
@@ -4755,6 +4824,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if index == 1 && function.shared_write.as_ref().is_some_and(|write| write.linear()) {
+                values.push(format!("move {}", self.program.functions[&self.key].params[1].0));
+                continue;
+            }
             if index == 0 && function.dynamic_output.as_ref().is_some_and(|output| output.linear()) {
                 values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
                 continue;
@@ -4772,7 +4845,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("move {}", caller.params[source.index].0));
                 continue;
             }
-            if let Some(place) = forwarded_object {
+            if let Some((position, place)) = forwarded_object && position == index {
                 values.push(format!("mut {}", self.direct_value(place)?));
                 continue;
             }
@@ -4829,6 +4902,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 setup.push(format!("let {temporary}: {blood} = {default}"));
                 uninit_writebacks.push((place, blood, temporary.clone()));
                 values.push(format!("mut {temporary}"));
+                continue;
+            }
+            // IndexedRead::forwards has verified this exact argument and
+            // callee. The provider needs the wrapper, not just its Rc id.
+            if index == 0 && function.indexed_read.is_some() {
+                values.push(self.program.functions[&self.key].params[0].0.clone());
                 continue;
             }
             // The same Rust input may lower to a snapshot or an identity.
@@ -4975,7 +5054,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)
                 && function.effects.mutable.contains(&index)
-                && let Some(place) = self.mutable_array_try_into_view(arg)?
+                && let Some((place, _)) = self.mutable_array_try_into_view(arg)?
             {
                 place
             } else if matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, _, hir::Mutability::Not))
@@ -5115,7 +5194,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let mut name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
-        if let Some(place) = forwarded_object {
+        if let Some((_, place)) = forwarded_object {
             generic_suffix = format!("<{}>", self.ty(self.check.expr_ty(place))?);
         } else if key.args.is_none() && let Some(view) = &function.field_slice {
             if view.consumed() {
@@ -6694,9 +6773,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [callback] = args
             && matches!(callback.kind, E::Closure(_))
-            && let Some(code) = self.thread_adapter(fun, callback)?
         {
-            return Ok(code);
+            if let Some(code) = self.thread_adapter(fun, callback)? {
+                return Ok(code);
+            }
+            if let Some(code) = self.deferred_call(e, fun, callback)? {
+                return Ok(code);
+            }
         }
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
@@ -7687,18 +7770,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         // size_of is a compile-time constant for concrete types.
-        if matches!(
-            tcx.def_path_str(id).as_str(),
-            "core::mem::size_of" | "std::mem::size_of"
-        ) && args.is_empty()
-        {
+        if is_size_of(tcx, id) && args.is_empty() {
             let target = generic_args
                 .skip_binder()
                 .get(0)
                 .and_then(|a| a.as_type())
                 .ok_or("size_of without type")?;
             if target.has_non_region_param() {
-                return Err("size_of of a generic type".into());
+                return self.projected_intrinsic(target, ProjectedIntrinsic::SizeOf);
             }
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             let layout = tcx
@@ -8148,7 +8227,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(arg)?;
-            return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
+            return self.unwrap_option_call(e, arg, &recv, false);
         }
         if let Some(search) = self.byte_search(e, fun, args, false)? {
             return Ok(search);
@@ -10620,6 +10699,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         body.expr.is_some_and(|x| self.retain_value(x))
     }
 
+    // Compare with the last retained element. Keep the original bits of
+    // equal floats (including signed zero) and retain every NaN.
+    fn vec_dedup(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Code {
+        if !(element.is_numeric() || element.is_bool() || element.is_char())
+            || wide_int(element)
+        {
+            return Err("Vec::dedup element".into());
+        }
+        let element_ty = self.ty(element)?;
+        let mut lines = Vec::new();
+        let place = self.vector_edit_place(receiver, &mut lines)?;
+        let n = e.hir_id.local_id.as_u32();
+        let [len, read, write, current] = ["baDedupLen", "baDedupRead", "baDedupWrite", "baDedupCurrent"]
+            .map(|x| self.unique_local(format!("{x}{n}")));
+        let scan = block(&[
+            format!("let {current}: {element_ty} = {place}[{read}]"),
+            format!(
+                "if {current} != {place}[{write} - 1] {{ {place}[{write}] = {current}\n{write} += 1 }}"
+            ),
+            format!("{read} += 1"),
+        ]);
+        let truncate = self.truncate_vec(n, &place, &write);
+        lines.push(format!("let {len}: u64 = {place}.len()"));
+        lines.push(format!(
+            "if {len} != 0 {{ let {write}: u64 = 1\nlet {read}: u64 = 1\nwhile {read} < {len} {scan}\n{truncate} }}"
+        ));
+        Ok(block(&lines))
+    }
+
     fn vec_retain(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -11431,7 +11544,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             && types.snapshot_type(value)? == self.ty(value)?)
     }
 
-    fn unwrap_option_call(&self, value: Ty<'tcx>, receiver: &str, method_receiver: bool) -> Code {
+    fn unwrap_option_call(
+        &self,
+        expr: &Expr<'tcx>,
+        source: &Expr<'tcx>,
+        receiver: &str,
+        method_receiver: bool,
+    ) -> Code {
+        let value = self.check.expr_ty(expr);
+        // Match the local by reference so a second call can still read it.
+        // Only lend a scalar slice directly to a call with an owned result.
+        if crate::types::shared_slice(value)
+            && let ty::Slice(element) = value.peel_refs().kind()
+            && scalar_default(*element).is_some()
+            && !wide_int(*element)
+            && self.expr_local(source).is_some()
+            && self.check.expr_adjustments(source).is_empty()
+            && self.check.expr_ty_adjusted(expr) == value
+            && let hir::Node::Expr(parent) = self.tcx.hir_node(self.tcx.parent_hir_id(expr.hir_id))
+            && let E::MethodCall(_, _, args, _) | E::Call(_, args) = parent.kind
+            && args.iter().any(|arg| arg.hir_id == expr.hir_id)
+            && !self.program.types.borrowed(self.check.expr_ty(parent))
+        {
+            return Ok(Self::unwrap_read(receiver));
+        }
         // A shared Rust reference may own an entire record in Blood. Read
         // Copy payloads without consuming the Option, and move a mixed
         // payload containing owned fields only when Rust also consumes it.
@@ -11980,6 +12116,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => false,
         }
+    }
+
+    // A sequence snapshot carries no allocation history. Only the first
+    // reservation immediately after Vec::new has a known starting capacity.
+    fn fresh_vector_reservation(&self, call: &Expr<'tcx>, receiver: &Expr<'tcx>) -> Option<hir::HirId> {
+        let key = self.expr_local(receiver)?;
+        if !self.directly_propagated_result(call.hir_id) {
+            return None;
+        }
+        let mut parents = self.tcx.hir_parent_iter(call.hir_id).skip(2);
+        let (stmt, hir::Node::Stmt(_)) = parents.next()? else { return None };
+        let (_, hir::Node::Block(block)) = parents.next()? else { return None };
+        let pair = block.stmts.windows(2).find(|pair| pair[1].hir_id == stmt)?;
+        let StmtKind::Let(local) = pair[0].kind else { return None };
+        let init = local.init?;
+        let E::Call(callee, []) = init.kind else { return None };
+        let E::Path(ref path) = callee.kind else { return None };
+        let fresh = matches!(local.pat.kind, PatKind::Binding(_, id, _, None) if id == key)
+            && self.check.expr_adjustments(init).is_empty()
+            && matches!(self.check.qpath_res(path, callee.hir_id),
+                Res::Def(_, id) if self.inherent_vec_method(id, &["new"]));
+        fresh.then_some(key)
     }
 
     pub(super) fn inherent_vec_method(&self, id: DefId, names: &[&str]) -> bool {
@@ -13637,6 +13795,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(call) = self.direct_hook_call(e) {
+            return call;
+        }
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = read.text.get(&e.hir_id)
+        {
+            return self.indexed_text(op);
+        }
         if let Some(slots) = &self.program.functions[&self.key].rc_slots
             && let Some(op) = slots.operations.get(&e.hir_id)
         {
@@ -14764,6 +14930,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.helper("baVecLoan");
             return Ok(format!("baVecLoan(mut {})", self.expr(receiver)?));
         }
+        if args.is_empty()
+            && self.inherent_vec_method(id, &["into_flattened"])
+            && let ty::Adt(def, vec_args) = self.check.expr_ty_adjusted(receiver).peel_refs().kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && self.program.types.global_allocator(vec_args)
+            && let ty::Array(element, width) = vec_args.type_at(0).kind()
+            && let Some(zero) = scalar_default(*element)
+            && !crate::types::wide_int(*element)
+        {
+            // Flattening scales the original capacity, including spare rows.
+            // Blood grows pushes geometrically. Fill and clear an exact buffer
+            // first, which is unobservable for scalar elements without Drop.
+            let width = match width.kind() {
+                ty::ConstKind::Param(param) => {
+                    let name = type_param_name(param.name, param.index);
+                    format!("BaConst_usize.value<{name}>()")
+                }
+                _ => {
+                    let size = crate::types::array_len(tcx, *width).ok_or("flatten array width")?;
+                    format!("{size}u64")
+                }
+            };
+            let source = self.direct_value(receiver)?;
+            let source = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
+                format!("move {source}")
+            } else {
+                source
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baFlattenInput{n}"));
+            let output = self.unique_local(format!("baFlattenOutput{n}"));
+            let row = self.unique_local(format!("baFlattenRow{n}"));
+            let value = self.unique_local(format!("baFlattenValue{n}"));
+            let vec_ty = self.ty(self.check.expr_ty_adjusted(receiver).peel_refs())?;
+            let element_ty = self.ty(*element)?;
+            return Ok(block(&[
+                format!("let {input}: {vec_ty} = {source}"),
+                format!("let {output}: Vec<{element_ty}> = Vec.filled<{element_ty}>({input}.cap() * {width}, {zero})"),
+                format!("{output}.clear()"),
+                format!("for {row} in move {input} {{ for {value} in {row} {{ {output}.push({value}) }} }}"),
+                output,
+            ]));
+        }
         if self.inherent_slice_method(id, &["len", "is_empty"])
             && let Some(vector) = self.borrowed_vector(&self.check, receiver)
         {
@@ -14818,6 +15027,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
+        }
+        if let Some(io) = self.byte_order_calls.get(&e.hir_id).cloned() {
+            return self.byte_order_call(e, args, io);
         }
         if let Some(code) = self.sequence_cursor_method(e, receiver, args, id, name)? {
             return Ok(code);
@@ -17170,7 +17382,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if option && literal_expect {
             let recv = self.expr(receiver)?;
-            return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
+            return self.unwrap_option_call(e, receiver, &recv, false);
         }
         if option && self.is_option_unwrap(id) {
             if let Some(child) = self.open_child_argument(e)? {
@@ -17186,11 +17398,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(receiver)?;
-            return self.unwrap_option_call(
-                self.check.expr_ty(e),
-                &recv,
-                self.snapshot_unwrap_receiver(e),
-            );
+            return self.unwrap_option_call(e, receiver, &recv, self.snapshot_unwrap_receiver(e));
         }
         if tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
@@ -17243,6 +17451,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::Adt(_, params) = ty.kind()
         {
             return self.vec_retain(e, receiver, callback, params.type_at(0));
+        }
+        if args.is_empty()
+            && self.inherent_vec_method(id, &["dedup"])
+            && is(sym::Vec)
+            && let ty::Adt(_, params) = ty.kind()
+            && self.program.types.global_allocator(params)
+        {
+            return self.vec_dedup(e, receiver, params.type_at(0));
         }
         // The emulation is a Blood Vec: back operations are the Vec ones.
         let name = if deque && tcx.trait_of_assoc(id).is_none() {
@@ -17415,6 +17631,43 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "if {len} < {recv}.len() {{ assert {recv}.is_char_boundary({len})\n    {recv} = ({recv}[0..{len}]).clone() }}"
             ));
             return Ok(block(&lines));
+        }
+        if self.inherent_vec_method(id, &["try_reserve_exact"])
+            && let [additional] = args
+            && let ty::Adt(def, params) = self.check.expr_ty(receiver).kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && self.program.types.global_allocator(params)
+            && let Some(local) = self.fresh_vector_reservation(e, receiver)
+        {
+            let element = params.type_at(0);
+            if !element.is_numeric() || wide_int(element) {
+                return Err("fallible vector reservation requires a concrete scalar".into());
+            }
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let layout = tcx.layout_of(env.as_query_input(element))
+                .map_err(|_| "vector element layout")?;
+            let size = layout.size.bytes();
+            let align = layout.align.abi.bytes();
+            let element = self.ty(element)?;
+            let (_, error) = result_parts(tcx, self.check.expr_ty(e)).ok_or("reservation error")?;
+            let error = self.ty(error)?;
+            let place = self.local_name(local);
+            let count = self.unique_local(format!("baAdditional{}", additional.hir_id.local_id.as_u32()));
+            let amount = self.expr(additional)?;
+            // The provider reserves storage in the actual vector, or returns
+            // the original TryReserveError without changing it. Evaluate the
+            // count before taking the mutable loan (it may read the vector).
+            let service = format!("BaVecReserve_{element}");
+            self.program.types.witness_declarations.borrow_mut().insert(
+                service.clone(),
+                format!("pub service {service} {{\n    fn exact(mut source: Vec<{element}>, size: u64, align: u64, additional: u64) -> std.Result<(), {error}>;\n}}"),
+            );
+            self.effects.needs.insert(service.clone());
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&[
+                format!("let {count}: u64 = {amount}"),
+                format!("{service}.exact(mut {place}, {size}u64, {align}u64, {count})"),
+            ]));
         }
         // Vector capacity is outside Blood's observable sequence model, so a
         // successful reserve lowers to no content mutation. Capacity overflow
@@ -18008,6 +18261,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("assert {source}.1 <= {len}"));
             lines.push(format!("let {count}: u64 = {source}.1 - {source}.0"));
             lines.push(format!("assert {target} <= {len} - {count}"));
+            // Copy through a single mutable view. Indexing the Vec field
+            // twice keeps a shared view of the owner live across the write.
+            let place = if matches!(receiver_ty.kind(), ty::Adt(..))
+                && matches!(receiver.kind, E::Field(..))
+                && elem.has_non_region_param()
+            {
+                self.helper("baVecLoan");
+                let data = self.unique_local(format!("baCopyWithinData{suffix}"));
+                lines.push(format!("let {data} = baVecLoan(mut {place})"));
+                data
+            } else {
+                place
+            };
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "if {target} <= {source}.0 {{
@@ -18242,6 +18508,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
             if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
+                if elem.has_non_region_param() && matches!(receiver.kind, E::MethodCall(..)) {
+                    return self.fill_projected_slice(receiver, elem, value);
+                }
                 return Err("fill of a non-scalar element".into());
             }
             let mut lines = Vec::new();
@@ -18249,6 +18518,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {
                     Some(place) => Some(place),
+                    None if scalar && lines.is_empty() && matches!(receiver.kind, E::MethodCall(..)) => {
+                        return self.fill_projected_slice(receiver, elem, value);
+                    }
                     None => return Err("fill of a non-place".into()),
                 }
             } else {

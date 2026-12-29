@@ -836,6 +836,140 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
                         "-L", self.root, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 
+    def test_owned_thread_slots(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::RefCell;
+pub type Hook = Box<dyn Fn(&str) -> usize>;
+pub struct Registry {
+    bytes: Vec<u8>,
+    handler: Hook,
+}
+thread_local! {
+    static EVENTS:RefCell<Option<Hook>>=const{RefCell::new(None)};
+    static OTHER:RefCell<Option<Hook>>=const{RefCell::new(None)};
+    static HOST:RefCell<Registry>=RefCell::new(init());
+    static BUFFER:RefCell<Vec<String>>=const{RefCell::new(Vec::new())};
+}
+fn init() -> Registry {
+    panic!("requires host")
+}
+pub fn set(hook: Option<Hook>) {
+    EVENTS.with(|v| *v.borrow_mut() = hook)
+}
+pub fn alternate(hook: Option<Hook>) {
+    OTHER.with(|v| *v.borrow_mut() = hook)
+}
+pub fn tagged<T: Copy>(tag: T, hook: Hook) -> T {
+    EVENTS.with(|v| *v.borrow_mut() = Some(hook));
+    tag
+}
+pub fn inner(hook: Hook, x: u8) -> u8 {
+    tagged(x, hook)
+}
+pub fn outer(hook: Hook) -> u8 {
+    inner(hook, 42)
+}
+pub fn install(r: Registry) {
+    HOST.with(|v| *v.borrow_mut() = r)
+}
+pub fn buffer(buf: Vec<String>) {
+    BUFFER.with(|v| *v.borrow_mut() = buf)
+}
+pub fn effect(hook: Hook) {
+    EVENTS.with(|v| {
+        let _previous = v.borrow_mut().take();
+        *v.borrow_mut() = Some(hook)
+    });
+}
+pub fn branch(hook: Hook, b: bool) {
+    if b {
+        tagged(1u8, hook);
+    }
+}
+pub fn indirect(hook: Hook) {
+    let key = &EVENTS;
+    key.with(|v| *v.borrow_mut() = Some(hook))
+}
+pub fn unsize(hook: Box<fn(&str) -> usize>) {
+    EVENTS.with(|v| *v.borrow_mut() = Some(hook))
+}
+pub fn wrong(hook: Hook, other: Hook) {
+    EVENTS.with(|v| *v.borrow_mut() = Some(other));
+    drop(hook);
+}
+#[track_caller]
+pub fn tracked(hook: Option<Hook>) {
+    EVENTS.with(|v| *v.borrow_mut() = hook)
+}
+pub fn converted(hook: Hook) {
+    EVENTS.with(|v| *v.borrow_mut() = convert(hook))
+}
+fn convert(_: Hook) -> Option<Hook> {
+    None
+}
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("set", "tagged", "inner", "outer", "install", "buffer", "alternate"):
+            self.assertIsNone(funcs[name]["todo"], name)
+        for name in ("effect", "branch", "indirect", "unsize", "wrong", "tracked", "converted"):
+            self.assertTrue(funcs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        for f in (instance, funcs["inner"], funcs["outer"]):
+            self.assertEqual(f["needs"], funcs["set"]["needs"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn store(ticket: u64, key: i32) -> i32 = "replace_owned"
+}
+"""]
+        owners = []
+        for i, name in enumerate(("set", "alternate", "install", "buffer")):
+            service, = funcs[name]["needs"]
+            owner = service.replace("BaThreadStore", "BaOpaqueThreadOwner")
+            owners.append(owner)
+            if i < 2:
+                body = f"""let id: u64 = match move value {{
+            .Some(v) => {{ let {owner} {{ ticket: t }} = move v; t }},
+            .None => 0u64,
+        }}"""
+                ty = f"Option<{owner}>"
+            else:
+                body = f"let {owner} {{ ticket: id }} = move value"
+                ty = owner
+            bridge.append(f"""
+layer Store{i}: {service} needs {{ Host }} {{
+    fn replace(move value: {ty}) {{
+        {body}
+        assert Host.store(id, {i}) == 1
+    }}
+}}""")
+        self.assertEqual(len(set(owners)), 4)
+        bridge.append(f"""
+@export("change")
+pub fn change(ticket: u64, mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Store0, Store1, Store2, Store3 }} {{
+            let tag = if mode == 0 {{ set(move .None); 42u8 }}
+            else if mode == 1 {{ set(move .Some(move {owners[0]} {{ ticket: ticket }})); 42u8 }}
+            else if mode == 2 {{ tagged<u8>(move 42u8, move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 3 {{ {instance['name']}(42u8, move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 4 {{ inner(move {owners[0]} {{ ticket: ticket }}, 42u8) }}
+            else if mode == 5 {{ outer(move {owners[0]} {{ ticket: ticket }}) }}
+            else if mode == 6 {{ alternate(move .Some(move {owners[1]} {{ ticket: ticket }})); 42u8 }}
+            else if mode == 7 {{ install(move {owners[2]} {{ ticket: ticket }}); 42u8 }}
+            else {{ buffer(move {owners[3]} {{ ticket: ticket }}); 42u8 }}
+            assert fail == 0
+            assert tag == 42u8
+            42
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "tls_owned_host.rs", ["change", "replace_owned"])
+
     def test_direct_thread_local_rc(self):
         source = r"""
 use std::{cell::{Cell, RefCell}, rc::Rc};
@@ -1350,10 +1484,21 @@ use std::{rc::Rc, cell::RefCell};
 pub trait Hook {
     fn run(&self, node: &Node, ctx: &mut Ctx, x: i32, y: i32) -> i32;
     fn notify(&self, node: &Node, ctx: &mut Ctx) { node.notify_base(ctx) }
+    fn default_run(&self, node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+        node.base(ctx, y, x)
+    }
+    fn effectful(&self, node: &Node, ctx: &mut Ctx) {
+        node.log.borrow_mut().push(44);
+        node.notify_base(ctx)
+    }
+    fn caller(&self, node: &Node, ctx: &mut Ctx) { node.tracked_base(ctx) }
     #[track_caller]
     fn tracked(&self, node: &Node, ctx: &mut Ctx) -> i32;
 }
 pub struct Ctx { data: Rc<RefCell<Vec<u8>>>, n: i32 }
+impl Drop for Ctx {
+    fn drop(&mut self) { self.data.borrow_mut().push(0xfd); }
+}
 pub struct Node { id: i32, slot: Option<Box<dyn Hook>>, log: Rc<RefCell<Vec<u8>>> }
 impl Node {
     pub fn callback(&self) -> Option<&dyn Hook> { self.slot.as_deref() }
@@ -1365,12 +1510,43 @@ impl Node {
     }
     pub fn notify_base(&self, ctx: &mut Ctx) { ctx.data.borrow_mut().push(7); }
     pub fn fallback(&self, ctx: &mut Ctx) -> i32 { ctx.n }
+    #[track_caller]
+    pub fn tracked_base(&self, ctx: &mut Ctx) { ctx.data.borrow_mut().push(100); }
+    pub fn route(&self, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+        match &self.slot {
+            Some(hook) => hook.run(self, ctx, x, y),
+            None => self.base(ctx, x, y),
+        }
+    }
     pub fn show(&self, ctx: &mut Ctx) {
         match &self.slot {
             Some(hook) => hook.notify(self, ctx),
             None => self.notify_base(ctx),
         }
     }
+}
+pub fn select<T: Copy>(node: &Node, ctx: &mut Ctx, x:i32, y:i32, _tag:T) -> i32 {
+    match x {
+        1 => node.route(ctx, x, y),
+        5 => 55,
+        9 => { node.notify_base(ctx); node.route(ctx, y, x) }
+        _ => node.route(ctx, y, x),
+    }
+}
+pub fn relay(node: &Node, ctx: &mut Ctx, x:i32, y:i32, tag:u8) -> i32 {
+    select(node, ctx, x, y, tag)
+}
+pub fn top(node: &Node, ctx: &mut Ctx, x:i32, y:i32, tag:u8) -> i32 {
+    relay(node, ctx, x, y, tag)
+}
+pub fn mixed(node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+    let value = node.route(ctx, x, y);
+    node.log.borrow_mut().push(42);
+    value
+}
+pub fn indirect(node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+    let alias = node;
+    if x > 0 { node.route(ctx, x, y) } else { alias.route(ctx, y, x) }
 }
 pub fn tagged<T: Copy>(node: &Node, ctx: &mut Ctx, x: i32, y: i32, _tag: T) -> i32 {
     match &node.slot {
@@ -1425,6 +1601,18 @@ pub fn other_owner(node: &Node, ctx: &mut Ctx, other: &Node, x: i32, y: i32, tag
             self.assertEqual(functions[name]["mut_params"], [1])
         for name in ("tracked", "guarded", "effect", "wrong", "wrong_context", "other_owner"):
             self.assertTrue(functions[name]["todo"], name)
+        for name in ("notify", "default_run"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [2])
+        for name in ("select", "relay", "top", "Node_route"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [1])
+        for name in ("indirect", "mixed", "caller", "effectful"):
+            self.assertTrue(functions[name]["todo"], name)
+        selection, = [f for f in report["instances"] if f["rust"] == "select"]
+        self.assertIsNone(selection["todo"])
+        self.assertEqual(selection["needs"], functions["top"]["needs"])
+        self.assertEqual(set(selection["needs"]), set(functions["notify"]["needs"] + functions["Node_route"]["needs"]))
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
         self.assertIsNone(instance["todo"])
         invoke, = functions["tagged"]["needs"]
@@ -1458,22 +1646,44 @@ layer Notify: NOTIFY needs { Host } {
         if Host.execute(owner, context, 2, 0, 0) == -1000 { .None } else { .Some(()) }
     }
 }
+struct DefaultHook {}
+impl BaTrait_Hook for DefaultHook {}
+layer Direct: DIRECT needs { Host } {
+    fn invoke(owner:u64, context:u64) -> Option<()> {
+        if Host.execute(owner, context, 4, 0, 0) == -1000 { .None } else { .Some(()) }
+    }
+}
+layer Base: DEFAULT_RUN needs { Host } {
+    fn invoke(owner:u64, context:u64, x:i32, y:i32) -> Option<i32> {
+        let value = Host.execute(owner, context, 6, x, y)
+        if value == -1000 { .None } else { .Some(value) }
+    }
+}
 @export("route")
 pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
     let node = OWNER { token: owner }
     let ctx = CONTEXT { token: context }
     provide { Host } {
-        provide { Number, Notify } {
+        provide { Number, Notify, Direct, Base } {
             if mode == 0 { tagged<u8>(node, mut ctx, x, y, move 2u8) }
             else if mode == 1 { SPECIAL(node, mut ctx, x, y, 2u8) }
             else if mode == 2 { outer(node, mut ctx, x, y, 2u8) }
-            else { Node_show(node, mut ctx); 0 }
+            else if mode == 3 { Node_show(node, mut ctx); 0 }
+            else if mode == 4 { select<u8>(node, mut ctx, x, y, move 2u8) }
+            else if mode == 5 { SELECTED(node, mut ctx, x, y, 2u8) }
+            else if mode == 6 { relay(node, mut ctx, x, y, 2u8) }
+            else if mode == 7 { top(node, mut ctx, x, y, 2u8) }
+            else if mode == 8 { notify<DefaultHook>(DefaultHook {}, node, mut ctx); 0 }
+            else { default_run<DefaultHook>(DefaultHook {}, node, mut ctx, x, y) }
         }
     }
 }
 """
         bridge = bridge.replace("OWNER", owner).replace("CONTEXT", context)
         bridge = bridge.replace("INVOKE", invoke).replace("NOTIFY", notify).replace("SPECIAL", instance["name"])
+        bridge = bridge.replace("DIRECT", functions["notify"]["needs"][0])
+        bridge = bridge.replace("DEFAULT_RUN", functions["default_run"]["needs"][0])
+        bridge = bridge.replace("SELECTED", selection["name"])
         self.run_owner_host(source, bridge, "hook_dispatch_host.rs", ["route", "has_hook", "invoke_hook"])
         # A same-typed accessor with an observable effect cannot prove the projection.
         for invalid in (
@@ -1485,6 +1695,2261 @@ pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
             functions = {f["name"]: f for f in report["functions"]}
             for name in ("tagged", "middle", "outer", "Node_show"):
                 self.assertTrue(functions[name]["todo"], name)
+
+    def test_shared_write(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Events = Rc<RefCell<Vec<(u8, bool, bool)>>>;
+pub struct Value {
+    id: u8,
+    trace: Events,
+    cell: std::rc::Weak<RefCell<State>>,
+    fail: bool,
+}
+impl Drop for Value {
+    fn drop(&mut self) {
+        let held = self.cell.upgrade().is_some_and(|c| c.try_borrow().is_err());
+        self.trace
+            .borrow_mut()
+            .push((self.id, held, std::thread::panicking()));
+        if self.fail {
+            panic!("old value")
+        }
+    }
+}
+struct State {
+    value: Option<Rc<Value>>,
+    ready: bool,
+}
+pub struct Store {
+    first: Rc<RefCell<State>>,
+    second: Rc<RefCell<State>>,
+    cached: RefCell<Option<Rc<Value>>>,
+}
+pub fn tagged<T: Copy>(s: &Store, v: Option<Rc<Value>>, _tag: T) {
+    s.first.borrow_mut().value = v;
+}
+pub fn middle(s: &Store, v: Option<Rc<Value>>) {
+    tagged(s, v, 9u8)
+}
+pub fn outer(s: &Store, v: Option<Rc<Value>>) {
+    middle(s, v);
+}
+pub fn replace(s: &Store, v: Rc<Value>) {
+    s.second.borrow_mut().value = Some(v);
+}
+pub fn replace_all(s: &Store, v: Option<Rc<Value>>) {
+    *s.cached.borrow_mut() = v;
+}
+pub fn mark(s: &Store) {
+    s.first.borrow_mut().ready = true;
+}
+pub fn flag(s: &Store, v: bool) {
+    s.second.borrow_mut().ready = v;
+}
+fn effect(s: &Store, v: Rc<Value>) {
+    s.first.borrow_mut().value = Some(v.clone());
+}
+fn skip(s: &Store, v: Rc<Value>, b: bool) {
+    if b {
+        replace(s, v)
+    }
+}
+fn changed(s: &Store, v: Option<Rc<Value>>) {
+    middle(s, v.clone())
+}
+fn other(_s: &Store, t: &Store, v: Option<Rc<Value>>) {
+    middle(t, v)
+}
+fn double(s: &Store, v: Option<Rc<Value>>) {
+    s.first.borrow_mut().value = v;
+    s.first.borrow_mut().ready = true;
+}
+fn discarded(s: &Store, v: Option<Rc<Value>>, extra: String) {
+    drop(extra);
+    middle(s, v)
+}
+fn indirect(s: &Store, v: Option<Rc<Value>>, f: fn(&Store, Option<Rc<Value>>)) {
+    f(s, v)
+}
+struct Fake;
+impl Fake {
+    fn borrow_mut(&self) -> State {
+        panic!("fake")
+    }
+}
+struct Wrapper(Fake);
+fn decoy(s: &Wrapper, v: Option<Rc<Value>>) {
+    s.0.borrow_mut().value = v;
+}
+struct Proxy(Store);
+impl std::ops::Deref for Proxy {
+    type Target = Store;
+    fn deref(&self) -> &Store {
+        panic!("proxy")
+    }
+}
+fn custom(p: &Proxy, v: Option<Rc<Value>>) {
+    p.first.borrow_mut().value = v;
+}
+struct Borrowed<'a>(RefCell<&'a str>);
+fn escaped<'a>(s: &Borrowed<'a>, v: &'a str) {
+    *s.0.borrow_mut() = v;
+}
+trait Hook {}
+impl Hook for Value {}
+struct Callbacks {
+    hook: RefCell<Option<Rc<dyn Hook>>>,
+}
+struct Panel(Rc<Callbacks>);
+fn install(p: &Panel, callback: Rc<dyn Hook>) {
+    *p.0.hook.borrow_mut() = Some(callback);
+}
+fn installed(p: &Panel) -> Option<Rc<dyn Hook>> {
+    p.0.hook.borrow().clone()
+}
+fn coerce(p: &Panel, callback: Rc<Value>) {
+    *p.0.hook.borrow_mut() = Some(callback);
+}
+struct Scoped<'a>(RefCell<Rc<dyn Hook + 'a>>);
+fn retained<'a>(p: &Scoped<'a>, callback: Rc<dyn Hook + 'a>) {
+    *p.0.borrow_mut() = callback;
+}
+struct Masked(Proxy);
+fn hidden(s: &Masked, v: Option<Rc<Value>>) {
+    s.0.first.borrow_mut().value = v;
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tagged", "middle", "outer", "replace", "replace_all", "mark", "flag"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertRegex(functions["install"]["needs"][0], r"^BaSharedWrite\w+Via\w+Wrap")
+        self.assertRegex(functions["installed"]["needs"][0], r"^BaSharedRead\w+Via\w+Clone")
+        for name in ("effect", "skip", "changed", "other", "double", "discarded",
+                     "indirect", "decoy", "custom", "escaped", "coerce", "retained", "hidden"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn mark\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn start_write(token: u64, op: i32, ticket: u64) -> i32 = "start_write"
+    fn finish_write(token: u64) -> i32 = "finish_write"
+}
+"""]
+        layers = []
+        values = {}
+        for op, name in enumerate(("tagged", "replace", "replace_all", "mark", "flag")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            layer = f"Assign{op}"
+            layers.append(layer)
+            if op < 3:
+                param = f"move value: {service}Value"
+                take = f"let {service}Value {{ ticket: id }} = move value"
+                values[name] = f"move {service}Value {{ ticket: 73u64 }}"
+            else:
+                param = "value: bool"
+                take = "let id = if value { 1u64 } else { 0u64 }"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn begin(token: u64, {param}) -> Option<{lease}> {{
+        {take}
+        if Host.start_write(token, {op}, id) == 0 {{ .None }}
+        else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}
+    fn store(move guard: {lease}) {{
+        let {lease} {{ ticket: token }} = move guard
+        assert Host.finish_write(token) == 1
+    }}
+}}""")
+        bridge.append(f"""
+@export("shared_write")
+pub fn shared_write(token: u64, mode: i32) {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            if mode == 0 {{ tagged<u8>(s, {values["tagged"]}, move 9u8) }}
+            else if mode == 1 {{ {instance['name']}(s, {values["tagged"]}, 9u8) }}
+            else if mode == 2 {{ middle(s, {values["tagged"]}) }}
+            else if mode == 3 {{ outer(s, {values["tagged"]}) }}
+            else if mode == 4 {{ replace(s, {values["replace"]}) }}
+            else if mode == 5 {{ replace_all(s, {values["replace_all"]}) }}
+            else if mode == 6 {{ mark(s) }}
+            else {{ flag(s, mode == 7) }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
+                            ["shared_write", "start_write", "finish_write"])
+
+    def test_owned_vector_transfer(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any, cell::RefCell, rc::Rc};
+type Bytes = Rc<RefCell<Vec<u8>>>;
+pub struct Item {
+    id: u8,
+    log: Bytes,
+    data: Vec<u8>,
+    fail: bool,
+}
+impl Drop for Item {
+    fn drop(&mut self) {
+        self.log.borrow_mut().push(self.id);
+        assert!(!self.fail);
+    }
+}
+pub struct Wrapped {
+    item: Item,
+}
+pub struct Slots {
+    entries: Vec<Item>,
+    other: Vec<Item>,
+    wrapped: Vec<Wrapped>,
+    hidden: Vec<Rc<dyn Any>>,
+}
+pub struct Sink {
+    slots: Slots,
+    marker: u8,
+}
+pub fn put<T: Copy>(sink: &mut Sink, item: Item, _tag: T) {
+    sink.slots.entries.push(item);
+}
+pub fn inner(sink: &mut Sink, item: Item) {
+    put(sink, item, 7u8);
+}
+pub fn outer(sink: &mut Sink, item: Item) {
+    inner(sink, item);
+}
+pub fn second(sink: &mut Sink, item: Item) {
+    sink.slots.other.push(item);
+}
+pub fn wrap(sink: &mut Sink, item: Item) {
+    sink.slots.wrapped.push(Wrapped { item });
+}
+pub fn hidden(sink: &mut Sink, item: Rc<dyn Any>) {
+    sink.slots.hidden.push(item);
+}
+pub fn coerce(sink: &mut Sink, item: Rc<Item>) {
+    sink.slots.hidden.push(item);
+}
+pub fn effect(sink: &mut Sink, item: Item) {
+    sink.marker = 17;
+    sink.slots.entries.push(item);
+}
+pub fn alias(sink: &mut Sink, item: Item) {
+    let slot = &mut sink.slots.entries;
+    slot.push(item);
+}
+pub fn wrong(sink: &mut Sink, item: Item, other: Item) {
+    sink.slots.entries.push(other);
+}
+#[track_caller]
+pub fn tracked(sink: &mut Sink, item: Item) {
+    sink.slots.entries.push(item);
+}
+pub struct Buf(Vec<Item>);
+impl std::ops::Deref for Buf {
+    type Target = Vec<Item>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Buf {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+pub struct Proxy {
+    v: Buf,
+}
+pub fn adjusted(p: &mut Proxy, item: Item) {
+    p.v.push(item);
+}
+pub struct Custom {
+    v: Vec<Item>,
+}
+impl Custom {
+    pub fn push(&mut self, item: Item) {
+        self.v.insert(0, item);
+    }
+}
+pub struct Store {
+    v: Custom,
+}
+pub fn custom(p: &mut Store, item: Item) {
+    p.v.push(item);
+}
+pub struct Ref<'a> {
+    r: &'a Bytes,
+}
+pub struct Refs<'a> {
+    v: Vec<Ref<'a>>,
+}
+pub fn borrowed<'a>(p: &mut Refs<'a>, item: Ref<'a>) {
+    p.v.push(item);
+}
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("put", "inner", "outer", "second", "wrap", "hidden"):
+            self.assertIsNone(funcs[name]["todo"], name)
+            self.assertEqual(funcs[name]["mut_params"], [0])
+        for name in ("coerce", "effect", "wrong", "alias", "tracked", "adjusted", "custom", "borrowed"):
+            self.assertTrue(funcs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "put"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], funcs["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        sink = re.search(r"fn put<.*?mut sink: (BaSharedInput\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn put_item(token: u64, ticket: u64, slot: i32) -> i32 = "store_item"
+}
+"""]
+        services = []
+        for i, (name, field) in enumerate(zip(
+                ("put", "second", "wrap", "hidden"), ("entries", "other", "wrapped", "hidden"))):
+            service, = funcs[name]["needs"]
+            services.append(service)
+            self.assertIn(f"service {service} {{\n    // Sink::slots -> Slots::{field}.", code)
+            bridge.append(f"""
+layer Push{i}: {service} needs {{ Host }} {{
+    fn push(token: u64, move value: {service}Value) -> bool {{
+        let {service}Value {{ ticket: ticket }} = move value
+        Host.put_item(token, ticket, {i}) == 1
+    }}
+}}""")
+        self.assertEqual(len(set(services)), 4)
+        self.assertIn("Construct Wrapped::item", code)
+        bridge.append(f"""
+@export("deposit")
+pub fn deposit(token: u64, ticket: u64, mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Push0, Push1, Push2, Push3 }} {{
+            let s = {sink} {{ token: token }}
+            if mode == 0 {{ put<u8>(mut s, move {services[0]}Value {{ ticket: ticket }}, move 7u8) }}
+            else if mode == 1 {{ {instance["name"]}(mut s, move {services[0]}Value {{ ticket: ticket }}, 7u8) }}
+            else if mode == 2 {{ inner(mut s, move {services[0]}Value {{ ticket: ticket }}) }}
+            else if mode == 3 {{ outer(mut s, move {services[0]}Value {{ ticket: ticket }}) }}
+            else if mode == 4 {{ second(mut s, move {services[1]}Value {{ ticket: ticket }}) }}
+            else if mode == 5 {{ wrap(mut s, move {services[2]}Value {{ ticket: ticket }}) }}
+            else {{ hidden(mut s, move {services[3]}Value {{ ticket: ticket }}) }}
+            assert s.token == token
+            assert fail == 0
+            19
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "vec_push_host.rs", ["deposit", "store_item"])
+
+    def test_borrowed_field_arguments(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Element {
+    bytes: Handle,
+    clicks: Cell<i32>,
+}
+pub struct Context {
+    bytes: Handle,
+    calls: u32,
+}
+pub struct Handler {
+    enabled: Cell<bool>,
+    history: Handle,
+}
+pub struct Panel {
+    left: Handler,
+    right: Handler,
+}
+impl Handler {
+    pub fn event(&self, el: &Element, ctx: &mut Context, n: i32) -> bool {
+        if !self.enabled.get() {
+            return false;
+        }
+        ctx.calls += 1;
+        ctx.bytes.borrow_mut().extend(n.to_le_bytes());
+        let mut trace = self.history.borrow_mut();
+        trace.push(17);
+        el.bytes.borrow_mut().push(254);
+        el.clicks.set(el.clicks.get() + 1);
+        assert!(n != 13);
+        n < 0
+    }
+    #[track_caller]
+    pub fn tracked(&self, ctx: &mut Context) -> bool {
+        ctx.calls > 0
+    }
+    pub fn take<'a>(&self, ctx: &'a mut Context) -> &'a mut Handle {
+        &mut ctx.bytes
+    }
+}
+pub fn event<T: Copy>(s: &Panel, el: &Element, ctx: &mut Context, n: i32, _tag: T) -> bool {
+    s.left.event(el, ctx, n)
+}
+pub fn other(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    s.right.event(el, ctx, n)
+}
+pub fn middle(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    event(s, el, ctx, n, 3u8)
+}
+pub fn outer(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    middle(s, el, ctx, n)
+}
+pub fn wrong(_s: &Panel, s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    middle(s, el, ctx, n)
+}
+pub fn tracked(s: &Panel, ctx: &mut Context) -> bool {
+    s.left.tracked(ctx)
+}
+pub fn extra(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    ctx.calls += 1;
+    s.left.event(el, ctx, n)
+}
+pub fn effect(s: &Panel, el: &Element, ctx: &mut Context) -> bool {
+    s.left.event(el, ctx, el.clicks.replace(2))
+}
+pub fn take<'a>(s: &Panel, ctx: &'a mut Context) -> &'a mut Handle {
+    s.left.take(ctx)
+}
+pub struct Proxy(Handler);
+impl std::ops::Deref for Proxy {
+    type Target = Handler;
+    fn deref(&self) -> &Handler {
+        panic!("deref")
+    }
+}
+pub struct Other {
+    proxy: Proxy,
+}
+pub fn custom(s: &Other, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    s.proxy.event(el, ctx, n)
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("event", "other", "middle", "outer"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [2])
+        for name in ("wrong", "tracked", "extra", "effect", "take", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "event"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        panel, element, context = re.search(
+            r"fn middle\(s: (\w+), el: (BaArgumentShared\w+), mut ctx: (BaArgumentMut\w+)",
+            code).groups()
+        lease, = re.findall(r"pub linear struct (BaObjectShared\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select(token: u64, slot: i32) -> u64 = "select_handler"
+    fn call(ticket: u64, el: u64, ctx: u64, n: i32) -> i32 = "call_handler"
+}
+"""]
+        methods = set()
+        for i, name in enumerate(("event", "other")):
+            method, project = sorted(functions[name]["needs"])
+            methods.add(method)
+            field = ("left", "right")[i]
+            self.assertIn(f"service {project} {{\n    // Reborrow Panel::{field} ", code)
+            bridge.append(f"""
+layer Field{i}: {project} needs {{ Host }} {{
+    fn borrow(token: u64) -> {lease} {{
+        {lease} {{ ticket: Host.select(token, {i}) }}
+    }}
+}}""")
+        method, = methods
+        bridge.append(f"""
+layer Invoke: {method} needs {{ Host }} {{
+    fn invoke(move loan: {lease}, arg0: {element}, mut arg1: {context}, arg2: i32) -> bool {{
+        let {lease} {{ ticket: ticket }} = move loan
+        let result = Host.call(ticket, arg0.token, arg1.token, arg2)
+        assert result >= 0
+        result != 0
+    }}
+}}
+@export("relay_event")
+pub fn relay_event(token: u64, el: u64, ctx: u64, mode: i32, n: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Field0, Field1, Invoke }} {{
+            let p = {panel} {{ token: token }}
+            let e = {element} {{ token: el }}
+            let c = {context} {{ token: ctx }}
+            let result = if mode == 0 {{ event<u8>(p, e, mut c, n, move 3u8) }}
+                else if mode == 1 {{ {instance["name"]}(p, e, mut c, n, 3u8) }}
+                else if mode == 2 {{ middle(p, e, mut c, n) }}
+                else if mode == 3 {{ outer(p, e, mut c, n) }}
+                else {{ other(p, e, mut c, n) }}
+            assert c.token == ctx
+            if result {{ 1 }} else {{ 0 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "borrowed_arguments_host.rs",
+                            ["relay_event", "select_handler", "call_handler"])
+
+    def test_field_dispatch_distinguishes_iterator_traits(self):
+        report = self.translate(r"""
+use std::collections::btree_map::ValuesMut;
+pub struct Cursor<'a>(ValuesMut<'a, u32, u32>);
+pub fn hint(c: &Cursor<'_>) -> (usize, Option<usize>) { c.0.size_hint() }
+pub fn remaining(c: &Cursor<'_>) -> usize { c.0.len() }
+pub fn again(c: &Cursor<'_>) -> usize { c.0.len() }
+""")
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("hint", "remaining", "again"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(len(functions[name]["needs"]), 2)
+        hint = set(functions["hint"]["needs"])
+        remaining = set(functions["remaining"]["needs"])
+        self.assertTrue(hint.isdisjoint(remaining))
+        self.assertEqual(remaining, set(functions["again"]["needs"]))
+
+    def test_field_dispatch(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::Cell;
+pub trait Device {
+    fn change(&mut self, x: i32, y: i32) -> Result<i32, u8>;
+    fn read(&self, x: i32) -> Option<i32>;
+    #[track_caller]
+    fn tracked(&self) -> Result<i32, u8> { Ok(3) }
+}
+pub struct Panel<'a> {
+    pub left: &'a mut dyn Device,
+    pub right: &'a mut dyn Device,
+}
+pub fn apply<T: Copy>(p: &mut Panel<'_>, x: i32, y: i32, _tag: T) -> Result<i32, u8> {
+    p.left.change(y, x)
+}
+pub fn middle(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    apply(p, y, x, 2u8)
+}
+pub fn outer(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    middle(p, x, y)
+}
+pub fn second(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    p.right.change(x, y)
+}
+pub struct Part(pub Cell<i32>, pub std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+struct Finish(i32);
+impl Drop for Finish {
+    fn drop(&mut self) { assert_ne!(self.0, -7, "drop after mutation"); }
+}
+impl Device for Part {
+    fn change(&mut self, x: i32, y: i32) -> Result<i32, u8> {
+        let mut bytes = self.1.borrow_mut();
+        let _finish = Finish(y);
+        bytes.extend_from_slice(&x.to_le_bytes());
+        self.0.set(self.0.get().wrapping_add(x));
+        if y == 9 { return Err(253); }
+        if y == -4 { panic!("after mutation"); }
+        Ok(self.0.get().wrapping_sub(y))
+    }
+    fn read(&self, x: i32) -> Option<i32> {
+        let _bytes = self.1.borrow();
+        (x != 17).then(|| self.0.get().wrapping_add(x))
+    }
+}
+pub struct Fixed(pub Part);
+impl Drop for Fixed {
+    fn drop(&mut self) { self.0.0.set(0); }
+}
+pub fn fixed(p: &Fixed, x: i32) -> Option<i32> { p.0.read(x) }
+pub fn direct(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> { p.0.change(x, y) }
+pub fn use_tracked(p: &Fixed) -> Result<i32, u8> { p.0.tracked() }
+pub fn effect(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    p.0.0.set(x);
+    p.0.change(x, y)
+}
+pub fn arg(p: &mut Fixed, x: i32) -> Result<i32, u8> {
+    p.0.change(x, p.0.0.replace(2))
+}
+pub fn altered(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    p.0.change(x, y).map_err(|_| 11)
+}
+pub fn leak(p: &Fixed) -> &Part { &p.0 }
+pub fn other(_p: &mut Fixed, p: &mut Fixed) -> Result<i32, u8> { direct(p, 3, 4) }
+pub fn indirect(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    let f = direct;
+    f(p, x, y)
+}
+pub struct Proxy(Part);
+impl std::ops::Deref for Proxy {
+    type Target = Part;
+    fn deref(&self) -> &Part { panic!("custom deref") }
+}
+pub struct Hidden(Proxy);
+impl Drop for Hidden { fn drop(&mut self) {} }
+pub fn adjusted(p: &Hidden, x: i32) -> Option<i32> { p.0.read(x) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("apply", "middle", "outer", "second", "fixed", "direct"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertIsNone(functions["leak"]["todo"])
+        self.assertRegex(functions["leak"]["needs"][0], r"^BaGetFieldLoan")
+        for name in ("use_tracked", "effect", "arg", "altered", "other", "adjusted", "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "apply"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        panel = re.search(r"fn apply<.*?mut p: (BaTraitHolder\w+)", code)[1]
+        fixed = re.search(r"fn fixed\(p: (BaTraitHolder\w+)", code)[1]
+        mutable, = re.findall(r"pub linear struct (BaTraitMut\w+)", code)
+        shared, = re.findall(r"pub linear struct (BaTraitShared\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select(token: u64, index: i32) -> u64 = "select_field"
+    fn run(token: u64, x: i32, y: i32) -> i64 = "run_field"
+}
+"""]
+        methods = []
+        projections = set()
+        for i, name in enumerate(("apply", "second", "direct", "fixed")):
+            project, invoke = sorted(functions[name]["needs"])
+            methods.append(invoke)
+            projections.add(project)
+            lease = shared if name == "fixed" else mutable
+            bridge.append(f"""
+layer Field{i}: {project} needs {{ Host }} {{
+    fn borrow(token: u64) -> {lease} {{
+        {lease} {{ ticket: Host.select(token, {i}) }}
+    }}
+}}""")
+        self.assertEqual(len(projections), 4)
+        self.assertEqual(len(set(methods[:3])), 1)
+        bridge.append(f"""
+layer Change: {methods[0]} needs {{ Host }} {{
+    fn invoke(move loan: {mutable}, arg0: i32, arg1: i32) -> std.Result<i32, u8> {{
+        let {mutable} {{ ticket: token }} = move loan
+        let result = Host.run(token, arg0, arg1)
+        assert result != 4294967296i64
+        if result > 2147483647i64 {{ .Err((result - 2147483648i64).to_u8()) }}
+        else {{ .Ok(result.to_i32()) }}
+    }}
+}}
+layer Read: {methods[3]} needs {{ Host }} {{
+    fn invoke(move loan: {shared}, arg0: i32) -> Option<i32> {{
+        let {shared} {{ ticket: token }} = move loan
+        let result = Host.run(token, arg0, 0)
+        assert result != 4294967296i64
+        if result == 2147483648i64 {{ .None }} else {{ .Some(result.to_i32()) }}
+    }}
+}}
+@export("relay")
+pub fn relay(token: u64, mode: i32, x: i32, y: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ Field0, Field1, Field2, Field3, Change, Read }} {{
+            let p = {panel} {{ token: token }}
+            let f = {fixed} {{ token: token }}
+            if mode == 6 {{
+                match fixed(f, x) {{ .Some(v) => v.to_i64(), .None => 2147483648i64 }}
+            }} else {{
+                let result = if mode == 0 {{ apply<u8>(mut p, x, y, move 2u8) }}
+                    else if mode == 1 {{ {instance["name"]}(mut p, x, y, 2u8) }}
+                    else if mode == 2 {{ middle(mut p, x, y) }}
+                    else if mode == 3 {{ outer(mut p, x, y) }}
+                    else if mode == 4 {{ second(mut p, x, y) }}
+                    else {{ direct(mut f, x, y) }}
+                match result {{ .Ok(v) => v.to_i64(), .Err(e) => 2147483648i64 + e.to_i64() }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "field_dispatch_host.rs",
+                            ["relay", "select_field", "run_field"])
+
+    def test_temporary_decode(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Events = Rc<RefCell<Vec<u8>>>;
+pub struct Frame { pub mode: u8, pool: Events }
+pub struct Temp { mode: u8, pool: Events }
+pub struct Fault { code: i32, pool: Events }
+impl Drop for Fault {
+    fn drop(&mut self) { self.pool.borrow_mut().push(255); }
+}
+impl Frame {
+    pub fn get(&self, i: usize) -> Temp {
+        self.pool.borrow_mut().push(i as u8);
+        if self.mode == 4 { panic!("get") }
+        Temp { mode: self.mode, pool:self.pool.clone() }
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        self.pool.borrow_mut().push(128);
+        if self.mode == 7 { panic!("temporary") }
+    }
+}
+#[derive(Copy,Clone,PartialEq,Eq)]
+pub enum Key { Unit, Pair(i32,i32), Single(u32) }
+fn decode(v: &Temp) -> Result<Key,Fault> {
+    v.pool.borrow_mut().push(17);
+    match v.mode {
+        0 => Ok(Key::Pair(-37, 5)),
+        1 => Ok(Key::Single(4_000_000_000)),
+        2 | 6 => Ok(Key::Unit),
+        5 => panic!("decode"),
+        _ => Err(Fault { code: 127, pool:v.pool.clone() }),
+    }
+}
+fn wrong(f: &Frame, at: usize, label: &str) -> Fault {
+    f.pool.borrow_mut().extend([29, at as u8, Rc::strong_count(&f.pool) as u8]);
+    f.pool.borrow_mut().extend(label.bytes());
+    if f.mode == 6 { panic!("wrong") }
+    Fault { code: label.len() as i32, pool:f.pool.clone() }
+}
+pub fn coord<T: Copy>(f: &Frame, i: usize, _tag: T) -> Result<(i32,i32),Fault> {
+    match decode(&f.get(i))? {
+        Key::Pair(x,y) => Ok((x,y)),
+        _ => Err(wrong(f,i,"Pair")),
+    }
+}
+pub fn inner(f: &Frame, i: usize) -> Result<(i32,i32),Fault> { coord(f,i,1u8) }
+pub fn outer(f: &Frame) -> Result<(i32,i32),Fault> { inner(f,0) }
+pub fn single(f:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok(i as usize),
+        _ => Err(wrong(f,1,"Single")),
+    }
+}
+pub fn unit(f:&Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+const SENTINEL: Key = Key::Unit;
+pub fn by_constant(f:&Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        SENTINEL => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+pub fn guard(f: &Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        Key::Unit if f.mode == 2 => Ok(()),
+        _ => Err(wrong(f,2,"guarded")),
+    }
+}
+pub fn wrong_input(f:&Frame, other:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok(i as usize),
+        _ => Err(wrong(other,1,"Single")),
+    }
+}
+#[track_caller]
+fn checked(v:&Temp) -> Result<Key,Fault> { decode(v) }
+pub fn tracked(f:&Frame) -> Result<(),Fault> {
+    match checked(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+pub fn early(f:&Frame) -> Result<(),Fault> {
+    f.pool.borrow_mut().clear();
+    unit(f)
+}
+pub fn side_effect(f:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok({f.pool.borrow_mut().clear(); i as usize}),
+        _ => Err(wrong(f,1,"Single")),
+    }
+}
+pub struct Other(Fault);
+impl From<Fault> for Other { fn from(f:Fault)->Self { Self(f) } }
+pub fn convert(f:&Frame) -> Result<(), Other> {
+    match decode(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(Other(wrong(f,2,"Unit"))),
+    }
+}
+"""
+        report = self.translate(source)
+        by_name = {entry["rust"]: entry for entry in report["functions"]}
+        for name in ("coord", "inner", "outer", "single", "unit"):
+            self.assertIsNone(by_name[name]["todo"], name)
+        for name in ("guard", "wrong_input", "tracked", "early", "side_effect", "convert",
+                     "by_constant"):
+            self.assertTrue(by_name[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "coord"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        service, = by_name["coord"]["needs"]
+        lease = service + "Lease"
+        failure = re.search(r"pub linear struct (BaDynamicError\w+)", code)[1]
+        frame = re.search(r"fn outer\(f: (\w+)", code)[1]
+        bridge = f"""
+namespace baport
+extern service Host {{
+    fn get(token: u64, index: u64) -> bool = "get_temp"
+    fn decode(token: u64) -> i32 = "decode_temp"
+    fn wrong(token: u64, index: u64, label: i32) -> bool = "wrong_temp"
+    fn release(token: u64) -> bool = "drop_temp"
+}}
+layer TempAccess: {service} needs {{ Host }} {{
+    fn get(token: u64, index: u64) -> {lease} {{
+        assert Host.get(token, index)
+        move {lease} {{ ticket: token }}
+    }}
+    fn decode(ticket: u64) -> std.Result<Key, {failure}> {{
+        let mode = Host.decode(ticket)
+        assert mode >= 0
+        if mode == 3 {{ .Err(move {failure} {{ ticket: ticket }}) }}
+        else if mode == 0 {{ .Ok(Key.Pair {{ field0: -37, field1: 5 }}) }}
+        else if mode == 1 {{ .Ok(Key.Single {{ field0: 4000000000u32 }}) }}
+        else {{ .Ok(Key.Unit) }}
+    }}
+    fn failure(token: u64, index: u64, label: str) -> {failure} {{
+        let op: i32 = if label == "Pair" {{ 0 }} else if label == "Single" {{ 1 }}
+            else {{ assert label == "Unit"; 2 }}
+        assert Host.wrong(token, index, op)
+        move {failure} {{ ticket: token }}
+    }}
+    fn release(move value: {lease}) {{
+        let {lease} {{ ticket: ticket }} = move value
+        assert Host.release(ticket)
+    }}
+}}
+"""
+        for mode, call in enumerate(["coord<u8>(f, 9, move 11u8)", instance["name"] + "(f, 9, 11)",
+                                     "inner(f, 9)", "outer(f)", "single(f)", "unit(f)"]):
+            success = ("let (x, y) = v; (x + y).to_i64()" if mode < 4
+                       else "v.to_i64()" if mode == 4 else "42i64")
+            bridge += f"""
+@export("invoke{mode}")
+pub fn invoke{mode}(token: u64) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ TempAccess }} {{
+            let f = {frame} {{ token: token }}
+            match move {call} {{
+                .Ok(v) => {{ {success} }},
+                .Err(e) => {{
+                    let {failure} {{ ticket: id }} = move e
+                    assert id == token
+                    -1i64
+                }}
+            }}
+        }}
+    }}
+}}
+"""
+        self.run_owner_host(source, bridge, "temporary_decode_host.rs",
+                            [f"invoke{i}" for i in range(6)] +
+                            ["get_temp", "decode_temp", "wrong_temp", "drop_temp"])
+
+    def test_guard_scope(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{RefCell, Ref, RefMut};
+use std::rc::Rc;
+pub struct Frame { x: f32, y: f64, update: bool, bytes: Vec<u8>, count: i32 }
+pub struct Panel { inner: Rc<RefCell<Frame>>, other: Rc<RefCell<Frame>> }
+impl Panel {
+    pub fn view(&self) -> Ref<'_, Frame> { self.inner.borrow() }
+    pub fn edit(&self) -> RefMut<'_, Frame> { self.inner.borrow_mut() }
+    #[track_caller]
+    pub fn tracked(&self) -> RefMut<'_, Frame> { self.inner.borrow_mut() }
+    pub fn noisy(&self) -> RefMut<'_, Frame> {
+        self.inner.borrow_mut().bytes.push(5);
+        self.inner.borrow_mut()
+    }
+}
+pub fn dims(s: &Panel) -> (f32, f64) { let f = s.view(); (f.x, f.y) }
+pub fn over(s: &Panel, x: f64, y: f64) -> bool {
+    let f = s.view();
+    x >= f.x as f64 && y < f.y
+}
+pub fn resize<T: Copy>(s: &Panel, w: f64, _tag: T) {
+    let mut f = s.edit();
+    if f.x as f64 != w { f.update = true; }
+    f.y = f.x as f64;
+    f.x = w as f32;
+}
+pub fn inner(s: &Panel, w: f64) { resize(s, w, 7u8) }
+pub fn outer(s: &Panel, w: f64) { inner(s, w) }
+pub fn partial(s: &Panel, w: f64, n: i32) -> i32 {
+    let mut f = s.edit();
+    f.y = w;
+    if n < 0 { return f.count; }
+    f.count = 42 / n;
+    f.count
+}
+pub fn other(s: &Panel) -> bool { let f = s.other.borrow(); f.update }
+pub fn nested(s: &Panel) { let mut f = s.edit(); f.x = s.view().x; }
+pub fn effect(s: &Panel) { let mut f = s.noisy(); f.x = 1.0; }
+pub fn trace(s: &Panel) { let mut f = s.tracked(); f.x = 1.0; }
+pub fn escape(s: &Panel) -> *const f32 { let f = s.view(); &f.x }
+pub fn bytes(s: &Panel) -> Vec<u8> { let f = s.view(); f.bytes.clone() }
+pub fn moved(s: &Panel) { let f = s.edit(); drop(f); s.edit().x = 1.0; }
+pub fn shadow(s: &Panel) -> f64 { let _f = s.view(); let _f = s.other.borrow(); _f.y }
+pub fn wrong(_s: &Panel, t: &Panel, w: f64) { outer(t, w) }
+pub struct Indirect(Frame);
+impl std::ops::Deref for Indirect {
+    type Target = Frame;
+    fn deref(&self) -> &Frame { assert!(self.0.update); &self.0 }
+}
+pub struct Custom(RefCell<Indirect>);
+pub fn indirect(s: &Custom) -> f32 { let f = s.0.borrow(); f.x }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("dims", "over", "resize", "inner", "outer", "partial", "other"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("nested", "effect", "trace", "escape", "bytes", "moved", "shadow", "wrong",
+                     "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "resize"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        panel = re.search(r"fn dims\(s: (\w+)", code)[1]
+        layers = []
+        fields = {"x": (0, "f32"), "y": (1, "f64"), "update": (2, "bool"), "count": (3, "i32")}
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, mode: i32) -> bool = "lock_frame"
+    fn read(ticket: u64, field: i32) -> f64 = "read_frame"
+    fn put(ticket: u64, field: i32, value: f64) = "write_frame"
+    fn release(ticket: u64) = "unlock_frame"
+}
+"""]
+        for service, decl in re.findall(r"pub service (Ba\w+) \{([^}]*)\}", code):
+            layer = f"Bind{service}"
+            layers.append(layer)
+            if service.startswith("BaGetCellGuard"):
+                lease = re.search(r"Option<(\w+)>", decl)[1]
+                op = 2 if "Panel::other" in decl else int("Mut" in lease)
+                body = f"""
+    fn acquire(token: u64) -> Option<{lease}> {{
+        if Host.acquire(token, {op}) {{ .Some(move {lease} {{ ticket: token }}) }} else {{ .None }}
+    }}
+    fn release(move guard: {lease}) {{
+        let {lease} {{ ticket: ticket }} = move guard
+        Host.release(ticket)
+    }}"""
+            else:
+                field = re.search(r"Frame::(\w+)", decl)[1]
+                op, ty = fields[field]
+                if "fn read" in decl:
+                    result = {"f32": "v.to_f32()", "f64": "v", "bool": "v != 0.0f64",
+                              "i32": "v.to_i32()"}[ty]
+                    body = f"""
+    fn read(ticket: u64) -> {ty} {{
+        let v = Host.read(ticket, {op})
+        {result}
+    }}"""
+                else:
+                    value = {"f32": "v.to_f64()", "f64": "v", "bool": "if v { 1.0f64 } else { 0.0f64 }",
+                             "i32": "v.to_f64()"}[ty]
+                    body = f"""
+    fn put(ticket: u64, v: {ty}) {{ Host.put(ticket, {op}, {value}) }}"""
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{{body}\n}}")
+        bridge.append(f"""
+@export("scoped")
+pub fn scoped(token: u64, mode: i32, w: f64, n: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {panel} {{ token: token }}
+            if mode == 0 {{ resize<u8>(s, w, move 3u8); 0 }}
+            else if mode == 1 {{ {instance["name"]}(s, w, 7u8); 0 }}
+            else if mode == 2 {{ inner(s, w); 0 }}
+            else if mode == 3 {{ outer(s, w); 0 }}
+            else if mode == 4 {{ partial(s, w, n) }}
+            else if mode == 5 {{ if over(s, w, n.to_f64()) {{ 1 }} else {{ 0 }} }}
+            else if mode == 6 {{ if other(s) {{ 1 }} else {{ 0 }} }}
+            else {{
+                let (a, b) = dims(s)
+                if a == 1.5f32 && b == 7.5f64 {{ 1 }} else {{ 0 }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guard_scope_host.rs",
+                            ["scoped", "lock_frame", "read_frame", "write_frame", "unlock_frame"])
+
+    def test_field_take(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Wrap(Handle);
+impl Drop for Wrap {
+    fn drop(&mut self) { self.0.borrow_mut().push(9); }
+}
+pub struct Bin {
+    a: Option<Handle>,
+    b: Option<Handle>,
+    v: Vec<Handle>,
+    w: Option<Wrap>,
+    ready: Vec<u8>,
+    id: usize,
+}
+pub fn ready(s: &mut Bin) -> Vec<u8> { std::mem::take(&mut s.ready) }
+pub fn forward_ready(s: &mut Bin) -> Vec<u8> { ready(s) }
+pub fn hidden(s: &mut Bin) -> impl std::any::Any { (s.a.take(), s.b.take()) }
+pub fn take<T: Copy>(s: &mut Bin, _tag: T) -> Option<Handle> { s.a.take() }
+pub fn inner(s: &mut Bin) -> Option<Handle> { take(s, 42u16) }
+pub fn outer(s: &mut Bin) -> Option<Handle> { inner(s) }
+pub fn both(s: &mut Bin) -> (Option<Handle>, Option<Handle>) { (s.b.take(), s.a.take()) }
+pub fn twice(s: &mut Bin) -> (Option<Handle>, Option<Handle>) { (s.a.take(), s.a.take()) }
+pub fn mix(s: &mut Bin) -> (Vec<Handle>, Option<Handle>) {
+    (std::mem::take(&mut s.v), std::mem::take(&mut s.b))
+}
+pub fn wrapped(s: &mut Bin) -> Option<Wrap> { s.w.take() }
+pub struct Group { data: Bin }
+pub fn nested(s: &mut Group) -> Option<Handle> { s.data.a.take() }
+pub fn effect(s: &mut Bin) -> Option<Handle> { s.id += 1; s.a.take() }
+pub fn wrong(_s: &mut Bin, t: &mut Bin) -> Option<Handle> { t.a.take() }
+pub fn alias(s: &mut Bin) -> Option<Handle> { let r = &mut s.a; r.take() }
+pub fn lost(s: &mut Bin) { drop(s.a.take()); }
+pub fn changed(s: &mut Bin) -> Option<Handle> { s.a.replace(Rc::default()) }
+pub fn with_drop(s: &mut Bin, _token: Wrap) -> Option<Handle> { s.a.take() }
+#[track_caller]
+pub fn tracked(s: &mut Bin) -> Option<Handle> { s.a.take() }
+pub fn tracking(s: &mut Bin) -> Option<Handle> { tracked(s) }
+pub struct Fake(Handle);
+impl Fake { fn take(&mut self) -> Option<Handle> { panic!("custom") } }
+impl Default for Fake { fn default() -> Self { panic!("effectful") } }
+pub struct Test { fake: Fake }
+pub fn custom(s: &mut Test) -> Option<Handle> { s.fake.take() }
+pub fn custom_default(s: &mut Test) -> Fake { std::mem::take(&mut s.fake) }
+pub struct Proxy(Bin);
+impl std::ops::Deref for Proxy { type Target = Bin; fn deref(&self) -> &Bin { &self.0 } }
+impl std::ops::DerefMut for Proxy {
+    fn deref_mut(&mut self) -> &mut Bin { panic!("redirect") }
+}
+pub fn redirect(s: &mut Proxy) -> Option<Handle> { s.a.take() }
+pub struct Source<'a> { data: Option<Rc<&'a str>> }
+pub fn lifetime<'a>(s: &mut Source<'a>) -> Option<Rc<&'a str>> { s.data.take() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("take", "inner", "outer", "both", "twice", "mix", "wrapped", "nested"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("effect", "wrong", "alias", "lost", "changed", "with_drop", "tracking",
+                     "custom", "custom_default", "redirect", "lifetime", "hidden"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "take"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(mut s: (\w+)", code)[1]
+        self.assertIn("fn ready(mut s: BinView) -> Vec<u8>", code)
+        self.assertIn("fn forward_ready(mut s: BinView) -> Vec<u8>", code)
+        self.assertIn("// Group::data -> Bin::a", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn take(token: u64, op: i32) -> u64 = "take_field"
+    fn release(token: u64, op: i32) -> i32 = "release_field"
+}
+"""]
+        services = {}
+        for op, field in enumerate("abvw"):
+            service = re.search(r"pub service (\w+) \{\s*// Bin::" + field + r"\n", code)[1]
+            services[field] = service
+            owner = re.search(r"fn release\(move value: (\w+)\)",
+                              code.split(f"pub service {service} {{")[1])[1]
+            result = owner
+            value = f"move {owner} {{ ticket: ticket }}"
+            if field != "v":
+                result = f"Option<{owner}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer Layer{op}: {service} needs {{ Host }} {{
+    fn take(token: u64) -> {result} {{
+        let ticket = Host.take(token, {op})
+        {value}
+    }}
+    fn release(move value: {owner}) {{
+        let {owner} {{ ticket: ticket }} = move value
+        assert Host.release(ticket, {op}) == 0
+    }}
+}}""")
+
+        def release(field, binding):
+            if field == "v":
+                return f"{services[field]}.release(move {binding})"
+            return f"""match move {binding} {{
+                .Some(v) => {{ {services[field]}.release(move v) }},
+                .None => {{}}
+            }}"""
+
+        cases = []
+        for call, fields in [
+            ("take<u16>(mut s, move 42u16)", "a"), (instance["name"] + "(mut s, 42u16)", "a"),
+            ("inner(mut s)", "a"), ("outer(mut s)", "a"), ("both(mut s)", "ba"),
+            ("twice(mut s)", "aa"), ("mix(mut s)", "vb"), ("wrapped(mut s)", "w"),
+            ("both(mut s)", "ba"), ("wrapped(mut s)", "w"),
+        ]:
+            pattern = "first" if len(fields) == 1 else "(first, second)"
+            releases = "\n".join(release(f, v) for f, v in zip(fields, ["first", "second"]))
+            cases.append(f"""{{
+                let {pattern} = move {call}
+                assert mode < 8
+                {releases}
+            }}""")
+        branches = "".join(f"if mode == {i} {case} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("extract")
+pub fn extract(token: u64, mode: i32) {{
+    provide {{ Host }} {{
+        provide {{ Layer0, Layer1, Layer2, Layer3 }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{cases[-1]}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "field_take_host.rs",
+                            ["extract", "take_field", "release_field"])
+
+    def test_opaque_field_loan(self):
+        source = r"""
+#![allow(dead_code)]
+use std::rc::Rc;
+use std::cell::RefCell;
+pub struct Node(Rc<RefCell<Vec<u8>>>);
+pub struct Store {
+    pub first: Node,
+    pub selected: Option<Node>,
+    pub list: Vec<Node>,
+    pub metadata: Vec<u8>,
+}
+pub fn first<T: Copy>(s: &Store, _arg:T) -> &Node { &s.first }
+pub fn inner(s: &Store) -> &Node { first(s, 2u8) }
+pub fn outer(s: &Store) -> &Node { inner(s) }
+pub fn maybe(s: &Store) -> Option<&Node> { s.selected.as_ref() }
+pub fn cell(s: &Store) -> &Option<Node> { &s.selected }
+pub fn list<T: Copy>(s: &Store, _arg:T) -> &[Node] { &s.list }
+pub fn middle(s: &Store) -> &[Node] { list(s, 3u16) }
+pub fn end(s: &Store) -> &[Node] { middle(s) }
+pub fn meta(s: &Store) -> &[u8] { &s.metadata }
+pub fn bad(s:&Store) -> &Node { s.first.0.borrow_mut().push(5); &s.first }
+pub fn wrong<'a>(_s: &'a Store, o: &'a Store) -> &'a Node { &o.first }
+pub struct Wrapper(Vec<Node>);
+impl std::ops::Deref for Wrapper { type Target=[Node]; fn deref(&self)->&[Node] { panic!("fake") } }
+pub struct Custom { data: Wrapper }
+pub fn custom(s:&Custom) -> &[Node] { &s.data }
+pub struct Value<'a>{ x: &'a Node }
+pub struct Nest<'a>{ item: Value<'a> }
+pub fn unrelated<'a,'b>(s:&'a Nest<'b>) -> &'a Value<'b>{ &s.item }
+pub struct Parent { pub child: Store, pub extra: Node }
+pub fn child(s: &Parent) -> &Store { &s.child }
+pub fn sub(s: &Store) -> &[Node] { &s.list[1..] }
+pub fn moved(s: &Store, _extra: Node) -> &Node { &s.first }
+pub fn custom_ref(s: &Store) -> Option<&Node> { s.first.as_ref() }
+impl Node { fn as_ref(&self) -> Option<&Node> { panic!("custom") } }
+#[track_caller]
+pub fn tracked(s:&Store) -> &[Node] { &s.list }
+pub fn tracked_call(s:&Store) -> &[Node] { tracked(s) }
+pub fn choose(s:&Store, x:bool) -> &Node { if x { &s.first } else { &s.list[0] } }
+pub fn alias(s:&Store) -> &[Node] { let other = s; &other.list }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        accessors = ("first", "list", "maybe", "cell")
+        for name in (*accessors, "inner", "outer", "middle", "end", "meta"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("bad", "wrong", "custom", "unrelated", "sub", "moved",
+                     "custom_ref", "tracked_call", "choose", "alias"):
+            self.assertTrue(functions[name]["todo"], name)
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("first", "list"):
+            self.assertIsNone(instances[name]["todo"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("fn child(s: ParentView) -> StoreView", code)
+        self.assertIn("fn meta(s: StoreView) -> [u8] from { s }", code)
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        layers = []
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn lend(token: u64, op: i32) -> u64 = "lend_field"
+    fn release(ticket: u64) = "release_field"
+}
+"""]
+        for op, name in enumerate(accessors):
+            service, = functions[name]["needs"]
+            layer = f"LoanLayer{op}"
+            layers.append(layer)
+            ticket = re.search(r"fn release\(move value: (\w+)\)",
+                               code.split(f"pub service {service} {{")[1])[1]
+            result = ticket
+            value = f"move {ticket} {{ ticket: ticket }}"
+            if name == "maybe":
+                result = f"Option<{ticket}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> {result} {{
+        let ticket = Host.lend(token, {op})
+        {value}
+    }}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: ticket }} = move value
+        Host.release(ticket)
+    }}
+}}""")
+        calls = [
+            ("first", "first<u8>(s, move 2u8)"), ("first", instances["first"]["name"] + "(s, 2u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("list", "list<u16>(s, move 3u16)"), ("list", instances["list"]["name"] + "(s, 3u16)"),
+            ("middle", "middle(s)"), ("end", "end(s)"),
+            ("maybe", "maybe(s)"), ("cell", "cell(s)"),
+            ("outer", "outer(s)"), ("end", "end(s)"),
+        ]
+        cases = []
+        for name, call in calls:
+            service, = functions[name]["needs"]
+            if name == "maybe":
+                cases.append(f"""match move {call} {{
+                    .None => 0,
+                    .Some(v) => {{ {service}.release(move v); 1 }}
+                }}""")
+            else:
+                cases.append(f"""{{
+                    let live = move {call}
+                    assert mode < 10
+                    {service}.release(move live)
+                    1
+                }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("loan")
+pub fn loan(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "opaque_field_host.rs",
+                            ["loan", "lend_field", "release_field"])
+
+    def test_thread_local_weak_read(self):
+        source = r"""
+use std::{cell::RefCell,rc::{Rc,Weak}};
+pub struct Item(Vec<u8>);
+pub struct Other(Weak<Item>);
+impl Other { fn upgrade(&self) -> Option<Rc<Item>> { panic!("custom") } }
+thread_local! {
+    static DIRECT: RefCell<Weak<Item>> = RefCell::new(Weak::new());
+    static OPTIONAL: RefCell<Option<Weak<Item>>> = const { RefCell::new(None) };
+    static WRONG: RefCell<Other> = RefCell::new(Other(Weak::new()));
+}
+pub fn put(value: Weak<Item>) { DIRECT.with(|i| *i.borrow_mut() = value); }
+pub fn direct<T: Copy>(_x: T) -> Option<Rc<Item>> { DIRECT.with(|i| i.borrow().upgrade()) }
+pub fn first() -> Option<Rc<Item>> { direct(1u8) }
+pub fn second() -> Option<Rc<Item>> { first() }
+pub fn optional() -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|w| w.upgrade()))
+}
+pub fn custom() -> Option<Rc<Item>> { WRONG.with(|s| s.borrow().upgrade()) }
+pub fn captured(other: &Weak<Item>) -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|_| other.upgrade()))
+}
+pub fn effect() -> Option<Rc<Item>> {
+    OPTIONAL.with(|slot| slot.borrow().as_ref().and_then(|w| { drop(slot.borrow_mut()); w.upgrade() }))
+}
+#[track_caller]
+pub fn tracked() -> Option<Rc<Item>> { first() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("first", "second", "direct", "optional"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("custom", "captured", "effect", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "direct")
+        self.assertIsNone(direct["todo"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(op: i32) -> u64 = "tls_acquire"
+    fn drop_ticket(token: u64) = "tls_drop"
+}
+"""]
+        for index, name in enumerate(("direct", "optional")):
+            service, = functions[name]["needs"]
+            owner = service.replace("BaThreadUpgrade", "BaThreadStrong")
+            if index == 0:
+                self.assertIsNone(functions["put"]["todo"])
+                stored = service.replace("BaThreadUpgrade", "BaOpaqueThreadOwner")
+                code = (self.port / "port.blood").read_text()
+                self.assertIn(f"fn put(move value: {stored})", code)
+                self.assertIn(f"pub linear struct {owner}", code)
+            bridge.append(f"""
+layer Read{index}: {service} needs {{ Host }} {{
+    fn upgrade() -> Option<Option<{owner}>> {{
+        let id = Host.acquire({index})
+        if id == 1u64 {{ return .None }}
+        let result: Option<{owner}> = if id == 0u64 {{ .None }}
+            else {{ .Some(move {owner} {{ ticket: id }}) }}
+        .Some(move result)
+    }}
+    fn release(move value: {owner}) {{
+        let {owner} {{ ticket: token }} = move value
+        Host.drop_ticket(token)
+    }}
+}}""")
+        branches = []
+        for call in ("direct<u8>(move 1u8)", direct["name"] + "(1u8)", "first()", "second()", "optional()"):
+            name = "optional" if call == "optional()" else "direct"
+            service, = functions[name]["needs"]
+            branches.append(f"""match move {call} {{
+                .Some(v) => {{ assert fail == 0; {service}.release(move v); 1 }}, .None => 0
+            }}""")
+        cases = "".join(f"if mode == {i} {{ {b} }} else " for i, b in enumerate(branches[:-1]))
+        bridge.append(f"""
+@export("tls_read")
+pub fn tls_read(mode: i32, fail: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Read0, Read1 }} {{ {cases}{{ {branches[-1]} }} }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "weak_tls_host.rs",
+                            ["tls_read", "tls_acquire", "tls_drop"])
+
+    def test_callback_builder(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::RefCell;
+use std::rc::Rc;
+type Hook = Rc<dyn Fn(u8) -> u8>;
+pub struct Context {
+    hooks: Rc<RefCell<Vec<Hook>>>,
+    events: Rc<RefCell<Vec<u8>>>,
+    fail: i32,
+}
+pub struct Owner {
+    hooks: Rc<RefCell<Vec<Hook>>>,
+    events: Rc<RefCell<Vec<u8>>>,
+    fail: i32,
+}
+const CLASS: &str = "α\0Z";
+pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
+    ctx.events.borrow_mut().extend_from_slice(key.as_bytes());
+    if let Some(parent) = base {
+        ctx.events.borrow_mut().extend_from_slice(parent.as_bytes());
+    }
+    assert!(ctx.fail != 1);
+    Owner {
+        hooks: ctx.hooks.clone(),
+        events: ctx.events.clone(),
+        fail: ctx.fail,
+    }
+}
+impl Owner {
+    pub fn add(&self, key: &str, f: impl Fn(u8) -> u8 + 'static) -> &Self {
+        self.events.borrow_mut().extend_from_slice(key.as_bytes());
+        let mut values = self.hooks.borrow_mut();
+        values.push(Rc::new(f));
+        assert!(self.fail != values.len() as i32 + 1);
+        self
+    }
+    pub fn seed(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.add("", f);
+    }
+    #[track_caller]
+    pub fn traced(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.seed(f);
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.events
+            .borrow_mut()
+            .extend([255, u8::from(std::thread::panicking())]);
+        assert!(self.fail != 4);
+    }
+}
+fn change(b: u8) -> u8 {
+    b ^ 0x80
+}
+fn lower(b: u8) -> u8 {
+    b.wrapping_sub(1)
+}
+pub fn attach<T: Copy>(ctx: &mut Context, _x: T) {
+    let b = open(ctx, CLASS, Some("root"));
+    b.add("ø\0", change);
+    b.seed(lower)
+}
+pub fn inner(ctx: &mut Context) {
+    attach(ctx, 1u8)
+}
+pub fn outer(ctx: &mut Context) {
+    inner(ctx);
+}
+pub fn local(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    fn mask(value: u8, bit: u8) -> u8 {
+        value ^ bit
+    }
+    x.add("dup", |v| mask(v, 1));
+    x.add("dup", |v| mask(v, 2));
+}
+fn flip(v: u8) -> u8 {
+    !v
+}
+fn wrap(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, move |v| f(v.wrapping_add(3)));
+}
+fn wrap_again(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    wrap(b, key, move |v| f(v.rotate_left(1)))
+}
+pub fn adapted<T: Copy>(ctx: &mut Context, _tag: T) {
+    use self::wrap_again as register;
+    let b = open(ctx, "B", None);
+    register(&b, "first", flip);
+    wrap(&b, "second", lower)
+}
+pub fn via(ctx: &mut Context) {
+    adapted(ctx, 1u8);
+}
+pub fn via_outer(ctx: &mut Context) {
+    via(ctx)
+}
+pub fn repeated(ctx: &mut Context) {
+    let b = open(ctx, "B", None);
+    for key in ["x", "ø\0"] {
+        wrap(&b, key, move |v| v ^ key.len() as u8);
+    }
+}
+pub fn repeated_generic<T: Copy>(ctx: &mut Context, _tag: T) {
+    let b = open(ctx, "B", None);
+    for key in ["x", "ø\0"] {
+        b.add(key, change);
+    }
+}
+pub fn repeat_inner(ctx: &mut Context) {
+    repeated_generic(ctx, 1u8)
+}
+pub fn repeat_outer(ctx: &mut Context) {
+    repeat_inner(ctx)
+}
+pub fn replaced_key(ctx: &mut Context) {
+    let b = open(ctx, "B", None);
+    for key in ["x", "y"] {
+        b.add("x", move |v| v ^ key.len() as u8);
+    }
+}
+pub fn extra_capture(ctx: &mut Context, n: u8) {
+    let b = open(ctx, "B", None);
+    for key in ["x", "y"] {
+        b.add(key, move |v| v ^ key.len() as u8 ^ n);
+    }
+}
+pub fn computed_key(ctx: &mut Context) {
+    let b = open(ctx, "B", None);
+    for key in ["x", { ctx.events.borrow_mut().push(3); "y" }] {
+        b.add(key, lower);
+    }
+}
+pub fn early(ctx: &mut Context) {
+    let b = open(ctx, "B", None);
+    for key in ["x", "y"] {
+        if key == "y" { break; }
+        b.add(key, lower);
+    }
+}
+fn switched(b: &Owner, _key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add("wrong", move |v| f(v));
+}
+fn other_callback(b: &Owner, key: &str, _f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, |v| change(v));
+}
+fn projected(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    let alias = b;
+    alias.add(key, move |v| f(v));
+}
+#[track_caller]
+fn tracked_wrap(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, move |v| f(v));
+}
+pub fn changed_label(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    switched(&x, "expected", change);
+}
+pub fn changed_callback(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    other_callback(&x, "foo", change);
+}
+pub fn changed_receiver(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    projected(&x, "foo", change);
+}
+pub fn tracked_adapter(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    tracked_wrap(&x, "foo", change);
+}
+impl Owner {
+    pub fn discard<T>(&self, _: T) {}
+}
+pub fn ignored(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.discard(change);
+}
+pub fn captured(ctx: &mut Context, n: u8) {
+    let x = open(ctx, "c", None);
+    x.seed(move |b| b ^ n);
+}
+pub fn traced(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.traced(lower);
+}
+#[track_caller]
+pub fn tracked(ctx: &mut Context) {
+    inner(ctx)
+}
+pub fn two(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    let y = open(ctx, "d", None);
+    y.seed(change);
+    x.seed(lower);
+}
+pub fn effect(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.add(
+        {
+            drop(ctx.hooks.borrow_mut());
+            "a"
+        },
+        lower,
+    );
+}
+pub fn dependent<T: Copy>(ctx: &mut Context, _x: T) {
+    let x = open(ctx, "c", None);
+    x.seed(|b| b ^ (std::mem::size_of::<T>() as u8));
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push(254);
+    }
+}
+pub fn wrong(_ctx: &mut Context, other: &mut Context) {
+    attach(other, 0u8)
+}
+pub fn shifted(ctx: &mut Context, n: u8) {
+    attach(ctx, n + 1)
+}
+pub fn alias(ctx: &mut Context) {
+    let a = open(ctx, "A", None);
+    let other = &a;
+    other.seed(change);
+}
+trait Extra {
+    fn set(&self, f: impl Fn(u8) -> u8 + 'static);
+}
+impl Extra for Owner {
+    fn set(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.seed(f);
+    }
+}
+pub fn trait_call(ctx: &mut Context) {
+    let a = open(ctx, "A", None);
+    a.set(change);
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer",
+                     "repeated", "repeated_generic", "repeat_inner", "repeat_outer"):
+            self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
+        for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
+                     "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
+                     "changed_callback", "changed_receiver", "tracked_adapter",
+                     "replaced_key", "extra_capture", "computed_key", "early"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "attach" and not f["todo"])
+        indirect, = (f for f in report["instances"] if f["rust"] == "adapted" and not f["todo"])
+        repeat, = (f for f in report["instances"] if f["rust"] == "repeated_generic" and not f["todo"])
+        code = (self.port / "port.blood").read_text()
+        context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
+        self.assertIn("Owner::add with change", code)
+        self.assertIn("Owner::seed with lower", code)
+        self.assertIn("Owner::add with local::{closure#1}", code)
+        self.assertEqual(code.count("Capture the original static label0 by value."), 2)
+        self.assertIn("via wrap_again wrapping wrap_again::{closure#0}\n"
+                      "    // via wrap wrapping wrap::{closure#0}\n"
+                      "    // Owner::add with flip", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn start(token: u64, flag: bool) -> u64 = "start_builder"
+    fn run(ticket: u64, op: i32) -> bool = "run_builder"
+}
+"""]
+        registrations = [
+            ("attach", r'"ø\u{0}"', None),
+            ("local", '"dup"', '"dup"'),
+            ("adapted", '"first"', '"second"'),
+            ("repeated", '"x"', r'"ø\u{0}"'),
+            ("repeated_generic", '"x"', r'"ø\u{0}"'),
+        ]
+        for i, (name, first, second) in enumerate(registrations):
+            service, = functions[name]["needs"]
+            ticket = service.replace("BaCallbacks", "BaBuilder")
+            label = ", label0: str" if second else ""
+            check = f"assert label0 == {second}" if second else ""
+            parent = 'match label1 { .Some(s) => { assert s == "root" }, .None => { assert false } }'
+            if i:
+                parent = "assert label1.is_none()"
+            key = '"B"' if i else r'"α\u{0}Z"'
+            bridge.append(f"""
+layer Build{i}: {service} needs {{ Host }} {{
+    fn create(token: u64, label0: str, label1: Option<str>) -> Option<{ticket}> {{
+        assert label0 == {key}
+        {parent}
+        let id = Host.start(token, {str(bool(i)).lower()})
+        if id == 0u64 {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn install1(move value: {ticket}, label0: str) -> Option<{ticket}> {{
+        assert label0 == {first}
+        let {ticket} {{ ticket: id }} = move value
+        if !Host.run(id, {2*i}) {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn install2(move value: {ticket}{label}) -> Option<{ticket}> {{
+        {check}
+        let {ticket} {{ ticket: id }} = move value
+        if !Host.run(id, {2*i+1}) {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn release(move value: {ticket}) -> bool {{
+        let {ticket} {{ ticket: id }} = move value
+        Host.run(id, -1)
+    }}
+}}""")
+        bridge.append(f"""
+@export("build_callbacks")
+pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
+    let ctx = {context} {{ token: token }}
+    provide {{ Host }} {{
+        provide {{ Build0, Build1, Build2, Build3, Build4 }} {{
+            if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
+            else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
+            else if mode == 2 {{ inner(mut ctx) }}
+            else if mode == 3 {{ outer(mut ctx) }}
+            else if mode == 4 {{ local(mut ctx) }}
+            else if mode == 5 {{ adapted<u8>(mut ctx, move 1u8) }}
+            else if mode == 6 {{ {indirect["name"]}(mut ctx, 1u8) }}
+            else if mode == 7 {{ via(mut ctx) }}
+            else if mode == 8 {{ via_outer(mut ctx) }}
+            else if mode == 9 {{ repeated(mut ctx) }}
+            else if mode == 10 {{ repeated_generic<u8>(mut ctx, move 1u8) }}
+            else if mode == 11 {{ {repeat["name"]}(mut ctx, 1u8) }}
+            else if mode == 12 {{ repeat_inner(mut ctx) }}
+            else {{ repeat_outer(mut ctx) }}
+            assert fail == 0
+            1
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
+                            ["build_callbacks", "start_builder", "run_builder"])
+
+    def test_weak_field_upgrade(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::{Rc,Weak},cell::RefCell};
+pub struct Node { bytes: RefCell<Vec<u8>> }
+pub struct Nested { weak: Weak<Node> }
+pub struct Frame { first: Weak<Node>, nested: Rc<Nested>, slot: RefCell<Weak<Node>> }
+pub fn recover<T: Copy>(s: &Frame, _tag: T) -> Option<Rc<Node>> { s.first.upgrade() }
+pub fn inner(s: &Frame) -> Option<Rc<Node>> { recover(s, 5u8) }
+pub fn outer(s: &Frame) -> Option<Rc<Node>> { inner(s) }
+pub fn require<T: Copy>(s: &Frame, _tag: T) -> Rc<Node> { s.nested.weak.upgrade().expect("é\0gone") }
+pub fn middle(s: &Frame) -> Rc<Node> { require(s, 7u16) }
+pub fn must(s: &Frame) -> Rc<Node> { middle(s) }
+pub fn guarded(s: &Frame) -> Option<Rc<Node>> { s.slot.borrow().upgrade() }
+pub fn guarded_expect(s: &Frame) -> Rc<Node> { s.slot.borrow().upgrade().expect("held") }
+pub fn noisy(s: &Frame) -> Option<Rc<Node>> { drop(s.slot.borrow_mut()); s.first.upgrade() }
+pub fn wrong(_: &Frame, other: &Frame) -> Option<Rc<Node>> { other.first.upgrade() }
+pub fn alias(s: &Frame) -> Option<Rc<Node>> { let t = &s.first; t.upgrade() }
+pub fn dynamic(s: &Frame, msg: &str) -> Rc<Node> { s.first.upgrade().expect(msg) }
+#[track_caller]
+pub fn observed(s: &Frame) -> Option<Rc<Node>> { s.first.upgrade() }
+pub struct Fake(Weak<Node>);
+impl Fake { pub fn upgrade(&self) -> Option<Rc<Node>> { panic!("custom") } }
+pub struct Trap { weak: Fake }
+pub fn fake(s: &Trap) -> Option<Rc<Node>> { s.weak.upgrade() }
+pub struct Wrapper(Frame);
+impl std::ops::Deref for Wrapper {
+    type Target = Frame;
+    fn deref(&self) -> &Frame { panic!("custom") }
+}
+pub fn deref(s: &Wrapper) -> Option<Rc<Node>> { s.first.upgrade() }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("recover", "inner", "outer", "require", "middle", "must", "guarded"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+        for name in ("wrong", "noisy", "alias", "dynamic", "guarded_expect", "observed",
+                     "fake", "deref"):
+            self.assertTrue(funcs[name]["todo"], name)
+        for name in ("recover", "require"):
+            self.assertIsNone(instances[name]["todo"])
+            self.assertEqual(instances[name]["needs"], funcs[name]["needs"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn get(token: u64, op: i32) -> u64 = "weak_acquire"
+    fn inspect(token: u64) = "weak_use"
+    fn release(token: u64) = "weak_release"
+    fn emit(b: u8) = "weak_message"
+}
+"""]
+        for op, name in enumerate(("recover", "require", "guarded")):
+            service, = funcs[name]["needs"]
+            ticket = service.replace("BaGetWeak", "BaWeak")
+            self.assertIn(f"pub linear struct {ticket}", code)
+            expired = """
+    fn expired(message: str) {
+        let bytes: [u8] = message
+        for byte in bytes { Host.emit(byte) }
+    }
+""" if name == "require" else ""
+            bridge.append(f"""
+layer Weak{op}: {service} needs {{ Host }} {{
+    fn upgrade(token: u64) -> Option<Option<{ticket}>> {{
+        let id = Host.get(token, {op})
+        if id == 1u64 {{ return .None }}
+        let result: Option<{ticket}> = if id == 0u64 {{ .None }}
+            else {{ .Some(move {ticket} {{ ticket: id }}) }}
+        .Some(move result)
+    }}
+    {expired}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: id }} = move value
+        Host.release(id)
+    }}
+}}""")
+        calls = [
+            ("recover", "recover<u8>(s, move 5u8)"),
+            ("recover", instances["recover"]["name"] + "(s, 5u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("require", "require<u16>(s, move 7u16)"),
+            ("require", instances["require"]["name"] + "(s, 7u16)"),
+            ("middle", "middle(s)"), ("must", "must(s)"), ("guarded", "guarded(s)"),
+            ("outer", "outer(s)"), ("must", "must(s)"), ("guarded", "guarded(s)"),
+        ]
+        branches = []
+        for name, call in calls:
+            service, = funcs[name]["needs"]
+            use = f"Host.inspect(token); assert mode < 9; {service}.release(move v); 1"
+            if name in ("require", "middle", "must"):
+                branches.append(f"let v = move {call}; {use}")
+            else:
+                branches.append(f"match move {call} {{ .Some(v) => {{ {use} }}, .None => 0 }}")
+        cases = "".join(f"if mode == {i} {{ {b} }} else " for i, b in enumerate(branches[:-1]))
+        bridge.append(f"""
+@export("weak_call")
+pub fn weak_call(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Weak0, Weak1, Weak2 }} {{
+            let s = {holder} {{ token: token }}
+            {cases}{{ {branches[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "weak_host.rs",
+                            ["weak_call", "weak_acquire", "weak_use", "weak_release", "weak_message"])
+
+    def test_rc_field_slot_and_owner(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Nested { data: Handle }
+pub struct Frame {
+    id: usize,
+    first: Handle,
+    second: Option<Handle>,
+    nested: Rc<Nested>,
+}
+pub fn slot<T: Copy>(s: &Frame, _tag: T) -> &Handle { &s.first }
+pub fn inner(s: &Frame) -> &Handle { slot(s, 3u8) }
+pub fn outer(s: &Frame) -> &Handle { inner(s) }
+pub fn maybe(s: &Frame) -> Option<&Handle> { s.second.as_ref() }
+pub fn get<T: Copy>(s: &Frame, _tag: T) -> Handle { Rc::clone(&s.first) }
+pub fn indirect(s: &Frame) -> Handle { get(s, 5u16) }
+pub fn forwarded(s: &Frame) -> Handle { indirect(s) }
+pub fn clone_second(s: &Frame) -> Option<Handle> { s.second.clone() }
+pub fn nested(s: &Frame) -> Handle { s.nested.data.clone() }
+pub fn nested_slot(s: &Frame) -> &Handle { &s.nested.data }
+pub fn noisy(s: &Frame) -> &Handle { s.first.borrow_mut().push(4); &s.first }
+pub fn effect(s: &Frame) -> Handle { s.first.borrow_mut().clear(); s.first.clone() }
+pub fn wrong<'a>(_: &'a Frame, other: &'a Frame) -> &'a Handle { &other.first }
+pub fn swap(s: &mut Frame) -> &mut Handle { &mut s.first }
+pub struct Custom(Nested);
+impl std::ops::Deref for Custom {
+    type Target = Nested;
+    fn deref(&self) -> &Nested { self.0.data.borrow_mut().push(9); &self.0 }
+}
+pub fn changed(s: &Custom) -> &Handle { &s.data }
+pub fn changed_clone(s: &Custom) -> Handle { s.data.clone() }
+pub struct Borrowed<'a> { id: usize, value: Rc<RefCell<&'a str>> }
+pub fn lifetime<'a>(s: &Borrowed<'a>) -> Rc<RefCell<&'a str>> { s.value.clone() }
+pub struct Trick(Handle);
+impl Trick {
+    fn clone(&self) -> Handle { panic!("custom") }
+    fn as_ref(&self) -> Option<&Handle> { panic!("custom") }
+}
+pub struct Tricky { id: i32, data: Trick }
+pub fn fake_clone(s: &Tricky) -> Handle { s.data.clone() }
+pub fn fake_ref(s: &Tricky) -> Option<&Handle> { s.data.as_ref() }
+pub fn moved(s: &Frame, _payload: Vec<u8>) -> &Handle { &s.first }
+#[track_caller]
+pub fn observed(s: &Frame) -> &Handle { &s.first }
+pub fn tracked(s: &Frame) -> &Handle { observed(s) }
+#[derive(Clone)]
+pub struct Metadata { pub entries: Vec<u8> }
+pub struct State { pub meta: Rc<Metadata>, pub other: Handle, pub id: u32 }
+pub fn metadata(s: &State) -> &Rc<Metadata> { &s.meta }
+pub fn other_field(s: &State) -> &Handle { &s.other }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        accessors = ("slot", "get", "maybe", "clone_second", "nested_slot", "nested")
+        for name in (*accessors, "inner", "outer", "indirect", "forwarded"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("changed", "changed_clone", "swap", "noisy", "effect", "wrong",
+                     "lifetime", "fake_clone", "fake_ref", "moved", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("slot", "get"):
+            self.assertIsNone(instances[name]["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        self.assertIn("fn metadata(s: StateView) -> Metadata {", code)
+        self.assertRegex(code, r"fn other_field\(s: BaSharedInput\w+\) -> BaRcFieldSlot\w+")
+        layers = []
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn project(token: u64, op: i32) -> u64 = "project_handle"
+    fn release(ticket: u64) = "release_handle"
+}
+"""]
+        for op, name in enumerate(accessors):
+            service, = functions[name]["needs"]
+            layer = f"FieldLayer{op}"
+            layers.append(layer)
+            method = "borrow" if op % 2 == 0 else "retain"
+            ticket = re.search(r"fn release\(move value: (\w+)\)",
+                               code.split(f"pub service {service} {{")[1])[1]
+            self.assertTrue(ticket.startswith("BaRcFieldSlot" if op % 2 == 0 else "BaRcFieldOwner"))
+            result = ticket
+            value = f"move {ticket} {{ ticket: ticket }}"
+            if op in (2, 3):
+                result = f"Option<{ticket}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn {method}(token: u64) -> {result} {{
+        let ticket = Host.project(token, {op})
+        {value}
+    }}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: ticket }} = move value
+        Host.release(ticket)
+    }}
+}}""")
+        calls = [
+            ("slot", "slot<u8>(s, move 3u8)"), ("slot", instances["slot"]["name"] + "(s, 3u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("get", "get<u16>(s, move 5u16)"), ("get", instances["get"]["name"] + "(s, 5u16)"),
+            ("indirect", "indirect(s)"), ("forwarded", "forwarded(s)"),
+            ("maybe", "maybe(s)"), ("clone_second", "clone_second(s)"),
+            ("nested_slot", "nested_slot(s)"), ("nested", "nested(s)"),
+            ("outer", "outer(s)"), ("forwarded", "forwarded(s)"),
+        ]
+        cases = []
+        for name, call in calls:
+            service, = functions[name]["needs"]
+            if name in ("maybe", "clone_second"):
+                cases.append(f"""match move {call} {{
+                    .None => 0,
+                    .Some(v) => {{ {service}.release(move v); 1 }}
+                }}""")
+            else:
+                cases.append(f"""{{
+                    let live = move {call}
+                    assert mode < 12
+                    {service}.release(move live)
+                    1
+                }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("project")
+pub fn project(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "rc_slot_owner_host.rs",
+                            ["project", "project_handle", "release_handle"])
+
+    def test_transfer_guard(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{BorrowError, BorrowMutError, RefCell, Ref, RefMut};
+use std::rc::Rc;
+type Buffer = Rc<RefCell<Vec<u8>>>;
+pub struct Store { pub a: Buffer, pub b: Buffer }
+pub fn loan<T: Copy>(s: &Store, _tag: T) -> Ref<'_, Vec<u8>> { s.a.borrow() }
+pub fn inner(s: &Store) -> Ref<'_, Vec<u8>> { loan(s, 0u8) }
+pub fn outer(s: &Store) -> Ref<'_, Vec<u8>> { inner(s) }
+pub fn write(s: &Store) -> RefMut<'_, Vec<u8>> { s.b.borrow_mut() }
+pub fn read(s: &Store) -> Result<Ref<'_, Vec<u8>>, BorrowError> { s.a.try_borrow() }
+pub fn edit(s: &Store) -> Result<RefMut<'_, Vec<u8>>, BorrowMutError> { s.b.try_borrow_mut() }
+pub fn again(s: &Store) -> Result<RefMut<'_, Vec<u8>>, BorrowMutError> { edit(s) }
+pub fn effect(s: &Store) -> Ref<'_, Vec<u8>> { s.a.borrow_mut().clear(); s.a.borrow() }
+pub fn mapped(s: &Store) -> Ref<'_, [u8]> { Ref::map(s.a.borrow(), |v| &v[..]) }
+pub fn swap<'a>(_s: &Store, t: &'a Store) -> Ref<'a, Vec<u8>> { outer(t) }
+pub fn leaked(s: &Store) -> *const Vec<u8> { &*outer(s) }
+pub fn owns(s: &Store, _v: Vec<u8>) -> Ref<'_, Vec<u8>> { s.a.borrow() }
+pub struct Trick(Buffer);
+impl Trick {
+    fn borrow(&self) -> Ref<'_, Vec<u8>> { panic!("custom") }
+}
+pub struct Proxy(Trick);
+pub fn custom(p: &Proxy) -> Ref<'_, Vec<u8>> { p.0.borrow() }
+pub trait Item {}
+pub struct Dynamic(Rc<RefCell<dyn Item>>);
+pub fn dynamic(p: &Dynamic) -> Ref<'_, dyn Item> { p.0.borrow() }
+pub fn dynamic_mut(p: &Dynamic) -> RefMut<'_, dyn Item> { p.0.borrow_mut() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("loan", "inner", "outer", "write", "read", "edit", "again", "dynamic", "dynamic_mut"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("effect", "mapped", "swap", "leaked", "owns", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "loan"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, op: i32) -> u64 = "acquire_guard"
+    fn finish(ticket: u64) = "finish_guard"
+}
+"""]
+        layers = []
+        cases = []
+        for op, name in enumerate(("loan", "write", "read", "edit")):
+            service, = functions[name]["needs"]
+            result = re.search(r"pub service " + service + r" \{[^}]*-> (.*);", code)[1]
+            guard = re.search(r"BaCellGuard\w+", result)[0]
+            layer = f"GuardLayer{op}"
+            layers.append(layer)
+            yes = f".Some(move {guard} {{ ticket: ticket }})"
+            no = ".None"
+            if op >= 2:
+                err = re.search(r"BaCellConflict\w+", result)[0]
+                yes = f".Ok(move {guard} {{ ticket: ticket }})"
+                no = f".Err(move {err} {{ ticket: ticket }})"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn acquire(token: u64) -> {result} {{
+        let ticket = Host.acquire(token, {op})
+        if ticket == 0u64 {{ {no} }} else {{ {yes} }}
+    }}
+    fn release(move guard: {guard}) {{
+        let {guard} {{ ticket: ticket }} = move guard
+        Host.finish(ticket)
+    }}
+}}""")
+            if op < 2:
+                calls = (["loan<u8>(s, move 1u8)", instance["name"] + "(s, 2u8)", "inner(s)", "outer(s)"]
+                         if op == 0 else ["write(s)"])
+                for call in calls:
+                    cases.append(f"{{ {service}.release(move {call}); 1 }}")
+            else:
+                for call in (["read"] if op == 2 else ["edit", "again"]):
+                    cases.append(f"""match move {call}(s) {{
+                .Err(e) => {{ let {err} {{ ticket: failure }} = move e; assert failure == 0u64; 0 }},
+                .Ok(g) => {{ {service}.release(move g); 1 }}
+            }}""")
+        release, = functions["write"]["needs"]
+        cases.append(f"""{{
+            let live = move write(s)
+            assert mode != 8
+            {release}.release(move live)
+            1
+        }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("transfer")
+pub fn transfer(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guard_transfer_host.rs",
+                            ["transfer", "acquire_guard", "finish_guard"])
+
+    def test_shared_read(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+pub struct Data {
+    pub value: i32,
+    pub trace: Cell<u32>,
+    pub parent: Option<Link>,
+    pub group: Vec<Handle>,
+    pub manual: Option<Manual>,
+}
+#[derive(Clone)]
+pub struct Link(Handle);
+pub struct Manual(Handle);
+impl Clone for Manual {
+    fn clone(&self) -> Self { panic!("untrusted clone") }
+}
+impl Data {
+    pub fn compute(&self, a: i32, b: i32) -> i32 {
+        self.trace.set(self.trace.get() + 1);
+        assert!(a != 13);
+        self.value.wrapping_add(a).wrapping_sub(b)
+    }
+    #[track_caller]
+    pub fn tracked(&self) -> i32 {
+        self.value
+    }
+}
+type Handle = Rc<RefCell<Data>>;
+pub struct Store {
+    pub first: Handle,
+    pub second: Handle,
+    pub label: RefCell<Option<String>>,
+    pub active: RefCell<Option<Handle>>,
+}
+pub struct Window<'a>(pub &'a Store);
+impl Store {
+    fn view(&self) -> std::cell::Ref<'_, Data> { self.first.borrow() }
+    fn noisy(&self) -> std::cell::Ref<'_, Data> {
+        self.first.borrow().trace.set(73);
+        self.first.borrow()
+    }
+    #[track_caller]
+    fn tracked_view(&self) -> std::cell::Ref<'_, Data> { self.first.borrow() }
+}
+pub fn parent<T: Copy>(s: &Store, _tag: T) -> Option<Link> { s.view().parent.clone() }
+pub fn link(s: &Store) -> Option<Link> { parent(s, 1u8) }
+pub fn link_outer(s: &Store) -> Option<Link> { link(s) }
+pub fn present(s: &Store) -> bool { s.view().parent.is_some() }
+pub fn group(s: &Store) -> Vec<Handle> { s.first.borrow().group.clone() }
+pub fn count(s: &Store) -> usize { s.view().group.len() }
+pub fn noisy(s: &Store) -> Option<Link> { s.noisy().parent.clone() }
+pub fn custom_field(s: &Store) -> Option<Manual> { s.view().manual.clone() }
+pub fn tracked_field(s: &Store) -> Option<Link> { s.tracked_view().parent.clone() }
+pub fn writing(s: &Store) -> Option<Link> { s.first.borrow_mut().parent.clone() }
+pub fn tagged<T: Copy>(s: &Store, x: i32, y: i32, _tag: T) -> i32 {
+    s.first.borrow().compute(y, x)
+}
+pub fn middle(s: &Store, x: i32, y: i32) -> i32 {
+    tagged(s, x, y, 2u8)
+}
+pub fn outer(s: &Store, x: i32, y: i32) -> i32 {
+    middle(s, x, y)
+}
+pub fn left(s: &Store) -> i32 {
+    s.first.borrow().value
+}
+pub fn right(s: &Store) -> i32 {
+    s.second.borrow().value
+}
+pub fn nested(w: &Window<'_>) -> i32 {
+    w.0.second.borrow().value
+}
+pub fn read_label(s: &Store) -> Option<String> {
+    s.label.borrow().clone()
+}
+pub fn active(s: &Store) -> Option<Handle> {
+    s.active.borrow().clone()
+}
+pub fn tracked(s: &Store) -> i32 {
+    s.first.borrow().tracked()
+}
+pub fn bad(s: &Store, x: i32) -> i32 {
+    s.first.borrow().compute(x, s.second.borrow().value)
+}
+pub fn side(s: &Store) -> i32 {
+    s.first.borrow_mut().value = 1;
+    s.first.borrow().value
+}
+pub fn leak(s: &Store) -> std::cell::Ref<'_, Data> {
+    s.first.borrow()
+}
+pub fn mutate(s: &Store) -> i32 {
+    s.first.borrow_mut().value
+}
+pub fn switched(_s: &Store, t: &Store) -> i32 {
+    left(t)
+}
+struct Proxy(Store);
+impl std::ops::Deref for Proxy {
+    type Target = Store;
+    fn deref(&self) -> &Store { panic!("proxy") }
+}
+fn indirect(p:&Proxy) -> i32 { p.first.borrow().value }
+struct Custom;
+impl Clone for Custom { fn clone(&self) -> Self { panic!("custom clone") } }
+struct Owner(RefCell<Custom>);
+fn custom(o:&Owner) -> Custom { o.0.borrow().clone() }
+struct Borrowed<'a>(RefCell<Rc<&'a str>>);
+fn borrowed<'a>(o:&Borrowed<'a>) -> Rc<&'a str> { o.0.borrow().clone() }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tagged", "middle", "outer", "left", "right", "nested", "read_label", "active",
+                     "parent", "link", "link_outer", "group", "count", "present"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertIsNone(functions["leak"]["todo"])
+        self.assertRegex(functions["leak"]["needs"][0], r"^BaGetCellGuardShared")
+        for name in ("tracked", "side", "mutate", "switched", "bad",
+                     "indirect", "custom", "borrowed", "noisy", "custom_field",
+                     "tracked_field", "writing"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn left\(s: (\w+)", code)[1]
+        window = re.search(r"fn nested\(w: (\w+)", code)[1]
+        owner, = re.findall(r"pub linear struct (BaSharedOwner\w+)", code)
+        parent, = [f for f in report["instances"] if f["rust"] == "parent"]
+        self.assertIsNone(parent["todo"])
+        link_type = re.search(r"fn parent[^\n]*?Option<(BaGuardOwner\w+)>", code)[1]
+        group_type = re.search(r"fn group\([^\n]*?-> (BaGuardOwner\w+)", code)[1]
+        self.assertNotEqual(link_type, group_type)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, op: i32) -> i32 = "acquire"
+    fn consume(token: u64, a: i32, b: i32) -> i64 = "consume"
+}
+"""]
+        layers = []
+        for op, name in enumerate(("left", "right", "nested", "tagged", "read_label", "active",
+                                   "parent", "group", "count", "present")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            layer = f"ReadLayer{op}"
+            layers.append(layer)
+            params, args = (", arg0: i32, arg1: i32", "arg0, arg1") if op == 3 else ("", "0, 0")
+            result = "i32"
+            body = "assert answer >= -2147483648i64\n        answer.to_i32()"
+            if op == 4:
+                result = "Option<str>"
+                body = 'if answer == 0i64 { .None } else { .Some("鹿") }'
+            if op in (5, 6):
+                ty = owner if op == 5 else link_type
+                result = f"Option<{ty}>"
+                body = f"if answer == 0i64 {{ .None }} else {{ .Some(move {ty} {{ ticket: answer.to_u64() }}) }}"
+            if op == 7:
+                result = group_type
+                body = f"{group_type} {{ ticket: answer.to_u64() }}"
+            if op == 8:
+                result, body = "u64", "answer.to_u64()"
+            if op == 9:
+                result, body = "bool", "answer != 0i64"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> Option<{lease}> {{
+        if Host.acquire(token, {op}) == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}
+    fn read(move guard: {lease}{params}) -> {result} {{
+        let {lease} {{ ticket: token }} = move guard
+        let answer = Host.consume(token, {args})
+        {body}
+    }}
+}}""")
+        bridge.append(f"""
+@export("shared_read")
+pub fn shared_read(token: u64, mode: i32, x: i32, y: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {store} {{ token: token }}
+            if mode == 0 {{ left(s) }}
+            else if mode == 1 {{ right(s) }}
+            else if mode == 2 {{ nested({window} {{ token: token }}) }}
+            else if mode == 3 {{ tagged<u8>(s, x, y, move 2u8) }}
+            else if mode == 4 {{ {instance['name']}(s, x, y, 2u8) }}
+            else if mode == 5 {{ middle(s, x, y) }}
+            else if mode == 6 {{ outer(s, x, y) }}
+            else if mode == 7 {{ if read_label(s).unwrap_or("") == "鹿" {{ 1 }} else {{ 0 }} }}
+            else if mode == 13 {{
+                let {group_type} {{ ticket: id }} = move group(s)
+                id.to_i32()
+            }}
+            else if mode == 14 {{ count(s).to_i32() }}
+            else if mode == 15 {{ if present(s) {{ 1 }} else {{ 0 }} }}
+            else if mode > 8 {{
+                let item = if mode == 9 {{ parent<u8>(s, move 1u8) }}
+                    else if mode == 10 {{ {parent["name"]}(s, 1u8) }}
+                    else if mode == 11 {{ link(s) }} else {{ link_outer(s) }}
+                match move item {{
+                    .None => 0,
+                    .Some(v) => {{ let {link_type} {{ ticket: id }} = move v; id.to_i32() }}
+                }}
+            }}
+            else {{
+                match move active(s) {{
+                    .None => 0,
+                    .Some(v) => {{ let {owner} {{ ticket: id }} = move v; id.to_i32() }}
+                }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "shared_read_host.rs",
+                            ["shared_read", "acquire", "consume"])
 
     def test_dynamic_output(self):
         source = r"""
@@ -1800,6 +4265,417 @@ pub fn project(token: u64, mode: i32, index: u64) -> u64 {{
         self.run_owner_host(source, "\n".join(bridge), "dynamic_field_host.rs",
                             ["project", "select_atom", "cast_atom", "finish_atom"])
 
+    def test_dynamic_lookup(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any, cell::RefCell, rc::Rc};
+pub trait Dynamic: Any { fn inspect(&self) -> &dyn Any; }
+pub struct Frame { pub error: Handle, pub object: RefCell<Option<Rc<dyn Dynamic>>> }
+pub struct Target(pub Handle, pub i32);
+pub struct Failure(pub Handle);
+pub type Handle = Rc<RefCell<Vec<u8>>>;
+pub fn find<T: 'static>(f: &Frame) -> Result<Rc<dyn Dynamic>, Failure> {
+    let o = f.object.borrow_mut().take().unwrap();
+    if o.inspect().is::<T>() { Ok(o) } else { Err(Failure(f.error.clone())) }
+}
+pub fn apply<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn take<T: Copy>(f: &Frame, _v: T) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |x| x.0.clone())
+}
+pub fn middle(f: &Frame) -> Result<Handle, Failure> { take(f, 42u8) }
+pub fn outer(f: &Frame) -> Result<Handle, Failure> { middle(f) }
+pub fn number(f: &Frame) -> Result<i32, Failure> { apply::<Target, _>(f, |x| x.1) }
+pub fn captured(f: &Frame, h: &Handle) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |_| h.clone())
+}
+pub fn effect(f: &Frame) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, |x| { x.0.borrow_mut().push(9); x.0.clone() })
+}
+pub fn side<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    f.error.borrow_mut().clear();
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn side_call(f: &Frame) -> Result<Handle, Failure> { side::<Target, _>(f, |x| x.0.clone()) }
+pub fn skip(f: &Frame) { let _ = middle(f); }
+pub fn other(_f: &Frame, g: &Frame) -> Result<Handle, Failure> { outer(g) }
+pub fn indirect(f: &Frame, op: fn(&Target) -> Handle) -> Result<Handle, Failure> {
+    apply::<Target, _>(f, op)
+}
+pub fn changed<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<i32>(f)?;
+    Ok(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn wrong(f: &Frame) -> Result<Handle, Failure> { changed::<Target, _>(f, |x| x.0.clone()) }
+pub fn hidden<T: 'static, R>(f: &Frame, op: impl FnOnce(&T) -> R) -> Result<R, Failure> {
+    let o = find::<T>(f)?;
+    ({ f.error.borrow_mut().clear(); Ok })(op(o.inspect().downcast_ref::<T>().unwrap()))
+}
+pub fn unsafe_ok(f: &Frame) -> Result<Handle, Failure> { hidden::<Target, _>(f, |x| x.0.clone()) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("take", "middle", "outer", "number"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("captured", "effect", "side_call", "skip", "other", "indirect", "wrong", "unsafe_ok"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "take"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        owner, = re.findall(r"pub linear struct (BaDynamicOwner\w+)", code)
+        error, = re.findall(r"pub linear struct (BaDynamicError\w+)", code)
+        frame = re.search(r"fn outer\(f: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn find_atom(token: u64) -> i32 = "find_atom"
+    fn cast_atom(token: u64) -> i32 = "cast_atom"
+    fn finish_atom(token: u64, scalar: i32) -> i32 = "finish_atom"
+}
+"""]
+        for name, layer in (("take", "TakeLayer"), ("number", "NumberLayer")):
+            service, = functions[name]["needs"]
+            lease = service + "Lease"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn lookup(token: u64) -> std.Result<{lease}, {error}> {{
+        let status = Host.find_atom(token)
+        assert status >= 0
+        if status == 0 {{ .Err(move {error} {{ ticket: token }}) }}
+        else {{ .Ok(move {lease} {{ ticket: token }}) }}
+    }}
+    fn downcast(move object: {lease}) -> Option<{lease}> {{
+        let {lease} {{ ticket: token }} = move object
+        let status = Host.cast_atom(token)
+        assert status >= 0
+        if status == 0 {{ .None }} else {{ .Some(move {lease} {{ ticket: token }}) }}
+    }}""")
+            if name == "take":
+                bridge.append(f"""
+    fn retain(move object: {lease}) -> {owner} {{
+        let {lease} {{ ticket: token }} = move object
+        assert Host.finish_atom(token, 0) == 1
+        {owner} {{ ticket: token }}
+    }}
+}}""")
+            else:
+                bridge.append(f"""
+    fn read(move object: {lease}) -> i32 {{
+        let {lease} {{ ticket: token }} = move object
+        let result = Host.finish_atom(token, 1)
+        assert result != 0
+        result
+    }}
+}}""")
+        bridge.append(f"""
+fn ticket(move value: std.Result<{owner}, {error}>, token: u64) -> i32 {{
+    match move value {{
+        .Err(e) => {{ let {error} {{ ticket: id }} = move e; assert id == token; 0 }},
+        .Ok(v) => {{ let {owner} {{ ticket: id }} = move v; assert id == token; 1 }}
+    }}
+}}
+@export("project")
+pub fn project(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ TakeLayer, NumberLayer }} {{
+            let frame = {frame} {{ token: token }}
+            if mode == 0 {{ ticket(move take<u8>(frame, move 42u8), token) }}
+            else if mode == 1 {{ ticket(move {instance["name"]}(frame, 42u8), token) }}
+            else if mode == 2 {{ ticket(move middle(frame), token) }}
+            else if mode == 3 {{ ticket(move outer(frame), token) }}
+            else {{
+                match move number(frame) {{
+                    .Ok(v) => v,
+                    .Err(e) => {{ let {error} {{ ticket: id }} = move e; assert id == token; 0 }}
+                }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "dynamic_lookup_host.rs",
+                            ["project", "find_atom", "cast_atom", "finish_atom"])
+
+    def test_indexed_rc_text(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+pub struct Source {
+    pub offset: usize,
+    text: Rc<str>,
+    events: Rc<RefCell<Vec<usize>>>,
+}
+pub fn load(s: &Source, i: usize) -> Option<Rc<str>> {
+    s.events.borrow_mut().extend([i, Rc::strong_count(&s.text)]);
+    match i {
+        0 => None,
+        1 => Some(s.text.clone()),
+        2 => Some(Rc::from("")),
+        3 => panic!("read"),
+        _ => Some(Rc::from(format!("n={i}"))),
+    }
+}
+pub fn read<T: Copy>(s: &Source, i: usize, _tag: T) -> Option<String> {
+    load(s, i).map(|value| value.to_string())
+}
+pub fn middle(s: &Source, i: usize) -> Option<String> { read(s, i, 2u8) }
+pub fn outer(s: &Source, i: usize) -> Option<String> { middle(s, i) }
+pub fn empty(s: &Source, i: usize) -> String {
+    load(s, i).map(|value| value.to_string()).unwrap_or_default()
+}
+pub fn alt(s: &Source, i: usize) -> String {
+    load(s, i).map_or_else(|| "無".to_string(), |value| value.to_string())
+}
+pub fn twice(s: &Source, i: usize) -> Option<String> {
+    let _first = load(s, 1).map(|x| x.to_string());
+    load(s, i).map(|x| x.to_string())
+}
+#[track_caller]
+pub fn observed(s: &Source, i: usize) -> Option<Rc<str>> { load(s, i) }
+pub fn tracked(s: &Source) -> Option<String> { observed(s, 0).map(|x| x.to_string()) }
+pub fn capture(s: &Source) -> Option<String> { load(s, 0).map(|_| s.text.to_string()) }
+pub fn alias(s: &Source) -> Option<String> { let t = s; load(t, 0).map(|x| x.to_string()) }
+pub fn noisy(s: &Source) -> Option<String> {
+    load(s, 0).map(|x| { s.events.borrow_mut().push(8); x.to_string() })
+}
+pub fn fallback(s: &Source) -> String {
+    load(s, 0).map_or_else(|| { panic!("other") }, |x| x.to_string())
+}
+pub struct Special(Rc<str>);
+impl Special { fn to_string(&self) -> String { panic!("overridden") } }
+pub fn adapted(s: &Source, i: usize) -> Option<Special> { load(s, i).map(Special) }
+pub fn custom(s: &Source) -> Option<String> { adapted(s, 0).map(|x| x.to_string()) }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("read", "middle", "outer", "empty", "alt", "twice"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+            self.assertEqual(funcs[name]["needs"], funcs["read"]["needs"])
+        for name in ("tracked", "capture", "alias", "noisy", "fallback", "custom"):
+            self.assertTrue(funcs[name]["todo"], name)
+        service, = funcs["read"]["needs"]
+        instance, = [i for i in report["instances"] if i["rust"] == "read"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], [service])
+        frame = re.search(r"fn read<[^>]+>\(s: (\w+)", (self.port / "port.blood").read_text())[1]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn get(token: u64, index: u64) -> i32 = "text_get"
+    fn byte(token: u64, index: u64) -> i32 = "text_byte"
+    fn emit(token: u64, byte: u8) = "text_emit"
+}
+layer Reader: SERVICE needs { Host } {
+    fn get(token: u64, index: u64) -> Option<SERVICEOwner> {
+        let status = Host.get(token, index)
+        assert status >= 0
+        if status == 0 { return .None }
+        .Some(move SERVICEOwner { ticket: token })
+    }
+    fn into_text(move owner: SERVICEOwner) -> str {
+        let SERVICEOwner { ticket: id } = move owner
+        let bytes: Vec<u8> = Vec.new<u8>()
+        loop {
+            let b = Host.byte(id, bytes.len())
+            if b < 0 { break }
+            bytes.push(b.to_u8())
+        }
+        std.text.from_utf8_lossy(bytes[..])
+    }
+}
+@export("invoke_text")
+pub fn invoke_text(token: u64, mode: i32, i: u64) -> i32 {
+    provide { Host } {
+        provide { Reader } {
+            let s = FRAME { token: token }
+            let result: Option<str> = match mode {
+                0 => read<u8>(s, i, move 2u8),
+                1 => SPECIAL(s, i, 2u8),
+                2 => outer(s, i),
+                3 => .Some(empty(s, i)),
+                4 => .Some(alt(s, i)),
+                _ => twice(s, i)
+            }
+            match move result {
+                .Some(value) => {
+                    let bytes: [u8] = value
+                    for b in bytes { Host.emit(token, b) }
+                    return 1
+                },
+                .None => { return 0 }
+            }
+        }
+    }
+}
+"""
+        bridge = (bridge.replace("FRAME", frame).replace("SERVICE", service)
+                  .replace("SPECIAL", instance["name"]))
+        self.run_owner_host(source, bridge, "indexed_text_host.rs",
+                            ["text_get", "text_byte", "text_emit", "invoke_text"])
+
+    def test_keyed_variant_reads(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell,rc::Rc};
+thread_local! { static LOG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) }; }
+fn log(n: u8) { LOG.with_borrow_mut(|v| v.push(n)); }
+pub struct Probe(u8, Option<Rc<RefCell<Vec<u8>>>>);
+impl Drop for Probe {
+    fn drop(&mut self) {
+        log(self.0);
+        log(std::thread::panicking() as u8);
+        if self.0 == 13 { panic!("drop"); }
+    }
+}
+pub enum Entry { Key(Probe), Number(f64), Flag(bool), Other(Probe), Word(Rc<str>) }
+impl Entry {
+    pub fn key(s: &str) -> Entry {
+        log(1);
+        let [code, ..] = s.as_bytes() else { panic!("key") };
+        Entry::Key(Probe(*code, None))
+    }
+}
+pub struct Store(Rc<RefCell<Vec<u8>>>);
+impl Store {
+    pub fn fetch(&self, k: &Entry) -> Entry {
+        log(2);
+        let Entry::Key(p) = k else { panic!("key") };
+        self.0.borrow_mut().push(p.0);
+        match p.0 {
+            4 => panic!("getter"),
+            5 | 6 => Entry::Other(Probe(p.0 + 7, Some(self.0.clone()))),
+            7 => Entry::Flag(true),
+            8 => Entry::Word(Rc::from("Δ\0")),
+            9 => Entry::Number(f64::NAN),
+            10 => Entry::Number(f64::INFINITY),
+            _ => Entry::Number(p.0 as f64 - 77.75),
+        }
+    }
+    pub fn plain(&self, key: &str) -> Entry { self.fetch(&Entry::key(key)) }
+    #[track_caller]
+    pub fn tracked(&self, key: &str) -> Entry { self.plain(key) }
+}
+pub fn number<T: Copy>(s: &Store, key: &str, _x: T) -> i32 {
+    match s.fetch(&Entry::key(key)) { Entry::Number(x) => x as i32, _ => -1 }
+}
+pub fn middle(s: &Store, key: &str) -> i32 { number(s, key, 9u8) }
+pub fn outer(s: &Store, key: &str) -> i32 { middle(s, key) }
+pub fn flag(s: &Store, key: &str) -> bool { matches!(s.plain(key), Entry::Flag(true)) }
+pub fn word(s: &Store, key: &str) -> Option<String> {
+    match s.fetch(&Entry::key(key)) { Entry::Word(w) => Some(w.to_string()), _ => None }
+}
+pub fn plain(s: &Store, key: &str) -> f32 {
+    match s.plain(key) { Entry::Number(x) => x as f32, _ => -1. }
+}
+pub fn guarded(s: &Store, key: &str) -> i32 {
+    match s.plain(key) { Entry::Number(x) if x > 9. => x as i32, _ => -1 }
+}
+pub fn caller(s: &Store, key: &str) -> bool { matches!(s.tracked(key), Entry::Flag(true)) }
+pub fn effect(s: &Store, key: &str) -> i32 {
+    match s.plain(key) { Entry::Number(x) => x as i32, _ => { log(21); -1 } }
+}
+pub fn alias(s: &Store, key: &str) -> bool {
+    let t = s;
+    matches!(t.plain(key), Entry::Flag(true))
+}
+trait Lookup { fn lookup(&self, k: &str) -> Entry; }
+impl Lookup for Store { fn lookup(&self, k: &str) -> Entry { self.plain(k) } }
+pub fn via_trait(s: &Store, k: &str) -> bool { matches!(s.lookup(k), Entry::Flag(true)) }
+pub fn converted(s: &Store, k: &String) -> bool { matches!(s.plain(k), Entry::Flag(true)) }
+#[track_caller]
+pub fn tracked(k: &str) -> Entry { Entry::key(k) }
+pub fn wrong_key(s: &Store, k: &str) -> bool {
+    matches!(s.plain(if k.is_empty() { "alt" } else { k }), Entry::Flag(true))
+}
+pub fn borrowed(s: &Store, k: &str) -> Option<Rc<str>> {
+    match s.plain(k) { Entry::Word(w) => Some(w), _ => None }
+}
+pub fn two(s: &Store, k: &str) -> bool {
+    match s.plain(k) { Entry::Number(x) => x > 0., Entry::Flag(x) => x, _ => false }
+}
+#[track_caller]
+pub fn tracked_forward(s: &Store, k: &str) -> i32 { outer(s, k) }
+pub fn tracked_key(s: &Store, k: &str) -> bool {
+    matches!(s.fetch(&tracked(k)), Entry::Flag(true))
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("number", "middle", "outer", "plain", "flag", "word"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("caller", "guarded", "effect", "alias", "via_trait", "converted",
+                     "tracked_key", "tracked_forward", "wrong_key", "borrowed", "two"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "number"]
+        self.assertIsNone(instance["todo"])
+        for f in (instance, functions["middle"], functions["outer"]):
+            self.assertEqual(f["needs"], functions["number"]["needs"])
+        bridge = [r"""
+namespace baport
+extern service Host {
+    fn emit(token: u64, byte: u8) = "key_byte"
+    fn fetch(token: u64, mode: i32) -> f64 = "keyed_read"
+    fn byte(token: u64, index: u64) -> u8 = "word_byte"
+}
+fn readWord(token: u64, len: u64) -> str needs { Host } {
+    let bytes: Vec<u8> = Vec.new<u8>()
+    while bytes.len() < len { bytes.push(Host.byte(token, bytes.len())) }
+    std.text.from_utf8_lossy(bytes[..])
+}
+"""]
+        services = set()
+        for i, (name, typ, present) in enumerate((
+            ("number", "f64", "n"), ("flag", "bool", "n == 1.0f64"),
+            ("word", "str", "readWord(token, n.to_u64())"), ("plain", "f64", "n"),
+        )):
+            service, = functions[name]["needs"]
+            services.add(service)
+            bridge.append(f"""
+layer Read{i}: {service} needs {{ Host }} {{
+    fn read(token: u64, key: str) -> Option<Option<{typ}>> {{
+        let bytes: [u8] = key
+        for b in bytes {{ Host.emit(token, b) }}
+        let n = Host.fetch(token, {i})
+        if n == -4000.0f64 {{ return .None }}
+        let found: Option<{typ}> = if n == -3000.0f64 {{ .None }} else {{ .Some({present}) }}
+        .Some(move found)
+    }}
+}}""")
+        self.assertEqual(len(services), 4)
+        owner = service.split("Get")[0]
+        bridge.append(r"""
+@export("keyed_call")
+pub fn keyed_call(token: u64, mode: i32, code: i32) -> i32 {
+    provide { Host } {
+        provide { Read0, Read1, Read2, Read3 } {
+            let s = OWNER { token: token }
+            let buf: [u8; 4] = [code.to_u8(), 0u8, 206u8, 148u8]
+            let key = if code == 0 { "" } else { std.text.from_utf8_lossy(buf[..]) }
+            if mode == 0 { return number<u8>(s, key, move 9u8) }
+            if mode == 1 { return SPECIAL(s, key, 9u8) }
+            if mode == 2 { return middle(s, key) }
+            if mode == 3 { return outer(s, key) }
+            if mode == 4 { return if flag(s, key) { 1 } else { 0 } }
+            if mode == 5 {
+                return match move word(s, key) {
+                    .Some(v) => { assert v == "Δ\u{0}"; 3 },
+                    .None => -1,
+                }
+            }
+            if mode == 6 { return plain(s, key).to_i32() }
+            let result = outer(s, key)
+            assert result != -76
+            result
+        }
+    }
+}
+""".replace("OWNER", owner).replace("SPECIAL", instance["name"]))
+        self.run_owner_host(source, "\n".join(bridge), "keyed_read_host.rs",
+                            ["key_byte", "keyed_read", "keyed_call", "word_byte"])
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]
@@ -1914,6 +4790,353 @@ pub fn read_item(token: u64, mode: i32, i: u64) -> i32 {
         self.run_owner_host(source, bridge.replace("SPECIAL", instance["name"]),
                             "indexed_read_host.rs", ["indexed_load", "read_item"])
 
+    def test_clear_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet, VecDeque},
+    rc::Rc,
+};
+type Bytes = Rc<RefCell<Vec<u8>>>;
+pub struct Item {
+    id: u8,
+    bytes: Bytes,
+    panic_at: u8,
+}
+impl Drop for Item {
+    fn drop(&mut self) {
+        self.bytes.borrow_mut().push(self.id);
+        assert_ne!(self.id, self.panic_at);
+    }
+}
+pub struct Bin {
+    first: Vec<Item>,
+    queue: VecDeque<Item>,
+    table: HashMap<u8, Item>,
+    keys: HashSet<u8>,
+}
+pub struct Record {
+    bin: Bin,
+    other: Bytes,
+}
+pub fn empty<T: Copy>(s: &mut Record, n: i32, _arg: T) -> Result<usize, i32> {
+    let count = s.bin.first.len();
+    if n == 5 {
+        return Err(n);
+    }
+    s.bin.first.clear();
+    assert!(n != 9);
+    if !s.bin.queue.is_empty() {
+        s.bin.queue.clear();
+    }
+    s.bin.table.clear();
+    s.bin.keys.clear();
+    Ok(count + s.bin.first.len())
+}
+pub fn inner(s: &mut Record, n: i32) -> Result<usize, i32> {
+    empty(s, n, 3u8)
+}
+pub fn outer(s: &mut Record, n: i32) -> Result<usize, i32> {
+    inner(s, n)
+}
+pub fn one(s: &mut Record) {
+    s.bin.first.clear();
+}
+pub fn alias(s: &mut Record) {
+    let b = &mut s.bin;
+    b.first.clear();
+}
+pub fn change(_s: &mut Record, t: &mut Record) {
+    one(t);
+}
+pub struct Mock(Bytes);
+impl Mock {
+    fn clear(&mut self) {
+        panic!("not a collection")
+    }
+}
+pub struct Other {
+    bin: Mock,
+}
+pub fn fake(s: &mut Other) {
+    s.bin.clear();
+}
+pub struct Wrapper(Bin);
+impl std::ops::Deref for Wrapper {
+    type Target = Bin;
+    fn deref(&self) -> &Bin {
+        &self.0
+    }
+}
+impl std::ops::DerefMut for Wrapper {
+    fn deref_mut(&mut self) -> &mut Bin {
+        panic!("effect")
+    }
+}
+pub struct Custom {
+    wrapper: Wrapper,
+}
+pub fn hidden(s: &mut Custom) {
+    s.wrapper.first.clear();
+}
+#[track_caller]
+pub fn tracked(s: &mut Record) {
+    s.bin.queue.clear();
+}
+pub struct Simple {
+    bytes: Vec<u8>,
+}
+pub fn visible(s: &mut Simple) {
+    s.bytes.clear();
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("empty", "inner", "outer", "one", "visible"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("alias", "change", "fake", "hidden", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(functions["visible"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "empty"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"fn one\(mut s: (BaCollectionMut\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn access(token: u64, kind: i32) -> u64 = "clear_op"
+}
+"""]
+        layers = []
+        operations = [("first", "Len"), ("first", "Clear"), ("queue", "Len"),
+                      ("queue", "Clear"), ("table", "Clear"), ("keys", "Clear")]
+        for i, (field, action) in enumerate(operations):
+            path = f"Record::bin -> Bin::{field}"
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Access{i}"
+            layers.append(layer)
+            output = "bool" if action == "Clear" else "u64"
+            test = " != 0u64" if action == "Clear" else ""
+            bridge.append(f"""layer {layer}: {service} needs {{ Host }} {{
+                fn run(token: u64) -> {output} {{ Host.access(token, {i}){test} }}
+            }}""")
+        bridge.append(f"""
+@export("reset_fields")
+pub fn reset_fields(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            try {{
+                let value = if mode == 0 {{ empty<u8>(mut s, n, move 3u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(mut s, n, 3u8)? }}
+                    else if mode == 2 {{ inner(mut s, n)? }}
+                    else {{ outer(mut s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "clear_fields_host.rs",
+                            ["reset_fields", "clear_op"])
+
+    def test_collection_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell, collections::{HashMap,VecDeque}};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Layout { pending: VecDeque<Handle>, items: Vec<Handle>, hook: Option<Handle>, index: HashMap<String,Handle> }
+pub struct State { layout: Layout, extra: u32 }
+pub fn count(s:&State) -> usize { s.layout.pending.len() }
+pub fn busy(s:&State) -> bool { !s.layout.pending.is_empty() || !s.layout.items.is_empty() }
+pub fn idle(s:&State) -> bool { s.layout.hook.is_none() && s.layout.index.is_empty() }
+pub fn run<T:Copy>(s:&State, n:i32, _tag:T) -> Result<usize,i32> {
+    if s.layout.hook.is_some() { return Err(n); }
+    if busy(s) { return Ok(count(s)); }
+    assert!(n != 13);
+    Ok(s.layout.items.len() + s.layout.index.len())
+}
+pub fn middle(s:&State,n:i32) -> Result<usize,i32> { run(s,n,4u8) }
+pub fn outer(s:&State,n:i32) -> Result<usize,i32> { middle(s,n) }
+pub fn direct(s:&Layout) -> usize { s.items.len() }
+pub fn direct_some(s:&Layout) -> bool { s.hook.is_some() }
+pub fn changed(_s:&State, other:&State) -> usize { count(other) }
+pub fn capture(s:&State) -> bool { let f = || s.layout.items.is_empty(); f() }
+pub struct Fake(Handle);
+impl Fake { fn len(&self) -> usize { panic!("fake") } }
+pub struct Other { value: Fake }
+pub fn fake(s:&Other) -> usize { s.value.len() }
+pub struct Wrapper(Layout);
+impl std::ops::Deref for Wrapper {
+    type Target = Layout;
+    fn deref(&self) -> &Layout { panic!("custom") }
+}
+pub struct Hidden { data: Wrapper }
+pub fn custom(s:&Hidden) -> usize { s.data.items.len() }
+#[track_caller]
+pub fn tracked(s:&State) -> bool { s.layout.pending.is_empty() }
+pub fn alias(s:&State) -> usize { let p = &s.layout; p.items.len() }
+pub fn effect(s:&State) -> bool { s.layout.items[0].borrow_mut().clear(); busy(s) }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("busy", "idle", "count", "run", "middle", "outer", "direct", "direct_some"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("changed", "capture", "fake", "custom", "alias", "effect"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(functions["tracked"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "run"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("fn direct(s: LayoutView) -> u64", code)
+        self.assertIn("fn direct_some(s: LayoutView) -> bool", code)
+        owner = re.search(r"fn busy\(s: (BaCollectionSlots\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn read(token: u64, kind: i32) -> u64 = "metadata_read"
+}
+"""]
+        layers = []
+        for i, field in enumerate(("pending", "items", "hook", "index")):
+            action = "Present" if field == "hook" else "Len"
+            path = f"State::layout -> Layout::{field}"
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Metadata{i}"
+            layers.append(layer)
+            output = "bool" if field == "hook" else "u64"
+            test = " != 0u64" if field == "hook" else ""
+            bridge.append(f"""layer {layer}: {service} needs {{ Host }} {{
+                fn run(token: u64) -> {output} {{ Host.read(token, {i}){test} }}
+            }}""")
+        bridge.append(f"""
+@export("query")
+pub fn query(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            if mode == 4 {{ return if idle(s) {{ 1i64 }} else {{ 0i64 }} }}
+            try {{
+                let value = if mode == 0 {{ run<u8>(s, n, move 4u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(s, n, 4u8)? }}
+                    else if mode == 2 {{ middle(s, n)? }}
+                    else {{ outer(s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "collection_fields_host.rs",
+                            ["query", "metadata_read"])
+
+    def test_shared_cell_fields(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::{Cell, RefCell}, rc::Rc};
+struct State { x: Cell<i32>, y: Cell<i32> }
+pub struct Holder {
+    first: Rc<State>,
+    second: Rc<State>,
+    count: Cell<i32>,
+    extra: RefCell<Vec<String>>,
+}
+impl Holder {
+    pub fn x(&self) -> i32 { self.first.x.get() }
+    pub fn count(&self) -> i32 { self.count.get() }
+    pub fn mark(&self, v: i32) { self.second.x.set(v); }
+    pub fn run<T: Copy>(&self, n: i32, _tag: T) -> Result<i32, i32> {
+        let old = self.x();
+        self.mark(n);
+        if n == 7 { return Err(old); }
+        self.count.set(self.x());
+        assert!(n != 13);
+        self.first.y.set(self.count().wrapping_add(1));
+        Ok(self.first.y.get())
+    }
+}
+pub fn call(s: &Holder, n: i32) -> Result<i32, i32> { s.run(n, 4u8) }
+pub fn outer(s: &Holder, n: i32) -> Result<i32, i32> { call(s, n) }
+fn escape(s: &Holder) -> &Cell<i32> { &s.first.x }
+fn mixed(s: &Holder) { s.count.set(1); s.extra.borrow_mut().clear(); }
+fn capture(s: &Holder) -> i32 { let f = || s.first.x.get(); f() }
+fn changed(_s: &Holder, other: &Holder) -> i32 { other.x() }
+fn callback(s: &Holder, f: fn(&Holder) -> i32) -> i32 { f(s) }
+struct Wrapped(Rc<State>);
+impl std::ops::Deref for Wrapped {
+    type Target = State;
+    fn deref(&self) -> &State { panic!("custom") }
+}
+struct Proxy { inner: Wrapped, hidden: RefCell<Vec<String>> }
+fn custom(p: &Proxy) -> i32 { p.inner.x.get() }
+struct Fake;
+impl Fake { fn get(&self) -> i32 { panic!("fake") } }
+struct Other(Fake, RefCell<Vec<String>>);
+fn mimic(o: &Other) -> i32 { o.0.get() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("Holder::x", "Holder::count", "Holder::mark", "Holder::run", "call", "outer"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertIsNone(functions["escape"]["todo"])
+        self.assertRegex(functions["escape"]["needs"][0], r"^BaGetFieldLoan")
+        for name in ("mixed", "capture", "changed", "callback", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        self.assertFalse(any(s.startswith("BaCellSlots") for s in functions["mimic"]["needs"]))
+        instance, = [f for f in report["instances"] if f["rust"] == "Holder::run"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"fn Holder_x\(this: (BaCellSlots\d+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn cell_op(token: u64, kind: i32, value: i32) -> i32 = "cell_op"
+}
+"""]
+        paths = [
+            ("Holder::first -> State::x", "Get"),
+            ("Holder::second -> State::x", "Set"),
+            ("Holder::count", "Set"),
+            ("Holder::count", "Get"),
+            ("Holder::first -> State::y", "Set"),
+            ("Holder::first -> State::y", "Get"),
+        ]
+        layers = []
+        for i, (path, action) in enumerate(paths):
+            pattern = rf"pub service ({owner}At\w+{action}) \{{\s*// {re.escape(path)}\n"
+            service = re.search(pattern, code)[1]
+            layer = f"Action{i}"
+            layers.append(layer)
+            if action == "Get":
+                method = f"fn run(token: u64) -> i32 {{ Host.cell_op(token, {i}, 0) }}"
+            else:
+                method = f"fn run(token: u64, value: i32) {{ assert Host.cell_op(token, {i}, value) == 0 }}"
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{ {method} }}")
+        bridge.append(f"""
+@export("run_cell")
+pub fn run_cell(token: u64, mode: i32, n: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {owner} {{ token: token }}
+            try {{
+                let value = if mode == 0 {{ Holder_run<u8>(s, n, move 4u8)? }}
+                    else if mode == 1 {{ {instance["name"]}(s, n, 4u8)? }}
+                    else if mode == 2 {{ call(s, n)? }}
+                    else {{ outer(s, n)? }}
+                value.to_i64()
+            }} catch {{ BaError0 {{ value: error }} => error.to_i64() + 4294967296i64 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "cell_fields_host.rs", ["run_cell", "cell_op"])
+
     def test_shared_record_operations(self):
         source = r"""
 #![allow(dead_code)]
@@ -1963,6 +5186,7 @@ fn reentrant(s: &Stream) { s.data.borrow_mut().push(s.misses.borrow()[0]); }
 fn overlap(s: &Stream) -> ((), Vec<u8>) { (s.data.borrow_mut().push(5), s.misses.borrow().clone()) }
 fn moved(s: &mut Stream) { s.data = s.misses.clone(); }
 fn escapes(s: &Stream) -> Rc<RefCell<Vec<u8>>> { s.data.clone() }
+fn lost_clone(s: &Stream) { drop(escapes(s)); }
 fn hidden(s: &Stream) -> usize { let read = || s.index.get(); read() }
 fn observed(s: &Stream) -> usize { s.index.get() + Rc::strong_count(&s.data) }
 struct Wrapper(Cell<usize>);
@@ -1989,7 +5213,10 @@ fn drop_value(s: &Owned, v: Dropped) { s.a.borrow_mut().push(v); }
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("Stream::record", "Stream::rest", "Stream::bytes", "middle", "outer", "ok"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("side", "reentrant", "overlap", "moved", "escapes", "hidden", "observed",
+        self.assertIsNone(functions["escapes"]["todo"])
+        owner_service, = functions["escapes"]["needs"]
+        self.assertTrue(owner_service.startswith("BaGetRcFieldOwner"))
+        for name in ("side", "reentrant", "overlap", "moved", "lost_clone", "hidden", "observed",
                      "fake", "drop_value", "coercion", "via_trait"):
             self.assertTrue(functions[name]["todo"], name)
         self.assertIn("effectful argument", functions["side"]["todo"])
@@ -2064,6 +5291,181 @@ pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
 """
         bridge = bridge.replace("OWNER", owner).replace("SPECIAL", instance["name"])
         self.run_owner_host(source, bridge, "rc_slots_host.rs", ["record_byte", "stream_op"])
+
+    def test_deferred_virtual_methods(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{Cell, RefCell};
+pub trait Target {
+    fn put(&mut self, key: i32, value: u8) -> Result<(), u8>;
+    fn mark(&mut self, key: i32) -> Result<i32, u8>;
+}
+type Job = Box<dyn FnOnce(&mut dyn Target)>;
+thread_local! {
+    static FAIL: Cell<bool> = const { Cell::new(false) };
+    static RECORD: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static JOBS: RefCell<Vec<Job>> = {
+        assert!(!FAIL.get());
+        RefCell::new(Vec::new())
+    };
+}
+fn enqueue(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t: &mut dyn Target| {
+            if let Err(e) = f(t) {
+                RECORD.with_borrow_mut(|r| r.push(e));
+            }
+        }))
+    });
+    Ok(())
+}
+fn wrap(f: impl FnOnce(&mut dyn Target) -> Result<i32, u8> + 'static) -> Result<i32, u8> {
+    enqueue(move |t| f(t).map(|_| ()))?;
+    Ok(7)
+}
+pub fn schedule<T: Copy>(byte: u8, n: i32, _tag: T) -> Result<(), u8> {
+    use self::enqueue as store;
+    store(move |t| t.put(n, byte))
+}
+pub fn inner(n: i32) -> Result<(), u8> {
+    schedule(255, n, 1u8)
+}
+pub fn outer(n: i32) -> Result<(), u8> {
+    inner(n)
+}
+pub fn mark(n: i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(n))
+}
+pub fn checked(n: i32) -> Result<i32, u8> {
+    if n == 11 {
+        return Err(3);
+    }
+    outer(n)?;
+    mark(n)
+}
+pub fn payload(n: i32) -> Result<(), u8> {
+    enqueue(move |t| t.put(n, 1u8))
+}
+pub fn arithmetic(n: i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(n + 1))
+}
+pub fn before(n: i32) -> Result<i32, u8> {
+    wrap(move |t| {
+        FAIL.set(true);
+        t.mark(n)
+    })
+}
+pub fn borrowed(n: &'static i32) -> Result<i32, u8> {
+    wrap(move |t| t.mark(*n))
+}
+#[track_caller]
+fn tracked(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn located(n: i32, v: u8) -> Result<(), u8> {
+    tracked(move |t| t.put(n, v))
+}
+fn inspect(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            RECORD.with_borrow_mut(|r| r.push(std::mem::size_of_val(&f) as u8));
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn exposed(n: i32, v: u8) -> Result<(), u8> {
+    inspect(move |t| t.put(n, v))
+}
+fn immediate(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    RECORD.with_borrow_mut(|r| r.push(2));
+    enqueue(f)
+}
+pub fn extra(n: i32, v: u8) -> Result<(), u8> {
+    immediate(move |t| t.put(n, v))
+}
+struct Custom(Vec<Job>);
+impl Custom {
+    fn push(&mut self, value: Job) {
+        self.0.insert(0, value);
+    }
+}
+thread_local! { static BAD: RefCell<Custom> = const { RefCell::new(Custom(Vec::new())) }; }
+fn prepend(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    BAD.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            let _ = f(t);
+        }))
+    });
+    Ok(())
+}
+pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
+    prepend(move |t| t.put(n, v))
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("schedule", "inner", "outer", "mark", "checked"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "schedule"]
+        self.assertIsNone(instance["todo"])
+        put, = functions["schedule"]["needs"]
+        mark, = functions["mark"]["needs"]
+        self.assertNotEqual(put, mark)
+        self.assertEqual(set(functions["checked"]["needs"]), {put, mark})
+        for function in (instance, functions["inner"], functions["outer"]):
+            self.assertEqual(function["needs"], [put])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("Target::put via enqueue on JOBS", code)
+        self.assertIn("Target::mark via wrap on JOBS", code)
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn send(mode: i32, key: i32, data: u8) -> bool = "submit_job"
+}
+layer Put: PUT_SERVICE needs { Host } {
+    fn enqueue(arg0: i32, arg1: u8) -> bool { Host.send(0, arg0, arg1) }
+}
+layer Mark: MARK_SERVICE needs { Host } {
+    fn enqueue(arg0: i32) -> bool { Host.send(1, arg0, 0u8) }
+}
+@export("queue_job")
+pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
+    provide { Host } {
+        provide { Put, Mark } {
+            let result: i32 = if mode == 0 {
+                schedule<u8>(255u8, n, move 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 1 {
+                SPECIAL(255u8, n, 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 2 {
+                inner(n) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 3 {
+                outer(n) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 4 {
+                mark(n) catch { BaError0 { value: e } => e.to_i32() }
+            } else {
+                checked(n) catch { BaError0 { value: e } => e.to_i32() }
+            }
+            assert fail == 0i32
+            result
+        }
+    }
+}
+"""
+        bridge = bridge.replace("PUT_SERVICE", put).replace("MARK_SERVICE", mark)
+        bridge = bridge.replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job"])
 
     def test_one_shot_thread_adapters(self):
         source = r"""

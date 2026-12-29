@@ -37,6 +37,36 @@ pub fn inclusive_negative(v: &mut [u8]) {
 pub fn partial_negative(v: &mut [u8]) {
     v[1..].copy_within(0..2, 1);
 }
+pub struct Buffer<T, C> { pub tag: T, pub storage: C }
+pub fn shift<T: Copy, C: std::ops::DerefMut<Target = [T]>>(
+    buf: &mut Buffer<T, C>, start: usize, end: usize, dest: usize,
+) {
+    buf.storage.copy_within(start..end, dest);
+}
+pub fn inner(buf: &mut Buffer<u8, Vec<u8>>) { shift(buf, 0, 3, 1); }
+pub fn outer(buf: &mut Buffer<u8, Vec<u8>>) { inner(buf); }
+fn mark(trace: &mut u32, n: usize) -> usize {
+    *trace = *trace * 10 + n as u32;
+    n
+}
+pub fn ordered<T: Copy, C: std::ops::DerefMut<Target = [T]>>(
+    buf: &mut Buffer<T, C>, trace: &mut u32,
+) {
+    buf.storage.copy_within(mark(trace, 1)..mark(trace, 4), mark(trace, 2));
+}
+
+pub struct Redirect(pub Vec<u8>, pub Vec<u8>);
+impl std::ops::Deref for Redirect {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.1 }
+}
+impl std::ops::DerefMut for Redirect {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        self.0[0] += 1;
+        &mut self.1
+    }
+}
+pub fn redirected(buf: &mut Buffer<u8, Redirect>) { shift(buf, 0, 3, 1); }
 '''
 
 
@@ -79,6 +109,15 @@ fn main() {
     let mut empty = [1u8, 2, 3, 4, 5];
     empty_at_end(&mut empty);
     println!("empty={:?}", empty);
+    let mut buf = Buffer { tag: 77u8, storage: vec![1, 2, 3, 4, 5] };
+    outer(&mut buf);
+    println!("outer={:?}", buf.storage);
+    shift(&mut buf, 1, 4, 0);
+    println!("shift={:?}", buf.storage);
+    let mut trace = 0;
+    ordered(&mut buf, &mut trace);
+    println!("ordered={:?}", buf.storage);
+    assert_eq!(trace, 142);
 }
 '''
             )
@@ -104,6 +143,11 @@ fn main() {
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNotNone(items["inclusive_negative"]["todo"])
             self.assertIsNotNone(items["partial_negative"]["todo"])
+            self.assertIsNotNone(items["redirected"]["todo"])
+            for name in ("shift", "inner", "outer", "ordered"):
+                self.assertIsNone(items[name]["todo"], items[name]["todo"])
+            [specialization] = [item["name"] for item in report["instances"]
+                                if item["rust"] == "shift" and not item["todo"]]
             self.assertIn("pub fn copy_generic__u8", (port / "port.blood").read_text())
 
             (port / "copy_within_test.blood").write_text(
@@ -125,6 +169,19 @@ test "copy_within overlap directions match Rust" {{
     let empty = [1u8, 2u8, 3u8, 4u8, 5u8]
     empty_at_end(mut empty)
     assert empty == {values['empty']}
+    let buf = Buffer<u8, Vec<u8>> {{ tag: 77u8, storage: [1u8, 2u8, 3u8, 4u8, 5u8] }}
+    outer(mut buf)
+    assert buf.storage == {values['outer']}
+    shift<u8>(mut buf, 1, 4, 0)
+    assert buf.storage == {values['shift']}
+    let trace = 0u32
+    ordered<u8>(mut buf, mut trace)
+    assert trace == 142u32
+    assert buf.storage == {values['ordered']}
+    let fresh = Buffer<u8, Vec<u8>> {{ tag: 77u8, storage: [1u8, 2u8, 3u8, 4u8, 5u8] }}
+    {specialization}(mut fresh, 0, 3, 1)
+    assert fresh.storage == {values['outer']}
+    assert buf.tag == 77u8
 }}
 '''
             )

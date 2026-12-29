@@ -322,8 +322,13 @@ struct Owner { inner: Rc<RefCell<Data>>, n: i32 }
 fn custom_clone(s: &Owner) -> Option<Custom> { s.inner.borrow().val.clone() }
 """)
         for name in ("before", "after", "early", "reenter", "leak", "retry", "other", "twice",
-                     "ambiguous", "indirect", "impostor", "custom_clone"):
+                     "indirect", "impostor", "custom_clone"):
             self.assertTrue(todos[name], name)
+
+        self.assertIsNone(todos["ambiguous"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("// Two::a. Hold value across borrow_mut", code)
+        self.assertIn("// Assign to State::ready under the guard", code)
 
     def test_reject_overflowing_snapshot_literals(self):
         todos = self.translate(SOURCE + """
@@ -397,9 +402,17 @@ mod shadow {
 }
 """)
         for name in ("take", "exclusive", "write", "escape", "clone_custom", "clone_generic", "reference",
-                     "duplicate", "alias", "effect", "indirect", "left", "right",
+                     "duplicate", "alias", "effect", "indirect",
                      "custom_deref", "custom_receiver", "custom_payload", "implicit", "overloaded",
                      "changed", "skipped", "before", "after", "twice", "ambiguous", "custom"):
             self.assertTrue(todos[name], name)
         self.assertIsNone(todos["other"])
         self.assertIn("Fake_borrow(s).x", (self.port / "port.blood").read_text())
+        report = json.loads((self.port / "translation.json").read_text())
+        services = {f["name"]: f["needs"] for f in report["functions"]}
+        for name in ("left", "right"):
+            self.assertIsNone(todos[name])
+            service, = services[name]
+            self.assertIn(f"// TwoCells::{name}.", (self.port / "port.blood").read_text())
+            self.assertTrue(service.startswith("BaSharedRead"))
+        self.assertNotEqual(services["left"], services["right"])

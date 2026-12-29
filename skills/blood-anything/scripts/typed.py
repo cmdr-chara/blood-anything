@@ -21,6 +21,7 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 
 # Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "byteorder-lite": ("0.1.0", "8f1fe948ff07f4bd06c30984e69f5b4899c516a3ef74f34df92a2df2ab535495", "src/io.rs"),
     "bytemuck": ("1.25.2", "95832e849adfb21180ccb6826a99da14e5d266ae5c2e668e1602cf234f153797", "src/lib.rs"),
     "memchr": ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
     "itoa": ("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs"),
@@ -30,7 +31,7 @@ INTRINSICS = {
 
 def verified_source(units, name, version, checksum, definition):
     targets = {(unit["pkg_id"], unit["target"]["src_path"]) for unit in units
-               if unit["target"]["name"] == name}
+               if unit["target"]["name"] == name.replace("-", "_")}
     if len(targets) != 1:
         return None
     package, entry = targets.pop()
@@ -69,7 +70,7 @@ def verify_intrinsics(command, cwd, env):
         except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
             continue
         if verified:
-            env["BA_VERIFIED_" + name.upper()] = verified
+            env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
 
 
 def analyze(source, stage, edition, workspace=False):
@@ -78,9 +79,15 @@ def analyze(source, stage, edition, workspace=False):
         [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
     ).strip()
     target = DRIVER / "target"
+    # Build the host wrapper independently of the crate being translated.
+    # Target flags can otherwise rebuild and replace the shared executable
+    # between Cargo invocations for different input crates.
+    driver_env = os.environ.copy()
+    driver_env.pop("RUSTFLAGS", None)
+    driver_env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     subprocess.run(
         [*rustup, "cargo", "build", "--locked", "--quiet", "--target-dir", target],
-        cwd=DRIVER, check=True, timeout=180,
+        cwd=DRIVER, env=driver_env, check=True, timeout=180,
     )
     driver = target / "debug" / ("ba-rustc.exe" if os.name == "nt" else "ba-rustc")
     report = stage / "hir.json"
@@ -88,7 +95,7 @@ def analyze(source, stage, edition, workspace=False):
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
     for name in INTRINSICS:
-        env.pop("BA_VERIFIED_" + name.upper(), None)
+        env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
     env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))
@@ -98,9 +105,12 @@ def analyze(source, stage, edition, workspace=False):
         # Small dependency bodies are read from MIR. The variable would replace
         # the flags in the crate's Cargo configuration, so only extend it.
         config = []
-        if "RUSTFLAGS" in env:
+        if "CARGO_ENCODED_RUSTFLAGS" in env:
+            encoded = env["CARGO_ENCODED_RUSTFLAGS"]
+            env["CARGO_ENCODED_RUSTFLAGS"] = (encoded + "\x1f" if encoded else "") + "-Zalways-encode-mir"
+        elif "RUSTFLAGS" in env:
             env["RUSTFLAGS"] += " -Zalways-encode-mir"
-        elif "CARGO_ENCODED_RUSTFLAGS" not in env:
+        else:
             config = ["--config", 'build.rustflags=["-Zalways-encode-mir"]']
         cargo = [*rustup, "cargo", *config]
         action = ["check", "--workspace"] if workspace else ["rustc", "--lib", "--profile", "check"]

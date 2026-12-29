@@ -3,6 +3,7 @@ mod branch_choice;
 mod box_dispatch;
 pub(crate) use box_dispatch::BoxDispatch;
 mod byte_cursor;
+mod byte_order;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
 mod calls;
@@ -12,6 +13,12 @@ mod clock;
 mod constants;
 mod global_objects;
 mod hook_dispatch;
+mod callback_builder;
+pub(crate) use callback_builder::CallbackBuilder;
+mod field_dispatch;
+pub(crate) use field_dispatch::FieldDispatch;
+mod field_take;
+pub(crate) use field_take::FieldTake;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
@@ -43,6 +50,11 @@ mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
 mod rc_slots;
 pub(crate) use rc_slots::RcSlots;
+mod cell_path;
+mod shared_write;
+pub(crate) use shared_write::SharedWrite;
+mod shared_read;
+pub(crate) use shared_read::SharedRead;
 mod text;
 mod thread_local;
 pub(crate) use thread_local::{ThreadLoad, ThreadOwner};
@@ -166,6 +178,31 @@ struct FmtOperands<'tcx> {
     field_by_ctor: Vec<usize>,
 }
 
+pub(crate) fn is_size_of(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.opt_item_name(id) == Some(rustc_span::sym::size_of)
+        && matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::mem::size_of" | "std::mem::size_of"
+        )
+}
+
+pub(crate) fn layout_bytes<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<u64> {
+    if ty.has_non_region_param() || ty.has_aliases() {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    tcx.layout_of(env.as_query_input(ty))
+        .ok()
+        .map(|layout| layout.size.bytes())
+}
+
+enum ProjectedIntrinsic<'a> {
+    RadixBits(&'a str),
+    SizeOf,
+}
+
 // Radix formatting uses the unsigned bit pattern of the original width.
 // Keep the conversion identical for concrete operands and projected witnesses.
 pub(crate) fn radix_bits(ty: Ty<'_>, value: &str) -> Option<String> {
@@ -257,6 +294,7 @@ struct PipelinePosition {
 #[derive(Clone)]
 struct SealedPosition {
     ordinal: String,
+    len: String,
     construction_len: usize,
 }
 
@@ -459,6 +497,7 @@ pub struct Lower<'a, 'tcx> {
     local_fn_closures: HashSet<hir::HirId>,
     pub default_reductions: HashSet<(DefId, u32)>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    snapshot_slice_conversions: HashSet<hir::HirId>,
     byte_cursors: HashMap<hir::HirId, ByteCursor>,
     byte_const_sources: HashMap<hir::HirId, (String, String)>,
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
@@ -484,6 +523,7 @@ pub struct Lower<'a, 'tcx> {
     mutable_array_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_tail_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_range_aliases: HashMap<hir::HirId, MutableRangeAlias>,
+    byte_order_calls: HashMap<hir::HirId, byte_order::SliceIo>,
     indexed_reborrows: HashMap<hir::HirId, (MutableRangeAlias, Vec<String>)>,
     // Locals whose Rust type is a mutable unit reference and whose value is
     // the one-element mutable slice representation (bound from a matched or
@@ -846,6 +886,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_fn_closures: HashSet::new(),
             default_reductions: HashSet::new(),
             byte_buffer_casts: HashMap::new(),
+            snapshot_slice_conversions: HashSet::new(),
             byte_cursors,
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
@@ -865,6 +906,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             mutable_array_views: HashMap::new(),
             mutable_tail_views: HashMap::new(),
             mutable_range_aliases: HashMap::new(),
+            byte_order_calls: HashMap::new(),
             indexed_reborrows: HashMap::new(),
             unit_view_locals: HashSet::new(),
             suppress_deref_adjust_error: false,
@@ -1272,6 +1314,60 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::MethodCall(_, receiver, ..) => self.box_write_place(receiver),
             _ => false,
         }
+    }
+
+    fn fixed_array_view_use_exact(&self, e: &'tcx Expr<'tcx>) -> bool {
+        let mut current = e.hir_id;
+        loop {
+            let hir::Node::Expr(parent) = self.tcx.parent_hir_node(current) else {
+                return false;
+            };
+            match parent.kind {
+                E::Use(inner, _) | E::DropTemps(inner) if inner.hir_id == current => {
+                    current = parent.hir_id;
+                }
+                E::Index(base, ..) if base.hir_id == current => return true,
+                E::MethodCall(_, receiver, ..) if receiver.hir_id == current => {
+                    let Some(method) = self.check.type_dependent_def_id(parent.hir_id) else {
+                        return false;
+                    };
+                    return self.inherent_slice_method(method, &["iter", "iter_mut", "len", "is_empty"]);
+                }
+                _ => return false,
+            }
+        }
+    }
+
+    // A conversion to `&mut [T; N]` is represented as an exact-length mutable
+    // slice view. That representation preserves indexing and slice iteration,
+    // but cannot be passed where Rust still expects the fixed array reference
+    // type. Scan the whole body, including closure bodies, and reject every
+    // other use instead of emitting ill-typed Blood.
+    fn fixed_array_view_uses_exact(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            exact: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if !self.exact {
+                    return;
+                }
+                if let E::Closure(closure) = e.kind {
+                    self.visit_expr(self.lower.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                if self.lower.expr_local(e) == Some(self.key) {
+                    self.exact = self.lower.fixed_array_view_use_exact(e);
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan { lower: self, key, exact: true };
+        intravisit::Visitor::visit_block(&mut scan, block);
+        scan.exact
     }
 
     fn local_reassigned(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
@@ -4818,57 +4914,72 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]), None)
     }
 
-    fn fmt_projected_radix(&mut self, ty: Ty<'tcx>, value: &str) -> Code {
+    fn projected_intrinsic(&mut self, ty: Ty<'tcx>, op: ProjectedIntrinsic<'_>) -> Code {
         use crate::types::{projection_name, trait_name};
         let tcx = self.tcx;
+        let (prefix, unsupported) = match op {
+            ProjectedIntrinsic::RadixBits(_) => ("baRadixBits", "fmt non-integer radix projection"),
+            ProjectedIntrinsic::SizeOf => ("baSizeOf", "size_of of a generic type"),
+        };
         let ty::Alias(_, alias) = ty.kind() else {
-            return Err("fmt radix type".into());
+            return Err(unsupported.into());
         };
         let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
-            return Err("fmt radix type".into());
+            return Err(unsupported.into());
         };
         let ty::Param(param) = alias.args.type_at(0).kind() else {
-            return Err("fmt radix type".into());
+            return Err(unsupported.into());
         };
         let owner = tcx.parent(assoc);
-        let name = format!("baRadixBits_{}", tcx.item_name(assoc));
-        // A LowerHex bound alone is insufficient: an ADT can print arbitrary
-        // text. Only add the operation if every local witness is an integer.
+        let name = format!("{prefix}_{}", tcx.item_name(assoc));
+        // Each row must have a concrete Rust layout or integer bit pattern.
+        // Never substitute the size of the Blood representation.
         let impls = self
             .program
             .types
             .all_trait_impls
             .get(&owner)
-            .ok_or("fmt radix trait")?;
+            .ok_or(unsupported)?;
         if !self.projected_receiver(ty)
             || alias.args.len() != 1
             || impls.is_empty()
             || impls.iter().any(|&imp| {
                 let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
-                crate::program::implemented_type(tcx, receiver, assoc)
-                    .and_then(|integer| radix_bits(integer, "arg0"))
-                    .is_none()
+                let Some(item) = crate::program::implemented_type(tcx, receiver, assoc) else {
+                    return true;
+                };
+                match op {
+                    ProjectedIntrinsic::RadixBits(_) => radix_bits(item, "arg0").is_none(),
+                    ProjectedIntrinsic::SizeOf => layout_bytes(tcx, item).is_none(),
+                }
             })
             || tcx
                 .associated_items(owner)
                 .in_definition_order()
                 .any(|item| item.name().as_str() == name)
         {
-            return Err("fmt non-integer radix projection".into());
+            return Err(unsupported.into());
         }
-        let input = projection_name(tcx, "Self", assoc);
+        let (input, argument, arg_count) = match op {
+            ProjectedIntrinsic::RadixBits(value) => (
+                format!("arg0: {}", projection_name(tcx, "Self", assoc)),
+                value,
+                1,
+            ),
+            ProjectedIntrinsic::SizeOf => (String::new(), "", 0),
+        };
         self.operations.push(Operation {
             owner,
             // This intrinsic belongs to the projection itself, not to a
             // method of the projected type.
             method: assoc,
-            declaration: format!("fn {name}(arg0: {input}) -> u64"),
+            declaration: format!("fn {name}({input}) -> u64"),
             name: name.clone(),
             result: "u64".into(),
-            arg_count: 1,
+            arg_count,
             fallible: false,
             error_value: false,
-            constant: false,
+            constant: matches!(op, ProjectedIntrinsic::SizeOf),
             projection: Some((assoc, alias.args)),
             method_types: Vec::new(),
             concrete_witness: false,
@@ -4877,7 +4988,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         });
         let parameter = type_param_name(param.name, param.index);
         Ok(format!(
-            "{}.{name}<{parameter}>({value})",
+            "{}.{name}<{parameter}>({argument})",
             trait_name(tcx, owner)
         ))
     }
@@ -5016,7 +5127,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             let conv = match radix_bits(ty, &value) {
                 Some(bits) => bits,
-                None => self.fmt_projected_radix(ty, &value)?,
+                None => self.projected_intrinsic(ty, ProjectedIntrinsic::RadixBits(&value))?,
             };
             self.program.types.fmt_radix_used.set(true);
             if let Some(spec) = spec {
@@ -10554,6 +10665,13 @@ let {pair} = {value}[{at}].clone()
                         continue;
                     }
                     let ty = self.check.pat_ty(local.pat);
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && self.bind_byte_order_slice(b, key, init, &mut lines)?
+                    {
+                        continue;
+                    }
                     // A nested vector stores rows independently of the
                     // borrowed inputs whose elements populate them.
                     if let Some(row) = self.program.types.vec_element(ty)
@@ -11228,6 +11346,30 @@ let {pair} = {value}[{at}].clone()
                             }
                             continue;
                         }
+                        if let Some(init) = local.init
+                            && local.els.is_none()
+                            && let PatKind::Binding(
+                                hir::BindingMode::NONE | hir::BindingMode::MUT,
+                                key,
+                                _,
+                                None,
+                            ) = local.pat.kind
+                            && let ty::Ref(_, array, hir::Mutability::Mut) = ty.kind()
+                            && matches!(array.kind(), ty::Array(..))
+                            && let Some((place, whole_vec)) = self.mutable_array_try_into_view(init)?
+                            && whole_vec
+                            && self.fixed_array_view_uses_exact(b, key)
+                        {
+                            let ty::Array(element, _) = array.kind() else {
+                                return Err("mutable array conversion type".into());
+                            };
+                            lines.push(format!(
+                                "let {}: [{}] = {place}",
+                                self.local_name(key),
+                                self.ty(*element)?
+                            ));
+                            continue;
+                        }
                         if crate::types::mutable_view(self.tcx, ty)
                             && let Some(init) = local.init
                             && let PatKind::Binding(
@@ -11426,7 +11568,7 @@ let {pair} = {value}[{at}].clone()
                         }
                         match scalar_default(ty) {
                             Some(value) => value.into(),
-                            None => match self.scalar_struct(ty) {
+                            None => match self.copy_adt_placeholder(ty) {
                                 Ok(value) => value,
                                 Err(error) => match self.plain_default(ty) {
                                     // rustc definite-initialization analysis
@@ -14997,9 +15139,46 @@ let {pair} = {value}[{at}].clone()
                             ty::Slice(element) if element.has_non_region_param()
                         );
                         if generic_element {
-                            return Err("generic slice snapshot field".into());
+                            let element = match element_ty.kind() {
+                                ty::Slice(element) => *element,
+                                _ => return Err("generic slice snapshot field".into()),
+                            };
+                            let sealed = if element.is_numeric() || element.is_bool() {
+                                !crate::types::wide_int(element)
+                            } else if let ty::Param(param) = element.kind() {
+                                self.program.types.sealed_scalar_param(self.id, param.index)
+                            } else {
+                                false
+                            };
+                            if !sealed {
+                                return Err("generic slice snapshot field".into());
+                            }
+                            // The conversion result is consumed before it can
+                            // escape. Shared slice memory is immutable for the
+                            // Rust borrow, so copying these bitwise scalar
+                            // elements once is the exact owned snapshot.
+                            self.snapshot_slice_conversions.insert(field.expr.hir_id);
+                            let element_text = self.ty(element)?;
+                            let copy = self.copy_witness(element)?;
+                            let source = self.expr(field.expr)?;
+                            let slice = self.unique_local(format!(
+                                "baSnapshotSlice{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            let items = self.unique_local(format!(
+                                "baSnapshotItems{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            let at = self.unique_local(format!(
+                                "baSnapshotAt{}",
+                                field.expr.hir_id.local_id.as_u32()
+                            ));
+                            format!(
+                                "{{\n let {slice}: [{element_text}] = {source}\n let {items}: Vec<{element_text}> = []\n for {at} in 0u64..{slice}.len() {{ {items}.push({copy}.copy_value({slice}[{at}])) }}\n {items}\n}}"
+                            )
+                        } else {
+                            format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                         }
-                        format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                     } else {
                         let adjusted = self.check.expr_ty_adjusted(field.expr);
                         if matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Not))
@@ -15516,6 +15695,12 @@ let {pair} = {value}[{at}].clone()
     // Keep the match lowering temporaries off the recursive expression
     // stack for long operator chains in unoptimized compiler builds.
     fn match_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(read) = &self.program.functions[&self.key].indexed_read
+            && let Some(op) = &read.keyed
+            && op.site == e.hir_id
+        {
+            return self.keyed_read(op);
+        }
         match e.kind {
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {

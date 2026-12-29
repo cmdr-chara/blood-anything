@@ -616,8 +616,8 @@ fn inspect_uses<'a, 'tcx>(
     (!uses.invalid && !uses.sites.is_empty()).then_some(uses)
 }
 
-// Only an explicit exclusive borrow of a local T can be passed as the
-// same Blood place. Deref coercions through user code may change storage.
+// Pass only an explicit exclusive borrow of a local T or one direct
+// field of an owned local. A deref coercion can change storage.
 pub(crate) fn mutable_object_argument<'tcx>(
     check: &TypeckResults<'tcx>,
     arg: &'tcx hir::Expr<'tcx>,
@@ -625,7 +625,16 @@ pub(crate) fn mutable_object_argument<'tcx>(
     let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
         return None;
     };
-    loan_path_local(check, place)?;
+    if let E::Field(base, _) = place.kind {
+        loan_path_local(check, base)?;
+        if !check.expr_adjustments(base).is_empty()
+            || !matches!(check.expr_ty(base).kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
+        {
+            return None;
+        }
+    } else {
+        loan_path_local(check, place)?;
+    }
     let ty::Param(param) = *check.expr_ty(place).kind() else {
         return None;
     };

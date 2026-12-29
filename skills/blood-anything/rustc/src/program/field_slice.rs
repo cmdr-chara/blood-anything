@@ -16,6 +16,7 @@ pub struct FieldSlice<'tcx> {
 }
 
 pub enum ViewResult {
+    Mutation,
     Slice,
     Holder(hir::HirId),
     Fallible {
@@ -821,7 +822,75 @@ pub(crate) fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> O
 }
 
 pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
-    prove_view(types, key, true)
+    prove_view(types, key, true).or_else(|| prove_mutation(types, key))
+}
+
+// A standard slice mutation through an arbitrary DerefMut cannot assume
+// that the receiver lends its own buffer. Restrict the generic body to the
+// Vec substitution just as for a returned view. Concrete callers still
+// resolve their own container and must prove their own adjustments.
+fn prove_mutation<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    use hir::intravisit::{self, Visitor};
+    use hir::ExprKind as E;
+
+    let tcx = types.tcx;
+    let id = key.id;
+    if key.args.is_some() || !id.is_local() || tcx.generics_of(id).count() != 2 {
+        return None;
+    }
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_normalization().skip_binder();
+    let ty::Ref(_, owner, hir::Mutability::Mut) = *sig.inputs().first()?.kind() else {
+        return None;
+    };
+    let ty::Adt(def, owner_args) = *owner.kind() else {
+        return None;
+    };
+    if !def.is_struct() || !def.did().is_local() || def.has_dtor(tcx)
+        || !(sig.output().is_bool() || sig.output().is_unit())
+    {
+        return None;
+    }
+    let body = tcx.hir_body_owned_by(id.expect_local());
+    let PatKind::Binding(_, root, _, None) = body.params.first()?.pat.kind else {
+        return None;
+    };
+    struct Mutation<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        root: hir::HirId,
+        receiver: Option<&'tcx hir::Expr<'tcx>>,
+    }
+    impl<'tcx> Visitor<'tcx> for Mutation<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let E::MethodCall(_, receiver, _, _) = expr.kind
+                && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                && inherent_slice_method(self.tcx, method, &["copy_within"])
+                && matches!(receiver.kind, E::Field(..))
+                && field_of(self.check, receiver, self.root)
+            {
+                self.receiver = Some(receiver);
+            } else if self.receiver.is_none() {
+                intravisit::walk_expr(self, expr);
+            }
+        }
+    }
+    let check = tcx.typeck_body(body.id());
+    let mut mutation = Mutation { tcx, check, root, receiver: None };
+    mutation.visit_expr(body.value);
+    let receiver = mutation.receiver?;
+    let ty::Ref(_, slice, hir::Mutability::Mut) = *check.expr_ty_adjusted(receiver).kind() else {
+        return None;
+    };
+    let ty::Slice(element) = *slice.kind() else { return None };
+    if !matches!(check.expr_adjustments(receiver), [deref, borrow]
+        if matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(ref op))
+            if op.mutbl == hir::Mutability::Mut)
+            && deref.target == slice && matches!(borrow.kind, Adjust::Borrow(_)))
+    {
+        return None;
+    }
+    bind_container(types, key, owner_args, check.expr_ty(receiver), element,
+        ViewResult::Mutation, receiver.hir_id, None)
 }
 
 fn prove_view<'tcx>(
@@ -1131,28 +1200,12 @@ fn prove_view<'tcx>(
         } else {
             return None;
         };
-    let ty::Param(container) = *storage.kind() else {
+    // Concrete shared holders already use the snapshot ABI.
+    if key.args.is_some() && mode == hir::Mutability::Not
+        && matches!(result, ViewResult::Holder(_)) && matches!(element.kind(), ty::Alias(..))
+    {
         return None;
-    };
-    let index = container.index as usize;
-    let element_param = match element.kind() {
-        ty::Param(param) => *param,
-        ty::Alias(_, alias)
-            if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
-                && alias.args.len() == 1
-                && let ty::Param(p) = *alias.args.type_at(0).kind() =>
-        {
-            // Concrete shared holders already use the snapshot ABI.
-            if key.args.is_some()
-                && mode == hir::Mutability::Not
-                && matches!(result, ViewResult::Holder(_))
-            {
-                return None;
-            }
-            p
-        }
-        _ => return None,
-    };
+    }
     // Do not erase a deref chain. A Vec may borrow itself directly, or
     // dereference once to its own slice for the slice's AsRef/AsMut.
     let standard_receiver = match check.expr_adjustments(receiver) {
@@ -1177,10 +1230,35 @@ fn prove_view<'tcx>(
         }
         _ => false,
     };
-    if !owner_args.types().any(|ty| ty == storage)
-        || element_param == container
-        || (!standard_receiver && getter.is_none())
-    {
+    if !standard_receiver && getter.is_none() {
+        return None;
+    }
+    bind_container(types, key, owner_args, storage, element, result, expr.hir_id, getter)
+}
+
+fn bind_container<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    owner_args: ty::GenericArgsRef<'tcx>,
+    storage: Ty<'tcx>,
+    element: Ty<'tcx>,
+    result: ViewResult,
+    borrow: hir::HirId,
+    getter: Option<Vec<String>>,
+) -> Option<FieldSlice<'tcx>> {
+    let tcx = types.tcx;
+    let id = key.id;
+    let ty::Param(container) = *storage.kind() else { return None };
+    let index = container.index as usize;
+    let element_param = match element.kind() {
+        ty::Param(param) => *param,
+        ty::Alias(_, alias)
+            if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                && alias.args.len() == 1
+                && let ty::Param(p) = *alias.args.type_at(0).kind() => p,
+        _ => return None,
+    };
+    if !owner_args.types().any(|ty| ty == storage) || element_param == container {
         return None;
     }
     let mut args = key
@@ -1215,7 +1293,7 @@ fn prove_view<'tcx>(
         container: index,
         element,
         result,
-        borrow: expr.hir_id,
+        borrow,
         getter,
     };
     view.element(types, args)?;

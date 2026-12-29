@@ -230,16 +230,45 @@ pub fn replace(s: &mut State, other: &mut State) {
 pub fn escapes(s: &State) -> &i32 { &s.config.bias }
 pub fn unique(s: &mut State) -> bool { Rc::get_mut(&mut s.config).is_some() }
 """)
-        self.assertIsNone(todos["add"], todos)
-        for name in ("hidden", "alias", "replace", "escapes", "unique"):
+        for name in ("add", "hidden", "alias"):
+            self.assertIsNone(todos[name], todos)
+        for name in ("replace", "escapes", "unique"):
             self.assertTrue(todos[name], name)
-        (self.port / "shared_test.blood").write_text("""
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("pub struct ConfigView { bias: i32 }", code)
+        slots, read = re.search(
+            r"fn hidden\(s: (BaCellSlots\d+)\) -> i32 needs \{ (BaCellSlots\w+Get) \}", code
+        ).groups()
+        receiver, ticket, retain = re.search(
+            r"fn alias\(s: (BaSharedInput\w+)\) -> (BaRcFieldOwner\w+) needs \{ (BaGetRcFieldOwner\w+) \}", code
+        ).groups()
+        (self.port / "shared_test.blood").write_text(f"""
 namespace baport
-test "shared config and mutable field" {
-    let state = StateView { config: ConfigView { bias: 3 }, value: 7 }
+layer ReadCounter: {read} {{
+    fn run(token: u64) -> i32 {{
+        assert token == 37
+        42
+    }}
+}}
+layer CloneConfig: {retain} {{
+    fn retain(token: u64) -> {ticket} {{
+        assert token == 37
+        {ticket} {{ ticket: 91 }}
+    }}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: id }} = move value
+        assert id == 91
+    }}
+}}
+test "shared config and mutable field" {{
+    let state = StateView {{ config: ConfigView {{ bias: 3 }}, value: 7 }}
     assert add(mut state) == 10
     assert state.value == 10 && state.config.bias == 3
-}
+    provide {{ ReadCounter, CloneConfig }} {{
+        assert hidden({slots} {{ token: 37 }}) == 42
+        {retain}.release(move alias({receiver} {{ token: 37 }}))
+    }}
+}}
 """)
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "shared.db"],
                        cwd=self.port, check=True)
@@ -365,6 +394,133 @@ test "project declaration order independently of repr discriminants" {
 """)
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "tag.db"],
                        cwd=self.port, check=True)
+
+    def test_opaque_tag_dispatch(self):
+        source = r"""
+#![allow(dead_code, unreachable_patterns)]
+use std::{cell::RefCell, rc::Rc};
+#[repr(i16)]
+pub enum State {
+    Busy(Rc<RefCell<String>>) = 36,
+    Active { value: Rc<RefCell<String>>, flags: u8 } = -1,
+    Empty = 5,
+    Finished(u32, Rc<RefCell<String>>) = 1,
+}
+pub struct Task { state: State }
+const RUNNING: i32 = 123;
+const ENDED: i32 = -51;
+impl Task {
+    pub fn code(&self) -> i32 {
+        match &self.state {
+            State::Empty => 7,
+            State::Finished(..) => ENDED,
+            State::Active { flags: _, .. } | State::Busy(_) => RUNNING,
+        }
+    }
+    pub fn priority(&self) -> u8 {
+        match self.state {
+            State::Finished(..) => 8,
+            State::Busy(_) | State::Finished(..) => 9,
+            _ => 10,
+        }
+    }
+    pub fn active(&self) -> bool { matches!(self.state, State::Active { .. }) }
+    pub fn tested(&self) -> bool { matches!(self.state, State::Active { flags: 9, .. }) }
+    pub fn guarded(&self) -> u8 {
+        match &self.state { State::Busy(s) if s.borrow().len() > 2 => 8, _ => 0 }
+    }
+    pub fn side(&self) -> i32 {
+        match &self.state { State::Empty => panic!("missing"), _ => 0 }
+    }
+}
+pub fn classify<T: Copy>(task: &Task, x: T) -> T {
+    assert!(task.code() != 7);
+    x
+}
+pub fn inner(task: &Task, n: u32) -> u32 { classify(task, n) }
+pub fn outer(task: &Task) -> u32 { inner(task, 47) }
+pub struct Wrapper(Task);
+impl std::ops::Deref for Wrapper {
+    type Target = Task;
+    fn deref(&self) -> &Task { panic!("effect") }
+}
+pub fn indirect(w: &Wrapper) -> bool { matches!(w.state, State::Active { .. }) }
+"""
+        todos = self.translate(source)
+        for name in ("Task_code", "Task_priority", "Task_active", "classify", "inner", "outer"):
+            self.assertIsNone(todos[name], name)
+        for name in ("Task_guarded", "Task_tested", "Task_side", "indirect"):
+            self.assertTrue(todos[name], name)
+        report = json.loads((self.port / "translation.json").read_text())
+        instance, = [i for i in report["instances"] if i["rust"] == "classify"]
+        self.assertIsNone(instance["todo"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    std::panic::set_hook(Box::new(|_| {}));
+    let text = Rc::new(RefCell::new(String::from("Δ\0β")));
+    let bytes = text.borrow().as_ptr();
+    for (tag, state) in [
+        State::Busy(text.clone()),
+        State::Active { value: text.clone(), flags: 9 },
+        State::Empty,
+        State::Finished(13, text.clone()),
+    ].into_iter().enumerate() {
+        let task = Task { state };
+        let before = Rc::strong_count(&text);
+        let held = text.borrow_mut();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| outer(&task)));
+        assert_eq!(result.is_err(), tag == 2);
+        println!("{tag} {} {} {} {}", task.code(), task.priority(), task.active(), result.unwrap_or(0));
+        assert_eq!(Rc::strong_count(&text), before);
+        drop(held);
+        assert_eq!(text.borrow().as_ptr(), bytes);
+        assert_eq!(&*text.borrow(), "Δ\0β");
+    }
+    assert_eq!(Rc::strong_count(&text), 1);
+}
+""")
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        rows = subprocess.check_output([binary], text=True).splitlines()
+        self.assertEqual(len(rows), 4)
+        tests = ["namespace baport"]
+        for row in rows:
+            tag, code, priority, active, result = row.split()
+            tests.append(f"""
+test "borrowed tag {tag}" {{
+    let task = TaskView {{ state: {tag}u64 }}
+    assert Task_code(task) == {code}
+    assert Task_priority(task) == {priority}u8
+    assert Task_active(task) == {active}
+""")
+            if result != "0":
+                tests.append(f"""
+    assert classify<u32>(task, move 47u32) == {result}u32
+    assert {instance["name"]}(task, 47u32) == {result}u32
+    assert inner(task, 47u32) == {result}u32
+    assert outer(task) == {result}u32
+""")
+            tests.append("}")
+        (self.port / "dispatch_test.blood").write_text("\n".join(tests))
+        passed = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "tags.db"],
+            cwd=self.port, text=True, capture_output=True, check=True,
+        )
+        self.assertIn("executed=4 passed=4 failed=0 skipped=0 refused=0", passed.stdout + passed.stderr)
+        (self.port / "panic_test.blood").write_text("""
+namespace baport
+test "panic in caller" {
+    let value = outer(TaskView { state: 2u64 })
+    assert value == value
+}
+""")
+        failed = subprocess.run(
+            ["blood", "test", "--engine", "native", "-k", "panic in caller", "--db", self.root / "panic.db"],
+            cwd=self.port, text=True, capture_output=True,
+        )
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("blood trap:", failed.stdout + failed.stderr)
 
     def test_partial_view_can_return_the_unique_input_place(self):
         todos = self.translate(r"""

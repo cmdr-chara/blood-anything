@@ -662,16 +662,23 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // An uninitialized Rust local only needs a placeholder until the first
     // assignment, which rustc guarantees precedes every read.
-    pub(super) fn scalar_struct(&self, ty: Ty<'tcx>) -> Code {
+    pub(super) fn copy_adt_placeholder(&self, ty: Ty<'tcx>) -> Code {
         let ty::Adt(def, args) = *ty.kind() else {
             return Err("uninitialized non-scalar".into());
         };
-        if !def.is_struct()
-            || !def.did().is_local()
-            || !args.is_empty()
-            || !self.program.types.is_copy(ty)
-            || def.non_enum_variant().fields.is_empty()
-        {
+        if !def.did().is_local() || !args.is_empty() || !self.program.types.is_copy(ty) {
+            return Err("uninitialized non-scalar".into());
+        }
+        if def.is_enum() {
+            // Use a real unit variant. Zero need not be a valid discriminant.
+            let unit = def
+                .variants()
+                .iter()
+                .find(|v| v.ctor_kind() == Some(hir::def::CtorKind::Const))
+                .ok_or("uninitialized non-scalar")?;
+            return self.constant_adt(ty, def, unit, Vec::new());
+        }
+        if !def.is_struct() || def.non_enum_variant().fields.is_empty() {
             return Err("uninitialized non-scalar".into());
         }
         let mut values = Vec::new();

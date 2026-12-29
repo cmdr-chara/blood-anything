@@ -45,6 +45,28 @@ pub fn fixed<T>(value: T) -> u64 { let _ = value; std::mem::size_of::<ReprC>() a
 pub fn fixed_caller() -> u64 { fixed(7u16) }
 pub fn generic<T>() -> u64 { std::mem::size_of::<T>() as u64 }
 pub fn generic_caller() -> u64 { generic::<u8>() }
+pub trait Encoding {
+    type Word;
+    fn width() -> u32 { std::mem::size_of::<Self::Word>() as u32 }
+}
+pub struct Byte;
+pub struct Wide;
+pub struct Marker;
+impl Encoding for Byte { type Word = u8; }
+impl Encoding for Wide { type Word = ReprC; }
+impl Encoding for Marker { type Word = Empty; }
+pub fn measure<E: Encoding>() -> usize { core::mem::size_of::<E::Word>() }
+pub fn call() -> usize { measure::<Wide>() }
+pub fn outer() -> usize { call() }
+pub fn default_width() -> u32 { Byte::width() }
+pub trait Family { type Item<T>; }
+pub fn unresolved<F: Family>() -> usize { std::mem::size_of::<F::Item<u8>>() }
+pub trait Collision {
+    type Word;
+    fn baSizeOf_Word() -> usize { 99 }
+}
+impl Collision for Byte { type Word = u16; }
+pub fn conflict<E: Collision>() -> usize { std::mem::size_of::<E::Word>() }
 '''
 
 ORACLE_MAIN = r'''
@@ -53,6 +75,7 @@ fn main() {
     println!("sizes {} {} {} {} {} {} {} {} {} {}", s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7, s.8, s.9);
     assert_eq!(fixed_caller(), s.0);
     println!("generic {}", generic_caller());
+    println!("words {} {} {}", default_width(), outer(), Marker::width());
 }
 '''
 
@@ -92,6 +115,8 @@ class SizeOfLayout(unittest.TestCase):
             self.assertIsNone(items["sizes"]["todo"])
             self.assertIsNone(items["generic_caller"]["todo"])
             self.assertEqual(items["generic"]["todo"], "size_of of a generic type")
+            for name in ("unresolved", "conflict"):
+                self.assertEqual(items[name]["todo"], "size_of of a generic type")
 
             assertions = ["namespace baport", 'test "concrete size_of layouts" {']
             for index, value in enumerate(expected):
@@ -100,6 +125,14 @@ class SizeOfLayout(unittest.TestCase):
                 assertions.append(f"    assert {call} == {expected[0]}u64")
             assertions.append("    assert generic_caller() == 1u64")
             assertions.append("    assert generic__u8() == 1u64")
+            byte, wide, empty = rows["words"].split()
+            for word, owner, size in (("u8", "Byte", byte), ("ReprC", "Wide", wide), ("Empty", "Marker", empty)):
+                assertions.append(f"    assert measure<{word}, {owner}>() == {size}u64")
+                assertions.append(f"    assert width<{word}, {owner}>() == {size}u32")
+            for call in ("measure__Wide()", "call()", "outer()"):
+                assertions.append(f"    assert {call} == {wide}u64")
+            for call in ("width__Byte()", "default_width()"):
+                assertions.append(f"    assert {call} == {byte}u32")
             assertions.append("}")
             (port / "sizes_test.blood").write_text("\n".join(assertions) + "\n")
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

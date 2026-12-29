@@ -190,8 +190,18 @@ impl<'tcx> Types<'tcx> {
         rc: ty::Ty<'tcx>,
         method: &str,
     ) -> Option<ty::Ty<'tcx>> {
+        self.cell_guard_payload(check, guard, self.rc_target(rc)?, method)
+    }
+
+    pub(crate) fn cell_guard_payload(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        guard: &'tcx hir::Expr<'tcx>,
+        cell: ty::Ty<'tcx>,
+        method: &str,
+    ) -> Option<ty::Ty<'tcx>> {
         let tcx = self.tcx;
-        let ty::Adt(cell, args) = *self.rc_target(rc)?.kind() else {
+        let ty::Adt(cell, args) = *cell.kind() else {
             return None;
         };
         let borrow = check.type_dependent_def_id(guard.hir_id)?;
