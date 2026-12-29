@@ -662,6 +662,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(())
             }
             PatKind::Wild => Ok(()),
+            PatKind::Struct(_, fields, _)
+                if ty.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
+                    && !self.program.types.is_partial_view(ty)
+                    && self.closed_copy(ty)
+                    && self.plain_copy_data(ty)
+                    && fields.iter().all(|field| {
+                        !field.ident.as_str().starts_with(|c: char| c.is_ascii_digit())
+                            && matches!(field.pat.kind, PatKind::Wild | PatKind::Binding(
+                                hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None
+                            ))
+                    }) =>
+            {
+                // An iterator item can itself be an expression. Evaluate it
+                // once before destructuring, even if all fields are ignored.
+                let item = self.unique_local("baRecord".into());
+                locals.push(format!("let {item}: {} = {base}", self.ty(ty)?));
+                self.bind_parts(pat, &item, locals)
+            }
             PatKind::Slice(parts, None, []) => {
                 let ty::Array(element, len) = ty.peel_refs().kind() else {
                     return Err("iterator array pattern type".into());

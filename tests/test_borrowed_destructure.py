@@ -29,6 +29,13 @@ def installed():
 PROBE = r'''
 #[derive(Copy, Clone)]
 pub struct Line { pub a: f64, pub b: f64, pub c: f64 }
+pub fn coefficients(line: Result<Line, u8>) -> Result<f64, u8> {
+    line.map(|Line { c: bias, a, .. }| a - bias)
+}
+pub fn mapped_line(ok: bool) -> Result<f64, u8> {
+    let line = if ok { Ok(Line { a: 4.0, b: 2.0, c: 7.0 }) } else { Err(11) };
+    coefficients(line)
+}
 impl Line {
     pub fn distance(&self, x: f64, y: f64) -> f64 {
         let Line { a, b, c } = self;
@@ -86,6 +93,9 @@ impl<'a> StringPair<'a> {
     }
 }
 pub struct Owned { pub s: String, pub n: u8 }
+pub fn owned_field(value: Result<Owned, u8>) -> Result<String, u8> {
+    value.map(|Owned { s, .. }| s)
+}
 impl Owned {
     pub fn shared_noncopy(&self) -> u8 {
         let Owned { s, n } = self;
@@ -118,6 +128,8 @@ class BorrowedDestructure(unittest.TestCase):
                 '''include!("probe.rs");
 fn main() {
     let line = Line { a: 3.0, b: 4.0, c: 5.0 };
+    println!("mapped={}", mapped_line(true).unwrap());
+    println!("error={}", mapped_line(false).unwrap_err());
     println!("d0={:.17}", line.distance(1.0, 2.0));
     println!("d1={:.17}", Line { a: -2.0, b: 5.0, c: 1.5 }.distance(-0.5, 0.25));
     println!("i0={:?}", inverse2(&[2.0, 1.0, 1.0, 3.0]));
@@ -148,7 +160,7 @@ fn main() {
             for line in run.stdout.splitlines():
                 key, value = line.split("=", 1)
                 oracle[key] = value.strip()
-            self.assertEqual(len(oracle), 11)
+            self.assertEqual(len(oracle), 13)
             inv = eval(oracle["i0"], {"Some": lambda x: x, "None": None})
             self.assertIsNotNone(inv)
             inv_literals = ", ".join(blood_f64(x) for x in inv)
@@ -158,6 +170,9 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNotNone(items["owned_field"]["todo"])
+            for name in ["coefficients", "mapped_line"]:
+                self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             for name in ["Line_distance", "inverse2", "Duo_T__first_generic", "direct_generic", "range_start", "range_end", "range_reuse", "RefPair__a__tuple_ref_sum", "StringPair__a__tuple_ref_len", "Owned_shared_noncopy"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             for name in ["Interior_negative_cell", "range_string", "range_cell"]:
@@ -166,6 +181,8 @@ fn main() {
             test = f'''namespace baport
 
 test "shared struct and array destructuring" {{
+    assert match (try mapped_line(true)) {{ .Ok(v) => v == {oracle["mapped"]}f64, .Err(_) => false }}
+    assert match (try mapped_line(false)) {{ .Ok(_) => false, .Err(e) => e.value == {oracle["error"]}u8 }}
     let line0 = Line {{ a: 3.0f64, b: 4.0f64, c: 5.0f64 }}
     assert Line_distance(line0, 1.0f64, 2.0f64) == {oracle["d0"]}f64
     let line1 = Line {{ a: -2.0f64, b: 5.0f64, c: 1.5f64 }}
