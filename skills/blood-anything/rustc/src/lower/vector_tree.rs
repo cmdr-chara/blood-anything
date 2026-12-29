@@ -493,7 +493,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let mut scan = TryScan { found: false };
-        intravisit::walk_expr(&mut scan, expr);
+        // visit_expr on the expression itself: walk_expr alone would only
+        // descend into the children, missing a top-level `?` match.
+        intravisit::Visitor::visit_expr(&mut scan, expr);
         scan.found
     }
 

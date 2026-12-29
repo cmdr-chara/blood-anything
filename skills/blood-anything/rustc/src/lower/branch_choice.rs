@@ -580,7 +580,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                     early_exit: false,
                     depth: 0,
                 };
-                intravisit::walk_expr(&mut scan, tail);
+                intravisit::Visitor::visit_expr(&mut scan, tail);
                 if scan.uses > 0 {
                     return Err("branch rows tail uses the consumed node".into());
                 }

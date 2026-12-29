@@ -256,5 +256,40 @@ class AvlInsert(unittest.TestCase):
         self.assertIsNotNone(read["todo"], "nll_read must be conservatively rejected")
 
 
+
+    def test_try_in_earlier_argument_rejected(self):
+        # The boundary extraction runs before every argument of the call in
+        # the generated blood, so a `?` even in an argument BEFORE the tree
+        # borrow would escape with the place emptied. The conversion must be
+        # refused conservatively.
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(
+                "\nfn sink(first: u32, tree: &mut Option<Box<AVLNode<u32>>>) -> bool {\n"
+                "    insert(tree, first)\n"
+                "}\n"
+                "\npub fn call_sink(tree: &mut Option<Box<AVLNode<u32>>>) -> Result<bool, ()> {\n"
+                "    let result: Result<u32, ()> = Err(());\n"
+                "    Ok(sink(result?, tree))\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        entry = items.get("avl_tree::call_sink")
+        self.assertIsNotNone(entry, "call_sink must be listed")
+        text = (port / "port.blood").read_text()
+        sink_entry = items.get("avl_tree::sink")
+        if sink_entry is not None and sink_entry["todo"] is None:
+            # sink genuinely carries the rows representation: the conversion
+            # at the call site would extract before the `?` argument is even
+            # evaluated, so the call must not perform it.
+            section = text[text.find("call_sink"):]
+            self.assertNotIn(
+                "baRowsConv",
+                section[:800],
+                "a try-desugar in an earlier argument must block the rows conversion",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

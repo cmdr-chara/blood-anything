@@ -4757,8 +4757,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.inert_place(place_expr) {
                     return Err("branch rows boundary place with effects".into());
                 }
+                // The extraction setup is emitted before every argument of
+                // the invocation, so an exit through `?` in ANY other
+                // argument — not only the later ones — would leave the place
+                // emptied while the caller still observes it.
                 if !function.effects.fails.is_empty()
-                    || args.iter().skip(index + 1).any(|later| self.has_try_desugar(later))
+                    || args
+                        .iter()
+                        .enumerate()
+                        .any(|(position, other)| position != index && self.has_try_desugar(other))
                 {
                     return Err("branch rows boundary across unproven exit".into());
                 }
@@ -12447,7 +12454,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     key: root,
                     found: false,
                 };
-                intravisit::walk_expr(&mut scan, arg);
+                intravisit::Visitor::visit_expr(&mut scan, arg);
                 if scan.found {
                     return Err("mutable Box argument overlap".into());
                 }
@@ -13176,7 +13183,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     key: root,
                     found: false,
                 };
-                intravisit::walk_expr(&mut scan, arg);
+                intravisit::Visitor::visit_expr(&mut scan, arg);
                 if scan.found {
                     return Err("mutable loan owner overlap".into());
                 }
