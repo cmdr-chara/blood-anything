@@ -704,8 +704,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     && place.local.as_usize() != 0
                     && place.local.as_usize() <= self.body.arg_count
                     && !matches!(value.ty.kind(), ty::Ref(..))
-                    && (matches!(value.ty.kind(), ty::Param(_))
-                        || !self.machine_erased_copy(value.ty, 0))
+                    && matches!(value.ty.kind(), ty::Param(_))
                 {
                     // The machine is a repeatable loop. Moving an affine
                     // field out of a function input inside that loop would
