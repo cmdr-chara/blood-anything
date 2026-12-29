@@ -4897,13 +4897,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if !self.inert_place(proj_receiver) || !self.inert_place(selector) {
                         return Err("branch projection argument with effects".into());
                     }
-                    if !function.effects.fails.is_empty()
-                        || args
-                            .iter()
-                            .enumerate()
-                            .any(|(position, other)| position != index
-                                && (self.has_try_desugar(other) || self.has_never_expr(other)))
-                    {
+                    // The callee failing would propagate past the writeback
+                    // with the place emptied; argument exits are ordered
+                    // before the extraction by materialization instead.
+                    if !function.effects.fails.is_empty() {
                         return Err("branch rows boundary across unproven exit".into());
                     }
                     self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
@@ -4954,15 +4951,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // the invocation, so an exit through `?` in ANY other
                 // argument — not only the later ones — would leave the place
                 // emptied while the caller still observes it.
-                if !function.effects.fails.is_empty()
-                    || args
-                        .iter()
-                        .enumerate()
-                        .any(|(position, other)| position != index
-                                && (self.has_try_desugar(other) || self.has_never_expr(other)))
-                {
+                // The callee failing would propagate past the writeback
+                // with the place emptied; argument exits are ordered before
+                // the extraction by materialization instead.
+                if !function.effects.fails.is_empty() {
                     return Err("branch rows boundary across unproven exit".into());
                 }
+
                 let place_probe = self.expr(place_expr)?;
                 if rows_writebacks.iter().any(|(done, _, _)| done == &place_probe) {
                     return Err("concurrent branch rows conversions".into());
@@ -13162,30 +13157,60 @@ impl<'tcx> Lower<'_, 'tcx> {
         setup: &mut Vec<String>,
         index: usize,
     ) -> Result<(), String> {
-        // The whole prefix is materialized in order: a piecemeal selection
-        // reorders a mentioning argument ahead of earlier ones whose writes
-        // it must observe (`{x = 7; 1}` before `if cond { x } else { 9 }`).
+        // Preceding arguments are materialized in positional order before
+        // the extraction: Rust evaluates them before the call, and a
+        // piecemeal selection would reorder a mentioning argument ahead of
+        // earlier writes it must observe. Later arguments cannot be
+        // materialized here — their values are not lowered yet — so they
+        // must be inert and panic-free: no evaluation order observable
+        // against the fictional extraction exists for them at all.
         let mut ordered = Vec::new();
         for position in 0..index {
-            let arg_ty = self.check.expr_ty_adjusted(args[position]);
-            let env = ty::TypingEnv::post_analysis(
-                self.tcx,
-                self.id.expect_local().to_def_id(),
-            );
-            let copy = self.tcx.type_is_copy_modulo_regions(env, arg_ty);
             let value = values[position].clone();
-            if !copy || value.starts_with("move ") || value.starts_with("mut ") {
+            let (marker, inner) = if let Some(rest) = value.strip_prefix("move ") {
+                ("move ", rest.to_string())
+            } else if value.starts_with("mut ") {
                 return Err("branch rows boundary argument ordering".into());
-            }
+            } else {
+                let arg_ty = self.check.expr_ty_adjusted(args[position]);
+                let env = ty::TypingEnv::post_analysis(
+                    self.tcx,
+                    self.id.expect_local().to_def_id(),
+                );
+                if !self.tcx.type_is_copy_modulo_regions(env, arg_ty) {
+                    return Err("branch rows boundary argument ordering".into());
+                }
+                ("", value.clone())
+            };
             let serial = args[position].hir_id.local_id.as_u32();
             let tmp = self.unique_local(format!("baPreArg{serial}"));
-            ordered.push((position, tmp.clone(), format!("let {tmp} = {value}")));
+            ordered.push((position, tmp.clone(), format!("let {tmp} = {inner}"), marker));
         }
-        for (position, tmp, line) in ordered {
+        for (position, tmp, line, marker) in ordered {
             setup.push(line);
-            values[position] = tmp;
+            values[position] = format!("{marker}{tmp}");
+        }
+        for position in (index + 1)..args.len() {
+            if !self.inert_no_panic(args[position]) {
+                return Err("branch rows boundary later argument".into());
+            }
         }
         Ok(())
+    }
+
+    // An expression that can neither diverge nor effect any observable
+    // mutation: literals, local paths, projections, constructors and
+    // dereferences of the same. Calls, indexing and arithmetic are excluded
+    // conservatively: each can panic or observe ordering.
+    fn inert_no_panic(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Lit(_) | E::Path(_) => true,
+            E::Field(base, _) | E::Unary(UnOp::Deref, base) => self.inert_no_panic(base),
+            E::DropTemps(inner) | E::Use(inner, _) => self.inert_no_panic(inner),
+            E::Tup(items) | E::Array(items) => items.iter().all(|item| self.inert_no_panic(item)),
+            E::Struct(_, fields, _) => fields.iter().all(|field| self.inert_no_panic(field.expr)),
+            _ => false,
+        }
     }
 
     fn exact_chunk_argument(&self, arg: &'tcx Expr<'tcx>) -> Option<String> {

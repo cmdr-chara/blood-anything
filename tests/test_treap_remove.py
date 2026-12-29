@@ -210,14 +210,25 @@ class TreapRemove(unittest.TestCase):
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        for name in ("alias_in_arm", "try_after_selector", "return_after_selector"):
+        # alias bindings inside the extraction arm stay rejected: the scan
+        # cannot prove which write the writeback must observe.
+        entry = items.get("treap::alias_in_arm")
+        self.assertIsNotNone(entry, "alias_in_arm must be listed")
+        self.assertIsNotNone(
+            entry["todo"], "alias_in_arm: aliased writes must stay rejected"
+        )
+        # exits in later arguments stay rejected: later arguments cannot be
+        # materialized (their values are not lowered yet at conversion time)
+        # and `?`/return are not inert panic-free expressions, so the
+        # writeback's ordering is unproven.
+        for name in ("try_after_selector", "return_after_selector"):
             entry = items.get(f"treap::{name}")
             self.assertIsNotNone(entry, f"{name} must be listed")
             self.assertIsNotNone(
                 entry["todo"],
-                f"{name}: unproven boundary shape must be conservatively rejected",
+                f"{name}: non-inert later arguments must stay rejected",
             )
-        # the plain sink must translate, so the rejections above are non-vacuous
+        # the plain sink must translate, so the checks above are non-vacuous
         self.assertIsNone(items["treap::sink2"]["todo"], "sink2 must translate")
 
     def test_drop_node_is_not_rows(self):
