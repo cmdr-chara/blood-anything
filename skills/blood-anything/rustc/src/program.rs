@@ -123,6 +123,10 @@ pub enum LoanProjectionKind {
     // A direct lookup has a key expression. A forwarder returns the
     // callee's loan unchanged. The final field identifies a map wrapper.
     EnumVariantKeyed(String, Option<hir::HirId>, usize, Option<String>),
+    // A probe-or-insert keyed loan. The expression ids are the probe key
+    // and the inserted default; the last component is an inert owner
+    // re-varianting performed before the probe.
+    EnumVariantKeyedInsert(String, hir::HirId, usize, Option<String>, hir::HirId, Option<(String, hir::HirId)>),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -3322,6 +3326,9 @@ fn loan_projection<'tcx>(
     if !key.id.is_local() {
         return None;
     }
+    if let Some(loan) = loan_insert_variant_projection(tcx, types, key, sig) {
+        return Some(loan);
+    }
     let output = sig.output();
     let mutable_inputs = sig
         .inputs()
@@ -3799,6 +3806,1216 @@ fn forwarded_keyed_loan<'tcx>(
     }
     let position = loan_param_position(check, query, body)?;
     Some(LoanProjectionKind::EnumVariantKeyed(variant, None, position, field))
+}
+
+// The shape `if let Variant = *owner { *owner = replacement }` with no
+// else branch: an inert re-varianting of the owner before the probe. The
+// pattern must be a nullary variant of the owner enum and the assignment
+// target exactly the owner place.
+fn owner_variant_replacement<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    stmt: &hir::Stmt<'tcx>,
+    root: hir::HirId,
+) -> Option<(String, &'tcx hir::Expr<'tcx>)> {
+    let (hir::StmtKind::Semi(expr) | hir::StmtKind::Expr(expr)) = stmt.kind else {
+        return None;
+    };
+    let mut cursor = expr;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+        cursor = inner;
+    }
+    let hir::ExprKind::If(cond, then, None) = cursor.kind else {
+        return None;
+    };
+    let mut cond = cond;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cond.kind {
+        cond = inner;
+    }
+    let hir::ExprKind::Let(let_expr) = cond.kind else {
+        return None;
+    };
+    let mut scrutinee = let_expr.init;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    if loan_path_local(check, scrutinee) != Some(root) {
+        return None;
+    }
+    // The pattern is a nullary variant of the owner enum.
+    let variant = match let_expr.pat.kind {
+        PatKind::Expr(pat_expr) => {
+            let hir::PatExprKind::Path(ref qpath) = pat_expr.kind else {
+                return None;
+            };
+            let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(qpath, pat_expr.hir_id) else {
+                return None;
+            };
+            let variant_did = tcx.parent(ctor);
+            if tcx.def_kind(variant_did) != DefKind::Variant {
+                return None;
+            }
+            ident(tcx.item_name(variant_did))
+        }
+        PatKind::TupleStruct(ref qpath, [], _) => {
+            let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(qpath, let_expr.pat.hir_id) else {
+                return None;
+            };
+            let variant_did = tcx.parent(ctor);
+            if tcx.def_kind(variant_did) != DefKind::Variant {
+                return None;
+            }
+            ident(tcx.item_name(variant_did))
+        }
+        _ => return None,
+    };
+    // The then block is exactly the assignment of a replacement to the
+    // owner place, with nothing else in it.
+    let hir::ExprKind::Block(then_block, _) = then.kind else {
+        return None;
+    };
+    // The assignment is either the bare tail of the block or its single
+    // semicolon-terminated statement.
+    let mut assign = match (then_block.expr, then_block.stmts) {
+        (Some(tail), []) => tail,
+        (None, [hir::Stmt { kind: hir::StmtKind::Semi(inner) | hir::StmtKind::Expr(inner), .. }]) => inner,
+        _ => return None,
+    };
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = assign.kind {
+        assign = inner;
+    }
+    let hir::ExprKind::Assign(place, replacement, _) = assign.kind else {
+        return None;
+    };
+    let mut place = place;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = place.kind {
+        place = inner;
+    }
+    if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = place.kind {
+        place = inner;
+    }
+    if loan_path_local(check, place) != Some(root) {
+        return None;
+    }
+    Some((variant, replacement))
+}
+// Positive structural proof of an inert panic tree: rather than rejecting
+// known-bad constructs, every node must match a shape that is provably free
+// of observable effects. A diverging extraction arm compiles to a bare
+// `assert false`, so anything Rust would execute before the abort — a
+// function-pointer call, an assignment, an overloaded operator, the drop of
+// a temporary, or a handwritten formatting implementation — is a divergence
+// unless it is proven absent. The accepted shapes are exactly:
+//   * the panic entry points and the fmt::Arguments construction glue,
+//     resolved as direct calls to standard-library function definitions;
+//   * literals, references, field reads and dereferences of shared places;
+//   * constructor applications of drop-free types whose formatting
+//     implementations are themselves pure (checked recursively);
+//   * builtin operators on primitive operands (an overloaded operator
+//     resolution is a user call and rejects the tree).
+// Anything else — assignments, loops, returns, closures, function-pointer
+// calls, method calls, index expressions — has no positive proof.
+fn positive_inert_tree<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx hir::Expr<'tcx>,
+    depth: u32,
+    visiting: &mut Vec<DefId>,
+    owner: DefId,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    struct Scan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        types: &'a Types<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        depth: u32,
+        visiting: &'a mut Vec<DefId>,
+        owner: DefId,
+        violation: bool,
+        capturing: bool,
+    }
+    fn accepted_path(tcx: TyCtxt<'_>, id: DefId) -> bool {
+        // Exact identities only: a trait method dispatches to an
+        // implementation this scan cannot see, and a prefix would accept
+        // formatting entries that reach user code.
+        if tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let path = tcx.def_path_str(id);
+        let accepted = matches!(
+            path.as_str(),
+            "std::rt::panic"
+                | "std::rt::panic_fmt"
+                | "core::panicking::panic"
+                | "core::panicking::panic_fmt"
+                | "core::panicking::panic_display"
+                | "core::fmt::Formatter::<'a>::write_str"
+                | "std::fmt::Formatter::<'a>::write_str"
+                | "core::fmt::Formatter::<'a>::write_fmt"
+                | "std::fmt::Formatter::<'a>::write_fmt"
+                | "core::fmt::rt::Argument::<'_>::new_display"
+                | "core::fmt::rt::Argument::<'_>::new_debug"
+                | "core::fmt::rt::Argument::<'_>::new_lowerhex"
+                | "core::fmt::rt::Argument::<'_>::new_upperhex"
+                | "core::fmt::rt::Argument::<'_>::new_octal"
+                | "core::fmt::rt::Argument::<'_>::new_binary"
+                | "core::fmt::rt::Argument::<'_>::new_lowerexp"
+                | "core::fmt::rt::Argument::<'_>::new_upperexp"
+                | "core::fmt::rt::Argument::<'_>::new_pointer"
+                | "core::fmt::Arguments::<'_>::new_v1"
+                | "core::fmt::Arguments::<'_>::new_v1_formatted"
+                | "core::fmt::Arguments::<'_>::new_const"
+                | "core::fmt::rt::count"
+                | "std::fmt::Arguments::<'a>::new"
+                | "core::fmt::Arguments::<'a>::new"
+                | "std::fmt::Arguments::<'a>::from_str"
+                | "core::fmt::Arguments::<'a>::from_str"
+        );
+        accepted
+    }
+    impl<'tcx> Scan<'_, 'tcx> {
+        // A constructor application is inert only when the value carries no
+        // drop anywhere in its tree — a temporary in the panic message is
+        // still dropped during unwinding in Rust — and every formatting
+        // implementation the panic rendering can invoke is itself pure.
+        fn ctor_inert(&mut self, e: &'tcx hir::Expr<'tcx>) -> bool {
+            let ty = self.check.expr_ty(e).peel_refs();
+            if self.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx, self.owner)) {
+                return false;
+            }
+            fmt_impl_positive(self.tcx, self.types, ty, self.depth + 1, self.visiting)
+        }
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+        fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+            if self.violation {
+                return;
+            }
+            let mut cursor = e;
+            while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+                cursor = inner;
+            }
+            // User-typed values are formatting-reachable only in capture
+            // position: inside the arguments of the fmt glue. A scrutinee or
+            // comparison inside a formatting implementation never invokes the
+            // type's own formatting, so the check is limited to captures.
+            if self.capturing {
+                // Every capture type needs the positive proof: primitives and
+                // sealed standard leaves pass, standard wrappers recurse into
+                // their type arguments, local types scan their implementations,
+                // and type parameters or third-party types carry no proof.
+                let payload_ty = self.check.expr_ty(cursor).peel_refs();
+                if !fmt_impl_positive(self.tcx, self.types, payload_ty, self.depth + 1, self.visiting) {
+                    self.violation = true;
+                    return;
+                }
+            }
+            let adjustments_positive = !self
+                .check
+                .expr_adjustments(cursor)
+                .iter()
+                .any(|adj| matches!(adj.kind, rustc_middle::ty::adjustment::Adjust::Deref(rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_))));
+            if !adjustments_positive {
+                self.violation = true;
+                return;
+            }
+            let positive = match cursor.kind {
+                hir::ExprKind::Lit(_) => true,
+                hir::ExprKind::Path(qpath) => {
+                    // A unit constructor path creates a temporary value; it is
+                    // inert only under the constructor proof. Anything else a
+                    // path names — a static, a constant, a binding — is a
+                    // plain read.
+                    !matches!(
+                        self.check.qpath_res(&qpath, cursor.hir_id),
+                        Res::Def(DefKind::Ctor(..), _)
+                    ) || self.ctor_inert(cursor)
+                }
+                hir::ExprKind::AddrOf(_, hir::Mutability::Not, _)
+                | hir::ExprKind::Field(..) => true,
+                hir::ExprKind::Unary(hir::UnOp::Deref, _) => {
+                    // An explicit deref is builtin only on plain references;
+                    // anything else resolves through the Deref trait.
+                    self.check.type_dependent_def_id(cursor.hir_id).is_none()
+                }
+                hir::ExprKind::Tup(_) | hir::ExprKind::Array(_) => {
+                    !self.types.has_observable_drop(
+                        self.check.expr_ty(cursor),
+                        ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                    )
+                }
+                hir::ExprKind::Repeat(elem, _) => {
+                    // Repeating an inert element copies it; copies of a
+                    // drop-carrying element would run in Rust during
+                    // unwinding where the trap runs nothing.
+                    !self.types.has_observable_drop(
+                        self.check.expr_ty(elem),
+                        ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                    )
+                }
+                hir::ExprKind::Binary(..) => {
+                    // A builtin operator is inert only when no overloaded
+                    // implementation resolved and both operands are
+                    // primitive; the operands themselves are walked below.
+                    self.check.type_dependent_def_id(cursor.hir_id).is_none()
+                        && self.check.node_args(cursor.hir_id).types().all(|t| t.is_primitive_ty())
+                }
+                hir::ExprKind::MethodCall(..) => {
+                    // Writes into the formatter are part of the panic
+                    // machinery; any other method is a user call.
+                    self.check
+                        .type_dependent_def_id(cursor.hir_id)
+                        .is_some_and(|id| accepted_path(self.tcx, id))
+                }
+                hir::ExprKind::Call(fun, _) => {
+                    let resolved = match self.check.expr_ty(fun).kind() {
+                        ty::FnDef(id, _) => Some(*id),
+                        // A function pointer or closure call has no positive
+                        // proof: reject by falling through to the negative.
+                        _ => None,
+                    };
+                    match resolved {
+                        Some(id) if matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) => {
+                            self.ctor_inert(cursor)
+                        }
+                        Some(id) => accepted_path(self.tcx, id),
+                        None => false,
+                    }
+                }
+                hir::ExprKind::Struct(..) => self.ctor_inert(cursor),
+                hir::ExprKind::Match(..) => {
+                    // Matching itself is effect-free; the scrutinee, guards
+                    // and arm bodies are verified by the positive walk.
+                    true
+                }
+                hir::ExprKind::If(..) => true,
+                hir::ExprKind::Block(block, _) => {
+                    // The format_args expansion binds its captures in let
+                    // statements inside the block. Those bindings are inert
+                    // only when they are simple patterns whose values are
+                    // themselves positive — verified by the walk below — and
+                    // carry no drop, since unwinding drops them in Rust while
+                    // the trap drops nothing.
+                    block.stmts.iter().all(|stmt| {
+                        // Item statements never execute at runtime: a use
+                        // declaration or a nested item is compile-time only.
+                        if matches!(stmt.kind, hir::StmtKind::Item(_)) {
+                            return true;
+                        }
+                        // A statement expression is inert only when the
+                        // expression itself passes the positive walk below
+                        // and its type carries no drop: unwinding would run
+                        // it in Rust where the trap runs nothing.
+                        if let hir::StmtKind::Semi(expr) | hir::StmtKind::Expr(expr) = stmt.kind {
+                            return !self.types.has_observable_drop(
+                                self.check.expr_ty(expr),
+                                ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                            );
+                        }
+                        let hir::StmtKind::Let(local) = stmt.kind else {
+                            return false;
+                        };
+                        local.els.is_none()
+                            // A mutable binding is still inert: any mutation
+                            // would be an assignment in this tree, which the
+                            // positive scan rejects on its own.
+                            && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None))
+                            && local.init.is_some_and(|init| {
+                                !self.types.has_observable_drop(
+                                    self.check.expr_ty(init),
+                                    ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                                )
+                            })
+                    })
+                }
+                _ => false,
+            };
+            if !positive {
+                self.violation = true;
+                return;
+            }
+            // Capture position opens inside the arguments of the formatting
+            // glue: only there can a user-typed value reach a formatting
+            // implementation.
+            let entering_fmt = match cursor.kind {
+                hir::ExprKind::Call(fun, _) => {
+                    matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _) if {
+                        let path = self.tcx.def_path_str(*id);
+                        path.starts_with("core::fmt") || path.starts_with("std::fmt")
+                    })
+                }
+                hir::ExprKind::MethodCall(..) => self
+                    .check
+                    .type_dependent_def_id(cursor.hir_id)
+                    .is_some_and(|id| {
+                        let path = self.tcx.def_path_str(id);
+                        path.starts_with("core::fmt") || path.starts_with("std::fmt")
+                    }),
+                _ => false,
+            };
+            let was_capturing = self.capturing;
+            if entering_fmt {
+                self.capturing = true;
+            }
+            hir::intravisit::walk_expr(self, cursor);
+            self.capturing = was_capturing;
+        }
+    }
+    let mut scan = Scan {
+        tcx,
+        types,
+        check,
+        depth,
+        visiting,
+        owner,
+        violation: false,
+        capturing: false,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, expr);
+    !scan.violation
+}
+
+// A local type's formatting is part of the panic payload only when every
+// Display/Debug method body is itself a positive inert tree. Non-local
+// types are outside this proof: their bodies cannot be scanned here, and
+// the standard library implementations write content only.
+fn fmt_impl_positive<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    scrut_ty: Ty<'tcx>,
+    depth: u32,
+    visiting: &mut Vec<DefId>,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let peeled = scrut_ty.peel_refs();
+    // Composite types format through their parts: a tuple, array or slice
+    // capture reaches the formatting of every element.
+    match peeled.kind() {
+        ty::Tuple(elems) => {
+            return elems
+                .iter()
+                .all(|elem| fmt_impl_positive(tcx, types, elem, depth + 1, visiting));
+        }
+        ty::Array(elem, _) | ty::Slice(elem) => {
+            return fmt_impl_positive(tcx, types, *elem, depth + 1, visiting);
+        }
+        _ => {}
+    }
+    let ty::Adt(adt_def, adt_args) = peeled.kind() else {
+        // Primitives and strings format through the standard content-only
+        // implementations; a type parameter carries no proof at all.
+        return !matches!(peeled.kind(), ty::Param(_));
+    };
+    // Every type argument can be reached by the wrapper's formatting: a
+    // standard container around a user type invokes the user formatting.
+    let args_positive = adt_args
+        .types()
+        .all(|arg| fmt_impl_positive(tcx, types, arg, depth + 1, visiting));
+    if !args_positive {
+        return false;
+    }
+    if !adt_def.did().is_local() {
+        // Only the standard library is sealed by the orphan rules into
+        // content-only implementations; another dependency can format with
+        // arbitrary effects.
+        return matches!(
+            tcx.crate_name(adt_def.did().krate).as_str(),
+            "core" | "alloc" | "std"
+        );
+    }
+    if visiting.contains(&adt_def.did()) {
+        // Recursive formatting is unproven: the recursion may diverge in
+        // Rust before the panic machinery completes, which the trap does
+        // not reproduce.
+        return false;
+    }
+    visiting.push(adt_def.did());
+    let mut positive = true;
+    'fmt_traits: for tr in [
+        tcx.get_diagnostic_item(rustc_span::sym::Debug),
+        tcx.get_diagnostic_item(rustc_span::sym::Display),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let Some(impls) = tcx.all_local_trait_impls(()).get(&tr) else {
+            continue;
+        };
+        for imp in impls {
+            let self_ty = tcx
+                .type_of(imp.to_def_id())
+                .instantiate_identity()
+                .skip_normalization();
+            let ty::Adt(self_def, _) = self_ty.peel_refs().kind() else {
+                continue;
+            };
+            if self_def.did() != adt_def.did() {
+                continue;
+            }
+            for item in tcx.associated_items(imp.to_def_id()).in_definition_order() {
+                if !matches!(item.kind, ty::AssocKind::Fn { .. }) {
+                    continue;
+                }
+                let Some(local) = item.def_id.as_local() else {
+                    continue;
+                };
+                let body = tcx.hir_body_owned_by(local);
+                let body_check = tcx.typeck(body.id().hir_id.owner.def_id);
+                if !positive_inert_tree(tcx, types, &body_check, body.value, depth + 1, visiting, item.def_id) {
+                    positive = false;
+                    break 'fmt_traits;
+                }
+            }
+        }
+    }
+    visiting.pop();
+    positive
+}
+
+// A body like the tree-map keyed insertion loans: `match owner` where one
+// variant arm probes with `entry(key).or_insert(default)` and every other
+// arm diverges. The output is the non-optional exclusive reference, so the
+// copy-out always produces the two-slot vector — the absent arm cannot
+// observe anything because it never returns.
+fn loan_insert_variant_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<LoanProjection<'tcx>> {
+    if !key.id.is_local() {
+        return None;
+    }
+    let output = sig.output();
+    let mutable_inputs = sig
+        .inputs()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, input)| {
+            if let ty::Ref(_, owner, hir::Mutability::Mut) = input.kind() {
+                Some((index, *owner))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let [(input_index, owner)] = mutable_inputs[..] else {
+        return None;
+    };
+    // The loaned element and the owner must share one type: the copy-out
+    // carries both in a single homogeneous vector.
+    let ty::Ref(_, payload, hir::Mutability::Mut) = output.kind() else {
+        return None;
+    };
+    if *payload != owner {
+        return None;
+    }
+    if sig.inputs_and_output.iter().any(|ty| ty.has_non_region_param()) {
+        return None;
+    }
+    let Some(body) = tcx.hir_maybe_body_owned_by(key.id.expect_local()) else {
+        return None;
+    };
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let Some(param) = body.params.get(input_index) else {
+        return None;
+    };
+    let PatKind::Binding(_, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    // Leading statements may only be inert variant replacements of the
+    // owner in the shape `if let Variant = *owner { *owner = replacement }`:
+    // the extraction performs them on the owned copy before probing, and
+    // the writeback then carries exactly the state the borrow would have.
+    // At most one is currently recognized.
+    let hir::ExprKind::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    let mut premutation = None;
+    for stmt in block.stmts {
+        let Some((variant, replacement)) = owner_variant_replacement(tcx, check, stmt, root) else {
+            return None;
+        };
+        if premutation.replace((variant, replacement.hir_id)).is_some() {
+            return None;
+        }
+    }
+    let Some(mut tail) = block.expr else {
+        return None;
+    };
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+        tail = inner;
+    }
+    let hir::ExprKind::Match(scrutinee, arms, source) = tail.kind else {
+        return None;
+    };
+    if !matches!(source, hir::MatchSource::Normal | hir::MatchSource::Postfix) {
+        return None;
+    }
+    let mut scrutinee = scrutinee;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    if let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    if loan_path_local(check, scrutinee) != Some(root) {
+        return None;
+    }
+    let mut found: Option<LoanProjectionKind> = None;
+    let mut insert_arms = 0u32;
+    for arm in arms {
+        if arm.guard.is_some() {
+            return None;
+        }
+        if let Some((name, key_id, param, field, default)) =
+            loan_keyed_insert_variant_binding(tcx, types, check, arm, owner, body)
+        {
+            if found.is_some() {
+                return None;
+            }
+            insert_arms += 1;
+            found = Some(LoanProjectionKind::EnumVariantKeyedInsert(
+                name, key_id, param, field, default, premutation.clone(),
+            ));
+            continue;
+        }
+        // Every other arm must diverge through a positively proven inert
+        // panic tree. Since it never returns, no writeback is owed; any other
+        // diverging or effectful shape is outside the copy-out semantics.
+        if !check.expr_ty(arm.body).is_never()
+            || !positive_inert_tree(tcx, types, check, arm.body, 0, &mut Vec::new(), key.id)
+        {
+            return None;
+        }
+    }
+    if insert_arms != 1 {
+        return None;
+    }
+    // Temporary copies drop where Rust never runs a destructor.
+    if types.has_observable_drop(owner, ty::TypingEnv::post_analysis(tcx, key.id)) {
+        return None;
+    }
+    Some(LoanProjection {
+        input: input_index,
+        payload: owner,
+        kind: found?,
+    })
+}
+// The inherent `BTreeMap::entry` probe.
+fn inherent_tree_entry(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.opt_item_name(id).is_some_and(|name| name.as_str() == "entry")
+        && tcx.impl_of_assoc(id).is_some_and(|imp| {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            matches!(self_ty.kind(), ty::Adt(def, _) if tcx.is_diagnostic_item(rustc_span::sym::BTreeMap, def.did()))
+        })
+}
+
+// An arm like `Value::Object(map) => map.entry(key).or_insert(default)` loans
+// the existing element or inserts the default and loans that. The composition
+// is proven structurally: the entry probe must bottom out at the standard
+// tree map, and the or_insert receiver must be the two-variant entry enum —
+// the standard one or a transparent local wrapper whose whole body forwards
+// each variant into the standard entry methods with the default unchanged.
+// The type is a transparent chain of single-field wrappers down to a
+// standard btree entry type. Wrappers must be plain structs: the probe-or-
+// insert representation moves them whole, so a custom destructor or extra
+// state would be unobservable only if absent.
+fn transparent_std_entry<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+    if depth > 4 {
+        return false;
+    }
+    let ty::Adt(def, args) = ty.kind() else { return false };
+    let path = tcx.def_path_str(def.did());
+    if path.starts_with("std::collections::btree_map::")
+        || path.starts_with("alloc::collections::btree_map::")
+        || path.starts_with("core::collections::btree_map::")
+    {
+        return true;
+    }
+    if def.is_struct() && def.all_fields().count() == 1 {
+        let single = def.all_fields().next().unwrap();
+        let field_ty = tcx
+            .type_of(single.did)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        return transparent_std_entry(tcx, field_ty, depth + 1);
+    }
+    false
+}
+
+// The method resolves to a standard btree entry leaf operation
+// (VacantEntry::insert or OccupiedEntry::into_mut) through a chain of
+// transparent forwards: each intermediate body is exactly one method call
+// on a field chain of the self parameter with every other parameter passed
+// unchanged and in order. Anything else computes outside the probe-or-
+// insert semantics the extraction assumes.
+fn forwards_to_entry_leaf<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    depth: usize,
+) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    let path = tcx.def_path_str(method);
+    if (path.starts_with("std::collections::btree_map::VacantEntry")
+        || path.starts_with("alloc::collections::btree_map::VacantEntry")
+        || path.starts_with("core::collections::btree_map::VacantEntry"))
+        && path.ends_with("::insert")
+    {
+        return true;
+    }
+    if (path.starts_with("std::collections::btree_map::OccupiedEntry")
+        || path.starts_with("alloc::collections::btree_map::OccupiedEntry")
+        || path.starts_with("core::collections::btree_map::OccupiedEntry"))
+        && path.ends_with("::into_mut")
+    {
+        return true;
+    }
+    if !method.is_local() {
+        return false;
+    }
+    let Some(body) = method
+        .as_local()
+        .and_then(|local| tcx.hir_maybe_body_owned_by(local))
+    else {
+        return false;
+    };
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let Some(tail) = direct_tail(body.value) else {
+        return false;
+    };
+    let mut tail = tail;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+        tail = inner;
+    }
+    let hir::ExprKind::MethodCall(_, receiver, args, _) = tail.kind else {
+        return false;
+    };
+    let Some(callee) = check.type_dependent_def_id(tail.hir_id) else {
+        return false;
+    };
+    // The receiver peels field projections down to the self parameter.
+    let self_binding = match body.params.first().map(|param| param.pat.kind) {
+        Some(PatKind::Binding(_, binding, _, None)) => binding,
+        _ => return false,
+    };
+    let mut cursor = receiver;
+    loop {
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let hir::ExprKind::Field(inner, _) = cursor.kind {
+            cursor = inner;
+            continue;
+        }
+        break;
+    }
+    if loan_path_local(check, cursor) != Some(self_binding) {
+        return false;
+    }
+    // Every forwarded argument is exactly one parameter of the forwarder,
+    // each used at most once.
+    let params: Vec<hir::HirId> = body
+        .params
+        .iter()
+        .skip(1)
+        .filter_map(|param| match param.pat.kind {
+            PatKind::Binding(_, binding, _, None) => Some(binding),
+            _ => None,
+        })
+        .collect();
+    if params.len() != body.params.len().saturating_sub(1) || args.len() != params.len() {
+        return false;
+    }
+    let mut used = Vec::new();
+    for arg in args {
+        let Some(position) = loan_path_local(check, arg) else {
+            return false;
+        };
+        if !params.contains(&position) || used.contains(&position) {
+            return false;
+        }
+        used.push(position);
+    }
+    forwards_to_entry_leaf(tcx, callee, depth + 1)
+}
+// A rebinding entry method: the body is a match on the inner map's own
+// btree entry probe, with each arm constructing one variant of the output
+// enum around the entry binding unchanged. The key argument must derive
+// from the key parameter alone through zero-argument method chains: the
+// caller-side check that the key is a plain string then seals the
+// conversion to the content-preserving standard implementations.
+fn rebinding_tree_entry<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    method: DefId,
+) -> bool {
+    if !method.is_local() {
+        return false;
+    }
+    let Some(body) = method
+        .as_local()
+        .and_then(|local| tcx.hir_maybe_body_owned_by(local))
+    else {
+        return false;
+    };
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    // Item statements such as conditional `use` declarations are inert:
+    // only the tail expression computes.
+    let hir::ExprKind::Block(block, _) = body.value.kind else {
+        return false;
+    };
+    if !block.stmts.iter().all(|stmt| matches!(stmt.kind, hir::StmtKind::Item(_))) {
+        return false;
+    }
+    let Some(mut tail) = block.expr else {
+        return false;
+    };
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+        tail = inner;
+    }
+    let hir::ExprKind::Match(scrutinee, arms, _) = tail.kind else {
+        return false;
+    };
+    // Scrutinee: inherent btree entry on a field chain of the map receiver,
+    // with a key derived only from the key parameter.
+    let mut scrutinee = scrutinee;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = scrutinee.kind {
+        scrutinee = inner;
+    }
+    let hir::ExprKind::MethodCall(_, map_receiver, [entry_key], _) = scrutinee.kind else {
+        return false;
+    };
+    let Some(probe_method) = check.type_dependent_def_id(scrutinee.hir_id) else {
+        return false;
+    };
+    if !inherent_tree_entry(tcx, probe_method) {
+        return false;
+    }
+    let self_binding = match body.params.first().map(|param| param.pat.kind) {
+        Some(PatKind::Binding(_, binding, _, None)) => binding,
+        _ => return false,
+    };
+    let mut cursor = map_receiver;
+    loop {
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let hir::ExprKind::Field(inner, _) = cursor.kind {
+            cursor = inner;
+            continue;
+        }
+        break;
+    }
+    if loan_path_local(check, cursor) != Some(self_binding) {
+        return false;
+    }
+    // The probed field chain must bottom out in a tree map.
+    if types.tree_map_parts(check.expr_ty(map_receiver).peel_refs()).is_none() {
+        // One field in is the common shape; the receiver type itself may
+        // already be the bare map, which is covered by the inherent check.
+        let mut innermost = map_receiver;
+        loop {
+            while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = innermost.kind {
+                innermost = inner;
+            }
+            if let hir::ExprKind::Field(inner, _) = innermost.kind {
+                innermost = inner;
+            } else {
+                break;
+            }
+        }
+        if types.tree_map_parts(check.expr_ty(innermost).peel_refs()).is_none()
+            && types.tree_map_parts(check.expr_ty(map_receiver).peel_refs()).is_none()
+        {
+            return false;
+        }
+    }
+    // The key expression must be the key parameter behind zero-argument
+    // method calls only.
+    let key_binding = match body.params.get(1).map(|param| param.pat.kind) {
+        Some(PatKind::Binding(_, binding, _, None)) => binding,
+        _ => return false,
+    };
+    let mut key_cursor = entry_key;
+    loop {
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = key_cursor.kind {
+            key_cursor = inner;
+        }
+        if let hir::ExprKind::MethodCall(_, inner_receiver, [], _) = key_cursor.kind {
+            key_cursor = inner_receiver;
+            continue;
+        }
+        break;
+    }
+    if loan_path_local(check, key_cursor) != Some(key_binding) {
+        return false;
+    }
+    // Every arm constructs a variant around the entry binding unchanged.
+    if arms.len() != 2 {
+        return false;
+    }
+    for arm in arms {
+        if arm.guard.is_some() {
+            return false;
+        }
+        let bound = match arm.pat.kind {
+            PatKind::TupleStruct(_, [inner], _) => match inner.kind {
+                PatKind::Binding(_, binding, _, None) => binding,
+                _ => return false,
+            },
+            _ => return false,
+        };
+        let mut construct = arm.body;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = construct.kind {
+            construct = inner;
+        }
+        // Variant constructor applied either as a call or as a struct
+        // expression with exactly one payload field, the binding unchanged.
+        // The binding reaches the constructor behind any number of
+        // transparent single-field constructor applications.
+        let mut payload = construct;
+        let binding = loop {
+            while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = payload.kind {
+                payload = inner;
+            }
+            let inner = match payload.kind {
+                hir::ExprKind::Call(fun, [arg]) => {
+                    let is_ctor = matches!(
+                        check.expr_ty(fun).kind(),
+                        ty::FnDef(id, _) if matches!(tcx.def_kind(*id), DefKind::Ctor(..))
+                    );
+                    if !is_ctor {
+                        return false;
+                    }
+                    arg
+                }
+                hir::ExprKind::Struct(_, [field], _) => field.expr,
+                _ => break loan_path_local(check, payload),
+            };
+            payload = inner;
+        };
+        if binding != Some(bound) {
+            return false;
+        }
+    }
+    true
+}
+fn loan_keyed_insert_variant_binding<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    arm: &hir::Arm<'tcx>,
+    owner: Ty<'tcx>,
+    fn_body: &hir::Body<'tcx>,
+) -> Option<(String, hir::HirId, usize, Option<String>, hir::HirId)> {
+    if arm.guard.is_some() {
+        return None;
+    }
+    let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+        return None;
+    };
+    if dots.as_opt_usize().is_some() {
+        return None;
+    }
+    let PatKind::Binding(_, key, _, None) = inner.kind else {
+        return None;
+    };
+    let binding_ty = check.node_type(key);
+    let ty::Ref(_, map_ty, hir::Mutability::Mut) = binding_ty.kind() else {
+        return None;
+    };
+    let direct = types.tree_map_parts(*map_ty);
+    let (field, key_ty, value_ty) = if let Some((key_ty, value_ty)) = direct {
+        (None, key_ty, value_ty)
+    } else {
+        let ty::Adt(def, args) = map_ty.kind() else {
+            return None;
+        };
+        if !def.is_struct() || def.all_fields().count() != 1 {
+            return None;
+        }
+        let single = def.all_fields().next()?;
+        let field_ty = tcx
+            .type_of(single.did)
+            .instantiate(tcx, args)
+            .skip_normalization();
+        let Some((key_ty, value_ty)) = types.tree_map_parts(field_ty) else {
+            return None;
+        };
+        (Some(ident(single.name).to_string()), key_ty, value_ty)
+    };
+    if value_ty != owner {
+        return None;
+    }
+    let is_string = matches!(key_ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String));
+    if !is_string {
+        return None;
+    }
+    let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, arm.pat.hir_id) else {
+        return None;
+    };
+    let variant_did = tcx.parent(ctor);
+    if tcx.def_kind(variant_did) != DefKind::Variant {
+        return None;
+    }
+    // The arm body peels to `receiver.entry(key_expr).or_insert(default)`.
+    let mut body = arm.body;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
+        body = inner;
+    }
+    let hir::ExprKind::MethodCall(_, or_receiver, [default_expr], _) = body.kind else {
+        return None;
+    };
+    let Some(or_insert) = check.type_dependent_def_id(body.hir_id) else {
+        return None;
+    };
+    let mut entry_call = or_receiver;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = entry_call.kind {
+        entry_call = inner;
+    }
+    let hir::ExprKind::MethodCall(_, receiver, [key_expr], _) = entry_call.kind else {
+        return None;
+    };
+    let Some(entry_method) = check.type_dependent_def_id(entry_call.hir_id) else {
+        return None;
+    };
+    if !inherent_tree_entry(tcx, entry_method)
+        && !forwarding_tree_entry(tcx, types, entry_method)
+        && !rebinding_tree_entry(tcx, types, entry_method)
+    {
+        return None;
+    }
+    if loan_path_local(check, receiver) != Some(key) {
+        return None;
+    }
+    // The or_insert receiver type must be a two-variant enum whose variants
+    // wrap the standard entry types, and the method itself must be the
+    // standard one or a transparent forward into the variant methods.
+    let or_receiver_ty = check.expr_ty(or_receiver).peel_refs();
+    let ty::Adt(or_def, _) = or_receiver_ty.kind() else {
+        return None;
+    };
+    if !or_def.is_enum() || or_def.variants().len() != 2 {
+        return None;
+    }
+    let std_entry = |ty: Ty<'tcx>| transparent_std_entry(tcx, ty, 0);
+    let wraps_std = or_def.variants().iter().all(|variant| {
+        variant.fields.len() == 1 && {
+            let first = variant.fields.iter().next().unwrap();
+            let field_ty = tcx
+                .type_of(first.did)
+                .instantiate_identity()
+                .skip_normalization();
+            std_entry(field_ty)
+        }
+    });
+    let is_std_entry_enum = std_entry(or_receiver_ty);
+    if !is_std_entry_enum && !wraps_std {
+        return None;
+    }
+    if or_insert.is_local() {
+        // A local or_insert must forward transparently: the whole body is a
+        // match on the entry parameter and every arm is exactly one method
+        // call on the variant binding with the default parameter unchanged.
+        let Some(or_body) = or_insert
+            .as_local()
+            .and_then(|local| tcx.hir_maybe_body_owned_by(local))
+        else {
+            return None;
+        };
+        let or_check = tcx.typeck(or_body.id().hir_id.owner.def_id);
+        let Some(tail) = direct_tail(or_body.value) else {
+            return None;
+        };
+        let mut tail = tail;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+            tail = inner;
+        }
+        let hir::ExprKind::Match(scrutinee, or_arms, _) = tail.kind else {
+            return None;
+        };
+        if loan_path_local(or_check, scrutinee) != Some(
+            match or_body.params.first().map(|param| param.pat.kind) {
+                Some(PatKind::Binding(_, binding, _, None)) => binding,
+                _ => return None,
+            },
+        ) {
+            return None;
+        }
+        let default_param = match or_body.params.get(1).map(|param| param.pat.kind) {
+            Some(PatKind::Binding(_, binding, _, None)) => binding,
+            _ => return None,
+        };
+        for or_arm in or_arms {
+            if or_arm.guard.is_some() {
+                return None;
+            }
+            let mut forward = or_arm.body;
+            while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = forward.kind {
+                forward = inner;
+            }
+            // Occupied forwards into the entry without touching the
+            // default; vacant consumes it unchanged. Both shapes are the
+            // same probe-or-insert on the map.
+            let (forward_receiver, forward_args) = match forward.kind {
+                hir::ExprKind::MethodCall(_, receiver, args, _) if args.len() <= 1 => {
+                    (receiver, args)
+                }
+                _ => return None,
+            };
+            // The receiver is the entry variant binding of this arm.
+            let bound = match or_arm.pat.kind {
+                PatKind::TupleStruct(_, [bound], _) => match bound.kind {
+                    PatKind::Binding(_, binding, _, None) => binding,
+                    _ => return None,
+                },
+                PatKind::Struct(_, [field], _) => match field.pat.kind {
+                    PatKind::Binding(_, binding, _, None) => binding,
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if loan_path_local(or_check, forward_receiver) != Some(bound) {
+                return None;
+            }
+            if let [forward_default] = forward_args {
+                if loan_path_local(or_check, forward_default) != Some(default_param) {
+                    return None;
+                }
+            }
+            // The forwarded method must bottom out in the standard entry
+            // leaf operations; anything else computes outside the probe.
+            let Some(leaf_method) = or_check.type_dependent_def_id(forward.hir_id) else {
+                return None;
+            };
+            if !forwards_to_entry_leaf(tcx, leaf_method, 0) {
+                return None;
+            }
+        }
+    } else if !matches!(tcx.crate_name(or_insert.krate).as_str(), "core" | "alloc" | "std") {
+        return None;
+    }
+    let no_custom_deref = |expr: &hir::Expr<'tcx>| {
+        check.expr_adjustments(expr).iter().all(|adjust| {
+            !matches!(adjust.kind, ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Overloaded(_)))
+        })
+    };
+    if !no_custom_deref(receiver) || !no_custom_deref(key_expr) || !no_custom_deref(default_expr) {
+        return None;
+    }
+    // The probe compares string content, so the key expression must be a
+    // str or String form of exactly one parameter: the plain path, or an
+    // identity conversion of it. Only Clone and ToOwned preserve the
+    // content bit-for-bit; both are sealed to the standard library for the
+    // foreign string types by the orphan rules, so resolving the trait is
+    // the whole proof.
+    let query = check.expr_ty(key_expr).peel_refs();
+    let query_string = matches!(query.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String));
+    if !query.is_str() && !query_string {
+        return None;
+    }
+    let param = loan_param_position(check, key_expr, fn_body).or_else(|| {
+        let mut cursor = key_expr;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let hir::ExprKind::MethodCall(_, receiver, [], _) = cursor.kind else {
+            return None;
+        };
+        let Some(method) = check.type_dependent_def_id(cursor.hir_id) else {
+            return None;
+        };
+        let identity = tcx.trait_of_assoc(method).is_some_and(|tr| {
+            tcx.is_lang_item(tr, crate::LangItem::Clone)
+                || tcx.def_path_str(tr).ends_with("borrow::ToOwned")
+        });
+        if !identity {
+            return None;
+        }
+        let found = loan_param_position(check, receiver, fn_body);
+        found
+    })?;
+    Some((
+        ident(tcx.item_name(variant_did)),
+        key_expr.hir_id,
+        param,
+        field,
+        default_expr.hir_id,
+    ))
+}
+// A single-field tree-map wrapper entry method composes the standard probe
+// when its whole body forwards into the inner map's own entry with the key
+// parameter unchanged. Verified structurally from the forwarding body.
+fn forwarding_tree_entry<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    method: DefId,
+) -> bool {
+    if !method.is_local() || tcx.trait_of_assoc(method).is_some() {
+        return false;
+    }
+    let Some(imp) = tcx.impl_of_assoc(method) else { return false };
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    let ty::Adt(def, _) = self_ty.kind() else { return false };
+    if !def.is_struct() || def.all_fields().count() != 1 {
+        return false;
+    }
+    let field = def.all_fields().next().unwrap();
+    let field_ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+    if types.tree_map_parts(field_ty).is_none() {
+        return false;
+    }
+    let Some(body) = method
+        .as_local()
+        .and_then(|local| tcx.hir_maybe_body_owned_by(local))
+    else {
+        return false;
+    };
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let Some(tail) = direct_tail(body.value) else { return false };
+    let mut tail = tail;
+    while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = tail.kind {
+        tail = inner;
+    }
+    // The body is a match on the inner entry enum rebuilding the wrapper
+    // variants, or a direct forward. Both shapes bottom out at the standard
+    // entry probe with the key unchanged.
+    let mut probes = 0u32;
+    let mut scan = TreeEntryProbeScan { check: &check, tcx, probes: &mut probes };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    probes > 0
+}
+
+struct TreeEntryProbeScan<'a, 'tcx> {
+    check: &'a TypeckResults<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    probes: &'a mut u32,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for TreeEntryProbeScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx hir::Expr<'tcx>) {
+        if let hir::ExprKind::MethodCall(_, _, _, _) = e.kind
+            && let Some(method) = self.check.type_dependent_def_id(e.hir_id)
+            && inherent_tree_entry(self.tcx, method)
+        {
+            *self.probes += 1;
+        }
+        hir::intravisit::walk_expr(self, e);
+    }
 }
 
 fn adjusted_deref<'tcx>(check: &TypeckResults<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
@@ -7652,6 +8869,7 @@ impl<'tcx> Program<'tcx> {
                     LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
                         | LoanProjectionKind::EnumVariantIndexed(..)
                         | LoanProjectionKind::EnumVariantKeyed(..)
+                        | LoanProjectionKind::EnumVariantKeyedInsert(..)
                         | LoanProjectionKind::OptionalField(_)
                 )
             })

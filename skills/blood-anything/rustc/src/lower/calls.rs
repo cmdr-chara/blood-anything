@@ -13752,11 +13752,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some((expr.hir_id, expr.span)))
     }
 
-    pub(super) fn mutable_loan_receiver(
+    pub(super) fn mutable_loan_receiver_parts(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
-    ) -> Result<Option<(String, String, String, Option<String>)>, String> {
+    ) -> Result<Option<(String, String, String, Option<String>, Vec<String>)>, String> {
         if !matches!(
             self.check.expr_ty(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
@@ -13768,7 +13768,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let name = self.unique_local(format!("baField{}", receiver.hir_id.local_id.as_u32()));
             let value = self.reference_field_call(receiver, base)?;
-            return Ok(Some((name, value, String::new(), None)));
+            return Ok(Some((name, value, String::new(), None, Vec::new())));
         }
         let mut extraction = receiver;
         let mut unwrapped = false;
@@ -13844,11 +13844,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             self.loan_writeback_place(&owner_place, &loan, &loan_name, extraction, &mut setup)?
         };
+        Ok(Some((loan_name, extraction_code, writeback, direct_place, setup)))
+    }
+
+    pub(super) fn mutable_loan_receiver(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<(String, String, String, Option<String>)>, String> {
+        let Some((name, extraction, writeback, direct, setup)) =
+            self.mutable_loan_receiver_parts(receiver, args)?
+        else {
+            return Ok(None);
+        };
         // Only a match arm currently has a slot for the captured position.
         if !setup.is_empty() {
             return Err("indexed loan requires direct match".into());
         }
-        Ok(Some((loan_name, extraction_code, writeback, direct_place)))
+        Ok(Some((name, extraction, writeback, direct)))
     }
 
     // Extending a Vec with a borrowed associated slice copies its elements
