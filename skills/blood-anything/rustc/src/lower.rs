@@ -13969,7 +13969,50 @@ let {pair} = {value}[{at}].clone()
                     if self.rows_assign_place(inner_place) && self.inert_place(inner_place) {
                         let pack = &tree.pack;
                         let item_text = self.ty(item)?;
-                        let place = self.expr(inner_place)?;
+                        // A rows field behind a real Box cannot be projected
+                        // mutably in blood: the content is taken out, the
+                        // rows write happens on the materialized struct and
+                        // the box is restored within the same statement.
+                        let box_base = if let E::Field(base, _) = inner_place.kind {
+                            // The unadjusted type keeps the Box the autoderef
+                            // would erase: only then is the projection a real
+                            // write through the box.
+                            let base_ty = self.check.expr_ty(base).peel_refs();
+                            if base_ty.is_box()
+                                && !matches!(base.kind, E::Path(ref p)
+                                    if matches!(self.check.qpath_res(p, base.hir_id),
+                                        Res::Local(key) if self.erased_boxes.contains(&key)))
+                            {
+                                Some(base)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(base) = box_base {
+                            if !self.inert_place(base) {
+                                return Err("branch rows box base with effects".into());
+                            }
+                            let E::Field(_, field) = inner_place.kind else {
+                                return Err("branch rows box projection".into());
+                            };
+                            let suppress = std::mem::replace(&mut self.suppress_box_copy, true);
+                            let base_text = self.expr(base);
+                            self.suppress_box_copy = suppress;
+                            let base_text = base_text?;
+                            let tmp = self.unique_local(format!("baBoxRows{}", x.hir_id.local_id.as_u32()));
+                            let value = self.expr(y)?;
+                            return Ok(block(&[
+                                format!("let {tmp} = {base_text}.take()"),
+                                format!("{tmp}.{} = {pack}<{item_text}>(move {value})", ident(field)),
+                                format!("{base_text}.set(move {tmp})"),
+                            ]));
+                        }
+                        let previous = std::mem::replace(&mut self.suppress_branch_open, true);
+                        let place = self.expr(inner_place);
+                        self.suppress_branch_open = previous;
+                        let place = place?;
                         // A `Some(node)` construction over a proven erased
                         // local rebuilds the box wrapper exactly here: the
                         // materialized representation is the bare struct.
