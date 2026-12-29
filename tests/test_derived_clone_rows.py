@@ -190,6 +190,32 @@ pub struct Both(pub X);
 #[derive(Clone)]
 pub struct One(pub X);
 
+// A manual Copy impl after the derive: the derive body itself is the
+// fieldwise expansion, so A.clone invokes the custom +1 — only the
+// derived body's proof decides, never the Copy property of the type.
+#[derive(Clone)]
+pub struct A(pub X);
+impl Copy for A {}
+
+// Derive order Clone,Copy on a generic: rustc expands Clone fieldwise
+// here as well (verified against nightly), so B.clone is 43, not 42.
+#[derive(Clone, Copy)]
+pub struct B<T>(pub T);
+
+pub fn clone_a(x: u32) -> u32 {
+    let a = A(X(x % 90));
+    let mut target = A(X(0));
+    target.clone_from(&a);
+    target.0.0
+}
+
+pub fn clone_b(x: u32) -> u32 {
+    let b = B(X(x % 90));
+    let mut target = B(X(0));
+    target.clone_from(&b);
+    target.0.0
+}
+
 pub fn clone_both(x: u32) -> u32 {
     let both = Both(X(x % 90));
     let mut target = Both(X(0));
@@ -228,9 +254,11 @@ pub fn clone_fake(x: u32) -> u32 {
 
 class CopyAndMarkerProof(unittest.TestCase):
     def test_copy_implementor_clones_bitwise(self):
-        # rustc's derived Clone copies a Copy implementor wholesale: the
-        # custom Clone inside the Copy field is never invoked: verified
-        # against rustc, Both yields the copy and One yields the dispatch.
+        # The row follows the derived body's proof, not a Copy property of
+        # the type: derive(Copy,Clone) expands to the wholesale copy (Both
+        # yields the copy), while derive(Clone) plus a manual Copy impl (A)
+        # and derive(Clone,Copy) (B) expand fieldwise and invoke the custom
+        # +1 — exactly rustc nightly's behavior.
         with tempfile.TemporaryDirectory() as temporary:
             port = translate(temporary, COPY_LIB)
             blood = (port / "port.blood").read_text()
@@ -240,10 +268,21 @@ class CopyAndMarkerProof(unittest.TestCase):
                 "One { field0: BaTrait_std_clone_Clone.clone_op(arg0.field0) }",
                 blood,
             )
+            self.assertIn(
+                "A { field0: BaTrait_std_clone_Clone.clone_op(arg0.field0) }",
+                blood,
+            )
+            self.assertIn(
+                "fn clone_op(arg0: B<X>) -> B<X> { B<X> { field0: "
+                "BaTrait_std_clone_Clone.clone_op(arg0.field0) } }",
+                blood,
+            )
             lines = []
             for x in [0, 5, 42, 89]:
                 lines.append(f"assert clone_both({x}u32) == {x % 90}u32")
                 lines.append(f"assert clone_one({x}u32) == {x % 90 + 1}u32")
+                lines.append(f"assert clone_a({x}u32) == {x % 90 + 1}u32")
+                lines.append(f"assert clone_b({x}u32) == {x % 90 + 1}u32")
             (port / "direct_test.blood").write_text(
                 "namespace baport\n\ntest \"copy bitwise\" {\n    "
                 + "\n    ".join(lines)

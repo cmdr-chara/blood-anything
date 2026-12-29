@@ -4978,7 +4978,7 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
-    fn implied_trait(tcx: TyCtxt<'tcx>, id: DefId, owner: DefId, param_ty: Ty<'tcx>) -> bool {
+    pub(crate) fn implied_trait(tcx: TyCtxt<'tcx>, id: DefId, owner: DefId, param_ty: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;
@@ -6399,6 +6399,55 @@ impl<'tcx> Program<'tcx> {
             };
             if let Ok(name) = rendered {
                 rows.push((imp, ty, name));
+            }
+        }
+        // A derived Clone impl generic over its implementor's parameters
+        // has no concrete row until rustc selects it for one. Mint the row
+        // for exactly the concrete instantiations the program requires:
+        // the instance rustc resolves carries the substitution, and the
+        // row renders the fields of the concrete type.
+        if tcx.is_lang_item(tr, crate::LangItem::Clone)
+            && let Some(clone_fn) = tcx.lang_items().clone_fn()
+        {
+            let mut required: Vec<Ty<'tcx>> = self
+                .functions
+                .values()
+                .flat_map(|function| function.concrete_witnesses.iter())
+                .filter(|&(owner, _)| *owner == tr)
+                .map(|&(_, actual)| actual)
+                .collect();
+            required.sort_by_key(|ty| format!("{ty:?}"));
+            required.dedup();
+            let env = ty::TypingEnv::fully_monomorphized();
+            for actual in required {
+                if actual.has_non_region_param() || rows.iter().any(|(_, ty, _)| *ty == actual) {
+                    continue;
+                }
+                let Ok(Some(instance)) =
+                    ty::Instance::try_resolve(tcx, env, clone_fn, tcx.mk_args(&[actual.into()]))
+                else {
+                    continue;
+                };
+                let Some(imp) = tcx.impl_of_assoc(instance.def_id()) else {
+                    continue;
+                };
+                if !imp.is_local() || !self.types.derived_clone(imp, clone_fn) {
+                    continue;
+                }
+                let self_ty = tcx
+                    .type_of(imp)
+                    .instantiate(tcx, instance.args)
+                    .skip_normalization();
+                if self_ty != actual
+                    || self_ty.has_non_region_param()
+                    || wide_int(self_ty)
+                    || crate::types::uninhabited_ty(tcx, self_ty, 0)
+                {
+                    continue;
+                }
+                if let Ok(name) = self.types.blood(self_ty) {
+                    rows.push((imp, self_ty, name));
+                }
             }
         }
         // Equal Blood representations are normally ambiguous. Keep one member
@@ -8788,6 +8837,18 @@ fn derived_clone_field<'tcx>(
     // method body, which must survive lowering; a derived implementor's
     // row must render by the same proof applied recursively here.
     if program.types.derived_clone(imp, clone_fn) {
+        // The nested row exists only when its own body semantics is one
+        // the generator can render, recursively.
+        let method = tcx
+            .impl_item_implementor_ids(imp)
+            .get(&clone_fn)
+            .copied()
+            .unwrap_or(clone_fn);
+        if program.types.derived_clone_semantics(method)
+            == crate::types::DerivedCloneSemantics::Unknown
+        {
+            return None;
+        }
         derived_clone_row_renderable(tcx, program, ty, depth + 1)?;
     } else {
         let target = tcx
@@ -8822,9 +8883,6 @@ fn derived_clone_row_renderable<'tcx>(
         || implementor_ty.has_regions()
     {
         return None;
-    }
-    if tcx.type_is_copy_modulo_regions(ty::TypingEnv::fully_monomorphized(), implementor_ty) {
-        return Some(());
     }
     let ty::Adt(def, args) = implementor_ty.kind() else {
         return None;
@@ -8887,17 +8945,20 @@ fn derived_clone_row<'tcx>(
     for operation in operations.values() {
         match operation.name.as_str() {
             "clone_op" => {
-                let copy_wholesale = tcx
-                    .type_is_copy_modulo_regions(
-                        ty::TypingEnv::fully_monomorphized(),
-                        implementor_ty,
-                    );
-                let body = if copy_wholesale {
-                    // rustc's derived Clone copies a Copy implementor
-                    // bitwise instead of dispatching fieldwise: even a
-                    // custom Clone inside a Copy field is not invoked.
+                // The shape is proven from the actual derive-generated
+                // body, never from predicates on the type: the Copy fast
+                // path copies bitwise, anything else dispatches fieldwise,
+                // and a body matching neither is refused.
+                let clone_fn = tcx.lang_items().clone_fn()?;
+                let method = tcx
+                    .impl_item_implementor_ids(imp)
+                    .get(&clone_fn)
+                    .copied()
+                    .unwrap_or(clone_fn);
+                let semantics = program.types.derived_clone_semantics(method);
+                let body = if semantics == crate::types::DerivedCloneSemantics::CopyWholesale {
                     format!("(arg0).clone()")
-                } else if def.is_struct() {
+                } else if semantics == crate::types::DerivedCloneSemantics::Fieldwise && def.is_struct() {
                     let variant = def.non_enum_variant();
                     if variant.fields.is_empty() {
                         format!("{implementor} {{}}")
@@ -8926,7 +8987,7 @@ fn derived_clone_row<'tcx>(
                         }
                         format!("{implementor} {{ {} }}", fields.join(", "))
                     }
-                } else if def.is_enum() {
+                } else if semantics == crate::types::DerivedCloneSemantics::Fieldwise && def.is_enum() {
                     let mut arms = Vec::new();
                     for variant in def.variants() {
                         let variant_name = crate::types::ident(tcx.item_name(variant.def_id).as_str());
