@@ -12347,6 +12347,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.is_option_method(id)
             && self.tcx.item_name(id).as_str() == "take"
         {
+            // A take on a binary edge field empties packed rows exactly as
+            // the option take empties its place in Rust. The value is
+            // materialized through the open helper so downstream consumers
+            // keep the ordinary option shape.
+            if self.rows_represented_place(receiver)
+                && let Some((tree, item)) =
+                    self.program.types.branch_rows(self.check.expr_ty(receiver))
+                && self.inert_place(receiver)
+            {
+                let place = self.expr(receiver)?;
+                let item_text = self.ty(item)?;
+                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
+                let open = &tree.open;
+                return Ok(block(&[
+                    format!("let {rows} = std.mem.replace(mut {place}, [])"),
+                    format!("{open}<{item_text}>(mut {rows})"),
+                ]));
+            }
             return self.boxed_option_field(receiver, None);
         }
         let boxed = self.check.expr_ty(receiver).peel_refs();

@@ -510,7 +510,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Field(base, field) = place.kind else {
             return false;
         };
-        let node = self.check.expr_ty_adjusted(base).peel_refs();
+        // The base may still type as the Box when the field access is
+        // reached through a builtin autoderef: the erased representation is
+        // the payload struct, so peel the box as well as the references.
+        let mut node = self.check.expr_ty_adjusted(base).peel_refs();
+        if let ty::Adt(def, args) = node.kind()
+            && def.is_box()
+        {
+            node = args.type_at(0);
+        }
         self.program.types.binary_edge(node, field.name).is_some()
     }
 

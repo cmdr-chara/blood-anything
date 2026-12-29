@@ -298,7 +298,22 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let E::Let(binding) = cond.kind else {
             return None;
         };
-        let key = self.some_binding(binding.pat)?;
+        // The payload binding may be by-value mutable (`Some(mut node)`):
+        // the materialized struct is a plain local and mutating it in place
+        // is exactly the writeback discipline.
+        let key = (|| {
+            let inner = self.some_payload(binding.pat)?;
+            let PatKind::Binding(mode, key, _, None) = inner.kind else {
+                return None;
+            };
+            if mode == hir::BindingMode::NONE
+                || matches!(mode, hir::BindingMode(hir::ByRef::No, hir::Mutability::Mut))
+            {
+                Some(key)
+            } else {
+                None
+            }
+        })()?;
         let rows_ty = self.check.expr_ty(binding.init);
         let (tree, item) = self.program.types.branch_rows(rows_ty)?;
         let E::Block(then_block, _) = then.kind else {
@@ -324,6 +339,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         // place through their own assignments, exactly as in Rust.
         if let E::MethodCall(_, receiver, [], _) = binding.init.kind
             && let Some(method) = self.check.type_dependent_def_id(binding.init.hir_id)
+            && self.is_option_method(method)
             && self.tcx.item_name(method) == rustc_span::Symbol::intern("take")
             && self.inert_place(receiver)
         {

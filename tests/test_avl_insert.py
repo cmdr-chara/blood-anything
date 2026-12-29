@@ -37,29 +37,33 @@ class AvlInsert(unittest.TestCase):
     def setUp(self):
         self.tmp = pathlib.Path(tempfile.mkdtemp())
         self.crate = self.tmp / "avlins"
-        (self.crate / "src").mkdir(parents=True)
+        (self.crate / "src/bin").mkdir(parents=True)
         shutil.copy(REAL_SOURCE, self.crate / "src/avl_tree.rs")
-        with open(self.crate / "src/avl_tree.rs", "a") as extra:
-            extra.write(ORACLE_SNIPPET.read_text())
         (self.crate / "src/lib.rs").write_text("pub mod avl_tree;\n")
+        # The oracle lives in a bin target: it is excluded from the library
+        # translation and executed by cargo for the ground truth.
+        # The bin includes the module textually, so the oracle reaches the
+        # private recursive helper exactly as the crate-internal caller does.
+        (self.crate / "src/bin/oracle.rs").write_text(
+            'mod tree { include!("../avl_tree.rs");\n'
+            'include!("../oracle_impl.rs"); }\n'
+            "fn main() { print!(" + '"{}"' + ", tree::insert_oracle()); }\n"
+        )
+        shutil.copy(ORACLE_SNIPPET, self.crate / "src/oracle_impl.rs")
         (self.crate / "Cargo.toml").write_text(
             '[package]\nname = "avlins"\nversion = "0.1.0"\nedition = "2021"\n'
         )
 
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
     def oracle(self):
-        main = self.tmp / "oracle_main.rs"
-        include_path = str(self.crate / "src/avl_tree.rs")
-        main.write_text(
-            'mod avl_tree_src { include!("' + include_path + '"); }\n'
-            'fn main() { print!("{}", avl_tree_src::insert_oracle()); }\n'
-        )
         built = subprocess.run(
-            ["rustc", "--edition", "2021", "-O", str(main), "-o", str(self.tmp / "oracle")],
-            capture_output=True, text=True,
+            ["cargo", "run", "--quiet", "--release", "--bin", "oracle"],
+            cwd=self.crate, capture_output=True, text=True,
         )
         self.assertEqual(built.returncode, 0, built.stderr[-800:])
-        run = subprocess.run([str(self.tmp / "oracle")], capture_output=True, text=True)
-        self.assertEqual(run.returncode, 0, run.stderr[-400:])
+        run = built
         steps = {}
         for piece in run.stdout.strip().split(";"):
             if not piece:
@@ -89,6 +93,12 @@ class AvlInsert(unittest.TestCase):
         self.assertIsNone(
             items["avl_tree::AVLTree::<T>::insert"]["todo"], "wrapper insert must translate"
         )
+        # The two-level caller chain above the helper — from_iter drives the
+        # wrapper, which drives the recursive helper — must fully propagate.
+        self.assertIsNone(
+            items["<avl_tree::AVLTree<T> as std::iter::FromIterator<T>>::from_iter"]["todo"],
+            "from_iter must translate through the wrapper",
+        )
         lines = []
         wrapper_sequences = {"A": "treeA", "D": "treeD", "M": "treeM", "E": "treeE"}
         for series, tree in wrapper_sequences.items():
@@ -104,6 +114,8 @@ class AvlInsert(unittest.TestCase):
                 )
                 literal = "[" + rows + "]" if rows else "[]"
                 lines.append(f"    assert rows{key} == {literal}")
+                count = rows.count("u64),") // 2 if rows else 0
+                lines.append(f"    assert {tree}.length == {count}u64")
         lines.append("    let rowsH: Vec<((u32, u64), u64)> = []")
         for key, result, rows in steps.get("H", []):
             value = int(key[1:])
