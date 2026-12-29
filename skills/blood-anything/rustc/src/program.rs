@@ -4557,6 +4557,15 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if let Some(dispatch) = &self.field_dispatch
+                && let Some((input, exclusive)) = dispatch.argument(types, index)
+            {
+                self.params.push((name, input));
+                if exclusive {
+                    self.effects.mutable.insert(index);
+                }
+                continue;
+            }
             if index < 2 && let Some(hook) = &self.hook_dispatch {
                 self.params.push((name, hook.input(types, index)));
                 self.effects.mutable.insert(1);

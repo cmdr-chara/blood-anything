@@ -1,5 +1,5 @@
-//! Reborrow a field omitted from the Blood view, then invoke a resolved
-//! trait method on that same object. Fields of different adapters can
+//! Reborrow a field of a live holder, then invoke a resolved
+//! method on that same object. Fields of different adapters can
 //! share a method provider. Only the projection knows the outer record.
 use super::dynamic_field::identity;
 use super::rc_dispatch::{parameter, scalar};
@@ -7,7 +7,15 @@ use super::*;
 use crate::program::builtin_reborrow;
 use crate::types::Types;
 
+#[derive(PartialEq)]
+struct Borrowed {
+    index: usize,
+    record: DefId,
+    mode: hir::Mutability,
+}
+
 pub(crate) struct FieldDispatch {
+    borrowed: Vec<Borrowed>,
     owner: DefId,
     field: DefId,
     method: DefId,
@@ -59,7 +67,6 @@ impl FieldDispatch {
             || !def.did().is_local()
             || params.types().next().is_some()
             || params.consts().next().is_some()
-            || types.names.contains_key(&def.did())
             || result.has_non_region_param()
             || !plain(types, result, 0)
         {
@@ -68,18 +75,47 @@ impl FieldDispatch {
         let erase = |t: Ty<'tcx>| tcx.erase_and_anonymize_regions(t);
         let mut seen = HashSet::new();
         let mut forward = None;
+        let mut borrowed = Vec::new();
         while seen.insert(body.id()) {
             let check = tcx.typeck_body(body.id());
-            let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
+            let id = body.id().hir_id.owner.def_id;
+            let env = ty::TypingEnv::post_analysis(tcx, id);
             let (first, rest) = body.params.split_first()?;
-            if erase(check.pat_ty(first.pat)) != erase(receiver)
-                || rest.iter().any(|param| {
-                    let t = check.pat_ty(param.pat);
-                    !scalar(t)
-                        && !(matches!(t.kind(), ty::Param(_))
-                            && tcx.type_is_copy_modulo_regions(env, t))
-                })
-            {
+            if erase(check.pat_ty(first.pat)) != erase(receiver) {
+                return None;
+            }
+            let mut loans = Vec::new();
+            let mut opaque = false;
+            for (offset, param) in rest.iter().enumerate() {
+                let t = check.pat_ty(param.pat);
+                if scalar(t)
+                    || (matches!(t.kind(), ty::Param(_)) && tcx.type_is_copy_modulo_regions(env, t))
+                {
+                    continue;
+                }
+                let ty::Ref(region, record, mode) = *t.kind() else {
+                    return None;
+                };
+                let ty::Adt(adt, args) = *record.kind() else {
+                    return None;
+                };
+                if region.is_static() || !adt.is_struct() || !args.is_empty() {
+                    return None;
+                }
+                let index = offset + 1;
+                opaque |= types.input_type(body, index, t, None).is_err();
+                loans.push(Borrowed {
+                    index,
+                    record: adt.did(),
+                    mode,
+                });
+            }
+            if forward.is_none() {
+                borrowed = loans;
+            } else if borrowed != loans {
+                return None;
+            }
+            if !borrowed.is_empty() && track_caller(tcx, id.to_def_id()) {
                 return None;
             }
             let call = super::shared_write::single(body.value)?;
@@ -96,10 +132,15 @@ impl FieldDispatch {
                 if parameter(body, base) != Some(0)
                     || !builtin_reborrow(check.expr_adjustments(base))
                     || track_caller(tcx, id)
-                    || other.iter().any(|arg| {
+                    || other.iter().enumerate().any(|(offset, arg)| {
+                        let index = parameter(body, arg);
+                        if check.expr_ty(arg).is_ref() {
+                            return index != Some(offset + 1)
+                                || !builtin_reborrow(check.expr_adjustments(arg))
+                                || erase(check.expr_ty_adjusted(arg)) != erase(check.expr_ty(arg));
+                        }
                         !check.expr_adjustments(arg).is_empty()
-                            || !(parameter(body, arg).is_some_and(|i| i > 0)
-                                || matches!(arg.kind, E::Lit(_)))
+                            || !(index.is_some_and(|i| i > 0) || matches!(arg.kind, E::Lit(_)))
                     })
                 {
                     return None;
@@ -115,37 +156,53 @@ impl FieldDispatch {
                 return None;
             };
             let method = check.type_dependent_def_id(call.hir_id)?;
-            let tr = tcx.trait_of_assoc(method)?;
+            let principal = tcx.trait_of_assoc(method);
             let args = check.node_args(call.hir_id);
             if parameter(body, base) != Some(0)
                 || erase(check.expr_ty_adjusted(base)) != erase(owner)
                 || !builtin_reborrow(check.expr_adjustments(base))
                 || !builtin_reborrow(check.expr_adjustments(field))
                 || track_caller(tcx, method)
-                || !tcx.visibility(tr).is_public()
-                || args.len() != 1
-                || args.type_at(0) != check.expr_ty(field).peel_refs()
             {
                 return None;
             }
             let slot = &def.non_enum_variant().fields[check.field_index(field.hir_id)];
-            if types
-                .views
-                .get(&def.did())
-                .is_some_and(|view| view.fields.contains_key(&slot.name))
-            {
-                return None;
-            }
-            let target = args.type_at(0);
             let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
-            match instance.def {
-                ty::InstanceKind::Virtual(..) if dynamic(target) == Some(tr) => (),
-                ty::InstanceKind::Item(id)
-                    if target.ty_adt_def().is_some() && !track_caller(tcx, id) =>
+            let target = check.expr_ty(field).peel_refs();
+            if let Some(tr) = principal {
+                if !borrowed.is_empty()
+                    || !tcx.visibility(tr).is_public()
+                    || args.len() != 1
+                    || args.type_at(0) != target
+                    || types.names.contains_key(&def.did())
+                    || types
+                        .views
+                        .get(&def.did())
+                        .is_some_and(|view| view.fields.contains_key(&slot.name))
                 {
-                    ()
+                    return None;
                 }
-                _ => return None,
+                match instance.def {
+                    ty::InstanceKind::Virtual(..) if dynamic(target) == Some(tr) => (),
+                    ty::InstanceKind::Item(id)
+                        if target.ty_adt_def().is_some() && !track_caller(tcx, id) =>
+                    {
+                        ()
+                    }
+                    _ => return None,
+                }
+            } else {
+                // A partial snapshot cannot supply an opaque argument. Keep
+                // every borrowed record live for this synchronous invocation.
+                if !opaque
+                    || !args.is_empty()
+                    || !tcx.visibility(method).is_public()
+                    || !matches!(instance.def,ty::InstanceKind::Item(id) if id == method)
+                    || !matches!(target.kind(),ty::Adt(adt, a) if adt.is_struct() && a.is_empty())
+                    || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != target
+                {
+                    return None;
+                }
             }
             let sig = tcx.instantiate_bound_regions_with_erased(
                 tcx.fn_sig(method)
@@ -169,16 +226,28 @@ impl FieldDispatch {
             let mut arguments = Vec::new();
             for (operand, &input) in operands.iter().zip(inputs) {
                 let index = parameter(body, operand)?;
-                if index == 0
-                    || !scalar(input)
-                    || check.expr_ty(operand) != input
-                    || !check.expr_adjustments(operand).is_empty()
-                {
+                if index == 0 || erase(check.expr_ty(operand)) != erase(input) {
+                    return None;
+                }
+                if let ty::Ref(region, _, _) = *input.kind() {
+                    if region.is_static()
+                        || arguments.contains(&index)
+                        || !borrowed.iter().any(|loan| loan.index == index)
+                        || !builtin_reborrow(check.expr_adjustments(operand))
+                        || erase(check.expr_ty_adjusted(operand)) != erase(input)
+                    {
+                        return None;
+                    }
+                } else if !scalar(input) || !check.expr_adjustments(operand).is_empty() {
                     return None;
                 }
                 arguments.push(index);
             }
+            if borrowed.iter().any(|loan| !arguments.contains(&loan.index)) {
+                return None;
+            }
             return Some(Self {
+                borrowed,
                 owner: def.did(),
                 field: slot.did,
                 method,
@@ -190,8 +259,18 @@ impl FieldDispatch {
         None
     }
 
+    pub(crate) fn argument(&self, types: &Types<'_>, index: usize) -> Option<(String, bool)> {
+        let loan = self.borrowed.iter().find(|loan| loan.index == index)?;
+        let mode = if loan.mode.is_mut() { "Mut" } else { "Shared" };
+        let name = format!("BaArgument{mode}{}", identity(loan.record));
+        Some((Self::token(types, name), loan.mode.is_mut()))
+    }
+
     pub(crate) fn input(&self, types: &Types<'_>) -> String {
-        let name = format!("BaTraitHolder{}", identity(self.owner));
+        Self::token(types, format!("BaTraitHolder{}", identity(self.owner)))
+    }
+
+    fn token(types: &Types<'_>, name: String) -> String {
         types
             .witness_declarations
             .borrow_mut()
@@ -201,7 +280,8 @@ impl FieldDispatch {
     }
 
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
-        self.field == next.field
+        self.borrowed == next.borrowed
+            && self.field == next.field
             && self.method == next.method
             && args
                 .first()
@@ -220,20 +300,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let function = &self.program.functions[&self.key];
         let mode = if proof.exclusive { "Mut" } else { "Shared" };
-        let principal = self
-            .tcx
-            .trait_of_assoc(proof.method)
-            .ok_or("missing trait")?;
-        let lease = format!("BaTrait{mode}{}", identity(principal));
-        let project = format!("BaProject{mode}{}", identity(proof.field));
-        let dispatch = format!("BaTraitMethod{}", identity(proof.method));
+        let (lease, project, dispatch) =
+            if let Some(principal) = self.tcx.trait_of_assoc(proof.method) {
+                (
+                    format!("BaTrait{mode}{}", identity(principal)),
+                    format!("BaProject{mode}{}", identity(proof.field)),
+                    format!("BaTraitMethod{}", identity(proof.method)),
+                )
+            } else {
+                let target = self
+                    .tcx
+                    .impl_of_assoc(proof.method)
+                    .ok_or("missing inherent impl")?;
+                (
+                    format!("BaObject{mode}{}", identity(target)),
+                    format!(
+                        "BaReborrow{mode}{}Via{}",
+                        identity(proof.field),
+                        identity(target)
+                    ),
+                    format!("BaObjectMethod{}", identity(proof.method)),
+                )
+            };
         let loan = self.unique_local("baLoan".into());
         let mut args = vec![format!("move {loan}")];
         let mut params = vec![format!("move loan: {lease}")];
         for (i, &index) in proof.arguments.iter().enumerate() {
             let (name, ty) = &function.params[index];
-            args.push(name.clone());
-            params.push(format!("arg{i}: {ty}"));
+            let mode = if function.effects.mutable.contains(&index) {
+                "mut "
+            } else {
+                ""
+            };
+            args.push(format!("{mode}{name}"));
+            params.push(format!("{mode}arg{i}: {ty}"));
         }
         let field = self.tcx.def_path_str(proof.field);
         let method = self.tcx.def_path_str(proof.method);

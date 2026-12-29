@@ -1678,6 +1678,159 @@ pub fn shared_write(token: u64, mode: i32) {{
         self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
                             ["shared_write", "start_write", "finish_write"])
 
+    def test_borrowed_field_arguments(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Element {
+    bytes: Handle,
+    clicks: Cell<i32>,
+}
+pub struct Context {
+    bytes: Handle,
+    calls: u32,
+}
+pub struct Handler {
+    enabled: Cell<bool>,
+    history: Handle,
+}
+pub struct Panel {
+    left: Handler,
+    right: Handler,
+}
+impl Handler {
+    pub fn event(&self, el: &Element, ctx: &mut Context, n: i32) -> bool {
+        if !self.enabled.get() {
+            return false;
+        }
+        ctx.calls += 1;
+        ctx.bytes.borrow_mut().extend(n.to_le_bytes());
+        let mut trace = self.history.borrow_mut();
+        trace.push(17);
+        el.bytes.borrow_mut().push(254);
+        el.clicks.set(el.clicks.get() + 1);
+        assert!(n != 13);
+        n < 0
+    }
+    #[track_caller]
+    pub fn tracked(&self, ctx: &mut Context) -> bool {
+        ctx.calls > 0
+    }
+    pub fn take<'a>(&self, ctx: &'a mut Context) -> &'a mut Handle {
+        &mut ctx.bytes
+    }
+}
+pub fn event<T: Copy>(s: &Panel, el: &Element, ctx: &mut Context, n: i32, _tag: T) -> bool {
+    s.left.event(el, ctx, n)
+}
+pub fn other(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    s.right.event(el, ctx, n)
+}
+pub fn middle(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    event(s, el, ctx, n, 3u8)
+}
+pub fn outer(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    middle(s, el, ctx, n)
+}
+pub fn wrong(_s: &Panel, s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    middle(s, el, ctx, n)
+}
+pub fn tracked(s: &Panel, ctx: &mut Context) -> bool {
+    s.left.tracked(ctx)
+}
+pub fn extra(s: &Panel, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    ctx.calls += 1;
+    s.left.event(el, ctx, n)
+}
+pub fn effect(s: &Panel, el: &Element, ctx: &mut Context) -> bool {
+    s.left.event(el, ctx, el.clicks.replace(2))
+}
+pub fn take<'a>(s: &Panel, ctx: &'a mut Context) -> &'a mut Handle {
+    s.left.take(ctx)
+}
+pub struct Proxy(Handler);
+impl std::ops::Deref for Proxy {
+    type Target = Handler;
+    fn deref(&self) -> &Handler {
+        panic!("deref")
+    }
+}
+pub struct Other {
+    proxy: Proxy,
+}
+pub fn custom(s: &Other, el: &Element, ctx: &mut Context, n: i32) -> bool {
+    s.proxy.event(el, ctx, n)
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("event", "other", "middle", "outer"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [2])
+        for name in ("wrong", "tracked", "extra", "effect", "take", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "event"]
+        self.assertIsNone(instance["todo"])
+        self.assertEqual(instance["needs"], functions["outer"]["needs"])
+        code = (self.port / "port.blood").read_text()
+        panel, element, context = re.search(
+            r"fn middle\(s: (\w+), el: (BaArgumentShared\w+), mut ctx: (BaArgumentMut\w+)",
+            code).groups()
+        lease, = re.findall(r"pub linear struct (BaObjectShared\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select(token: u64, slot: i32) -> u64 = "select_handler"
+    fn call(ticket: u64, el: u64, ctx: u64, n: i32) -> i32 = "call_handler"
+}
+"""]
+        methods = set()
+        for i, name in enumerate(("event", "other")):
+            method, project = sorted(functions[name]["needs"])
+            methods.add(method)
+            field = ("left", "right")[i]
+            self.assertIn(f"service {project} {{\n    // Reborrow Panel::{field} ", code)
+            bridge.append(f"""
+layer Field{i}: {project} needs {{ Host }} {{
+    fn borrow(token: u64) -> {lease} {{
+        {lease} {{ ticket: Host.select(token, {i}) }}
+    }}
+}}""")
+        method, = methods
+        bridge.append(f"""
+layer Invoke: {method} needs {{ Host }} {{
+    fn invoke(move loan: {lease}, arg0: {element}, mut arg1: {context}, arg2: i32) -> bool {{
+        let {lease} {{ ticket: ticket }} = move loan
+        let result = Host.call(ticket, arg0.token, arg1.token, arg2)
+        assert result >= 0
+        result != 0
+    }}
+}}
+@export("relay_event")
+pub fn relay_event(token: u64, el: u64, ctx: u64, mode: i32, n: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Field0, Field1, Invoke }} {{
+            let p = {panel} {{ token: token }}
+            let e = {element} {{ token: el }}
+            let c = {context} {{ token: ctx }}
+            let result = if mode == 0 {{ event<u8>(p, e, mut c, n, move 3u8) }}
+                else if mode == 1 {{ {instance["name"]}(p, e, mut c, n, 3u8) }}
+                else if mode == 2 {{ middle(p, e, mut c, n) }}
+                else if mode == 3 {{ outer(p, e, mut c, n) }}
+                else {{ other(p, e, mut c, n) }}
+            assert c.token == ctx
+            if result {{ 1 }} else {{ 0 }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "borrowed_arguments_host.rs",
+                            ["relay_event", "select_handler", "call_handler"])
+
     def test_field_dispatch(self):
         source = r"""
 #![allow(dead_code)]
