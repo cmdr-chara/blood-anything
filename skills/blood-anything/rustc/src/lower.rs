@@ -11641,6 +11641,9 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if let Some(code) = self.deferred_block(b)? {
+            return Ok(code);
+        }
         let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr
             && !self.terminated_blocks.contains(&b.hir_id)

@@ -5280,6 +5280,11 @@ pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
 #![allow(dead_code)]
 use std::cell::{Cell, RefCell};
 pub trait Target {
+    fn send(&mut self, name: &str, n: i32, data: &[u8]) -> Result<(), u8>;
+    fn change(&mut self, data: &mut [u8]) -> Result<i32, u8>;
+    fn fixed(&mut self, data: &[u8; 3]) -> Result<i32, u8>;
+    fn bytes(&mut self, data: &[u8]);
+    fn close(&mut self);
     fn put(&mut self, key: i32, value: u8) -> Result<(), u8>;
     fn mark(&mut self, key: i32) -> Result<i32, u8>;
 }
@@ -5390,12 +5395,89 @@ fn prepend(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Resul
 pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
     prepend(move |t| t.put(n, v))
 }
+
+pub fn send(name: &str, n: i32, data: &[u8]) -> Result<(), u8> {
+    let (name, data) = (name.to_string(), data.to_vec());
+    enqueue(move |t| t.send(&name, n, &data))
+}
+pub fn change(data: &mut [u8]) -> Result<i32, u8> {
+    let mut data = data.to_vec();
+    wrap(move |t| t.change(&mut data))
+}
+pub fn fixed(data: &[u8; 3]) -> Result<i32, u8> {
+    let data = *data;
+    wrap(move |t| t.fixed(&data))
+}
+pub fn bytes(data: &[u8]) {
+    let data = data.to_vec();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn close() {
+    let _ = enqueue(|t| { t.close(); Ok(()) });
+}
+
+pub fn borrowed_view(data: &'static [u8]) {
+    let _ = enqueue(move |t| { t.bytes(data); Ok(()) });
+}
+pub fn edited(data: &[u8]) {
+    let mut data = data.to_vec();
+    data.reverse();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn reversed_order(data: &[u8], text: &str, n: i32) -> Result<(), u8> {
+    let data = data.to_vec();
+    let text = text.to_string();
+    enqueue(move |t| t.send(&text, n, &data))
+}
+pub fn observed(data: &[u8]) {
+    let data = { FAIL.set(true); data.to_vec() };
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub struct Source(Vec<u8>);
+impl Source {
+    fn to_vec(&self) -> Vec<u8> { self.0.iter().rev().copied().collect() }
+}
+pub fn custom(source: &Source) {
+    let data = source.to_vec();
+    let _ = enqueue(move |t| { t.bytes(&data); Ok(()) });
+}
+pub fn trailing() {
+    let _ = enqueue(|t| { t.close(); FAIL.set(true); Ok(()) });
+}
+pub fn computed_ok() {
+    let _ = enqueue(|t| { t.close(); ({ FAIL.set(true); Ok })(()) });
+}
+fn conditional(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            if !FAIL.get() { let _ = f(t); }
+        }))
+    });
+    Ok(())
+}
+pub fn sometimes(n: i32, byte: u8) -> Result<(), u8> {
+    conditional(move |t| t.put(n, byte))
+}
+fn twice(f: impl FnOnce(&mut dyn Target) -> Result<(), u8> + Copy + 'static) -> Result<(), u8> {
+    JOBS.with(|q| {
+        q.borrow_mut().push(Box::new(move |t| {
+            if f(t).is_ok() { let _ = f(t); }
+        }))
+    });
+    Ok(())
+}
+pub fn multiple(n: i32, byte: u8) -> Result<(), u8> {
+    twice(move |t| t.put(n, byte))
+}
 """
         report = self.translate(source)
         functions = {f["name"]: f for f in report["functions"]}
         for name in ("schedule", "inner", "outer", "mark", "checked"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
+        for name in ("send", "change", "fixed", "bytes", "close"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("multiple", "sometimes", "computed_ok", "borrowed_view", "edited", "reversed_order", "observed", "custom", "trailing",
+                     "arithmetic", "before", "borrowed", "located", "exposed", "extra", "reversed"):
             self.assertTrue(functions[name]["todo"], name)
         instance, = [f for f in report["instances"] if f["rust"] == "schedule"]
         self.assertIsNone(instance["todo"])
@@ -5412,6 +5494,7 @@ pub fn reversed(n: i32, v: u8) -> Result<(), u8> {
 namespace baport
 extern service Host {
     fn send(mode: i32, key: i32, data: u8) -> bool = "submit_job"
+    fn copy(mode: i32, key: i32, a: u8, b: u8, c: u8) -> bool = "submit_copy"
 }
 layer Put: PUT_SERVICE needs { Host } {
     fn enqueue(arg0: i32, arg1: u8) -> bool { Host.send(0, arg0, arg1) }
@@ -5419,10 +5502,30 @@ layer Put: PUT_SERVICE needs { Host } {
 layer Mark: MARK_SERVICE needs { Host } {
     fn enqueue(arg0: i32) -> bool { Host.send(1, arg0, 0u8) }
 }
+layer SendJob: SEND_SERVICE needs { Host } {
+    fn enqueue(arg0: str, arg1: i32, arg2: [u8]) -> bool {
+        assert arg0 == "界\u{0}é"
+        assert arg2.len() == 3
+        Host.copy(6, arg1, arg2[0], arg2[1], arg2[2])
+    }
+}
+layer ChangeJob: CHANGE_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8]) -> bool { Host.copy(7, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer FixedJob: FIXED_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8; 3]) -> bool { Host.copy(8, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer BytesJob: BYTES_SERVICE needs { Host } {
+    fn enqueue(arg0: [u8]) -> bool { Host.copy(9, 0, arg0[0], arg0[1], arg0[2]) }
+}
+layer CloseJob: CLOSE_SERVICE needs { Host } {
+    fn enqueue() -> bool { Host.copy(10, 0, 0u8, 0u8, 0u8) }
+}
 @export("queue_job")
 pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
     provide { Host } {
-        provide { Put, Mark } {
+        provide { Put, Mark, SendJob, ChangeJob, FixedJob, BytesJob, CloseJob } {
+            let data: [u8; 3] = [17u8, 0u8, 235u8]
             let result: i32 = if mode == 0 {
                 schedule<u8>(255u8, n, move 1u8) catch { BaError0 { value: e } => { return e.to_i32() } }
                 0
@@ -5437,9 +5540,24 @@ pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
                 0
             } else if mode == 4 {
                 mark(n) catch { BaError0 { value: e } => e.to_i32() }
-            } else {
+            } else if mode == 5 {
                 checked(n) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 6 {
+                send("界\u{0}é", n, data) catch { BaError0 { value: e } => { return e.to_i32() } }
+                0
+            } else if mode == 7 {
+                change(mut data) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 8 {
+                fixed(data) catch { BaError0 { value: e } => e.to_i32() }
+            } else if mode == 9 {
+                bytes(data)
+                0
+            } else {
+                close()
+                0
             }
+            assert data[0] == 17u8
+            data[0] = 99u8
             assert fail == 0i32
             result
         }
@@ -5448,7 +5566,10 @@ pub fn queue_job(mode: i32, n: i32, fail: i32) -> i32 {
 """
         bridge = bridge.replace("PUT_SERVICE", put).replace("MARK_SERVICE", mark)
         bridge = bridge.replace("SPECIAL", instance["name"])
-        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job"])
+        for name in ("send", "change", "fixed", "bytes", "close"):
+            service, = functions[name]["needs"]
+            bridge = bridge.replace(name.upper() + "_SERVICE", service)
+        self.run_owner_host(source, bridge, "deferred_host.rs", ["queue_job", "submit_job", "submit_copy"])
 
     def test_one_shot_thread_adapters(self):
         source = r"""
