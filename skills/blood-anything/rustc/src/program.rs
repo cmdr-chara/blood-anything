@@ -12024,22 +12024,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         }
                     }
                 }
-                // The witness must match the trait declaration exactly, and
-                // the declaration is generated from use — read its method
-                // signatures back instead of guessing shapes.
+                // The witness must match the trait declaration exactly. The
+                // declaration text is generated from the typed operations
+                // recorded during lowering — read those structures directly
+                // instead of scanning any emitted text.
                 let mut declared: Vec<(String, String)> = Vec::new();
-                for definition in definitions.iter() {
-                    if let Some(start) = definition.find("trait BaTrait_std_hash_Hasher {") {
-                        for line in definition[start..].lines() {
-                            let line = line.trim();
-                            if line.starts_with("fn ") {
-                                if let Some(open) = line.find('(') {
-                                    let name = line[3..open].trim().to_string();
-                                    declared.push((name, line.to_string()));
-                                }
-                            }
-                        }
-                        break;
+                let mut seen = std::collections::HashSet::new();
+                for op in program
+                    .functions
+                    .values()
+                    .flat_map(|f| f.operations.iter())
+                    .filter(|op| op.owner == hasher_trait)
+                {
+                    let method = tcx.item_name(op.method).as_str().to_string();
+                    if seen.insert(method.clone()) {
+                        declared.push((method, op.declaration.clone()));
                     }
                 }
                 let mut user_methods = Vec::new();
@@ -12053,20 +12052,28 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         }
                     } else if method_name.starts_with("write_u") && bodies.contains_key("write") {
                         // Pinned core default: native-endian bytes through
-                        // the user's write. Blood is little-endian in the
-                        // pinned target semantics.
+                        // the user's write — the same decomposition the
+                        // baSipWriteU32 helper uses. write_u8 degenerates to
+                        // the single byte. The pinned target is
+                        // little-endian, matching to_ne_bytes.
                         let width: u32 = method_name.trim_start_matches("write_u").parse().unwrap_or(8);
                         let count = width / 8;
-                        let bytes: Vec<String> = (0..count)
-                            .map(|i| format!("(move arg1).to_u64() >> {}u64", i * 8))
-                            .collect();
-                        let _ = bytes;
-                        // Byte decomposition needs shifts and conversions the
-                        // blood surface expresses awkwardly inline; without a
-                        // verified shape the honest outcome is no emission —
-                        // the missing method then fails the checker as a
-                        // conservative refusal.
-                        continue;
+                        let write_target = bodies.get("write").unwrap();
+                        let bytes: Vec<String> = if count == 1 {
+                            vec!["arg1".to_string()]
+                        } else {
+                            (0..count)
+                                .map(|i| {
+                                    if i == 0 {
+                                        format!("(arg1 & 0xffu{width}).to_u8()")
+                                    } else {
+                                        format!("((arg1 >> {}u{width}) & 0xffu{width}).to_u8()", i * 8)
+                                    }
+                                })
+                                .collect()
+                        };
+                        let arr = bytes.join(", ");
+                        format!("{write_target}(mut arg0, [{arr}])")
                     } else {
                         continue;
                     };
