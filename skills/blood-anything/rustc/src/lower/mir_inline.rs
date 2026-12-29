@@ -3279,6 +3279,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 };
                                 let map_wrapper = map_fnptr
                                     .and_then(|fp| self.lower.program.types.map_fnptr_wrapper(fp));
+                                let vec_iter_inner = match dest_ty.kind() {
+                                    ty::Adt(_, map_args)
+                                        if crate::types::std_iter_adaptor(self.tcx(), dest_ty) == Some("map") =>
+                                    {
+                                        self.lower.program.types.vec_into_iter(map_args.type_at(0))
+                                    }
+                                    _ => false,
+                                };
                                 let mut fields = Vec::new();
                                 for (field, value) in variant_def
                                     .fields
@@ -3295,10 +3303,47 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     // wrapper struct in every signature, so the
                                     // construction wraps the fn pointer value in
                                     // the same nominal struct.
+                                    // rustc types the aggregate fields: the
+                                    // closure value must itself be the exact fn
+                                    // pointer of the map instantiation, and the
+                                    // iter operand the genuine vec::IntoIter —
+                                    // anything else is an honest failure rather
+                                    // than a silent reinterpretation.
+                                    let operand_fnptr = matches!(value.ty.kind(), ty::FnPtr(..));
+                                    let operand_vec_into_iter =
+                                        self.lower.program.types.vec_into_iter(value.ty);
                                     let text = if field.name.as_str() == "f"
                                         && let Some(wrapper) = &map_wrapper
                                     {
+                                        if !operand_fnptr {
+                                            return Err("map closure field is not the fn pointer".into());
+                                        }
                                         format!("{wrapper} {{ f: {text} }}")
+                                    } else if field.name.as_str() == "iter" && vec_iter_inner {
+                                        if !operand_vec_into_iter {
+                                            return Err("map iter field is not vec::IntoIter".into());
+                                        }
+                                        // The erased representation of a vec
+                                        // IntoIter value crossing a construction
+                                        // is the owned vector of exactly its
+                                        // remaining elements, so the nominal
+                                        // cursor starts at position zero with
+                                        // the whole vector as its data. A
+                                        // machine-cursor shape can never reach
+                                        // this point: it is not representable as
+                                        // the erased vector and fails earlier.
+                                        let element = match dest_ty.kind() {
+                                            ty::Adt(_, map_args) => match map_args.type_at(0).kind() {
+                                                ty::Adt(_, inner_args) => self.lower.ty(inner_args.type_at(0)).ok(),
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        };
+                                        if let Some(element) = element {
+                                            format!("BaVecIter<{element}> {{ data: {text}, pos: 0u64 }}")
+                                        } else {
+                                            return Err("map vec cursor element".into());
+                                        }
                                     } else {
                                         text
                                     };

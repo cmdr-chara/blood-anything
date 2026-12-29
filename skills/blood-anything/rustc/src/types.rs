@@ -2932,6 +2932,31 @@ impl<'tcx> Types<'tcx> {
                                 continue;
                             }
                         }
+                        // The inner iterator of a map type that is a vec
+                        // IntoIter renders as the nominal cursor struct: a
+                        // plain Vec rendering could never receive an Iterator
+                        // witness row without indiscriminately covering every
+                        // vector in the port. Only translator-emitted witness
+                        // code ever constructs the cursor, and only where
+                        // rustc's own typing proves the value is a genuine
+                        // vec::IntoIter.
+                        if map_adapter && type_index == 1 && self.vec_into_iter(arg) {
+                            if let Ok(element) = self.blood(
+                                match arg.kind() {
+                                    ty::Adt(_, inner_args) => inner_args.type_at(0),
+                                    _ => arg,
+                                },
+                            ) {
+                                self.witness_declarations
+                                    .borrow_mut()
+                                    .entry("BaVecIter".to_string())
+                                    .or_insert_with(|| {
+                                        "pub struct BaVecIter<T> { data: Vec<T>, pos: u64 }".into()
+                                    });
+                                params.push(format!("BaVecIter<{element}>"));
+                                continue;
+                            }
+                        }
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
                             if self.slice_iter_element(arg).is_some() {
                                 params.push(self.blood(arg)?);
@@ -3114,17 +3139,30 @@ impl<'tcx> Types<'tcx> {
     // can escape through the call. Anything else stays a plain fn type and
     // the witness synthesis refuses it honestly downstream.
     pub fn map_fnptr_wrapper(&self, ty: Ty<'tcx>) -> Option<String> {
-        let ty::FnPtr(sig_tys, _) = ty.kind() else {
+        let ty::FnPtr(sig_tys, header) = ty.kind() else {
             return None;
         };
+        // Only an ordinary safe Rust function pointer: an unsafe or
+        // variadic callee, or one using a non-Rust ABI, has calling
+        // semantics the blood fn value cannot reproduce.
+        if header.safety().is_unsafe() || header.c_variadic() {
+            return None;
+        }
+        if header.abi() != rustc_abi::ExternAbi::Rust {
+            return None;
+        }
         let sig = sig_tys.skip_binder();
         let [input] = sig.inputs() else {
             return None;
         };
-        if input.is_ref() || sig.output().is_ref() {
-            return None;
-        }
-        if !self.is_copy(*input) || !self.is_copy(sig.output()) {
+        // Concrete scalars only: primitives carry no references and no type
+        // parameters, so the wrapper declaration is a closed global shape.
+        // Wide integers are excluded because their blood rendering is a
+        // pair, which the scalar witness arithmetic cannot use directly.
+        let scalar = |ty: Ty<'tcx>| {
+            ty.is_primitive() && !crate::types::wide_int(ty) && !ty.has_non_region_param()
+        };
+        if !scalar(*input) || !scalar(sig.output()) {
             return None;
         }
         let input_text = self.blood(*input).ok()?;
@@ -3138,10 +3176,19 @@ impl<'tcx> Types<'tcx> {
         let declaration = format!(
             "@derive(Copy)\npub struct {name} {{ f: fn({input_text}) -> {output_text} }}"
         );
-        self.witness_declarations
-            .borrow_mut()
-            .entry(name.clone())
-            .or_insert(declaration);
+        // The name is a deterministic function of the scalar signature, so
+        // a repeat entry must be the identical declaration; anything else is
+        // a genuine collision and the type stays unwrapped downstream.
+        match self.witness_declarations.borrow_mut().entry(name.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(declaration);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                if entry.get() != &declaration {
+                    return None;
+                }
+            }
+        }
         Some(name)
     }
 
