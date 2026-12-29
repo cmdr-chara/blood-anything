@@ -759,7 +759,7 @@ impl<'tcx> Types<'tcx> {
         Some((receiver, cell.name))
     }
 
-    fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub(crate) fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = *ty.kind() else {
             return None;
         };

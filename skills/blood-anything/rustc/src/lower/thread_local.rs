@@ -111,10 +111,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
-            && let Some(operation) = self.guard_operation(args.type_at(0), callback)
+            && let Some((operation, field)) = self.guard_operation(args.type_at(0), callback)
         {
-            // One provider per LocalKey. Keep the guard alive across the
-            // operation, including drops that can re-enter the key.
+            // Providers for sibling fields share their original key's
+            // borrow state. Keep the guard alive across reentrant drops.
             let collection = "fn len() -> u64;\n    fn clear();";
             let (kind, methods) = match operation {
                 GuardOp::Clear | GuardOp::Len | GuardOp::Empty =>
@@ -131,7 +131,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ))
                 }
             };
-            let service = format!("BaThread{kind}{}", key.index.as_u32());
+            let mut service = format!("BaThread{kind}{}", key.index.as_u32());
+            if let Some(index) = field {
+                service.push_str(&format!("At{index}"));
+            }
             if self.unique_local(service.clone()) != service {
                 return Err("thread-local service name collision".into());
             }
@@ -466,15 +469,49 @@ impl<'tcx> Lower<'_, 'tcx> {
     // payload. A wrapper's Deref or a trait of the same name can run code.
     fn guard_operation(
         &self,
-        cell: Ty<'tcx>,
+        key_ty: Ty<'tcx>,
         callback: &'tcx Expr<'tcx>,
-    ) -> Option<GuardOp<'tcx>> {
+    ) -> Option<(GuardOp<'tcx>, Option<usize>)> {
         let tcx = self.tcx;
+        let E::Closure(closure) = callback.kind else { return None };
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
+            return None;
+        };
+        // Either borrow a field of the key (possibly behind Rc), or access
+        // a field under the guard. The provider holds the original guard
+        // through the operation, including any reentrant element drops.
+        let mut cell = key_ty;
+        let mut cell_field = None;
+        let mut payload_field = None;
+        if let E::MethodCall(_, target, [], _) = body.value.kind {
+            match target.kind {
+                E::MethodCall(_, receiver, [], _) if let E::Field(base, _) = receiver.kind => {
+                    let owner = self.program.types.rc_target(key_ty).unwrap_or(key_ty);
+                    if self.check.expr_ty_adjusted(base) != owner {
+                        return None;
+                    }
+                    cell = self.check.expr_ty(receiver);
+                    cell_field = Some((base, receiver));
+                }
+                E::Field(base, _) => {
+                    payload_field = Some((base, target));
+                }
+                _ => {}
+            }
+        }
         let ty::Adt(def, params) = *cell.kind() else { return None };
         if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
             return None;
         }
-        let ty::Adt(payload, args) = *params.type_at(0).kind() else { return None };
+        let inner = params.type_at(0);
+        let collection = match payload_field {
+            Some((guard, target)) if self.check.expr_ty_adjusted(guard) == inner => self.check.expr_ty(target),
+            Some(_) => return None,
+            None => inner,
+        };
+        let ty::Adt(payload, args) = *collection.kind() else { return None };
         let vector = tcx.is_diagnostic_item(sym::Vec, payload.did())
             && self.program.types.global_allocator(args)
             && (self.cell_payload(args.type_at(0))
@@ -489,14 +526,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        let E::Closure(closure) = callback.kind else { return None };
-        let body = tcx.hir_body(closure.body);
-        let [param] = body.params else { return None };
-        let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
-            return None;
-        };
         let guard = match body.value.kind {
-            E::MethodCall(_, guard, [], _) => guard,
+            E::MethodCall(_, guard, [], _) => payload_field.map_or(guard, |(base, _)| base),
             E::MethodCall(_, guard, [_], _) if text_set => guard,
             E::MethodCall(_, guard, [value], _) if vector
                 && self.check.expr_ty(value) == args.type_at(0)
@@ -520,6 +551,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return None,
         };
         let E::MethodCall(_, receiver, [], _) = guard.kind else { return None };
+        let receiver = cell_field.map_or(receiver, |(base, _)| base);
         let E::Path(ref path) = receiver.kind else { return None };
         if self.check.qpath_res(path, receiver.hir_id) != Res::Local(handle) {
             return None;
@@ -533,10 +565,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let access = inherent(guard, def)?;
         if matches!(body.value.kind, E::Call(..)) {
-            return (access.as_str() == "borrow_mut").then_some(GuardOp::Take(args.type_at(0)));
+            return (access.as_str() == "borrow_mut").then_some((GuardOp::Take(args.type_at(0)), None));
         }
         if matches!(body.value.kind, E::Assign(..)) {
-            return (access.as_str() == "borrow_mut").then_some(GuardOp::Reset);
+            return (access.as_str() == "borrow_mut").then_some((GuardOp::Reset, None));
         }
         let method = inherent(body.value, payload)?;
         if let E::MethodCall(_, _, [value], _) = body.value.kind {
@@ -558,11 +590,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                             "std::string::ToString::to_string" | "alloc::string::ToString::to_string")
                         => Some(GuardOp::InsertText(input)),
                     _ => None,
-                };
+                }.map(|op| (op, None));
             }
             return (access.as_str() == "borrow_mut" && method.as_str() == "push")
-                .then_some(GuardOp::Push(args.type_at(0), value));
+                .then_some((GuardOp::Push(args.type_at(0), value), None));
         }
+        let field = cell_field.or(payload_field)
+            .map(|(_, expr)| self.check.field_index(expr.hir_id).as_usize());
         match (access.as_str(), method.as_str(), optional) {
             ("borrow_mut", "clear", false) => Some(GuardOp::Clear),
             ("borrow", "len", false) => Some(GuardOp::Len),
@@ -570,7 +604,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("borrow", "is_some", true) => Some(GuardOp::Some),
             ("borrow", "is_none", true) => Some(GuardOp::None),
             _ => None,
-        }
+        }.map(|op| (op, field))
     }
 
     // The provider accesses the real key with borrow() for get and

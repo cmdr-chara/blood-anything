@@ -682,6 +682,83 @@ test "drain and reuse" {
         )
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_projected_collection_guards(self):
+        source = r"""
+use std::{cell::RefCell, rc::Rc};
+struct Lists { first: RefCell<Vec<i32>>, second: RefCell<Vec<i32>> }
+struct Queue { items: Vec<i32> }
+struct Wrapper(Lists);
+impl std::ops::Deref for Wrapper {
+    type Target = Lists;
+    fn deref(&self) -> &Lists { panic!("custom deref") }
+}
+thread_local! {
+    static LISTS: Rc<Lists> = Rc::new(Lists {
+        first: RefCell::new(vec![1, 2]), second: RefCell::new(vec![3]),
+    });
+    static QUEUE: RefCell<Queue> = RefCell::new(Queue { items: vec![4, 5, 6] });
+    static OTHER: Wrapper = unreachable!();
+}
+pub fn count() -> usize { LISTS.with(|l| l.first.borrow().len()) }
+pub fn sibling() -> usize { LISTS.with(|l| l.second.borrow().len()) }
+pub fn clear_first() { LISTS.with(|l| l.first.borrow_mut().clear()) }
+pub fn clear_queue() { QUEUE.with(|q| q.borrow_mut().items.clear()) }
+pub fn empty() -> bool { QUEUE.with(|q| q.borrow().items.is_empty()) }
+pub fn foreign() { OTHER.with(|l| l.first.borrow_mut().clear()) }
+pub fn captured() { LISTS.with(|l| LISTS.with(|_| l.first.borrow_mut().clear())) }
+pub fn exclusive() -> usize { QUEUE.with(|q| q.borrow_mut().items.len()) }
+"""
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"foreign", "captured", "exclusive"} <= blocked, blocked)
+        code = (self.port / "port.blood").read_text()
+        services = dict(re.findall(
+            r"fn (\w+)\(.*?needs \{ (BaThreadCollection\d+At\d+) \}", code))
+        self.assertEqual(services["count"], services["clear_first"])
+        self.assertEqual(services["empty"], services["clear_queue"])
+        self.assertEqual(len({services[k] for k in ("count", "sibling", "empty")}), 3)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    let alias = LISTS.with(Rc::clone);
+    let guard = alias.second.borrow();
+    for i in 0..3 {
+        println!("        assert count() == {}u64", alias.first.borrow().len());
+        println!("        assert sibling() == {}u64", guard.len());
+        println!("        assert empty() == {}", empty());
+        if i == 0 {
+            clear_first();
+            println!("        clear_first()");
+        } else {
+            clear_queue();
+            println!("        clear_queue()");
+        }
+    }
+    let _conflict = alias.first.borrow();
+    assert!(std::panic::catch_unwind(clear_first).is_err());
+}
+""")
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        layers = ["namespace baport"]
+        for name, size in [("count", 2), ("sibling", 1), ("empty", 3)]:
+            layers.append(f"""
+layer List{name}: {services[name]} {{
+    let state: std.sync.Mutex<u64> = std.sync.Mutex.new<u64>({size}u64)
+    fn len() -> u64 {{ state.with(|mut n| n) }}
+    fn clear() {{ state.with(|mut n| {{ n = 0u64 }}) }}
+}}
+""")
+        layers.append('test "independent lists" {\n    provide { Listcount, Listsibling, Listempty } {')
+        (self.port / "lists_test.blood").write_text("\n".join(layers) + "\n" + checks + "    }\n}\n")
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_text_set_guards(self):
         source = r'''
 use std::cell::RefCell;
