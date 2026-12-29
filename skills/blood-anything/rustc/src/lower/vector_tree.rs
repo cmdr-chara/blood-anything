@@ -480,28 +480,27 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A `?` inside an argument evaluation leaves the enclosing block early.
     // The boundary conversion cannot span such an exit because the place
     // would stay emptied while the caller still observes it.
-    // Whether the expression mentions the local at all — reads, writes,
-    // borrows or captures. Closure bodies are included: a capture observes
-    // the same memory whenever the closure later runs.
-    pub(super) fn mentions_local(&self, expr: &Expr<'tcx>, key: hir::HirId) -> bool {
-        struct MentionScan<'r, 't> {
+    // A never-typed expression anywhere in an argument diverges: panic!,
+    // unreachable! or a call to a diverging function. After divergence the
+    // writeback never runs, and whether the emptied state is observable
+    // depends on the host intercepting the panic — unproven, so the
+    // conversion is rejected. Detection is by rustc's never type, not by
+    // any macro or function name.
+    pub(super) fn has_never_expr(&self, expr: &Expr<'tcx>) -> bool {
+        struct NeverScan<'r, 't> {
             check: &'r rustc_middle::ty::TypeckResults<'t>,
-            key: hir::HirId,
             found: bool,
         }
-        impl<'v, 'r, 't> intravisit::Visitor<'v> for MentionScan<'r, 't> {
+        impl<'v, 'r, 't> intravisit::Visitor<'v> for NeverScan<'r, 't> {
             fn visit_expr(&mut self, expr: &'v Expr<'v>) {
-                if let E::Path(ref path) = expr.kind
-                    && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.key)
-                {
+                if self.check.expr_ty_adjusted(expr).is_never() {
                     self.found = true;
                 }
                 intravisit::walk_expr(self, expr);
             }
         }
-        let mut scan = MentionScan {
+        let mut scan = NeverScan {
             check: self.check.raw,
-            key,
             found: false,
         };
         intravisit::Visitor::visit_expr(&mut scan, expr);
