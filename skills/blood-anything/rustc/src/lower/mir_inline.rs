@@ -3310,6 +3310,29 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     // anything else is an honest failure rather
                                     // than a silent reinterpretation.
                                     let operand_fnptr = matches!(value.ty.kind(), ty::FnPtr(..));
+                                    // A stored fn value can only ever be
+                                    // called through witness rows, and those
+                                    // typecheck only for Copy data: extracted
+                                    // fn values on affine input or output are
+                                    // always refused by the blood checker
+                                    // (view_escapes). Refuse the construction
+                                    // honestly instead of emitting blood that
+                                    // can never verify.
+                                    if operand_fnptr
+                                        && let ty::FnPtr(sig_tys, _) = value.ty.kind()
+                                    {
+                                        let sig = sig_tys.skip_binder();
+                                        let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                                        let affine = |ty: Ty<'tcx>| {
+                                            !ty.is_ref()
+                                                && !ty.has_escaping_bound_vars()
+                                                && !ty.has_non_region_param()
+                                                && !self.tcx().type_is_copy_modulo_regions(env, ty)
+                                        };
+                                        if sig.inputs().iter().any(|ty| affine(*ty)) || affine(sig.output()) {
+                                            return Err("stored fn value with affine signature".into());
+                                        }
+                                    }
                                     let operand_vec_into_iter =
                                         self.lower.program.types.vec_into_iter(value.ty);
                                     let text = if field.name.as_str() == "f"
