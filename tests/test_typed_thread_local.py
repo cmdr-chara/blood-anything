@@ -1833,6 +1833,111 @@ pub fn relay(token: u64, mode: i32, x: i32, y: i32) -> i64 {{
         self.run_owner_host(source, "\n".join(bridge), "field_dispatch_host.rs",
                             ["relay", "select_field", "run_field"])
 
+    def test_transfer_guard(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{BorrowError, BorrowMutError, RefCell, Ref, RefMut};
+use std::rc::Rc;
+type Buffer = Rc<RefCell<Vec<u8>>>;
+pub struct Store { pub a: Buffer, pub b: Buffer }
+pub fn loan<T: Copy>(s: &Store, _tag: T) -> Ref<'_, Vec<u8>> { s.a.borrow() }
+pub fn inner(s: &Store) -> Ref<'_, Vec<u8>> { loan(s, 0u8) }
+pub fn outer(s: &Store) -> Ref<'_, Vec<u8>> { inner(s) }
+pub fn write(s: &Store) -> RefMut<'_, Vec<u8>> { s.b.borrow_mut() }
+pub fn read(s: &Store) -> Result<Ref<'_, Vec<u8>>, BorrowError> { s.a.try_borrow() }
+pub fn edit(s: &Store) -> Result<RefMut<'_, Vec<u8>>, BorrowMutError> { s.b.try_borrow_mut() }
+pub fn again(s: &Store) -> Result<RefMut<'_, Vec<u8>>, BorrowMutError> { edit(s) }
+pub fn effect(s: &Store) -> Ref<'_, Vec<u8>> { s.a.borrow_mut().clear(); s.a.borrow() }
+pub fn mapped(s: &Store) -> Ref<'_, [u8]> { Ref::map(s.a.borrow(), |v| &v[..]) }
+pub fn swap<'a>(_s: &Store, t: &'a Store) -> Ref<'a, Vec<u8>> { outer(t) }
+pub fn leaked(s: &Store) -> *const Vec<u8> { &*outer(s) }
+pub fn owns(s: &Store, _v: Vec<u8>) -> Ref<'_, Vec<u8>> { s.a.borrow() }
+pub struct Trick(Buffer);
+impl Trick {
+    fn borrow(&self) -> Ref<'_, Vec<u8>> { panic!("custom") }
+}
+pub struct Proxy(Trick);
+pub fn custom(p: &Proxy) -> Ref<'_, Vec<u8>> { p.0.borrow() }
+pub trait Item {}
+pub struct Dynamic(Rc<RefCell<dyn Item>>);
+pub fn dynamic(p: &Dynamic) -> Ref<'_, dyn Item> { p.0.borrow() }
+pub fn dynamic_mut(p: &Dynamic) -> RefMut<'_, dyn Item> { p.0.borrow_mut() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("loan", "inner", "outer", "write", "read", "edit", "again", "dynamic", "dynamic_mut"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("effect", "mapped", "swap", "leaked", "owns", "custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "loan"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, op: i32) -> u64 = "acquire_guard"
+    fn finish(ticket: u64) = "finish_guard"
+}
+"""]
+        layers = []
+        cases = []
+        for op, name in enumerate(("loan", "write", "read", "edit")):
+            service, = functions[name]["needs"]
+            result = re.search(r"pub service " + service + r" \{[^}]*-> (.*);", code)[1]
+            guard = re.search(r"BaCellGuard\w+", result)[0]
+            layer = f"GuardLayer{op}"
+            layers.append(layer)
+            yes = f".Some(move {guard} {{ ticket: ticket }})"
+            no = ".None"
+            if op >= 2:
+                err = re.search(r"BaCellConflict\w+", result)[0]
+                yes = f".Ok(move {guard} {{ ticket: ticket }})"
+                no = f".Err(move {err} {{ ticket: ticket }})"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn acquire(token: u64) -> {result} {{
+        let ticket = Host.acquire(token, {op})
+        if ticket == 0u64 {{ {no} }} else {{ {yes} }}
+    }}
+    fn release(move guard: {guard}) {{
+        let {guard} {{ ticket: ticket }} = move guard
+        Host.finish(ticket)
+    }}
+}}""")
+            if op < 2:
+                calls = (["loan<u8>(s, move 1u8)", instance["name"] + "(s, 2u8)", "inner(s)", "outer(s)"]
+                         if op == 0 else ["write(s)"])
+                for call in calls:
+                    cases.append(f"{{ {service}.release(move {call}); 1 }}")
+            else:
+                for call in (["read"] if op == 2 else ["edit", "again"]):
+                    cases.append(f"""match move {call}(s) {{
+                .Err(e) => {{ let {err} {{ ticket: failure }} = move e; assert failure == 0u64; 0 }},
+                .Ok(g) => {{ {service}.release(move g); 1 }}
+            }}""")
+        release, = functions["write"]["needs"]
+        cases.append(f"""{{
+            let live = move write(s)
+            assert mode != 8
+            {release}.release(move live)
+            1
+        }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("transfer")
+pub fn transfer(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guard_transfer_host.rs",
+                            ["transfer", "acquire_guard", "finish_guard"])
+
     def test_shared_read(self):
         source = r"""
 #![allow(dead_code)]
@@ -1952,7 +2057,9 @@ fn borrowed<'a>(o:&Borrowed<'a>) -> Rc<&'a str> { o.0.borrow().clone() }
         for name in ("tagged", "middle", "outer", "left", "right", "nested", "read_label", "active",
                      "parent", "link", "link_outer", "group", "count", "present"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("tracked", "side", "leak", "mutate", "switched", "bad",
+        self.assertIsNone(functions["leak"]["todo"])
+        self.assertRegex(functions["leak"]["needs"][0], r"^BaGetCellGuardShared")
+        for name in ("tracked", "side", "mutate", "switched", "bad",
                      "indirect", "custom", "borrowed", "noisy", "custom_field",
                      "tracked_field", "writing"):
             self.assertTrue(functions[name]["todo"], name)

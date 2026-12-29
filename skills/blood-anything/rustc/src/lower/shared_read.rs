@@ -8,9 +8,11 @@ use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 mod projection;
+mod transfer;
 
 #[derive(PartialEq)]
 enum Access {
+    Transfer(transfer::Guard),
     Field(DefId),
     Method(DefId),
     Clone,
@@ -51,14 +53,10 @@ impl<'tcx> SharedRead<'tcx> {
         result: Ty<'tcx>,
     ) -> Option<Self> {
         let tcx = types.tcx;
-        if result.has_non_region_param()
-            || types.borrowed(result)
-            || result
-                .walk()
-                .any(|arg| arg.as_region().is_some_and(|r| !r.is_static()))
-        {
+        if result.has_non_region_param() {
             return None;
         }
+        let mut tied = true;
         let mut seen = HashSet::new();
         let mut forward = None;
         while seen.insert(body.id()) {
@@ -87,6 +85,7 @@ impl<'tcx> SharedRead<'tcx> {
                 return None;
             }
             let tail = direct_tail(body.value)?;
+            tied &= transfer::tied(tcx, body);
             if !super::cell_path::unchanged(tcx, check, tail)
                 || tcx.erase_and_anonymize_regions(check.expr_ty(tail))
                     != tcx.erase_and_anonymize_regions(result)
@@ -113,6 +112,22 @@ impl<'tcx> SharedRead<'tcx> {
                 forward.get_or_insert((id, base.hir_id));
                 body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
                 continue;
+            }
+            if tied && let Some((path, guard)) = transfer::Guard::prove(types, body, tail) {
+                return Some(Self {
+                    path,
+                    access: Access::Transfer(guard),
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
+            }
+            if types.borrowed(result)
+                || result
+                    .walk()
+                    .any(|arg| arg.as_region().is_some_and(|r| !r.is_static()))
+            {
+                return None;
             }
             let guard = match tail.kind {
                 E::Field(guard, _) | E::MethodCall(_, guard, _, _) => guard,
@@ -225,6 +240,7 @@ impl<'tcx> SharedRead<'tcx> {
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         let name = match self.access {
+            Access::Transfer(ref guard) => return guard.output(types, &self.path),
             Access::Projection {
                 field,
                 ticket: true,
@@ -259,6 +275,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let path_id = proof.path.name();
         let (name, description) = match proof.access {
+            Access::Transfer(ref guard) => return guard.lower(self, &proof.path),
             Access::Projection { field, method, .. } => (
                 format!(
                     "BaGuardField{path_id}At{}Via{}",

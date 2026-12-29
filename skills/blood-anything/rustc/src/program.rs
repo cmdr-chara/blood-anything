@@ -4998,6 +4998,7 @@ impl<'tcx> Function<'tcx> {
             return Ok(());
         }
         if let Some(read) = &self.shared_read {
+            self.error_value = result_parts(tcx, output).is_some();
             self.output = read.output(types)?;
             return Ok(());
         }
