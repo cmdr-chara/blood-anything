@@ -15563,6 +15563,16 @@ let {pair} = {value}[{at}].clone()
         } else {
             None
         };
+        // The representation choice belongs to the type as written in the
+        // generic source: a const-generic array field is Vec-represented in
+        // the shared struct, so instance bodies — where the substitution
+        // makes the count concrete — must keep the Vec form with the count
+        // resolved through the substitution. The raw typeck type predates
+        // the instance substitution.
+        let raw_param_len = matches!(
+            self.check.raw.expr_ty(e).kind(),
+            ty::Array(_, raw_len) if matches!(raw_len.kind(), ty::ConstKind::Param(_))
+        );
         let len = crate::types::array_len(self.tcx, len);
         if len.is_none() && symbolic_len.is_none() {
             return Err("array repeat length".into());
@@ -15584,6 +15594,9 @@ let {pair} = {value}[{at}].clone()
         // still evaluates the operand once for a zero-length array.
         let array = if let Some(length) = symbolic_len {
             format!("Vec.filled(BaConst_usize.value<{length}>(), {name})")
+        } else if raw_param_len {
+            let count = len.expect("instance array length");
+            format!("Vec.filled({count}u64, {name})")
         } else if len == Some(0) {
             "[]".into()
         } else if self.program.types.contains_static_text(item) {

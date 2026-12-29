@@ -1669,7 +1669,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if !element.is_primitive() || wide_int(element) {
                     return Err("machine repeat element".into());
                 }
+                let rvalue_ty = value.ty(&self.body.local_decls, self.tcx());
                 let value = self.eval_operand(operand, env)?;
+                // The representation choice belongs to the type as written
+                // in the generic source, not the instance substitution: a
+                // const-generic array field is Vec-represented in the shared
+                // struct, so instance bodies must emit the Vec form too —
+                // with the count resolved through the substitution. Genuinely
+                // fixed arrays keep their literal shape.
+                let original = rvalue_ty;
+                let generic_param_size = matches!(
+                    original.kind(),
+                    ty::Array(_, original_size)
+                        if matches!(original_size.kind(), ty::ConstKind::Param(_))
+                );
                 let text = if let ty::ConstKind::Param(length) = size.kind() {
                     let name = type_param_name(length.name, length.index);
                     format!("Vec.filled(BaConst_usize.value<{name}>(), {})", value.text)
@@ -1678,7 +1691,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .try_to_target_usize(self.tcx())
                         .filter(|&n| n <= 64)
                         .ok_or("machine repeat length")?;
-                    format!("[{}]", vec![value.text; count as usize].join(", "))
+                    if generic_param_size {
+                        format!("Vec.filled({count}u64, {})", value.text)
+                    } else {
+                        format!("[{}]", vec![value.text; count as usize].join(", "))
+                    }
                 };
                 Ok(self.value(text, dest_ty))
             }
