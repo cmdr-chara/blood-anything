@@ -5044,6 +5044,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
+                    if (self.tcx.lang_items().iterator_trait() == Some(owner)
+                        || self.tcx.is_diagnostic_item(sym::IntoIterator, owner))
+                        && self.program.concrete_local_witness_supported(owner, actual)
+                    {
+                        self.concrete_witnesses.push((owner, actual));
+                        continue;
+                    }
                     return Err("standard trait witness".into());
                 }
             }
