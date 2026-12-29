@@ -4787,8 +4787,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         // side is only ever polled through next, so no reduction of it is
         // observable.
         // eq delegates to eq_by internally, so both reroutes of the left
-        // type are observable, and the engine reductions as well.
-        for name in ["try_fold", "try_for_each", "eq_by"] {
+        // type are observable, and the engine reductions as well. ne
+        // delegates to eq, adding one more link to the observable chain.
+        let is_ne = self.tcx.item_name(method).as_str() == "ne";
+        let chain: &[&str] = if is_ne {
+            &["try_fold", "try_for_each", "eq_by", "eq"]
+        } else {
+            &["try_fold", "try_for_each", "eq_by"]
+        };
+        for &name in chain {
             let Some(reduction) = self
                 .tcx
                 .associated_items(iterator)
@@ -4951,12 +4958,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             format!("{x} != {y}")
         };
+        let result = if is_ne { format!("!{acc}") } else { acc.clone() };
         let body = format!(
-            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {comparison} {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
+            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {comparison} {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{result} }}",
             setup = setup.join("\n    ") + "\n    ",
             left_poll = left_poll,
             right_poll = right_poll,
             comparison = comparison,
+            result = result,
         );
         Ok(Some(body))
     }

@@ -2560,7 +2560,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Some(Ok(value));
             }
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
-                && self.tcx.item_name(method).as_str() == "eq"
+                && matches!(self.tcx.item_name(method).as_str(), "eq" | "ne")
                 && args.len() == 1
             {
                 match self.opaque_eq_machine(receiver, &args[0], method) {
