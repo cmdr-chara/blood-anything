@@ -14794,6 +14794,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // A shared read through Index or a getter can compute the owner.
+    // Stabilize its plain data once before dispatching Clone in field
+    // order. Blood's storage snapshot does not invoke the Rust witnesses.
+    fn projected_clone(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if ty.has_non_region_param()
+            || self.program.types.is_partial_view(ty)
+            || !self.program.types.owned_snapshot_data(ty)
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+        {
+            return Ok(None);
+        }
+        let mut place = receiver;
+        while let E::Field(base, _) = place.kind {
+            if !crate::program::builtin_reborrow(self.check.expr_adjustments(base)) {
+                return Ok(None);
+            }
+            place = base;
+        }
+        match place.kind {
+            E::Index(base, ..) if self.local_field_place(base)
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(base)) => {}
+            E::Call(..) | E::MethodCall(..)
+                if matches!(self.check.expr_ty(place).kind(), ty::Ref(_, _, hir::Mutability::Not)) => {}
+            _ => return Ok(None),
+        }
+        let source = self.expr(receiver)?;
+        let owned = self.unique_local("baCloneOwner".into());
+        let rendered = self.ty(ty)?;
+        let cloned = self.structural_witness_clone(owned.clone(), ty, 0)?;
+        Ok(Some(block(&[
+            format!("let {owned}: {rendered} = ({source}).clone()"),
+            cloned,
+        ])))
+    }
+
     // Clone a composed immutable container by reproducing the standard
     // structural implementation. Generic leaves go through the caller's
     // Clone witness; concrete inert leaves use Blood's structural clone.
@@ -14995,11 +15034,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("clone of a type with a handwritten Clone impl".into());
                 }
                 let key = self.call_key(instance.def_id(), instance.args)?;
-                let function = self
-                    .program
-                    .functions
-                    .get(&key)
-                    .ok_or("clone of a type with a handwritten Clone impl")?;
+                let Some(function) = self.program.functions.get(&key) else {
+                    if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
+                        self.request = Some(key);
+                    }
+                    return Err("clone of a type with a handwritten Clone impl".into());
+                };
                 self.calls.push(crate::program::Call {
                     target: key,
                     handles_error: false,
@@ -16464,6 +16504,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.check.expr_ty(e) == ty
             {
                 if !self.update_place(receiver) {
+                    if self.closed_copy(params.type_at(0))
+                        && let Some(cloned) = self.projected_clone(receiver, ty)?
+                    {
+                        return Ok(cloned);
+                    }
                     return Err("clone of a temporary vector".into());
                 }
                 let source = self.expr(receiver)?;
@@ -16497,6 +16542,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || crate::types::is_std_iter_peekable(tcx, ty))
                     && !self.update_place(receiver)
                 {
+                    if self.structural_clone_struct(ty)
+                        && let Some(cloned) = self.projected_clone(receiver, ty)?
+                    {
+                        return Ok(cloned);
+                    }
                     return Err("structural Clone requires a stable receiver".into());
                 }
                 let source = self.expr(receiver)?;
