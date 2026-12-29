@@ -18,6 +18,7 @@ import unittest
 REPO = pathlib.Path(__file__).resolve().parent.parent
 
 PROBE = """
+#![feature(try_trait_v2)]
 pub struct X { pos: u32 }
 impl Iterator for X {
     type Item = u32;
@@ -54,6 +55,29 @@ pub fn drive_direct_override() -> u32 {
 }
 pub fn drive_fused_empty() -> u32 {
     fused_forward(Fused { iter: Y.fuse() })
+}
+pub struct Z { pos: u32 }
+impl Iterator for Z {
+    type Item = u32;
+    fn next(&mut self) -> Option<u32> {
+        self.pos += 1;
+        if self.pos > 1 { None } else { Some(1) }
+    }
+    fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, u32) -> R,
+        R: std::ops::Try<Output = B>,
+    {
+        // Only try_fold is customized: the default fold still reaches it,
+        // so the fused reduction is equally unrepresentable.
+        let acc = f(init, 100u32)?;
+        let mut acc = acc;
+        while let Some(x) = self.next() { acc = f(acc, x)?; }
+        R::from_output(acc)
+    }
+}
+pub fn drive_fused_try_fold_override() -> u32 {
+    fused_forward(Fused { iter: Z { pos: 0 }.fuse() })
 }
 """
 
@@ -117,6 +141,7 @@ class FuseFoldOverrideTest(unittest.TestCase):
         # default next-loop here would silently drop the override.
         self.assertIsNotNone(items["drive_fused_override"]["todo"], "fused override must stay refused")
         self.assertIsNotNone(items["drive_two_callers"]["todo"], "two-caller fused override must stay refused")
+        self.assertIsNotNone(items["drive_fused_try_fold_override"]["todo"], "fused try_fold-only override must stay refused")
 
         # Positive pins: the direct unfused fold inlines the override body
         # and matches cargo bitwise; the non-overriding empty inner folds
