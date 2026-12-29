@@ -3189,9 +3189,6 @@ impl<'tcx> Types<'tcx> {
                 if self.projections.borrow().contains(&name) {
                     return Ok(name);
                 }
-                if std::env::var("BA_EQ_DEBUG").is_ok() {
-                    eprintln!("projection miss: {name} not in {:?}", self.projections.borrow());
-                }
                 Err(format!("unsupported type {ty}"))
             }
             // Captureless closures are zero-sized values. Their behavior is

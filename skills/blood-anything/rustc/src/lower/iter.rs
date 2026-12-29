@@ -4773,15 +4773,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             None
         };
-        if std::env::var("BA_EQ_DEBUG").is_ok() {
-            eprintln!("eq machine probe: recv kind {:?} other kind {:?}", std::mem::discriminant(&receiver.kind), std::mem::discriminant(&other.kind));
-        }
         let Some((left, left_param)) = peel(receiver) else {
-            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: left peel failed"); }
             return Ok(None);
         };
         let Some((right, right_param)) = peel(other) else {
-            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: right peel failed"); }
             return Ok(None);
         };
         if !self.check.expr_adjustments(other).is_empty() {
@@ -4847,17 +4842,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         // where rustc hands back the reduced equality predicate.
         let witness_args = self.tcx.mk_args(&[left_item.into(), right_item.into()]);
         let verify_args = self.tcx.mk_args(&[left_normal.into(), right_normal.into()]);
-        if std::env::var("BA_EQ_DEBUG").is_ok() {
-            for clause in self.tcx.param_env(self.id).caller_bounds() {
-                if let Some(bound) = clause.as_trait_clause() {
-                    let b = bound.skip_binder();
-                    if b.def_id() == eq_trait {
-                        eprintln!("eq clause args: {:?}", b.trait_ref.args);
-                    }
-                }
-            }
-            eprintln!("eq witness args: {:?}", witness_args);
-        }
         let verified = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
             clause.as_trait_clause().is_some_and(|bound| {
                 let bound = bound.skip_binder();
@@ -4865,14 +4849,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
         });
         if !verified {
-            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: cross bound not verified"); }
             return Err("cross equality bound".into());
         }
-        self.method_witnesses.push((rustc_span::Symbol::intern("BaCrossPartialEq"), witness_args));
-        self.program.types.witness_declarations.borrow_mut().insert(
-            "BaCrossPartialEq".into(),
-            "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
-        );
+        // Simplified first step: both item types must normalize to the same
+        // concrete primitive scalar. Blood primitive equality is then exact
+        // for the Rust PartialEq of these types and no cross witness is
+        // needed in the signature. Parametric or user-typed items keep the
+        // honest TODO: the witness row demand has no representation when the
+        // Item bindings are concrete.
+        let primitive_items = left_normal == right_normal
+            && (left_normal.is_integral() && !crate::types::wide_int(left_normal)
+                || left_normal.is_bool()
+                || left_normal.is_char());
+        if !primitive_items {
+            return Err("eq item witness".into());
+        }
+        let _ = witness_args;
         // Witness demand: the conversion needs IntoIterator on each input,
         // the polls need Iterator on each projection. Without propagation the
         // signature emitter never declares the symbolic IntoIter generics.
@@ -4880,6 +4872,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // body, but signatures only register projection names they mention.
         // IntoIter is implied by the IntoIterator bound, so declare both
         // names here exactly as the signature emitter would.
+        self.register_into_iter_witness_operation();
         for param in [left_param, right_param] {
             let name = crate::types::projection_name(
                 self.tcx,
@@ -4897,7 +4890,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut setup = Vec::new();
         let left_initial = format!("{owner_name}.into_iter<{left_impl}>(move {left_input})");
         let Some(left_poll) = self.opaque_iterator_state(left_ty, left_iterator_ty, left_initial, left.hir_id, &mut setup)? else {
-            if std::env::var("BA_EQ_DEBUG").is_ok() { eprintln!("eq machine: left cursor failed"); }
             return Err("eq left cursor".into());
         };
         let right_initial = format!("{owner_name}.into_iter<{right_impl}>(move {right_input})");
@@ -4914,7 +4906,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // opaque_iterator_state returns the poll template embedding the
         // cursor local; use it directly.
         let body = format!(
-            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if (BaCrossPartialEq.eq({x}, {y})) == false {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
+            "{{ {setup} let {acc}: bool = false\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {x} != {y} {{ break }}\n                }},\n                .None => break\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {acc} = false }},\n                .None => {{ {acc} = true }}\n            }}\n            break\n        }}\n    }}\n}}\n{acc} }}",
             setup = setup.join("\n    ") + "\n    ",
             left_poll = left_poll,
             right_poll = right_poll,
