@@ -9455,6 +9455,22 @@ fn fuse_iterator_implementation<'tcx>(
             return None;
         } else {
             match operation.name.as_str() {
+                // Fuse does not override advance_by in core: the default
+                // Iterator body repeatedly polls Fuse::next. Render that
+                // exact reduction rather than forwarding to a possibly
+                // specialized advance_by implementation of the inner adapter.
+                "advance_by" => format!(
+                    "fn advance_by(mut arg0: Self, arg1: u64) -> std.Result<(), u64> {{
+    let remaining = arg1
+    while remaining > 0u64 {{
+        match {name}.next(mut arg0) {{
+            .Some(_) => remaining -= 1u64,
+            .None => break,
+        }}
+    }}
+    if remaining == 0u64 {{ .Ok(()) }} else {{ .Err(remaining) }}
+}}"
+                ),
                 "count" => format!(
                     "fn count(move arg0: Self) -> u64 {{
     match move arg0.iter {{
