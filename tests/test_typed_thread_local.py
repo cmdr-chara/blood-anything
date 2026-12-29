@@ -1688,6 +1688,15 @@ use std::{
 pub struct Data {
     pub value: i32,
     pub trace: Cell<u32>,
+    pub parent: Option<Link>,
+    pub group: Vec<Handle>,
+    pub manual: Option<Manual>,
+}
+#[derive(Clone)]
+pub struct Link(Handle);
+pub struct Manual(Handle);
+impl Clone for Manual {
+    fn clone(&self) -> Self { panic!("untrusted clone") }
 }
 impl Data {
     pub fn compute(&self, a: i32, b: i32) -> i32 {
@@ -1708,6 +1717,25 @@ pub struct Store {
     pub active: RefCell<Option<Handle>>,
 }
 pub struct Window<'a>(pub &'a Store);
+impl Store {
+    fn view(&self) -> std::cell::Ref<'_, Data> { self.first.borrow() }
+    fn noisy(&self) -> std::cell::Ref<'_, Data> {
+        self.first.borrow().trace.set(73);
+        self.first.borrow()
+    }
+    #[track_caller]
+    fn tracked_view(&self) -> std::cell::Ref<'_, Data> { self.first.borrow() }
+}
+pub fn parent<T: Copy>(s: &Store, _tag: T) -> Option<Link> { s.view().parent.clone() }
+pub fn link(s: &Store) -> Option<Link> { parent(s, 1u8) }
+pub fn link_outer(s: &Store) -> Option<Link> { link(s) }
+pub fn present(s: &Store) -> bool { s.view().parent.is_some() }
+pub fn group(s: &Store) -> Vec<Handle> { s.first.borrow().group.clone() }
+pub fn count(s: &Store) -> usize { s.view().group.len() }
+pub fn noisy(s: &Store) -> Option<Link> { s.noisy().parent.clone() }
+pub fn custom_field(s: &Store) -> Option<Manual> { s.view().manual.clone() }
+pub fn tracked_field(s: &Store) -> Option<Link> { s.tracked_view().parent.clone() }
+pub fn writing(s: &Store) -> Option<Link> { s.first.borrow_mut().parent.clone() }
 pub fn tagged<T: Copy>(s: &Store, x: i32, y: i32, _tag: T) -> i32 {
     s.first.borrow().compute(y, x)
 }
@@ -1766,10 +1794,12 @@ fn borrowed<'a>(o:&Borrowed<'a>) -> Rc<&'a str> { o.0.borrow().clone() }
 """
         report = self.translate(source)
         functions = {f["name"]: f for f in report["functions"]}
-        for name in ("tagged", "middle", "outer", "left", "right", "nested", "read_label", "active"):
+        for name in ("tagged", "middle", "outer", "left", "right", "nested", "read_label", "active",
+                     "parent", "link", "link_outer", "group", "count", "present"):
             self.assertIsNone(functions[name]["todo"], name)
         for name in ("tracked", "side", "leak", "mutate", "switched", "bad",
-                     "indirect", "custom", "borrowed"):
+                     "indirect", "custom", "borrowed", "noisy", "custom_field",
+                     "tracked_field", "writing"):
             self.assertTrue(functions[name]["todo"], name)
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
         self.assertIsNone(instance["todo"])
@@ -1777,6 +1807,11 @@ fn borrowed<'a>(o:&Borrowed<'a>) -> Rc<&'a str> { o.0.borrow().clone() }
         store = re.search(r"fn left\(s: (\w+)", code)[1]
         window = re.search(r"fn nested\(w: (\w+)", code)[1]
         owner, = re.findall(r"pub linear struct (BaSharedOwner\w+)", code)
+        parent, = [f for f in report["instances"] if f["rust"] == "parent"]
+        self.assertIsNone(parent["todo"])
+        link_type = re.search(r"fn parent[^\n]*?Option<(BaGuardOwner\w+)>", code)[1]
+        group_type = re.search(r"fn group\([^\n]*?-> (BaGuardOwner\w+)", code)[1]
+        self.assertNotEqual(link_type, group_type)
         bridge = ["""
 namespace baport
 extern service Host {
@@ -1785,7 +1820,8 @@ extern service Host {
 }
 """]
         layers = []
-        for op, name in enumerate(("left", "right", "nested", "tagged", "read_label", "active")):
+        for op, name in enumerate(("left", "right", "nested", "tagged", "read_label", "active",
+                                   "parent", "group", "count", "present")):
             service, = functions[name]["needs"]
             lease = service + "Lease"
             layer = f"ReadLayer{op}"
@@ -1796,9 +1832,17 @@ extern service Host {
             if op == 4:
                 result = "Option<str>"
                 body = 'if answer == 0i64 { .None } else { .Some("鹿") }'
-            if op == 5:
-                result = f"Option<{owner}>"
-                body = f"if answer == 0i64 {{ .None }} else {{ .Some(move {owner} {{ ticket: answer.to_u64() }}) }}"
+            if op in (5, 6):
+                ty = owner if op == 5 else link_type
+                result = f"Option<{ty}>"
+                body = f"if answer == 0i64 {{ .None }} else {{ .Some(move {ty} {{ ticket: answer.to_u64() }}) }}"
+            if op == 7:
+                result = group_type
+                body = f"{group_type} {{ ticket: answer.to_u64() }}"
+            if op == 8:
+                result, body = "u64", "answer.to_u64()"
+            if op == 9:
+                result, body = "bool", "answer != 0i64"
             bridge.append(f"""
 layer {layer}: {service} needs {{ Host }} {{
     fn borrow(token: u64) -> Option<{lease}> {{
@@ -1824,6 +1868,21 @@ pub fn shared_read(token: u64, mode: i32, x: i32, y: i32) -> i32 {{
             else if mode == 5 {{ middle(s, x, y) }}
             else if mode == 6 {{ outer(s, x, y) }}
             else if mode == 7 {{ if read_label(s).unwrap_or("") == "鹿" {{ 1 }} else {{ 0 }} }}
+            else if mode == 13 {{
+                let {group_type} {{ ticket: id }} = move group(s)
+                id.to_i32()
+            }}
+            else if mode == 14 {{ count(s).to_i32() }}
+            else if mode == 15 {{ if present(s) {{ 1 }} else {{ 0 }} }}
+            else if mode > 8 {{
+                let item = if mode == 9 {{ parent<u8>(s, move 1u8) }}
+                    else if mode == 10 {{ {parent["name"]}(s, 1u8) }}
+                    else if mode == 11 {{ link(s) }} else {{ link_outer(s) }}
+                match move item {{
+                    .None => 0,
+                    .Some(v) => {{ let {link_type} {{ ticket: id }} = move v; id.to_i32() }}
+                }}
+            }}
             else {{
                 match move active(s) {{
                     .None => 0,

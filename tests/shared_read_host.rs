@@ -21,6 +21,7 @@ struct Probe<'a> {
     guard: Option<Loan<'a>>,
     op: i32,
     owner: Option<Handle>,
+    group: Option<Vec<Handle>>,
 }
 
 // The token names a stack probe for one synchronous export. Host callbacks
@@ -31,7 +32,7 @@ extern "C" fn acquire(token: u64, op: i32) -> i32 {
     assert!(p.guard.is_none());
     p.op = op;
     p.guard = match op {
-        0 | 3 => p.store.first.try_borrow().ok().map(Loan::Data),
+        0 | 3 | 6..=9 => p.store.first.try_borrow().ok().map(Loan::Data),
         1 | 2 => p.store.second.try_borrow().ok().map(Loan::Data),
         4 => p.store.label.try_borrow().ok().map(Loan::Label),
         5 => p.store.active.try_borrow().ok().map(Loan::Active),
@@ -49,6 +50,22 @@ extern "C" fn consume(token: u64, a: i32, b: i32) -> i64 {
             assert!(p.store.first.try_borrow_mut().is_err());
             g.compute(a, b) as i64
         }
+        Loan::Data(g) if p.op >= 6 => {
+            assert!(p.store.first.try_borrow_mut().is_err());
+            match p.op {
+                6 => {
+                    p.owner = g.parent.clone().map(|link| link.0);
+                    i64::from(p.owner.is_some())
+                }
+                7 => {
+                    p.group = Some(g.group.clone());
+                    23
+                }
+                8 => g.group.len() as i64,
+                9 => i64::from(g.parent.is_some()),
+                _ => unreachable!(),
+            }
+        }
         Loan::Data(g) => g.value as i64,
         Loan::Label(g) => i64::from(g.clone().as_deref() == Some("鹿")),
         Loan::Active(g) => {
@@ -64,6 +81,9 @@ fn exercise(port: bool, alias: bool) -> Vec<(Option<i32>, u32)> {
         Rc::new(RefCell::new(Data {
             value,
             trace: Cell::new(0),
+            parent: None,
+            group: vec![],
+            manual: None,
         }))
     };
     let first = cell(i32::MAX);
@@ -75,8 +95,14 @@ fn exercise(port: bool, alias: bool) -> Vec<(Option<i32>, u32)> {
         active: RefCell::default(),
     };
     let mut trace = Vec::new();
-    for mode in 0..9 {
+    let child = cell(11);
+    for mode in 0..16 {
         for case in 0..6 {
+            {
+                let mut data = store.first.borrow_mut();
+                data.parent = (case != 0).then(|| Link(child.clone()));
+                data.group = vec![child.clone(); case];
+            }
             let x = 35;
             let y = if case == 4 { 13 } else { -23 };
             let _shared = (case == 1).then(|| store.first.borrow());
@@ -89,6 +115,7 @@ fn exercise(port: bool, alias: bool) -> Vec<(Option<i32>, u32)> {
                 guard: None,
                 op: -1,
                 owner: None,
+                group: None,
             };
             let before = Rc::strong_count(&store.first);
             let value = if port {
@@ -104,17 +131,46 @@ fn exercise(port: bool, alias: bool) -> Vec<(Option<i32>, u32)> {
                     5 => middle(&store, x, y),
                     6 => outer(&store, x, y),
                     7 => i32::from(read_label(&store).as_deref() == Some("鹿")),
-                    _ => {
+                    8 => {
                         probe.owner = active(&store);
                         i32::from(probe.owner.is_some())
                     }
+                    9..=12 => {
+                        probe.owner = match mode {
+                            11 => link(&store),
+                            12 => link_outer(&store),
+                            _ => parent(&store, 1u8),
+                        }
+                        .map(|link| link.0);
+                        i32::from(probe.owner.is_some())
+                    }
+                    13 => {
+                        probe.group = Some(group(&store));
+                        23
+                    }
+                    14 => count(&store) as i32,
+                    _ => i32::from(present(&store)),
                 }))
                 .ok()
             };
-            if let Some(owner) = probe.owner {
-                assert!(Rc::ptr_eq(&owner, &store.first));
-                assert_eq!(Rc::strong_count(&owner), before + 1);
+            let initial = case + 1 + usize::from(case != 0);
+            if let Some(group) = probe.group {
+                assert_eq!(value, Some(23));
+                assert_eq!(group.len(), case);
+                assert!(group.iter().all(|h| Rc::ptr_eq(h, &child)));
+                assert_eq!(Rc::strong_count(&child), initial + case);
             }
+            if let Some(owner) = probe.owner {
+                if mode == 8 {
+                    assert!(Rc::ptr_eq(&owner, &store.first));
+                    assert_eq!(Rc::strong_count(&owner), before + 1);
+                } else {
+                    assert_eq!(value, Some(1));
+                    assert!(Rc::ptr_eq(&owner, &child));
+                    assert_eq!(Rc::strong_count(&child), initial + 1);
+                }
+            }
+            assert_eq!(Rc::strong_count(&child), initial);
             assert_eq!(Rc::strong_count(&store.first), before);
             drop((_shared, _exclusive, _other, _label, _active));
             let changes = store.first.borrow_mut().trace.get();

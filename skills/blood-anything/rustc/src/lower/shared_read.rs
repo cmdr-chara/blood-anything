@@ -7,12 +7,18 @@ use super::rc_dispatch::{parameter, scalar};
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
+mod projection;
 
 #[derive(PartialEq)]
 enum Access {
     Field(DefId),
     Method(DefId),
     Clone,
+    Projection {
+        field: DefId,
+        method: DefId,
+        ticket: bool,
+    },
 }
 
 pub(crate) struct SharedRead<'tcx> {
@@ -120,6 +126,18 @@ impl<'tcx> SharedRead<'tcx> {
             {
                 return None;
             }
+            if let E::Field(base, _) = guard.kind
+                && let E::MethodCall(_, _, [], _) = tail.kind
+            {
+                let (path, access) = projection::prove(types, body, base, guard, tail)?;
+                return Some(Self {
+                    path,
+                    access,
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
+            }
             let (path, payload) = CellPath::prove(types, body, guard, "borrow")?;
             let mut args = Vec::new();
             let access = match tail.kind {
@@ -206,10 +224,17 @@ impl<'tcx> SharedRead<'tcx> {
 
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
-        if types.rc_target(optional.unwrap_or(self.result)).is_none() {
-            return types.blood(self.result);
-        }
-        let name = format!("BaSharedOwner{}", self.path.name());
+        let name = match self.access {
+            Access::Projection {
+                field,
+                ticket: true,
+                ..
+            } => format!("BaGuardOwner{}At{}", self.path.name(), identity(field)),
+            _ if types.rc_target(optional.unwrap_or(self.result)).is_some() => {
+                format!("BaSharedOwner{}", self.path.name())
+            }
+            _ => return types.blood(self.result),
+        };
         types
             .witness_declarations
             .borrow_mut()
@@ -232,12 +257,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let (operation, description) = match proof.access {
-            Access::Field(id) => (format!("Field{}", identity(id)), self.tcx.def_path_str(id)),
-            Access::Method(id) => (format!("Method{}", identity(id)), self.tcx.def_path_str(id)),
-            Access::Clone => ("Clone".into(), "Clone::clone".into()),
+        let path_id = proof.path.name();
+        let (name, description) = match proof.access {
+            Access::Projection { field, method, .. } => (
+                format!(
+                    "BaGuardField{path_id}At{}Via{}",
+                    identity(field),
+                    identity(method)
+                ),
+                format!(
+                    "{} on {}",
+                    self.tcx.def_path_str(method),
+                    self.tcx.def_path_str(field)
+                ),
+            ),
+            Access::Field(id) => (
+                format!("BaSharedRead{path_id}Field{}", identity(id)),
+                self.tcx.def_path_str(id),
+            ),
+            Access::Method(id) => (
+                format!("BaSharedRead{path_id}Method{}", identity(id)),
+                self.tcx.def_path_str(id),
+            ),
+            Access::Clone => (format!("BaSharedRead{path_id}Clone"), "Clone::clone".into()),
         };
-        let name = format!("BaSharedRead{}{operation}", proof.path.name());
         if self.unique_local(name.clone()) != name {
             return Err("shadowed shared read provider".into());
         }
