@@ -1036,6 +1036,23 @@ pub fn map_callback_return(store: &mut Store<u8>) {
         *pixel
     });
 }
+
+pub fn map_field_write_panic(store: &mut Store<Pair>) {
+    store.pixels_mut().for_each(|pixel| *pixel = {
+        (*pixel).0 = 7;
+        if (*pixel).0 == 7 { panic!("after field write"); }
+        *pixel
+    });
+}
+pub fn map_nested_field_write_panic(store: &mut Store<Pair>) {
+    store.pixels_mut().for_each(|pixel| *pixel = {
+        let mut nested = || {
+            (*pixel).0 = 8;
+        };
+        nested();
+        panic!("after nested field write")
+    });
+}
 '''
 
 
@@ -1162,9 +1179,13 @@ dep = {{ path = {json.dumps(str(dep))} }}
                 "map_override_fold",
                 "map_rhs_write",
                 "map_callback_return",
+                "map_field_write_panic",
+                "map_nested_field_write_panic",
                 "map_method_write",
             ]:
                 self.assertIsNotNone(items[name]["todo"], name)
+            for name in ["map_field_write_panic", "map_nested_field_write_panic"]:
+                self.assertEqual(items[name]["todo"], "mutable projection callback write in rhs", name)
 
             generated = (port / "port.blood").read_text()
             body = generated[generated.index("pub fn map<"):]
@@ -1215,6 +1236,27 @@ dep = {{ path = {json.dumps(str(dep))} }}
 
 
 
+
+    def test_non_projection_for_each_still_uses_slice_lowering(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "lib.rs"
+            source.write_text(r"""
+pub fn two_writes(data: &mut [u8]) {
+    data.iter_mut().for_each(|x| {
+        *x = 1;
+        *x = 2;
+    });
+}
+""")
+            port = root / "port"
+            translated = subprocess.run(
+                [*CLI, source, port], capture_output=True, text=True
+            )
+            self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["two_writes"]["todo"], items["two_writes"]["todo"])
 
     def test_rejected_callback_leaves_no_witness_residue(self):
         with tempfile.TemporaryDirectory() as temporary:

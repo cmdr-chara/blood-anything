@@ -574,6 +574,27 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     }
 
 
+    // Cheap applicability gate for the projection proof. This must run
+    // before callback validation: a malformed callback on an ordinary
+    // iterator is not evidence about this projection path and must not
+    // suppress the other `for_each` lowerings.
+    fn mutable_projection_source_applicable(&self, source: &'tcx Expr<'tcx>) -> bool {
+        let E::MethodCall(_, owner, [], _) = source.kind else {
+            return false;
+        };
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, _) = *iterator.kind() else {
+            return false;
+        };
+        def.is_struct()
+            && !def.did().is_local()
+            && !def.has_dtor(self.tcx)
+            && def.non_enum_variant().fields.len() == 1
+            && matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+            && self.check.expr_ty(owner).peel_refs() == self.check.expr_ty_adjusted(owner).peel_refs()
+            && matches!(self.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+    }
+
     // `for_each` over a proven mutable projection. The pixel is copied into
     // a temporary because the accepted callback performs exactly one final
     // assignment and cannot mutate the projected pixel before a possible
@@ -584,6 +605,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         source: &'tcx Expr<'tcx>,
         callback: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
+        if !self.mutable_projection_source_applicable(source) {
+            return Ok(None);
+        }
         // Witness declarations are program-wide. A proof can register a view
         // and only fail later while lowering the callback, so restore the
         // global registry before the caller handles that failure.
@@ -605,6 +629,25 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         source: &'tcx Expr<'tcx>,
         callback: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, owner, [], _) = source.kind else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, args) = *iterator.kind() else {
+            return Ok(None);
+        };
+        if !def.is_struct()
+            || def.did().is_local()
+            || def.has_dtor(tcx)
+            || def.non_enum_variant().fields.len() != 1
+            || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+            || self.check.expr_ty(owner).peel_refs() != self.check.expr_ty_adjusted(owner).peel_refs()
+            || !matches!(self.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        {
+            return Ok(None);
+        }
+
         let E::Closure(closure) = callback.kind else {
             return Ok(None);
         };
@@ -659,11 +702,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if pixel_path.res != Res::Local(pixel_key) {
             return Err("mutable projection callback place".into());
         }
-        struct UsesLocal {
+        struct UsesLocal<'tcx> {
+            tcx: TyCtxt<'tcx>,
             key: hir::HirId,
             uses: Vec<hir::HirId>,
         }
-        impl<'tcx> hir::intravisit::Visitor<'tcx> for UsesLocal {
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for UsesLocal<'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 if let E::Path(hir::QPath::Resolved(_, path)) = e.kind
                     && path.res == Res::Local(self.key)
@@ -672,8 +716,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 }
                 hir::intravisit::walk_expr(self, e);
             }
+
+            fn visit_nested_body(&mut self, id: hir::BodyId) {
+                self.visit_expr(self.tcx.hir_body(id).value);
+            }
         }
-        let mut uses = UsesLocal { key: pixel_key, uses: Vec::new() };
+        let mut uses = UsesLocal { tcx, key: pixel_key, uses: Vec::new() };
         hir::intravisit::Visitor::visit_expr(&mut uses, rhs);
         for use_id in uses.uses {
             let mut child = use_id;
@@ -697,6 +745,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                                 E::DropTemps(inner) | E::Use(inner, _) if inner.hir_id == owner => {
                                     owner = owner_expr.hir_id;
                                 }
+                                E::Field(inner, _) if inner.hir_id == owner => {
+                                    owner = owner_expr.hir_id;
+                                }
+                                E::Index(inner, _, _) if inner.hir_id == owner => {
+                                    owner = owner_expr.hir_id;
+                                }
                                 E::AddrOf(_, _, inner) if inner.hir_id == owner => {
                                     return Err("mutable projection callback reference in rhs".into());
                                 }
@@ -716,24 +770,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             }
         }
 
-        let E::MethodCall(_, owner, [], _) = source.kind else {
-            return Ok(None);
-        };
-        let tcx = self.tcx;
-        let iterator = self.check.expr_ty(source);
-        let ty::Adt(def, args) = *iterator.kind() else {
-            return Ok(None);
-        };
-        if !def.is_struct()
-            || def.did().is_local()
-            || def.has_dtor(tcx)
-            || def.non_enum_variant().fields.len() != 1
-            || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
-            || self.check.expr_ty(owner).peel_refs() != self.check.expr_ty_adjusted(owner).peel_refs()
-            || !matches!(self.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
-        {
-            return Ok(None);
-        }
         let cursor = def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
             .ty(tcx, args)
             .skip_normalization();

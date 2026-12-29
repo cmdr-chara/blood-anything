@@ -249,6 +249,7 @@ impl BaTrait_image_Pixel<u32> for {output} {{
     fn subpixel_zero() -> u32 {{ 0u32 }}
     fn blend(mut dst: Self, src: Self) -> () {{ assert false }}
     fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u32, move u32) -> u32) -> Self {{ assert false }}
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {{ assert false }}
     fn subpixel_clamp_f32(move x: f32) -> u32 {{ assert false }}
     fn subpixel_from_P_Subpixel(move x: u32) -> f32 {{ assert false }}
     fn subpixel_into_f32(move x: u32) -> f32 {{ assert false }}
