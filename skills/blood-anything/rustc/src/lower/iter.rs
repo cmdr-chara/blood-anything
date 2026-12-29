@@ -5880,7 +5880,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::MethodCall(_, into_expr, [mapper], _) = recv.kind else {
             return Ok(None);
         };
-        if !self.iterator_method(recv, "map") {
+        let is_map = self.iterator_method(recv, "map");
+        let is_filter = self.iterator_method(recv, "filter");
+        if !is_map && !is_filter {
             return Ok(None);
         }
         let E::MethodCall(_, source, [], _) = into_expr.kind else {
@@ -5910,6 +5912,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let suffix = into_expr.hir_id.local_id.as_u32();
         let input = item.clone();
+        // A filter forwards the item unchanged but discards it when the
+        // predicate fails: the continue skips every later step of the loop
+        // body, including the terminal's own consumption. Poll order and
+        // per-item evaluation match the Rust forwarding exactly.
+        if is_filter {
+            let test = self.iterator_callback(mapper, &[&input], setup)?;
+            steps.push(format!("if !({test}) {{ continue }}"));
+            return Ok(Some(next_call));
+        }
         let mapped = if let E::Path(_) = mapper.kind
             && let ty::FnDef(fun, params) = *self.check.expr_ty(mapper).kind()
             && self.is_option_unwrap(fun)
