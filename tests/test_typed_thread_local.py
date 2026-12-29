@@ -3091,8 +3091,62 @@ pub fn outer(ctx: &mut Context) {
 }
 pub fn local(ctx: &mut Context) {
     let x = open(ctx, "B", None);
-    x.add("dup", |v| v ^ 1);
-    x.add("dup", |v| v ^ 2);
+    fn mask(value: u8, bit: u8) -> u8 {
+        value ^ bit
+    }
+    x.add("dup", |v| mask(v, 1));
+    x.add("dup", |v| mask(v, 2));
+}
+fn flip(v: u8) -> u8 {
+    !v
+}
+fn wrap(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, move |v| f(v.wrapping_add(3)));
+}
+fn wrap_again(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    wrap(b, key, move |v| f(v.rotate_left(1)))
+}
+pub fn adapted<T: Copy>(ctx: &mut Context, _tag: T) {
+    use self::wrap_again as register;
+    let b = open(ctx, "B", None);
+    register(&b, "first", flip);
+    wrap(&b, "second", lower)
+}
+pub fn via(ctx: &mut Context) {
+    adapted(ctx, 1u8);
+}
+pub fn via_outer(ctx: &mut Context) {
+    via(ctx)
+}
+fn switched(b: &Owner, _key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add("wrong", move |v| f(v));
+}
+fn other_callback(b: &Owner, key: &str, _f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, |v| change(v));
+}
+fn projected(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    let alias = b;
+    alias.add(key, move |v| f(v));
+}
+#[track_caller]
+fn tracked_wrap(b: &Owner, key: &str, f: impl Fn(u8) -> u8 + 'static) {
+    b.add(key, move |v| f(v));
+}
+pub fn changed_label(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    switched(&x, "expected", change);
+}
+pub fn changed_callback(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    other_callback(&x, "foo", change);
+}
+pub fn changed_receiver(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    projected(&x, "foo", change);
+}
+pub fn tracked_adapter(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    tracked_wrap(&x, "foo", change);
 }
 impl Owner {
     pub fn discard<T>(&self, _: T) {}
@@ -3164,17 +3218,22 @@ pub fn trait_call(ctx: &mut Context) {
 """
         report = self.translate(source)
         functions = {f["rust"]: f for f in report["functions"]}
-        for name in ("attach", "inner", "outer", "local"):
+        for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer"):
             self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
         for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
-                     "wrong", "shifted", "alias", "trait_call", "ignored"):
+                     "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
+                     "changed_callback", "changed_receiver", "tracked_adapter"):
             self.assertTrue(functions[name]["todo"], name)
         direct, = (f for f in report["instances"] if f["rust"] == "attach" and not f["todo"])
+        indirect, = (f for f in report["instances"] if f["rust"] == "adapted" and not f["todo"])
         code = (self.port / "port.blood").read_text()
         context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
         self.assertIn("Owner::add with change", code)
         self.assertIn("Owner::seed with lower", code)
         self.assertIn("Owner::add with local::{closure#1}", code)
+        self.assertIn("via wrap_again wrapping wrap_again::{closure#0}\n"
+                      "    // via wrap wrapping wrap::{closure#0}\n"
+                      "    // Owner::add with flip", code)
         bridge = ["""
 namespace baport
 extern service Host {
@@ -3182,15 +3241,15 @@ extern service Host {
     fn run(ticket: u64, op: i32) -> bool = "run_builder"
 }
 """]
-        for i, name in enumerate(("attach", "local")):
+        for i, name in enumerate(("attach", "local", "adapted")):
             service, = functions[name]["needs"]
             ticket = service.replace("BaCallbacks", "BaBuilder")
             label = "" if i == 0 else ", label0: str"
-            check = "" if i == 0 else 'assert label0 == "dup"'
+            check = ("", 'assert label0 == "dup"', 'assert label0 == "second"')[i]
             parent = 'match label1 { .Some(s) => { assert s == "root" }, .None => { assert false } }'
             if i:
                 parent = "assert label1.is_none()"
-            first = '"dup"' if i else r'"ø\u{0}"'
+            first = (r'"ø\u{0}"', '"dup"', '"first"')[i]
             key = '"B"' if i else r'"α\u{0}Z"'
             bridge.append(f"""
 layer Build{i}: {service} needs {{ Host }} {{
@@ -3215,7 +3274,7 @@ layer Build{i}: {service} needs {{ Host }} {{
     }}
     fn release(move value: {ticket}) -> bool {{
         let {ticket} {{ ticket: id }} = move value
-        Host.run(id, 4)
+        Host.run(id, 6)
     }}
 }}""")
         bridge.append(f"""
@@ -3223,12 +3282,16 @@ layer Build{i}: {service} needs {{ Host }} {{
 pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
     let ctx = {context} {{ token: token }}
     provide {{ Host }} {{
-        provide {{ Build0, Build1 }} {{
+        provide {{ Build0, Build1, Build2 }} {{
             if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
             else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
             else if mode == 2 {{ inner(mut ctx) }}
             else if mode == 3 {{ outer(mut ctx) }}
-            else {{ local(mut ctx) }}
+            else if mode == 4 {{ local(mut ctx) }}
+            else if mode == 5 {{ adapted<u8>(mut ctx, move 1u8) }}
+            else if mode == 6 {{ {indirect["name"]}(mut ctx, 1u8) }}
+            else if mode == 7 {{ via(mut ctx) }}
+            else {{ via_outer(mut ctx) }}
             assert fail == 0
             1
         }}

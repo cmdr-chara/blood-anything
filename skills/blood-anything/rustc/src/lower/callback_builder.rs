@@ -20,6 +20,7 @@ struct Install<'tcx> {
     method: DefId,
     labels: &'tcx [Expr<'tcx>],
     callback: DefId,
+    adapters: Vec<(DefId, DefId)>,
 }
 
 fn text(check: &TypeckResults<'_>, arg: &Expr<'_>) -> bool {
@@ -60,55 +61,85 @@ fn label<'tcx>(types: &Types<'tcx>, check: &TypeckResults<'tcx>, arg: &Expr<'tcx
         if types.tcx.is_lang_item(types.tcx.parent(id), item))
 }
 
-impl<'tcx> Install<'tcx> {
-    fn prove(
-        tcx: TyCtxt<'tcx>,
-        check: &TypeckResults<'tcx>,
+// A local adapter may wrap a callback before handing it to the builder.
+// Keep the complete path so a provider uses the original Rust wrappers,
+// including the conversion performed when the stored callback runs.
+struct Registration<'tcx> {
+    target: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+    base: &'tcx Expr<'tcx>,
+    labels: &'tcx [Expr<'tcx>],
+    callback: &'tcx Expr<'tcx>,
+}
+
+impl<'tcx> Registration<'tcx> {
+    fn resolve(
+        check: &Checked<'tcx>,
         owner: DefId,
-        binding: hir::HirId,
         builder: Ty<'tcx>,
         call: &'tcx Expr<'tcx>,
     ) -> Option<Self> {
-        let E::MethodCall(_, recv, [labels @ .., callback], _) = call.kind else {
+        let tcx = check.tcx;
+        let (target, site, base, operands) = match call.kind {
+            E::MethodCall(_, recv, operands, _) => {
+                let method = check.type_dependent_def_id(call.hir_id)?;
+                if tcx.trait_of_assoc(method).is_some()
+                    || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != builder
+                    || !tcx.visibility(method).is_public()
+                {
+                    return None;
+                }
+                (method, call.hir_id, recv, operands)
+            }
+            E::Call(fun, [recv, operands @ ..]) => {
+                let E::Path(ref path) = fun.kind else {
+                    return None;
+                };
+                let Res::Def(DefKind::Fn, helper) = check.qpath_res(path, fun.hir_id) else {
+                    return None;
+                };
+                if !helper.is_local() || !check.expr_adjustments(fun).is_empty() {
+                    return None;
+                }
+                (helper, fun.hir_id, recv, operands)
+            }
+            _ => return None,
+        };
+        let [labels @ .., callback] = operands else {
             return None;
         };
-        let E::Path(ref path) = recv.kind else {
+        let args = check.node_args(site);
+        let raw = tcx.fn_sig(target).instantiate_identity().skip_binder();
+        let ty::Param(param) = *raw.inputs().last()?.kind() else {
             return None;
         };
-        let method = check.type_dependent_def_id(call.hir_id)?;
-        let callable = tcx.param_env(method).caller_bounds().any(|clause| {
+        let callable = tcx.param_env(target).caller_bounds().any(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
                 return false;
             };
             let bound = bound.skip_binder();
-            matches!(bound.self_ty().kind(),ty::Param(p) if p.index == 0)
+            matches!(bound.self_ty().kind(),ty::Param(p) if *p == param)
                 && tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some()
         });
-        let args = check.node_args(call.hir_id);
         if !callable
-            || check.qpath_res(path, recv.hir_id) != Res::Local(binding)
-            || !builtin_reborrow(check.expr_adjustments(recv))
-            || !matches!(*check.expr_ty_adjusted(recv).kind(),ty::Ref(_, t, hir::Mutability::Not) if t==builder)
-            || tcx.trait_of_assoc(method).is_some()
-            || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != builder
-            || !tcx.visibility(method).is_public()
-            || track_caller(tcx, method)
+            || track_caller(tcx, target)
+            || !builtin_reborrow(check.expr_adjustments(base))
+            || !matches!(*check.expr_ty_adjusted(base).kind(),ty::Ref(_, t, hir::Mutability::Not) if t==builder)
             || !check.expr_adjustments(call).is_empty()
             || !check.expr_adjustments(callback).is_empty()
-            || !labels.iter().all(|arg| text(check, arg))
-            || args.len() != 1
-            || args[0].as_type()? != check.expr_ty(callback)
+            || args.has_non_region_param()
+            || !args.iter().all(|arg| arg.as_type().is_some())
         {
             return None;
         }
         let instance =
-            ty::Instance::try_resolve(tcx, ty::TypingEnv::post_analysis(tcx, owner), method, args)
+            ty::Instance::try_resolve(tcx, ty::TypingEnv::post_analysis(tcx, owner), target, args)
                 .ok()??;
-        if !matches!(instance.def, ty::InstanceKind::Item(id) if id == method) {
+        if !matches!(instance.def, ty::InstanceKind::Item(id) if id == target) {
             return None;
         }
         let signature = tcx
-            .fn_sig(method)
+            .fn_sig(target)
             .instantiate(tcx, args)
             .skip_normalization()
             .skip_binder();
@@ -121,6 +152,99 @@ impl<'tcx> Install<'tcx> {
         {
             return None;
         }
+        Some(Self {
+            target,
+            args,
+            base,
+            labels,
+            callback,
+        })
+    }
+
+    fn adapter(&self, tcx: TyCtxt<'tcx>, owner: DefId, builder: Ty<'tcx>) -> Option<(Self, DefId)> {
+        let body = tcx.hir_maybe_body_owned_by(self.target.as_local()?)?;
+        let check = Checked {
+            tcx,
+            raw: tcx.typeck_body(body.id()),
+            args: Some(self.args),
+        };
+        let E::Block(block, None) = body.value.kind else {
+            return None;
+        };
+        let next = match (block.stmts, block.expr) {
+            ([statement], None) if let StmtKind::Semi(expr) = statement.kind => expr,
+            _ => direct_tail(body.value)?,
+        };
+        let step = Self::resolve(&check, owner, builder, next)?;
+        if parameter(body, step.base) != Some(0)
+            || step.labels.len() != self.labels.len()
+            || step.labels.iter().enumerate().any(|(index, label)| {
+                parameter(body, label) != Some(index + 1)
+                    || !shared_str(check.expr_ty(label))
+                    || !builtin_reborrow(check.expr_adjustments(label))
+            })
+        {
+            return None;
+        }
+        let E::Closure(wrapper) = step.callback.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = body.params.last()?.pat.kind
+        else {
+            return None;
+        };
+        let [capture] = tcx.closure_captures(wrapper.def_id) else {
+            return None;
+        };
+        if track_caller(tcx, wrapper.def_id.to_def_id())
+            || !matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue)
+            || capture.get_root_variable() != id
+            || !capture.place.projections.is_empty()
+            || check.instantiate(capture.place.base_ty) != check.pat_ty(body.params.last()?.pat)
+        {
+            return None;
+        }
+        Some((step, wrapper.def_id.to_def_id()))
+    }
+}
+
+impl<'tcx> Install<'tcx> {
+    fn prove(
+        tcx: TyCtxt<'tcx>,
+        check: &'tcx TypeckResults<'tcx>,
+        owner: DefId,
+        binding: hir::HirId,
+        builder: Ty<'tcx>,
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<Self> {
+        let site = Checked {
+            tcx,
+            raw: check,
+            args: None,
+        };
+        let mut step = Registration::resolve(&site, owner, builder, call)?;
+        let base = if tcx.def_kind(step.target) == DefKind::Fn {
+            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local) = step.base.kind
+            else {
+                return None;
+            };
+            if !check.expr_adjustments(local).is_empty() {
+                return None;
+            }
+            local
+        } else {
+            step.base
+        };
+        let E::Path(ref path) = base.kind else {
+            return None;
+        };
+        let labels = step.labels;
+        if check.qpath_res(path, base.hir_id) != Res::Local(binding)
+            || !labels.iter().all(|arg| text(check, arg))
+        {
+            return None;
+        }
+        let callback = step.callback;
         // A zero-sized closure can still depend on its enclosing
         // type parameters. Only a concrete function item is reusable
         // across different instantiations of a generic parent.
@@ -142,10 +266,20 @@ impl<'tcx> Install<'tcx> {
             }
             _ => return None,
         };
+        let mut adapters = Vec::new();
+        while tcx.def_kind(step.target) == DefKind::Fn {
+            if adapters.iter().any(|&(id, _)| id == step.target) {
+                return None;
+            }
+            let (next, wrapper) = step.adapter(tcx, owner, builder)?;
+            adapters.push((step.target, wrapper));
+            step = next;
+        }
         Some(Self {
-            method,
+            method: step.target,
             labels,
             callback: target,
+            adapters,
         })
     }
 }
@@ -215,7 +349,13 @@ impl<'tcx> CallbackBuilder<'tcx> {
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
                 continue;
             }
-            let (head, steps) = block.stmts.split_first()?;
+            // Local items have no runtime evaluation or destructor.
+            let mut steps = block
+                .stmts
+                .iter()
+                .filter(|stmt| !matches!(stmt.kind, StmtKind::Item(_)))
+                .peekable();
+            let head = steps.next()?;
             let StmtKind::Let(local) = head.kind else {
                 return None;
             };
@@ -236,7 +376,7 @@ impl<'tcx> CallbackBuilder<'tcx> {
             let ty::Adt(def, params) = *builder.kind() else {
                 return None;
             };
-            if (steps.is_empty() && block.expr.is_none())
+            if (steps.peek().is_none() && block.expr.is_none())
                 || local.els.is_some()
                 || !def.is_struct()
                 || !params.is_empty()
@@ -330,6 +470,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             } else {
                 let step = &proof.calls[i - 1];
+                for &(adapter, wrapper) in &step.adapters {
+                    decl.push_str(&format!(
+                        "    // via {} wrapping {}\n",
+                        self.tcx.def_path_str(adapter),
+                        self.tcx.def_path_str(wrapper)
+                    ));
+                }
                 let method = self.tcx.def_path_str(step.method);
                 let callback = self.tcx.def_path_str(step.callback);
                 (
