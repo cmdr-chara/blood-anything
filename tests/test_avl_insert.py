@@ -400,6 +400,66 @@ class AvlInsert(unittest.TestCase):
             "reassignment immediately followed by return is the proven shape",
         )
 
+    def test_boundary_argument_ordering(self):
+        # Regression for the boundary conversion ordering bug: the extraction
+        # used to run before the preceding arguments, so `observe` always
+        # picked the empty-branch value and `mutate` restored the stale tree.
+        # Rust truth on t.insert(7): observe false, mutate true, contains(7)
+        # false. The forwarding `sink` must pass its rows parameter without a
+        # second conversion.
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(
+                "\nfn sink(first: u32, tree: &mut Option<Box<AVLNode<u32>>>) -> bool {\n"
+                "    insert(tree, first)\n"
+                "}\n"
+                "\npub fn observe(v: &mut AVLTree<u32>) -> bool {\n"
+                "    sink(if v.root.is_some() { 7 } else { 9 }, &mut v.root)\n"
+                "}\n"
+                "\npub fn mutate(v: &mut AVLTree<u32>) -> bool {\n"
+                "    sink({ v.root = None; 10 }, &mut v.root)\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ("sink", "observe", "mutate"):
+            entry = items.get(f"avl_tree::{name}")
+            self.assertIsNotNone(entry, f"{name} must be listed")
+            self.assertIsNone(entry["todo"], f"{name} must translate: {entry['todo']}")
+        # no double conversion: the forward inside sink must not contain a
+        # second mem.replace over an already-rows parameter
+        text = (port / "port.blood").read_text()
+        sink_start = text.index("fn sink(")
+        sink_body = text[sink_start:text.index("\n}", sink_start)]
+        self.assertNotIn(
+            "mem.replace", sink_body,
+            "rows forwarding must reach the callee without conversion",
+        )
+        work = self.tmp / "orderwork"
+        work.mkdir()
+        shutil.copy(port / "package.blood", work / "package.blood")
+        test = """
+test "boundaryorder" {
+    let t: AVLTree<u32> = avl_tree__AVLTree_T__new<u32>()
+    avl_tree__AVLTree_T__insert<u32>(mut t, move 7u32)
+    let obs = observe(mut t)
+    assert obs == false
+    let mutt = mutate(mut t)
+    assert mutt == true
+    let has7 = avl_tree__AVLTree_T__contains<u32>(t, 7u32)
+    assert has7 == false
+}
+"""
+        (work / "port.blood").write_text(text + test)
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", work / "native-db", "port.blood"],
+            cwd=work, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout,
+            run.stdout[-500:] + run.stderr[-300:],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

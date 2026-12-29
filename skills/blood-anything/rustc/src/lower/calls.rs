@@ -4905,6 +4905,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     {
                         return Err("branch rows boundary across unproven exit".into());
                     }
+                    let mut keys: Vec<hir::HirId> = Vec::new();
+                    for part in [proj_receiver, selector] {
+                        match self.place_root(part) {
+                            Some(root) => keys.push(root),
+                            None if index > 0 => {
+                                return Err("branch rows boundary ordering unproven".into());
+                            }
+                            None => {}
+                        }
+                    }
+                    self.order_boundary_arguments(args, &mut values, &mut setup, index, &keys)?;
                     let serial = arg.hir_id.local_id.as_u32();
                     let sel_name = self.unique_local(format!("baProjSel{serial}"));
                     let rows_name = self.unique_local(format!("baProjRows{serial}"));
@@ -4946,6 +4957,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // with the place still emptied.
                 if !self.inert_place(place_expr) {
                     return Err("branch rows boundary place with effects".into());
+                }
+                match self.place_root(place_expr) {
+                    Some(root) => {
+                        self.order_boundary_arguments(args, &mut values, &mut setup, index, &[root])?
+                    }
+                    None if index > 0 => {
+                        return Err("branch rows boundary ordering unproven".into());
+                    }
+                    None => {}
                 }
                 // The extraction setup is emitted before every argument of
                 // the invocation, so an exit through `?` in ANY other
@@ -13141,6 +13161,52 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Only pass a whole exact chunk or its direct reborrow. Projecting
     // through the root of an indexed argument would discard its bounds.
+
+    // Rust evaluates arguments left to right before the call. The rows
+    // conversion setup runs ahead of the whole invocation, so a preceding
+    // argument that reads or writes the converted memory would observe the
+    // fictional extraction order. Materialize exactly those arguments into
+    // temporaries emitted before the extraction — preserving Rust order —
+    // and reject shapes that cannot be materialized exactly: non-Copy
+    // values would change move semantics and marked values encode borrow
+    // structure a temporary cannot reproduce. Arguments not mentioning the
+    // affected memory are order-safe and stay inline.
+    fn order_boundary_arguments(
+        &mut self,
+        args: &[&'tcx Expr<'tcx>],
+        values: &mut [String],
+        setup: &mut Vec<String>,
+        index: usize,
+        keys: &[hir::HirId],
+    ) -> Result<(), String> {
+        let mut ordered = Vec::new();
+        for position in 0..index {
+            if keys
+                .iter()
+                .any(|key| self.mentions_local(args[position], *key))
+            {
+                let arg_ty = self.check.expr_ty_adjusted(args[position]);
+                let env = ty::TypingEnv::post_analysis(
+                    self.tcx,
+                    self.id.expect_local().to_def_id(),
+                );
+                let copy = self.tcx.type_is_copy_modulo_regions(env, arg_ty);
+                let value = values[position].clone();
+                if !copy || value.starts_with("move ") || value.starts_with("mut ") {
+                    return Err("branch rows boundary argument ordering".into());
+                }
+                let serial = args[position].hir_id.local_id.as_u32();
+                let tmp = self.unique_local(format!("baPreArg{serial}"));
+                ordered.push((position, tmp.clone(), format!("let {tmp} = {value}")));
+            }
+        }
+        for (position, tmp, line) in ordered {
+            setup.push(line);
+            values[position] = tmp;
+        }
+        Ok(())
+    }
+
     fn exact_chunk_argument(&self, arg: &'tcx Expr<'tcx>) -> Option<String> {
         let ty::Ref(_, slice, _) = self.check.expr_ty_adjusted(arg).kind() else {
             return None;

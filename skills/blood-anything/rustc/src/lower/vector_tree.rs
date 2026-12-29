@@ -480,6 +480,34 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A `?` inside an argument evaluation leaves the enclosing block early.
     // The boundary conversion cannot span such an exit because the place
     // would stay emptied while the caller still observes it.
+    // Whether the expression mentions the local at all — reads, writes,
+    // borrows or captures. Closure bodies are included: a capture observes
+    // the same memory whenever the closure later runs.
+    pub(super) fn mentions_local(&self, expr: &Expr<'tcx>, key: hir::HirId) -> bool {
+        struct MentionScan<'r, 't> {
+            check: &'r rustc_middle::ty::TypeckResults<'t>,
+            key: hir::HirId,
+            found: bool,
+        }
+        impl<'v, 'r, 't> intravisit::Visitor<'v> for MentionScan<'r, 't> {
+            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                if let E::Path(ref path) = expr.kind
+                    && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.key)
+                {
+                    self.found = true;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = MentionScan {
+            check: self.check.raw,
+            key,
+            found: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, expr);
+        scan.found
+    }
+
     pub(super) fn has_try_desugar(&self, expr: &Expr<'tcx>) -> bool {
         struct TryScan {
             found: bool,
@@ -519,6 +547,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             arg
         };
+        // A forward of the caller's own rows parameter reaches the callee in
+        // the same representation: the place is a reference or dereference
+        // chain rooting at a parameter binding whose declared Rust type is a
+        // mutable branch borrow. Converting again would misunderstand the
+        // rows as a materialized option.
+        let mut cursor = place;
+        loop {
+            match cursor.kind {
+                E::Unary(UnOp::Deref, inner) | E::DropTemps(inner) | E::Use(inner, _) => {
+                    cursor = inner
+                }
+                _ => break,
+            }
+        }
+        if let E::Path(ref path) = cursor.kind
+            && let Res::Local(key) = self.check.qpath_res(path, cursor.hir_id)
+        {
+            let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            for param in body.params {
+                if let hir::PatKind::Binding(_, binding, _, _) = param.pat.kind
+                    && binding == key
+                {
+                    let param_ty = self.check.pat_ty(param.pat);
+                    if self.program.types.branch_rows_mut(param_ty).is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
         let E::Field(base, field) = place.kind else {
             return false;
         };
