@@ -1,0 +1,293 @@
+"""Map adapters on opaque IntoIterator inputs across terminals.
+
+A map adapter directly on an opaque input threads the projection cursor
+through the same loop the collect path already used. The transformation
+is operation-for-operation the Rust map forwarding: each polled item is
+mapped exactly once, in order, before the terminal consumes it.
+
+Pins:
+- sum, fold, any, count and collect of a mapped opaque input are bitwise
+  with the cargo oracle, including the empty input and a two-level
+  instantiation chain.
+- filter on an opaque input stays an honest TODO: discarding elements
+  needs a continue the opaque loop shape has no representation for.
+"""
+
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+LIB = r"""
+pub struct CountIt {
+    data: Vec<u64>,
+    pos: usize,
+}
+impl CountIt {
+    pub fn new(data: Vec<u64>) -> Self { CountIt { data, pos: 0 } }
+}
+impl Iterator for CountIt {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.pos < self.data.len() {
+            let v = self.data[self.pos];
+            self.pos += 1;
+            Some(v)
+        } else {
+            None
+        }
+    }
+}
+
+pub fn map_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 10).sum::<u64>()
+}
+
+pub fn map_fold<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x * 2).fold(100u64, |acc, x| acc + x)
+}
+
+pub fn map_any<I>(a: I) -> bool where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).any(|x| x > 5)
+}
+
+pub fn map_count<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x % 3).count() as u64
+}
+
+pub fn map_collect_len<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 100).collect::<Vec<u64>>().len() as u64
+}
+
+pub fn drive_sum() -> u64 {
+    map_sum(CountIt::new(vec![1, 2, 3]))
+}
+
+pub fn drive_sum_empty() -> u64 {
+    map_sum(CountIt::new(vec![]))
+}
+
+pub fn drive_fold() -> u64 {
+    map_fold(CountIt::new(vec![1, 2]))
+}
+
+pub fn drive_any_true() -> u64 {
+    if map_any(CountIt::new(vec![5, 1])) { 100 } else { 7 }
+}
+
+pub fn drive_any_false() -> u64 {
+    if map_any(CountIt::new(vec![1, 2])) { 100 } else { 9 }
+}
+
+pub fn drive_count() -> u64 {
+    map_count(CountIt::new(vec![1, 2, 3, 4]))
+}
+
+pub fn drive_collect_len() -> u64 {
+    map_collect_len(CountIt::new(vec![7, 8]))
+}
+
+fn middle_layer(a: Vec<u64>) -> u64 {
+    map_sum(CountIt::new(a))
+}
+pub fn drive_two_level() -> u64 {
+    middle_layer(vec![5, 5])
+}
+
+pub fn map_all<I>(a: I) -> bool where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).all(|x| x > 1)
+}
+
+pub fn map_find<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x * 3).find(|x| x > &4).unwrap_or(99)
+}
+
+pub fn map_min<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 7).min().unwrap_or(99)
+}
+
+pub fn map_max<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 7).max().unwrap_or(99)
+}
+
+pub fn map_product<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).product::<u64>()
+}
+
+pub fn drive_all_true() -> u64 {
+    if map_all(CountIt::new(vec![3, 4])) { 100 } else { 7 }
+}
+
+pub fn drive_all_false() -> u64 {
+    if map_all(CountIt::new(vec![0, 4])) { 100 } else { 9 }
+}
+
+pub fn drive_find_hit() -> u64 {
+    map_find(CountIt::new(vec![1, 2, 5]))
+}
+
+pub fn drive_find_miss() -> u64 {
+    map_find(CountIt::new(vec![1, 1]))
+}
+
+pub fn drive_min() -> u64 {
+    map_min(CountIt::new(vec![5, 2, 9]))
+}
+
+pub fn drive_max() -> u64 {
+    map_max(CountIt::new(vec![5, 2, 9]))
+}
+
+pub fn drive_min_empty() -> u64 {
+    map_min(CountIt::new(vec![]))
+}
+
+pub fn drive_product() -> u64 {
+    map_product(CountIt::new(vec![1, 2, 3]))
+}
+
+// Frontier pins: position and filter on opaque inputs stay refused.
+pub fn map_pos<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().map(|x| x + 1).position(|x| x > 3).map(|p| p as u64).unwrap_or(99)
+}
+pub fn drive_pos() -> u64 {
+    map_pos(CountIt::new(vec![1, 9]))
+}
+
+// Frontier pin: filter on an opaque input stays refused.
+pub fn filter_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().filter(|x| x % 2 == 0).sum::<u64>()
+}
+pub fn drive_filter() -> u64 {
+    filter_sum(CountIt::new(vec![1, 2]))
+}
+"""
+
+ORACLE = LIB + r"""
+fn main() {
+    println!("drive_sum value {}", drive_sum());
+    println!("drive_sum_empty value {}", drive_sum_empty());
+    println!("drive_fold value {}", drive_fold());
+    println!("drive_any_true value {}", drive_any_true());
+    println!("drive_any_false value {}", drive_any_false());
+    println!("drive_count value {}", drive_count());
+    println!("drive_collect_len value {}", drive_collect_len());
+    println!("drive_two_level value {}", drive_two_level());
+    println!("drive_all_true value {}", drive_all_true());
+    println!("drive_all_false value {}", drive_all_false());
+    println!("drive_find_hit value {}", drive_find_hit());
+    println!("drive_find_miss value {}", drive_find_miss());
+    println!("drive_min value {}", drive_min());
+    println!("drive_max value {}", drive_max());
+    println!("drive_min_empty value {}", drive_min_empty());
+    println!("drive_product value {}", drive_product());
+}
+"""
+
+COUNTERS = ["listed", "picked", "executed", "passed", "failed", "skipped", "refused"]
+
+
+def parse_counters(output):
+    counts = {}
+    for token in output.replace("ok ", "").split():
+        if "=" in token:
+            name, _, value = token.partition("=")
+            if name in COUNTERS and value.isdigit():
+                counts[name] = int(value)
+    return counts
+
+
+class OpaqueMapTerminalsTest(unittest.TestCase):
+    def test_opaque_map_terminals(self):
+        blood = shutil.which("blood")
+        if not blood:
+            raise unittest.SkipTest("requires blood on PATH")
+        holder = tempfile.TemporaryDirectory(prefix="ba-opmap-")
+        self.addCleanup(holder.cleanup)
+        work = pathlib.Path(holder.name)
+
+        lib_src = work / "lib.rs"
+        lib_src.write_text(LIB)
+        oracle_src = work / "oracle.rs"
+        oracle_src.write_text(ORACLE)
+        build = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "-O", str(oracle_src), "-o", str(work / "oracle_bin")],
+            capture_output=True, text=True,
+        )
+        if build.returncode != 0:
+            raise AssertionError(f"oracle compile failed: {build.stderr[-400:]}")
+        run = subprocess.run([str(work / "oracle_bin")], capture_output=True, text=True)
+        oracle = {}
+        for line in run.stdout.strip().splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[1] == "value":
+                oracle[parts[0]] = int(parts[2])
+        # Discrimination: sum is elements plus ten each (36), fold starts
+        # at 100 and doubles each (106), empty sum is zero.
+        self.assertEqual(oracle.get("drive_sum"), 36, oracle)
+        self.assertEqual(oracle.get("drive_sum_empty"), 0, oracle)
+        self.assertEqual(oracle.get("drive_fold"), 106, oracle)
+        self.assertEqual(oracle.get("drive_any_true"), 100, oracle)
+        self.assertEqual(oracle.get("drive_any_false"), 9, oracle)
+        self.assertEqual(oracle.get("drive_count"), 4, oracle)
+        self.assertEqual(oracle.get("drive_collect_len"), 2, oracle)
+        self.assertEqual(oracle.get("drive_two_level"), 30, oracle)
+        self.assertEqual(oracle.get("drive_all_true"), 100, oracle)
+        self.assertEqual(oracle.get("drive_all_false"), 9, oracle)
+        self.assertEqual(oracle.get("drive_find_hit"), 6, oracle)
+        self.assertEqual(oracle.get("drive_find_miss"), 99, oracle)
+        self.assertEqual(oracle.get("drive_min"), 9, oracle)
+        self.assertEqual(oracle.get("drive_max"), 16, oracle)
+        self.assertEqual(oracle.get("drive_min_empty"), 99, oracle)
+        self.assertEqual(oracle.get("drive_product"), 24, oracle)
+
+        target = work / "out"
+        result = subprocess.run(
+            ["python3", str(REPO / "skills/blood-anything/scripts/ba.py"),
+             "translate", "--rustc", str(lib_src), str(target)],
+            cwd=REPO, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-300:])
+        port = (target / "port.blood").read_text()
+
+        # Frontier pins: filter discards elements and position indexes into
+        # the loop — neither has a representation in the opaque loop shape,
+        # so both stay honest refusals rather than emitting broken code.
+        self.assertIn("TODO filter_sum", port, "filter on opaque inputs must stay refused for now")
+        self.assertIn("TODO map_pos", port, "position on opaque map chains must stay refused for now")
+
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        check = subprocess.run(
+            [blood, "check", "--json", "--all-errors", "--db", str(work / "checkdb"), "port.blood"],
+            capture_output=True, text=True, cwd=target, env=env,
+        )
+        self.assertEqual(check.returncode, 0, check.stderr[-400:] + check.stdout[-400:])
+
+        for name, expected in sorted(oracle.items()):
+            self.assertNotIn(f"TODO {name}", port, f"{name} stayed TODO")
+            probe = target / f"probe_{name}.blood"
+            probe.write_text(
+                f'test "probe {name}" {{\n    assert baport.{name}() == {expected}u64\n}}\n'
+            )
+            db = work / f"db_{name}"
+            db.mkdir()
+            outcome = subprocess.run(
+                [blood, "--db", str(db), "test", "--engine", "native", probe.name],
+                capture_output=True, text=True, cwd=target, env=env,
+            )
+            counts = parse_counters(outcome.stdout + outcome.stderr)
+            self.assertEqual(
+                counts,
+                {"listed": counts.get("listed", 0), "picked": 1, "executed": 1, "passed": 1,
+                 "failed": 0, "skipped": 0, "refused": 0},
+                f"{name}: counters {counts} in {outcome.stdout[-200:]}{outcome.stderr[-200:]}",
+            )
+            self.assertEqual(outcome.returncode, 0, f"{name}: {outcome.stdout[-200:]}{outcome.stderr[-200:]}")
+
+
+if __name__ == "__main__":
+    unittest.main()

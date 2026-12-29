@@ -8306,6 +8306,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                     Err(error) => Err(error),
                 }
             }
+            // A map adapter directly on an opaque IntoIterator input threads
+            // the projection cursor through the same loop the collect path
+            // uses. Only the terminals verified to consume the opaque loop
+            // correctly take this path; anything else falls through to the
+            // honest pipeline refusal rather than emitting a loop over the
+            // opaque placeholder.
+            Ok(None)
+                if matches!(
+                    name,
+                    "sum" | "product" | "fold" | "count" | "any" | "all" | "find" | "min" | "max"
+                ) =>
+            {
+                match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item) {
+                    Ok(Some(loopinfo)) => {
+                        opaque_loop = Some(loopinfo);
+                        Ok(("baOpaque".into(), false))
+                    }
+                    Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+                    Err(error) => Err(error),
+                }
+            }
             Ok(None) => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
             Err(error) => Err(error),
         };
