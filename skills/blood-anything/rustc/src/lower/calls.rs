@@ -4664,6 +4664,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut setup = Vec::new();
         let mut values = Vec::new();
         let mut uninit_writebacks = Vec::new();
+        let mut rows_writebacks: Vec<(String, String, String)> = Vec::new();
+        let mut branch_writebacks: Vec<(String, String)> = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
             if let Some(place) = forwarded_object {
@@ -4867,6 +4869,125 @@ impl<'tcx> Lower<'_, 'tcx> {
                 slice
             } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
                 self.byte_buffer_cast_arg(arg)?
+            } else if function.effects.mutable.contains(&index)
+                && let Some((tree, item)) = declared
+                    .get(index)
+                    .and_then(|ty| self.program.types.branch_rows_mut(*ty))
+                && !self.rows_represented_place(arg)
+            {
+                // The callee parameter is representationally packed rows, but
+                // this place stores the materialized Option<Box>: the mutable
+                // borrow converts across the boundary. Extraction is exact
+                // because rows empty is None and packing a none is empty rows;
+                // the restore opens the rows back into the same option shape.
+                let place_expr = if let E::AddrOf(_, _, inner) = arg.kind {
+                    inner
+                } else {
+                    arg
+                };
+                // A conditional branch projection `receiver.child_mut(sel)`
+                // passed as the rows argument: the selected child field IS
+                // rows in the node representation, so the borrow converts
+                // through a scoped extraction — replace the selected field's
+                // rows before the call, pass them as the rows parameter, and
+                // restore them into the same field after. The selector is
+                // materialized once so extraction and restore agree, and the
+                // two fields are distinct by the projection proof.
+                if let Some((proj_receiver, selector, pairs)) = self.branch_choice_projection(place_expr) {
+                    if !self.inert_place(proj_receiver) || !self.inert_place(selector) {
+                        return Err("branch projection argument with effects".into());
+                    }
+                    if !function.effects.fails.is_empty()
+                        || args
+                            .iter()
+                            .enumerate()
+                            .any(|(position, other)| position != index && self.has_try_desugar(other))
+                    {
+                        return Err("branch rows boundary across unproven exit".into());
+                    }
+                    let serial = arg.hir_id.local_id.as_u32();
+                    let sel_name = self.unique_local(format!("baProjSel{serial}"));
+                    let rows_name = self.unique_local(format!("baProjRows{serial}"));
+                    let sel_text = self.expr(selector)?;
+                    let base = self.branch_receiver(proj_receiver)?;
+                    let mut extract_arms = Vec::new();
+                    let mut restore_arms = Vec::new();
+                    for (variant, field) in pairs.iter() {
+                        extract_arms.push(format!(
+                            ".{variant} => std.mem.replace(mut ({base}).{field}, [])",
+                            variant = variant,
+                            field = ident(field),
+                        ));
+                        restore_arms.push(format!(
+                            ".{variant} => {{ ({base}).{field} = {rows_name} }}",
+                            variant = variant,
+                            field = ident(field),
+                        ));
+                    }
+                    if extract_arms.len() != 2 {
+                        return Err("branch choice arity".into());
+                    }
+                    setup.push(format!("let {sel_name} = {sel_text}"));
+                    setup.push(format!(
+                        "let {rows_name} = match {sel_name} {{ {}, {} }}",
+                        extract_arms[0], extract_arms[1],
+                    ));
+                    branch_writebacks.push((
+                        sel_name.clone(),
+                        format!("match {sel_name} {{ {}, {} }}", restore_arms[0], restore_arms[1]),
+                    ));
+                    values.push(format!("mut {rows_name}"));
+                    continue;
+                }
+                // The place is evaluated once for extraction and once for the
+                // restore, so it must be observationally pure: inert places
+                // only, and the conversion is rejected when anything between
+                // the extraction and the restore can leave the block early
+                // with the place still emptied.
+                if !self.inert_place(place_expr) {
+                    return Err("branch rows boundary place with effects".into());
+                }
+                // The extraction setup is emitted before every argument of
+                // the invocation, so an exit through `?` in ANY other
+                // argument — not only the later ones — would leave the place
+                // emptied while the caller still observes it.
+                if !function.effects.fails.is_empty()
+                    || args
+                        .iter()
+                        .enumerate()
+                        .any(|(position, other)| position != index && self.has_try_desugar(other))
+                {
+                    return Err("branch rows boundary across unproven exit".into());
+                }
+                let place_probe = self.expr(place_expr)?;
+                if rows_writebacks.iter().any(|(done, _, _)| done == &place_probe) {
+                    return Err("concurrent branch rows conversions".into());
+                }
+                let serial = arg.hir_id.local_id.as_u32();
+                let conv = self.unique_local(format!("baRowsConv{serial}"));
+                let place = place_probe;
+                let opt_ty = self.check.expr_ty(place_expr);
+                let Some((place_tree, place_item)) = self.program.types.branch_rows(opt_ty) else {
+                    return Err("branch rows boundary of an unrecognized place".into());
+                };
+                // The tree identity must be exact, not just the item type:
+                // two node types sharing the payload type have different
+                // pack/open helpers and row layouts.
+                if !std::ptr::eq(place_tree, tree) {
+                    return Err("branch rows boundary tree mismatch".into());
+                }
+                if place_item != item && !matches!(item.kind(), ty::Param(_)) {
+                    return Err("branch rows boundary item mismatch".into());
+                }
+                let item_text = self.ty(place_item)?;
+                let opt_text = self.ty(opt_ty)?;
+                let pack = tree.pack.clone();
+                let open = tree.open.clone();
+                setup.push(format!(
+                    "let {conv} = {pack}<{item_text}>(move std.mem.replace(mut {place}, {opt_text}.None))"
+                ));
+                rows_writebacks.push((place, format!("{open}<{item_text}>(mut {conv})"), conv.clone()));
+                conv
             } else if key.array_view(index)
                 && function.effects.mutable.contains(&index)
                 && let Some(place) = self.mutable_array_try_into_view(arg)?
@@ -5365,6 +5486,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(name.clone(), function.component_body.clone());
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        if !rows_writebacks.is_empty() || !branch_writebacks.is_empty() {
+            if !uninit_writebacks.is_empty() {
+                // Both writeback disciplines on one invocation would need
+                // interleaved restoration ordering; reject conservatively.
+                return Err("branch rows and uninit writeback composition".into());
+            }
+            let mut lines = setup.clone();
+            lines.push(format!("let baRowsResult = {invocation}"));
+            for (place, open_expr, _) in rows_writebacks {
+                lines.push(format!("{place} = {open_expr}"));
+            }
+            for (_, restore_match) in branch_writebacks {
+                lines.push(restore_match);
+            }
+            lines.push("baRowsResult".into());
+            return Ok(block(&lines));
+        }
         if !uninit_writebacks.is_empty() {
             let result = self.unique_local(format!("baOutResult{}", values.len()));
             let mut lines = setup;
@@ -12428,6 +12566,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.is_option_method(id)
             && self.tcx.item_name(id).as_str() == "take"
         {
+            // A take on a binary edge field empties packed rows exactly as
+            // the option take empties its place in Rust. The value is
+            // materialized through the open helper so downstream consumers
+            // keep the ordinary option shape.
+            if self.rows_represented_place(receiver)
+                && let Some((tree, item)) =
+                    self.program.types.branch_rows(self.check.expr_ty(receiver))
+                && self.inert_place(receiver)
+            {
+                let place = self.expr(receiver)?;
+                let item_text = self.ty(item)?;
+                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
+                let open = &tree.open;
+                return Ok(block(&[
+                    format!("let {rows} = std.mem.replace(mut {place}, [])"),
+                    format!("{open}<{item_text}>(mut {rows})"),
+                ]));
+            }
             return self.boxed_option_field(receiver, None);
         }
         let boxed = self.check.expr_ty(receiver).peel_refs();
@@ -16827,6 +16983,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             simple
         } {
+            // A take on rows empties the packed vector exactly as the option
+            // take empties its place. The value is materialized through the
+            // open helper so consumers keep the ordinary option shape.
+            if self.rows_represented_place(receiver)
+                && let Some((tree, item)) =
+                    self.program.types.branch_rows(self.check.expr_ty(receiver))
+                && self.inert_place(receiver)
+            {
+                let previous = std::mem::replace(&mut self.suppress_branch_open, true);
+                let rows_place = self.expr(receiver);
+                self.suppress_branch_open = previous;
+                let rows_place = rows_place?;
+                let item_text = self.ty(item)?;
+                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
+                let open = &tree.open;
+                return Ok(block(&[
+                    format!("let {rows} = std.mem.replace(mut {rows_place}, [])"),
+                    format!("{open}<{item_text}>(mut {rows})"),
+                ]));
+            }
             let place = self.expr(receiver)?;
             return self.take_option_place(e.hir_id.local_id.as_u32(), ty, &place);
         }
