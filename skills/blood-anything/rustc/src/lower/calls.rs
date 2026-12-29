@@ -13170,6 +13170,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         )
     }
 
+    // Materialize the rows representation of an Option branch for `take`.
+    // A branch field behind a real Box cannot be mutated through the box in
+    // Blood: move the payload out, replace the rows in that local, restore the
+    // box, then open the extracted rows. Ordinary places replace their rows
+    // directly. In both shapes the container is restored before the opening
+    // helper can run.
+    fn rows_take_emission(&mut self, e: &'tcx Expr<'tcx>, receiver: &'tcx Expr<'tcx>) -> Option<Code> {
+        if !self.rows_represented_place(receiver) || !self.inert_place(receiver) {
+            return None;
+        }
+        let (tree, item) = self.program.types.branch_rows(self.check.expr_ty(receiver))?;
+        let item_text = match self.ty(item) {
+            Ok(text) => text,
+            Err(error) => return Some(Err(error)),
+        };
+        let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
+        let open = tree.open.clone();
+        if matches!(item.kind(), ty::Param(_)) {
+            let storage = self.tcx.mk_args(&[item.into()]);
+            self.method_witnesses
+                .push((rustc_span::Symbol::intern("std.Storable"), storage));
+        }
+        if let E::Field(base, field) = receiver.kind {
+            let base_ty = self.check.expr_ty(base).peel_refs();
+            let erased = matches!(base.kind, E::Path(ref path)
+                if matches!(self.check.qpath_res(path, base.hir_id), Res::Local(key)
+                    if self.erased_boxes.contains(&key)));
+            if base_ty.is_box() && !erased {
+                if !self.inert_place(base) {
+                    return Some(Err("branch rows box base with effects".into()));
+                }
+                let suppress = std::mem::replace(&mut self.suppress_box_copy, true);
+                let base_text = self.expr(base);
+                self.suppress_box_copy = suppress;
+                let base_text = match base_text {
+                    Ok(text) => text,
+                    Err(error) => return Some(Err(error)),
+                };
+                let boxed = self.unique_local(format!("baBoxTakeRows{}", e.hir_id.local_id.as_u32()));
+                return Some(Ok(block(&[
+                    format!("let {boxed} = {base_text}.take()"),
+                    format!("let {rows} = std.mem.replace(mut {boxed}.{}, [])", ident(field)),
+                    format!("{base_text}.set(move {boxed})"),
+                    format!("{open}<{item_text}>(mut {rows})"),
+                ])));
+            }
+        }
+        let previous = std::mem::replace(&mut self.suppress_branch_open, true);
+        let place = self.expr(receiver);
+        self.suppress_branch_open = previous;
+        let place = match place {
+            Ok(text) => text,
+            Err(error) => return Some(Err(error)),
+        };
+        Some(Ok(block(&[
+            format!("let {rows} = std.mem.replace(mut {place}, [])"),
+            format!("{open}<{item_text}>(mut {rows})"),
+        ])))
+    }
+
     // A mutable method through an owned Box runs on the unique payload while
     // the box is empty. The scoped defer puts the payload back on normal
     // returns and on structured failure propagation, before later code can observe the
@@ -13190,19 +13250,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             // the option take empties its place in Rust. The value is
             // materialized through the open helper so downstream consumers
             // keep the ordinary option shape.
-            if self.rows_represented_place(receiver)
-                && let Some((tree, item)) =
-                    self.program.types.branch_rows(self.check.expr_ty(receiver))
-                && self.inert_place(receiver)
-            {
-                let place = self.expr(receiver)?;
-                let item_text = self.ty(item)?;
-                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
-                let open = &tree.open;
-                return Ok(block(&[
-                    format!("let {rows} = std.mem.replace(mut {place}, [])"),
-                    format!("{open}<{item_text}>(mut {rows})"),
-                ]));
+            if let Some(result) = self.rows_take_emission(e, receiver) {
+                return result;
             }
             return self.boxed_option_field(receiver, None);
         }
@@ -18130,22 +18179,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             // A take on rows empties the packed vector exactly as the option
             // take empties its place. The value is materialized through the
             // open helper so consumers keep the ordinary option shape.
-            if self.rows_represented_place(receiver)
-                && let Some((tree, item)) =
-                    self.program.types.branch_rows(self.check.expr_ty(receiver))
-                && self.inert_place(receiver)
-            {
-                let previous = std::mem::replace(&mut self.suppress_branch_open, true);
-                let rows_place = self.expr(receiver);
-                self.suppress_branch_open = previous;
-                let rows_place = rows_place?;
-                let item_text = self.ty(item)?;
-                let rows = self.unique_local(format!("baTakeRows{}", e.hir_id.local_id.as_u32()));
-                let open = &tree.open;
-                return Ok(block(&[
-                    format!("let {rows} = std.mem.replace(mut {rows_place}, [])"),
-                    format!("{open}<{item_text}>(mut {rows})"),
-                ]));
+            if let Some(result) = self.rows_take_emission(e, receiver) {
+                return result;
             }
             let place = self.expr(receiver)?;
             return self.take_option_place(e.hir_id.local_id.as_u32(), ty, &place);

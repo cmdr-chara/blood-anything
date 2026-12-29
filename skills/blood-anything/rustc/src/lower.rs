@@ -14466,10 +14466,12 @@ let {pair} = {value}[{at}].clone()
                             self.suppress_box_copy = suppress;
                             let base_text = base_text?;
                             let tmp = self.unique_local(format!("baBoxRows{}", x.hir_id.local_id.as_u32()));
+                            let assigned = self.unique_local(format!("baBoxRowsValue{}", x.hir_id.local_id.as_u32()));
                             let value = self.expr(y)?;
                             return Ok(block(&[
+                                format!("let {assigned} = {value}"),
                                 format!("let {tmp} = {base_text}.take()"),
-                                format!("{tmp}.{} = {pack}<{item_text}>(move {value})", ident(field)),
+                                format!("{tmp}.{} = {pack}<{item_text}>(move {assigned})", ident(field)),
                                 format!("{base_text}.set(move {tmp})"),
                             ]));
                         }

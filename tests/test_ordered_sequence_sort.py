@@ -172,5 +172,59 @@ class OrderedSequenceSort(unittest.TestCase):
             self.check_and_native(root, port, test)
 
 
+    def test_real_tree_sort_matches_rust(self):
+        real = CHECKOUT / "src/sorting/tree_sort.rs"
+        if not real.exists():
+            self.skipTest("TheAlgorithms checkout unavailable")
+        cases = [
+            [],
+            [1],
+            [5, 4, 3, 2, 1],
+            [3, -7, 0, -2, 2, 3, -7],
+            [9, 6, 10, 11, 2, 19],
+            [2147483647, -2147483648, 0, -1, 1],
+        ]
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            rust_source = real.read_text().split("#[cfg(test)]", 1)[0]
+            emitter = "\nfn main() {\n"
+            for index, case in enumerate(cases):
+                emitter += f"    let mut case{index}: Vec<i32> = vec!{case!r};\n".replace("'", "")
+                emitter += f"    tree_sort(&mut case{index});\n    print!(\"case{index}\");\n    for x in case{index} {{ print!(\" {{x}}\"); }}\n    println!();\n"
+            emitter += "}\n"
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(rust_source + emitter)
+            binary = root / "oracle"
+            built = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2024", oracle_source, "-O", "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(built.returncode, 0, built.stdout + built.stderr)
+            rows = {}
+            for row in subprocess.check_output([binary], text=True).splitlines():
+                rows[row.split()[0]] = [int(x) for x in row.split()[1:]]
+
+            source = root / "tree_sort.rs"
+            source.write_text(rust_source)
+            port = root / "port"
+            self.translate(source, port)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(items["tree_sort"]["todo"])
+            self.assertIsNone(items["BinarySearchTree::<T>::insert_recursive"]["todo"])
+
+            assertions = []
+            for index, case in enumerate(cases):
+                assertions.extend([
+                    f"let case{index}: Vec<i32> = {i32_list(case)}",
+                    f"tree_sort<i32>(mut case{index})",
+                    f"assert case{index} == {i32_list(rows[f'case{index}'])}",
+                ])
+            test = port / "tree_sort_test.blood"
+            test.write_text("namespace baport\n\ntest \"real tree sort rows\" {\n    " + "\n    ".join(assertions) + "\n}\n")
+            self.check_and_native(root, port, test)
+
+
 if __name__ == "__main__":
     unittest.main()
