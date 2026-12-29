@@ -13468,6 +13468,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(call) = self.direct_hook_call(e) {
+            return call;
+        }
         if let Some(read) = &self.program.functions[&self.key].indexed_read
             && let Some(op) = read.text.get(&e.hir_id)
         {

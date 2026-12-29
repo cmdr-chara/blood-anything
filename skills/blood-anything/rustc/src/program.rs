@@ -4566,9 +4566,11 @@ impl<'tcx> Function<'tcx> {
                 }
                 continue;
             }
-            if index < 2 && let Some(hook) = &self.hook_dispatch {
-                self.params.push((name, hook.input(types, index)));
-                self.effects.mutable.insert(1);
+            if let Some(hook) = &self.hook_dispatch
+                && (hook.first()..hook.first()+2).contains(&index)
+            {
+                self.params.push((name, hook.input(types, index - hook.first())));
+                self.effects.mutable.insert(hook.first() + 1);
                 self.erased_borrows = true;
                 continue;
             }

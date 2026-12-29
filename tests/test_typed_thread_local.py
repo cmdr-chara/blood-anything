@@ -1350,10 +1350,21 @@ use std::{rc::Rc, cell::RefCell};
 pub trait Hook {
     fn run(&self, node: &Node, ctx: &mut Ctx, x: i32, y: i32) -> i32;
     fn notify(&self, node: &Node, ctx: &mut Ctx) { node.notify_base(ctx) }
+    fn default_run(&self, node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+        node.base(ctx, y, x)
+    }
+    fn effectful(&self, node: &Node, ctx: &mut Ctx) {
+        node.log.borrow_mut().push(44);
+        node.notify_base(ctx)
+    }
+    fn caller(&self, node: &Node, ctx: &mut Ctx) { node.tracked_base(ctx) }
     #[track_caller]
     fn tracked(&self, node: &Node, ctx: &mut Ctx) -> i32;
 }
 pub struct Ctx { data: Rc<RefCell<Vec<u8>>>, n: i32 }
+impl Drop for Ctx {
+    fn drop(&mut self) { self.data.borrow_mut().push(0xfd); }
+}
 pub struct Node { id: i32, slot: Option<Box<dyn Hook>>, log: Rc<RefCell<Vec<u8>>> }
 impl Node {
     pub fn callback(&self) -> Option<&dyn Hook> { self.slot.as_deref() }
@@ -1365,12 +1376,43 @@ impl Node {
     }
     pub fn notify_base(&self, ctx: &mut Ctx) { ctx.data.borrow_mut().push(7); }
     pub fn fallback(&self, ctx: &mut Ctx) -> i32 { ctx.n }
+    #[track_caller]
+    pub fn tracked_base(&self, ctx: &mut Ctx) { ctx.data.borrow_mut().push(100); }
+    pub fn route(&self, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+        match &self.slot {
+            Some(hook) => hook.run(self, ctx, x, y),
+            None => self.base(ctx, x, y),
+        }
+    }
     pub fn show(&self, ctx: &mut Ctx) {
         match &self.slot {
             Some(hook) => hook.notify(self, ctx),
             None => self.notify_base(ctx),
         }
     }
+}
+pub fn select<T: Copy>(node: &Node, ctx: &mut Ctx, x:i32, y:i32, _tag:T) -> i32 {
+    match x {
+        1 => node.route(ctx, x, y),
+        5 => 55,
+        9 => { node.notify_base(ctx); node.route(ctx, y, x) }
+        _ => node.route(ctx, y, x),
+    }
+}
+pub fn relay(node: &Node, ctx: &mut Ctx, x:i32, y:i32, tag:u8) -> i32 {
+    select(node, ctx, x, y, tag)
+}
+pub fn top(node: &Node, ctx: &mut Ctx, x:i32, y:i32, tag:u8) -> i32 {
+    relay(node, ctx, x, y, tag)
+}
+pub fn mixed(node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+    let value = node.route(ctx, x, y);
+    node.log.borrow_mut().push(42);
+    value
+}
+pub fn indirect(node: &Node, ctx: &mut Ctx, x:i32, y:i32) -> i32 {
+    let alias = node;
+    if x > 0 { node.route(ctx, x, y) } else { alias.route(ctx, y, x) }
 }
 pub fn tagged<T: Copy>(node: &Node, ctx: &mut Ctx, x: i32, y: i32, _tag: T) -> i32 {
     match &node.slot {
@@ -1425,6 +1467,18 @@ pub fn other_owner(node: &Node, ctx: &mut Ctx, other: &Node, x: i32, y: i32, tag
             self.assertEqual(functions[name]["mut_params"], [1])
         for name in ("tracked", "guarded", "effect", "wrong", "wrong_context", "other_owner"):
             self.assertTrue(functions[name]["todo"], name)
+        for name in ("notify", "default_run"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [2])
+        for name in ("select", "relay", "top", "Node_route"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [1])
+        for name in ("indirect", "mixed", "caller", "effectful"):
+            self.assertTrue(functions[name]["todo"], name)
+        selection, = [f for f in report["instances"] if f["rust"] == "select"]
+        self.assertIsNone(selection["todo"])
+        self.assertEqual(selection["needs"], functions["top"]["needs"])
+        self.assertEqual(set(selection["needs"]), set(functions["notify"]["needs"] + functions["Node_route"]["needs"]))
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
         self.assertIsNone(instance["todo"])
         invoke, = functions["tagged"]["needs"]
@@ -1458,22 +1512,44 @@ layer Notify: NOTIFY needs { Host } {
         if Host.execute(owner, context, 2, 0, 0) == -1000 { .None } else { .Some(()) }
     }
 }
+struct DefaultHook {}
+impl BaTrait_Hook for DefaultHook {}
+layer Direct: DIRECT needs { Host } {
+    fn invoke(owner:u64, context:u64) -> Option<()> {
+        if Host.execute(owner, context, 4, 0, 0) == -1000 { .None } else { .Some(()) }
+    }
+}
+layer Base: DEFAULT_RUN needs { Host } {
+    fn invoke(owner:u64, context:u64, x:i32, y:i32) -> Option<i32> {
+        let value = Host.execute(owner, context, 6, x, y)
+        if value == -1000 { .None } else { .Some(value) }
+    }
+}
 @export("route")
 pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
     let node = OWNER { token: owner }
     let ctx = CONTEXT { token: context }
     provide { Host } {
-        provide { Number, Notify } {
+        provide { Number, Notify, Direct, Base } {
             if mode == 0 { tagged<u8>(node, mut ctx, x, y, move 2u8) }
             else if mode == 1 { SPECIAL(node, mut ctx, x, y, 2u8) }
             else if mode == 2 { outer(node, mut ctx, x, y, 2u8) }
-            else { Node_show(node, mut ctx); 0 }
+            else if mode == 3 { Node_show(node, mut ctx); 0 }
+            else if mode == 4 { select<u8>(node, mut ctx, x, y, move 2u8) }
+            else if mode == 5 { SELECTED(node, mut ctx, x, y, 2u8) }
+            else if mode == 6 { relay(node, mut ctx, x, y, 2u8) }
+            else if mode == 7 { top(node, mut ctx, x, y, 2u8) }
+            else if mode == 8 { notify<DefaultHook>(DefaultHook {}, node, mut ctx); 0 }
+            else { default_run<DefaultHook>(DefaultHook {}, node, mut ctx, x, y) }
         }
     }
 }
 """
         bridge = bridge.replace("OWNER", owner).replace("CONTEXT", context)
         bridge = bridge.replace("INVOKE", invoke).replace("NOTIFY", notify).replace("SPECIAL", instance["name"])
+        bridge = bridge.replace("DIRECT", functions["notify"]["needs"][0])
+        bridge = bridge.replace("DEFAULT_RUN", functions["default_run"]["needs"][0])
+        bridge = bridge.replace("SELECTED", selection["name"])
         self.run_owner_host(source, bridge, "hook_dispatch_host.rs", ["route", "has_hook", "invoke_hook"])
         # A same-typed accessor with an observable effect cannot prove the projection.
         for invalid in (

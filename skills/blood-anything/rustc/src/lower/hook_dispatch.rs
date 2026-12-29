@@ -2,19 +2,33 @@
 //! arms must reborrow the same owner and mutable context. Only the host
 //! holds those references, including during reentrant virtual calls.
 //! The presence test must be observable through a proved pure accessor.
+//! Callers may mix these routes with direct calls on the same pair of
+//! references. Default trait bodies can bypass the hook entirely.
 use super::rc_dispatch::{parameter, scalar};
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail, some_binding};
 use crate::types::Types;
 use hir::HirId;
+use hir::intravisit::Visitor;
 
 pub(crate) struct HookDispatch {
     owner: DefId,
     context: DefId,
-    getter: DefId,
-    hook: Branch,
-    fallback: Branch,
-    forward: Option<(DefId, HirId, HirId)>,
+    first: usize,
+    kind: Kind,
+}
+
+enum Kind {
+    Route {
+        getter: DefId,
+        hook: Branch,
+        fallback: Branch,
+    },
+    Forward(DefId, HirId, HirId),
+    Calls {
+        routes: HashSet<(DefId, HirId, HirId)>,
+        direct: HashMap<HirId, Branch>,
+    },
 }
 
 struct Branch {
@@ -65,6 +79,7 @@ struct Proof<'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'tcx hir::Body<'tcx>,
     check: &'tcx TypeckResults<'tcx>,
+    first: usize,
     owner: Ty<'tcx>,
     context: Ty<'tcx>,
 }
@@ -120,15 +135,21 @@ impl<'tcx> Proof<'tcx> {
             rest.split_first()?
         } else {
             if !shared(*target, self.owner)
+                || !shared(check.expr_ty_adjusted(receiver), self.owner)
                 || tcx.trait_of_assoc(method).is_some()
                 || tcx.generics_of(method).count() != 0
-                || parameter(self.body, receiver) != Some(0)
+                || parameter(self.body, receiver) != Some(self.first)
             {
+                return None;
+            }
+            let env = ty::TypingEnv::post_analysis(tcx, self.body.id().hir_id.owner.def_id);
+            let instance = ty::Instance::try_resolve(tcx, env, method, substitutions).ok()??;
+            if !matches!(instance.def, ty::InstanceKind::Item(id) if id == method) {
                 return None;
             }
             operands.split_first()?
         };
-        if parameter(self.body, context) != Some(1)
+        if parameter(self.body, context) != Some(self.first + 1)
             || !builtin_reborrow(check.expr_adjustments(context))
             || !matches!(*inputs[usize::from(hook.is_some())].kind(),
                 ty::Ref(region,t,hir::Mutability::Mut) if t == self.context && !region.is_static())
@@ -138,7 +159,10 @@ impl<'tcx> Proof<'tcx> {
         let mut arguments = Vec::new();
         for arg in rest {
             let index = parameter(self.body, arg)?;
-            if index < 2 || !check.expr_adjustments(arg).is_empty() || !scalar(check.expr_ty(arg)) {
+            if index < self.first + 2
+                || !check.expr_adjustments(arg).is_empty()
+                || !scalar(check.expr_ty(arg))
+            {
                 return None;
             }
             arguments.push(index);
@@ -156,11 +180,19 @@ impl HookDispatch {
         let mut forward = None;
         let mut seen = HashSet::new();
         while seen.insert(body.id()) {
-            let tail = direct_tail(body.value)?;
-            let [a, b, rest @ ..] = body.params else {
+            let id = body.id().hir_id.owner.def_id.to_def_id();
+            let check = tcx.typeck_body(body.id());
+            // An unused &Self in a provided trait method is independent
+            // of the live owner. Keep its existing input representation.
+            let first = usize::from(
+                tcx.def_kind(id) == DefKind::AssocFn
+                    && tcx.trait_of_assoc(id).is_some()
+                    && matches!(check.pat_ty(body.params.first()?.pat).kind(),
+                    ty::Ref(_, target, hir::Mutability::Not) if matches!(target.kind(), ty::Param(p) if p.index == 0)),
+            );
+            let [a, b, rest @ ..] = &body.params[first..] else {
                 return None;
             };
-            let check = tcx.typeck_body(body.id());
             let ty::Ref(_, owner, hir::Mutability::Not) = *check.pat_ty(a.pat).kind() else {
                 return None;
             };
@@ -173,13 +205,19 @@ impl HookDispatch {
             let ty::Adt(ctx, ctx_args) = *context.kind() else {
                 return None;
             };
-            if !def.did().is_local()
+            if !matches!(
+                a.pat.kind,
+                PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+            ) || !matches!(
+                b.pat.kind,
+                PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+            ) || !def.did().is_local()
                 || !def.is_struct()
                 || !ctx.is_struct()
                 || !args.is_empty()
                 || !ctx_args.is_empty()
                 || !types.is_partial_view(owner)
-                || !check.expr_adjustments(tail).is_empty()
+                || !check.expr_adjustments(body.value).is_empty()
             {
                 return None;
             }
@@ -192,14 +230,26 @@ impl HookDispatch {
             }) {
                 return None;
             }
-            if let E::Call(fun, [first, second, others @ ..]) = tail.kind {
+            let proof = Proof {
+                tcx,
+                body,
+                check,
+                owner,
+                context,
+                first,
+            };
+            let tail = direct_tail(body.value).unwrap_or(body.value);
+            if first == 0
+                && let E::Call(fun, [first, second, others @ ..]) = tail.kind
+            {
                 let E::Path(ref path) = fun.kind else {
                     return None;
                 };
                 let Res::Def(DefKind::Fn, target) = check.qpath_res(path, fun.hir_id) else {
                     return None;
                 };
-                if parameter(body, first) != Some(0)
+                if track_caller(tcx, target)
+                    || parameter(body, first) != Some(0)
                     || parameter(body, second) != Some(1)
                     || !builtin_reborrow(check.expr_adjustments(first))
                     || !builtin_reborrow(check.expr_adjustments(second))
@@ -214,85 +264,191 @@ impl HookDispatch {
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
                 continue;
             }
-            let E::Match(head, [one, two], MatchSource::Normal) = tail.kind else {
-                return None;
-            };
-            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = head.kind else {
-                return None;
-            };
-            let E::Field(base, _) = place.kind else {
-                return None;
-            };
-            if one.guard.is_some()
-                || two.guard.is_some()
-                || parameter(body, base) != Some(0)
-                || !builtin_reborrow(check.expr_adjustments(base))
-                || check.expr_ty_adjusted(base) != owner
-                || !check.expr_adjustments(place).is_empty()
-                || !check.expr_adjustments(head).is_empty()
+            let kind = if first == 0
+                && let Some(route) = proof.route(types, tail)
             {
-                return None;
-            }
-            let field = def.non_enum_variant().fields[check.field_index(place.hir_id)].did;
-            let boxed = types.option_payload(check.expr_ty(place))?;
-            let ty::Adt(box_def, args) = *boxed.kind() else {
-                return None;
-            };
-            if !box_def.is_box() || !types.global_allocator(args) {
-                return None;
-            }
-            let object = args.type_at(0);
-            let trait_id = dynamic(object)?;
-            if !tcx.visibility(trait_id).is_public() || tcx.generics_of(trait_id).count() != 1 {
-                return None;
-            }
-            let (some, none) = if some_binding(tcx, check, one.pat).is_some() {
-                (one, two)
+                route
             } else {
-                (two, one)
+                if track_caller(tcx, id) || (first != 0 && forward.is_some()) {
+                    return None;
+                }
+                proof.calls(types)?
             };
-            let binding = some_binding(tcx, check, some.pat)?;
-            let PatKind::Expr(pattern) = none.pat.kind else {
-                return None;
-            };
-            let PatExprKind::Path(ref path) = pattern.kind else {
-                return None;
-            };
-            let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, pattern.hir_id) else {
-                return None;
-            };
-            if !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionNone)
-                || !shared(check.node_type(binding), boxed)
-            {
-                return None;
-            }
-            let proof = Proof {
-                tcx,
-                body,
-                check,
-                owner,
-                context,
-            };
-            let hook = proof.branch(some.body, Some((binding, object)))?;
-            let fallback = proof.branch(none.body, None)?;
-            let getter = tcx
-                .inherent_impls(def.did())
-                .iter()
-                .flat_map(|&imp| tcx.associated_items(imp).in_definition_order())
-                .map(|item| item.def_id)
-                .find(|&id| same_field(types, id, field, owner).is_some())?;
             return Some(Self {
                 owner: def.did(),
                 context: ctx.did(),
-                getter,
-                hook,
-                fallback,
-                forward,
+                first,
+                kind: forward.map_or(kind, |(target, a, b)| Kind::Forward(target, a, b)),
             });
         }
         None
     }
 
+    pub(crate) fn first(&self) -> usize {
+        self.first
+    }
+}
+
+impl<'tcx> Proof<'tcx> {
+    fn route(&self, types: &Types<'tcx>, tail: &'tcx Expr<'tcx>) -> Option<Kind> {
+        let Self {
+            tcx,
+            check,
+            body,
+            owner,
+            ..
+        } = *self;
+        let def = owner.ty_adt_def()?;
+        if !check.expr_adjustments(tail).is_empty() {
+            return None;
+        }
+        let E::Match(head, [one, two], MatchSource::Normal) = tail.kind else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = head.kind else {
+            return None;
+        };
+        let E::Field(base, _) = place.kind else {
+            return None;
+        };
+        if one.guard.is_some()
+            || two.guard.is_some()
+            || parameter(body, base) != Some(0)
+            || !builtin_reborrow(check.expr_adjustments(base))
+            || check.expr_ty_adjusted(base) != owner
+            || !check.expr_adjustments(place).is_empty()
+            || !check.expr_adjustments(head).is_empty()
+        {
+            return None;
+        }
+        let field = def.non_enum_variant().fields[check.field_index(place.hir_id)].did;
+        let boxed = types.option_payload(check.expr_ty(place))?;
+        let ty::Adt(box_def, args) = *boxed.kind() else {
+            return None;
+        };
+        if !box_def.is_box() || !types.global_allocator(args) {
+            return None;
+        }
+        let object = args.type_at(0);
+        let trait_id = dynamic(object)?;
+        if !tcx.visibility(trait_id).is_public() || tcx.generics_of(trait_id).count() != 1 {
+            return None;
+        }
+        let (some, none) = if some_binding(tcx, check, one.pat).is_some() {
+            (one, two)
+        } else {
+            (two, one)
+        };
+        let binding = some_binding(tcx, check, some.pat)?;
+        let PatKind::Expr(pattern) = none.pat.kind else {
+            return None;
+        };
+        let PatExprKind::Path(ref path) = pattern.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, pattern.hir_id) else {
+            return None;
+        };
+        if !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionNone)
+            || !shared(check.node_type(binding), boxed)
+        {
+            return None;
+        }
+        let hook = self.branch(some.body, Some((binding, object)))?;
+        let fallback = self.branch(none.body, None)?;
+        let getter = tcx
+            .inherent_impls(def.did())
+            .iter()
+            .flat_map(|&imp| tcx.associated_items(imp).in_definition_order())
+            .map(|item| item.def_id)
+            .find(|&id| same_field(types, id, field, owner).is_some())?;
+        Some(Kind::Route {
+            getter,
+            hook,
+            fallback,
+        })
+    }
+
+    fn calls(&self, types: &Types<'tcx>) -> Option<Kind> {
+        let mut uses = Calls {
+            proof: self,
+            types,
+            routes: HashSet::new(),
+            direct: HashMap::new(),
+            invalid: false,
+        };
+        uses.visit_expr(self.body.value);
+        if uses.invalid {
+            return None;
+        }
+        // Retain ordinary representations unless the caller needs the
+        // virtual route's token pair or has an unrepresentable context.
+        if uses.routes.is_empty() {
+            let index = self.first + 1;
+            let context = self.check.pat_ty(self.body.params[index].pat);
+            if uses.direct.is_empty() || types.input_type(self.body, index, context, None).is_ok() {
+                return None;
+            }
+        }
+        Some(Kind::Calls {
+            routes: uses.routes,
+            direct: uses.direct,
+        })
+    }
+}
+
+// Only consume the owner/context paths together at checked call sites.
+// Ordinary lowering remains responsible for branches and short circuiting.
+struct Calls<'a, 'tcx> {
+    proof: &'a Proof<'tcx>,
+    types: &'a Types<'tcx>,
+    routes: HashSet<(DefId, HirId, HirId)>,
+    direct: HashMap<HirId, Branch>,
+    invalid: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        if self.invalid {
+            return;
+        }
+        let proof = self.proof;
+        if let E::MethodCall(_, receiver, [context, ..], _) = expr.kind
+            && let Some(branch) = proof.branch(expr, None)
+        {
+            let id = branch.method;
+            if let Some(body) = id
+                .as_local()
+                .and_then(|id| proof.tcx.hir_maybe_body_owned_by(id))
+                && let Some(tail) = direct_tail(body.value)
+                && (Proof {
+                    tcx: proof.tcx,
+                    body,
+                    check: proof.tcx.typeck_body(body.id()),
+                    first: 0,
+                    owner: proof.owner,
+                    context: proof.context,
+                })
+                .route(self.types, tail)
+                .is_some()
+            {
+                self.routes.insert((id, receiver.hir_id, context.hir_id));
+            } else {
+                self.direct.insert(expr.hir_id, branch);
+            }
+            return;
+        }
+        if matches!(expr.kind, E::Closure(_))
+            || parameter(proof.body, expr).is_some_and(|index| index < proof.first + 2)
+        {
+            self.invalid = true;
+            return;
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
+
+impl HookDispatch {
     pub(crate) fn input(&self, types: &Types<'_>, index: usize) -> String {
         let name = if index == 0 {
             format!("BaHookOwner{}", self.owner.index.as_u32())
@@ -314,70 +470,112 @@ impl HookDispatch {
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
         self.owner == next.owner
             && self.context == next.context
-            && self.getter == next.getter
-            && matches!(args, [a,b,..] if self.forward == Some((id,a.hir_id,b.hir_id)))
+            && next.first == 0
+            && matches!(args, [a,b,..] if match &self.kind {
+                Kind::Forward(target, owner, context) => (*target,*owner,*context) == (id,a.hir_id,b.hir_id),
+                Kind::Calls { routes, .. } => routes.contains(&(id,a.hir_id,b.hir_id)),
+                Kind::Route { .. } => false,
+            })
     }
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    pub(crate) fn hook_dispatch_body(
-        &mut self,
-        body: &'tcx hir::Body<'tcx>,
-        proof: &HookDispatch,
-    ) -> Code {
-        if proof.forward.is_some() {
-            return self.expr(body.value);
+    fn hook_branch(
+        &self,
+        branch: &Branch,
+        first: usize,
+        name: &str,
+        output: &str,
+    ) -> (String, String) {
+        let params = &self.program.functions[&self.key].params;
+        let mut args = vec![
+            format!("{}.token", params[first].0),
+            format!("{}.token", params[first + 1].0),
+        ];
+        let mut inputs = vec!["owner: u64".to_owned(), "context: u64".to_owned()];
+        for (i, &position) in branch.arguments.iter().enumerate() {
+            let (value, ty) = &params[position];
+            args.push(value.clone());
+            inputs.push(format!("a{i}: {ty}"));
         }
-        let f = &self.program.functions[&self.key];
-        let owner = &f.params[0].0;
-        let context = &f.params[1].0;
-        let service = format!(
-            "BaHook{}Route{}_{}Base{}",
-            proof.getter.index.as_u32(),
-            proof.hook.method.krate.as_u32(),
-            proof.hook.method.index.as_u32(),
-            proof.fallback.method.index.as_u32()
+        let declaration = format!(
+            "    // {}\n    fn {name}({}) -> Option<{output}>;\n",
+            self.tcx.def_path_str(branch.method),
+            inputs.join(", ")
         );
-        let output = self.ty(self.check.expr_ty(body.value))?;
-        let mut decl = format!(
-            "pub service {service} {{\n    // {}\n    fn present(owner: u64) -> bool;\n",
-            self.tcx.def_path_str(proof.getter)
-        );
-        let mut branch = |name: &str, route: &Branch| {
-            let mut args = vec![format!("{owner}.token"), format!("{context}.token")];
-            let mut inputs = vec!["owner: u64".to_owned(), "context: u64".to_owned()];
-            for (i, &position) in route.arguments.iter().enumerate() {
-                let (value, ty) = &f.params[position];
-                args.push(value.clone());
-                inputs.push(format!("a{i}: {ty}"));
-            }
-            decl.push_str(&format!(
-                "    // {}\n    fn {name}({}) -> Option<{output}>;\n",
-                self.tcx.def_path_str(route.method),
-                inputs.join(", ")
-            ));
-            format!("{service}.{name}({})", args.join(", "))
-        };
-        let hook = branch("invoke", &proof.hook);
-        let fallback = branch("fallback", &proof.fallback);
-        decl.push('}');
-        if self.unique_local(service.clone()) != service
+        (declaration, format!("{name}({})", args.join(", ")))
+    }
+
+    fn register_hook(&mut self, service: &str, decl: String) -> Result<(), String> {
+        if self.unique_local(service.to_owned()) != service
             || self
                 .program
                 .types
                 .witness_declarations
                 .borrow_mut()
-                .entry(service.clone())
+                .entry(service.to_owned())
                 .or_insert_with(|| decl.clone())
                 != &decl
         {
-            return Err("conflicting optional hook service".into());
+            return Err("conflicting hook service".into());
         }
-        self.effects.needs.insert(service.clone());
+        self.effects.needs.insert(service.to_owned());
+        Ok(())
+    }
+
+    pub(super) fn direct_hook_call(&mut self, expr: &'tcx Expr<'tcx>) -> Option<Code> {
+        let proof = self.program.functions[&self.key].hook_dispatch.as_ref()?;
+        let Kind::Calls { direct, .. } = &proof.kind else {
+            return None;
+        };
+        let branch = direct.get(&expr.hir_id)?;
+        let service = format!(
+            "BaBaseMethod{}",
+            super::dynamic_field::identity(branch.method)
+        );
+        Some(self.ty(self.check.expr_ty(expr)).and_then(|output| {
+            let (method, call) = self.hook_branch(branch, proof.first, "invoke", &output);
+            self.register_hook(&service, format!("pub service {service} {{\n{method}}}"))?;
+            Ok(format!(
+                "match {service}.{call} {{ .Some(value) => value, .None => {{ assert false }} }}"
+            ))
+        }))
+    }
+
+    pub(crate) fn hook_dispatch_body(
+        &mut self,
+        body: &'tcx hir::Body<'tcx>,
+        proof: &HookDispatch,
+    ) -> Code {
+        let Kind::Route {
+            getter,
+            hook,
+            fallback,
+        } = &proof.kind
+        else {
+            return self.expr(body.value);
+        };
+        let f = &self.program.functions[&self.key];
+        let owner = &f.params[0].0;
+        let service = format!(
+            "BaHook{}Route{}_{}Base{}",
+            getter.index.as_u32(),
+            hook.method.krate.as_u32(),
+            hook.method.index.as_u32(),
+            fallback.method.index.as_u32()
+        );
+        let output = self.ty(self.check.expr_ty(body.value))?;
+        let (invoke, hook) = self.hook_branch(hook, 0, "invoke", &output);
+        let (base, fallback) = self.hook_branch(fallback, 0, "fallback", &output);
+        let decl = format!(
+            "pub service {service} {{\n    // {}\n    fn present(owner: u64) -> bool;\n{invoke}{base}}}",
+            self.tcx.def_path_str(*getter)
+        );
+        self.register_hook(&service, decl)?;
         let outcome = self.unique_local("baOutcome".into());
         Ok(block(&[
             format!(
-                "let {outcome} = if {service}.present({owner}.token) {{ {hook} }} else {{ {fallback} }}"
+                "let {outcome} = if {service}.present({owner}.token) {{ {service}.{hook} }} else {{ {service}.{fallback} }}"
             ),
             format!("match {outcome} {{ .Some(value) => value, .None => {{ assert false }} }}"),
         ]))

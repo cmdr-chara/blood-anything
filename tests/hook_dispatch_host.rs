@@ -47,11 +47,13 @@ extern "C" fn has_hook(owner: u64) -> i32 {
 extern "C" fn invoke_hook(owner: u64, context: u64, arm: i32, x: i32, y: i32) -> i32 {
     let node = unsafe { &*(owner as *const Node) };
     let ctx = unsafe { &mut *(context as *mut Ctx) };
-    assert_eq!(node.callback().is_some(), arm % 2 == 1);
+    if arm < 4 {
+        assert_eq!(node.callback().is_some(), arm % 2 == 1);
+    }
     catch_unwind(AssertUnwindSafe(|| match arm {
-        0 => node.base(ctx, x, y),
+        0 | 6 => node.base(ctx, x, y),
         1 => node.callback().unwrap().run(node, ctx, x, y),
-        2 => {
+        2 | 4 => {
             node.notify_base(ctx);
             0
         }
@@ -85,9 +87,21 @@ fn exercise(port: bool, mode: i32, active: bool) -> Vec<(Option<i32>, i32, Vec<u
             catch_unwind(AssertUnwindSafe(|| match mode {
                 0 | 1 => tagged(&node, &mut ctx, x, y, 2u8),
                 2 => outer(&node, &mut ctx, x, y, 2),
-                _ => {
+                3 => {
                     node.show(&mut ctx);
                     0
+                }
+                4 | 5 => select(&node, &mut ctx, x, y, 2u8),
+                6 => relay(&node, &mut ctx, x, y, 2),
+                7 => top(&node, &mut ctx, x, y, 2),
+                8 => {
+                    let hook = Custom(Rc::new(RefCell::new(Vec::new())));
+                    hook.notify(&node, &mut ctx);
+                    0
+                }
+                _ => {
+                    let hook = Custom(Rc::new(RefCell::new(Vec::new())));
+                    hook.default_run(&node, &mut ctx, x, y)
                 }
             }))
             .ok()
@@ -104,7 +118,7 @@ fn exercise(port: bool, mode: i32, active: bool) -> Vec<(Option<i32>, i32, Vec<u
 
 fn main() {
     unsafe { assert_eq!(blood_thread_enter(), 0) };
-    for mode in 0..4 {
+    for mode in 0..10 {
         for active in [false, true] {
             assert_eq!(exercise(false, mode, active), exercise(true, mode, active));
         }
