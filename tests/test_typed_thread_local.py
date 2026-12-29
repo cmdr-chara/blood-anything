@@ -1718,14 +1718,31 @@ impl Drop for Value {
         }
     }
 }
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub enum Gear { Reverse = -1, Forward = 4 }
 struct State {
     value: Option<Rc<Value>>,
     ready: bool,
+    gear: Gear,
 }
 pub struct Store {
     first: Rc<RefCell<State>>,
     second: Rc<RefCell<State>>,
     cached: RefCell<Option<Rc<Value>>>,
+}
+impl Store {
+    fn edit(&self) -> std::cell::RefMut<'_, State> { self.first.borrow_mut() }
+    pub fn shift(&self, gear: Gear) { self.edit().gear = gear; }
+    pub fn put(&self, v: Option<Rc<Value>>) { self.edit().value = v; }
+    pub fn relay(&self, v: Option<Rc<Value>>) { self.put(v); }
+    pub fn again(&self, v: Option<Rc<Value>>) { self.relay(v); }
+    fn observed(&self) -> std::cell::RefMut<'_, State> {
+        println!("edit");
+        self.first.borrow_mut()
+    }
+}
+pub fn observed(s: &Store, v: Option<Rc<Value>>) {
+    s.observed().value = v;
 }
 pub fn tagged<T: Copy>(s: &Store, v: Option<Rc<Value>>, _tag: T) {
     s.first.borrow_mut().value = v;
@@ -1825,9 +1842,12 @@ fn hidden(s: &Masked, v: Option<Rc<Value>>) {
         functions = {f["name"]: f for f in report["functions"]}
         for name in ("tagged", "middle", "outer", "replace", "replace_all", "mark", "flag"):
             self.assertIsNone(functions[name]["todo"], name)
+        for name in ("Store_put", "Store_relay", "Store_again"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["needs"], functions["tagged"]["needs"])
         self.assertRegex(functions["install"]["needs"][0], r"^BaSharedWrite\w+Via\w+Wrap")
         self.assertRegex(functions["installed"]["needs"][0], r"^BaSharedRead\w+Via\w+Clone")
-        for name in ("effect", "skip", "changed", "other", "double", "discarded",
+        for name in ("observed", "effect", "skip", "changed", "other", "double", "discarded",
                      "indirect", "decoy", "custom", "escaped", "coerce", "retained", "hidden"):
             self.assertTrue(functions[name]["todo"], name)
         instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
@@ -1843,7 +1863,7 @@ extern service Host {
 """]
         layers = []
         values = {}
-        for op, name in enumerate(("tagged", "replace", "replace_all", "mark", "flag")):
+        for op, name in enumerate(("tagged", "replace", "replace_all", "mark", "flag", "Store_shift")):
             service, = functions[name]["needs"]
             lease = service + "Lease"
             layer = f"Assign{op}"
@@ -1852,6 +1872,9 @@ extern service Host {
                 param = f"move value: {service}Value"
                 take = f"let {service}Value {{ ticket: id }} = move value"
                 values[name] = f"move {service}Value {{ ticket: 73u64 }}"
+            elif name == "Store_shift":
+                param = "value: Gear"
+                take = "let id = match value { .Reverse => 0u64, .Forward => 1u64 }"
             else:
                 param = "value: bool"
                 take = "let id = if value { 1u64 } else { 0u64 }"
@@ -1880,6 +1903,11 @@ pub fn shared_write(token: u64, mode: i32) {{
             else if mode == 4 {{ replace(s, {values["replace"]}) }}
             else if mode == 5 {{ replace_all(s, {values["replace_all"]}) }}
             else if mode == 6 {{ mark(s) }}
+            else if mode == 9 {{ Store_put(s, {values["tagged"]}) }}
+            else if mode == 10 {{ Store_relay(s, {values["tagged"]}) }}
+            else if mode == 11 {{ Store_again(s, {values["tagged"]}) }}
+            else if mode == 12 {{ Store_shift(s, Gear.Reverse) }}
+            else if mode == 13 {{ Store_shift(s, Gear.Forward) }}
             else {{ flag(s, mode == 7) }}
         }}
     }}
@@ -1887,6 +1915,106 @@ pub fn shared_write(token: u64, mode: i32) {{
 """)
         self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
                             ["shared_write", "start_write", "finish_write"])
+
+    def test_guarded_text_write(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{RefCell, RefMut};
+struct State { title: String, label: String }
+pub struct Store {
+    state: RefCell<State>,
+    note: RefCell<Option<String>>,
+}
+impl Store {
+    fn write(&self) -> RefMut<'_, State> { self.state.borrow_mut() }
+    #[track_caller]
+    fn tracked(&self) -> RefMut<'_, State> { self.state.borrow_mut() }
+}
+pub fn title<T: Copy>(s: &Store, v: &str, _tag: T) {
+    s.write().title = v.to_string();
+}
+pub fn inner(s: &Store, v: &str) { title(s, v, 7u8) }
+pub fn outer(s: &Store, v: &str) { inner(s, v) }
+pub fn label(s: &Store, v: Option<&str>) {
+    s.write().label = v.unwrap_or("未\0").to_string();
+}
+pub fn note(s: &Store, v: Option<&str>) {
+    *s.note.borrow_mut() = v.map(str::to_string);
+}
+fn custom(v: &str) -> String { panic!("{v}") }
+pub fn bad_map(s: &Store, v: Option<&str>) { *s.note.borrow_mut() = v.map(custom); }
+pub fn side(s: &Store, v: Option<&str>) {
+    s.write().title = v.unwrap_or({ println!("side"); "" }).to_string();
+}
+pub fn tracked(s: &Store, v: &str) { s.tracked().title = v.to_string(); }
+pub struct Pretend;
+impl Pretend {
+    fn to_string(&self) -> String { panic!("not str") }
+}
+pub fn fake(s: &Store, v: &Pretend) { s.write().title = v.to_string(); }
+"""
+        report = self.translate(source)
+        fs = {f["name"]: f for f in report["functions"]}
+        for name in ("title", "inner", "outer", "label", "note"):
+            self.assertIsNone(fs[name]["todo"], name)
+        for name in ("bad_map", "side", "tracked", "fake"):
+            self.assertTrue(fs[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "title"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        store = re.search(r"fn outer\(s: (\w+)", code)[1]
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn emit(token: u64, b: u8) = "text_byte"
+    fn start(token: u64, op: i32, present: bool) -> bool = "text_start"
+    fn finish(token: u64) = "text_finish"
+}
+fn send(token: u64, text: str) -> bool needs { Host } {
+    let bytes: [u8] = text
+    for b in bytes { Host.emit(token, b) }
+    true
+}
+"""]
+        for op, name in enumerate(("title", "label", "note")):
+            service, = fs[name]["needs"]
+            self.assertRegex(service, r"^BaSharedWrite\w+Text$")
+            typ = "Option<str>" if name == "note" else "str"
+            present = ("match v { .None => false, .Some(s) => send(token, s) }"
+                       if name == "note" else "send(token, v)")
+            bridge.append(f"""
+layer Write{op}: {service} needs {{ Host }} {{
+    fn begin(token: u64, v: {typ}) -> Option<{service}Lease> {{
+        let present = {present}
+        if Host.start(token, {op}, present) {{
+            .Some(move {service}Lease {{ ticket: token }})
+        }} else {{ .None }}
+    }}
+    fn store(move guard: {service}Lease) {{
+        let {service}Lease {{ ticket: id }} = move guard
+        Host.finish(id)
+    }}
+}}""")
+        bridge.append(r"""
+@export("text_write")
+pub fn text_write(token: u64, mode: i32, arg: i32) {
+    provide { Host } {
+        provide { Write0, Write1, Write2 } {
+            let s = STORE { token: token }
+            let v: str = if arg == 2 { "界\u{0}β" } else { "" }
+            let opt: Option<str> = if arg == 0 { .None } else { .Some(v.clone()) }
+            if mode == 0 { title<u8>(s, v, move 7u8) }
+            else if mode == 1 { INSTANCE(s, v, 7u8) }
+            else if mode == 2 { inner(s, v) }
+            else if mode == 3 { outer(s, v) }
+            else if mode == 4 { label(s, opt) }
+            else { note(s, opt) }
+        }
+    }
+}
+""".replace("STORE", store).replace("INSTANCE", instance["name"]))
+        self.run_owner_host(source, "\n".join(bridge), "guarded_text_host.rs",
+                            ["text_write", "text_byte", "text_start", "text_finish"])
 
     def test_owned_vector_transfer(self):
         source = r"""
