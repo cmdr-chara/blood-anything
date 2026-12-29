@@ -4152,7 +4152,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
-        caller_site: Option<rustc_span::Span>,
+        caller_site: Option<(hir::HirId, rustc_span::Span)>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
         let Some(function) = self.program.functions.get(&key) else {
@@ -4201,10 +4201,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unproven reference field".into());
         }
-        // An unresolved call may select an override and a concrete generic
-        // impl may lack a Blood witness. Keep the new defaults standalone
-        // until we can prove both dispatch and witness availability.
-        if function.output_constructor.is_some() {
+        // Only the exact HIR return site may use a narrowed enum ABI.
+        // Conversions and generic witnesses are still checked below.
+        if function.variant_output.is_some() {
+            let caller = &self.program.functions[&self.key];
+            if caller.output != function.output
+                || !caller_site.is_some_and(|(site, _)| caller.variant_output.as_ref()
+                    .is_some_and(|proof| proof.forwards(site, key.id)))
+            {
+                return Err("unproved output-only variant call".into());
+            }
+        } else if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
         if function.state_input || function.state_output {
@@ -5332,7 +5339,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             generic_suffix.push('>');
         }
         if let Some(context) = function.caller_context {
-            let Some(site) = caller_site else {
+            let Some((_, site)) = caller_site else {
                 return Err("indirect track_caller context".into());
             };
             values.push(self.caller_location(site)?);
@@ -8742,7 +8749,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(segment, ..) => segment.ident.span,
             _ => site.span,
         };
-        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some(span))?;
+        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some((site.hir_id, span)))?;
         // The result can retain a slice passed through a temporary owned
         // snapshot. Cloning a lifetime-bearing aggregate only copies the view.
         if let ty::Adt(_, output_args) = self.check.expr_ty(site).kind()
@@ -13169,7 +13176,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             args: Some(self.tcx.erase_and_anonymize_regions(site)),
             array_views: 0,
         };
-        self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some(expr.span))
+        self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some((expr.hir_id, expr.span)))
     }
 
     pub(super) fn mutable_loan_receiver(
@@ -13423,7 +13430,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let site = self.check.node_args(e.hir_id);
             let key = self.call_key(target, site)?;
             return self.invoke_instantiated(
-                key, &[receiver], None, Some(site), None, Some(e.span),
+                key, &[receiver], None, Some(site), None, Some((e.hir_id, e.span)),
             );
         }
         if function.field_slice.as_ref().is_some_and(|view| view.forwards(e.hir_id)) {
@@ -13438,7 +13445,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let init = self.expr(receiver)?;
             let site = self.check.node_args(e.hir_id);
             let call = self.invoke_instantiated(
-                key, &[receiver], None, Some(site), Some(&[&local]), Some(e.span),
+                key, &[receiver], None, Some(site), Some(&[&local]), Some((e.hir_id, e.span)),
             )?;
             return Ok(block(&[format!("let {local} = {init}"), call]));
         }
@@ -14645,7 +14652,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 None,
                 Some(site),
                 Some(&[&value]),
-                Some(e.span),
+                Some((e.hir_id, e.span)),
             );
         }
         if let Some(witness) = self.param_deref_witness(e, receiver)? {

@@ -17,6 +17,7 @@ use std::{env, fs};
 struct Export {
     name: String,
     into_string: Option<u32>,
+    variant_output: Option<String>,
     owned: BTreeSet<usize>,
     copies: BTreeSet<u32>,
     ordered: BTreeSet<u32>,
@@ -103,10 +104,15 @@ impl Workspace {
             for (index, export) in api.functions {
                 let key = Key::original(definition(index));
                 types.imported_functions.insert(key.id);
+                if let Some(name) = &export.variant_output {
+                    types.imported_variants.insert(key.id, name.clone());
+                }
                 functions.insert(
                     key,
                     Function {
                         name: export.name,
+                        variant_output: export.variant_output.as_ref().map(|_| Default::default()),
+                        output: export.variant_output.unwrap_or_default(),
                         imported_into_string: export.into_string,
                         owned: export.owned,
                         copies: export.copies,
@@ -159,6 +165,17 @@ impl Workspace {
             {
                 continue;
             }
+            let variant_output = if f.variant_output.is_none() {
+                None
+            } else if f.output.contains('.') {
+                Some(f.output.clone())
+            } else if program.types.witness_declarations.borrow().get(&f.output)
+                .is_some_and(|declaration| emitted.contains(declaration.as_str()))
+            {
+                Some(qualify(&f.output))
+            } else {
+                continue;
+            };
             let mut effects = f.effects.clone();
             // An imported service already names its defining crate. Preserve
             // that identity when re-exporting through a chain of callers.
@@ -184,6 +201,7 @@ impl Workspace {
                 Export {
                     name: qualify(&f.name),
                     into_string: into_string_param(tcx, f),
+                    variant_output,
                     generics: f.generics.clone(),
                     owned: f.owned.clone(),
                     copies: f.copies.clone(),
@@ -228,7 +246,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.params
             .iter()
             .map(|(_, ty)| ty)
-            .chain([&f.output])
+            .chain(f.variant_output.is_none().then_some(&f.output))
             .all(|ty| {
                 !["Ext_", "BaCow", "BaIo", "BaTuple", "BaOpaque", "BaTrait_"]
                     .iter()

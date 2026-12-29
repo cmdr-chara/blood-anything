@@ -929,6 +929,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return view.output_type(&self.program.types, self.check.expr_ty(expr));
         }
         if function.output_constructor == Some(expr.hir_id)
+            || function.variant_output.as_ref().is_some_and(|proof| proof.constructs(expr.hir_id))
             || function.field_slice.as_ref().is_some_and(|view| view.constructor() == Some(expr.hir_id))
         {
             return Ok(function.output.clone());

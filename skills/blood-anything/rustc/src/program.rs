@@ -23,6 +23,8 @@ mod reference_field;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
+mod variant_output;
+use variant_output::VariantOutput;
 mod virtual_input;
 pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, object_reborrow};
 
@@ -156,9 +158,10 @@ pub struct Function<'tcx> {
     pub reference_field: Option<String>,
     pub reference_receivers: HashSet<hir::HirId>,
     pub boxed_receiver: Option<hir::HirId>,
-    // A direct constructor can return one fully represented variant even
-    // when other variants have opaque owners. This is an output-only ABI.
+    // Direct Ok and None constructors never transport their opaque payload.
     pub output_constructor: Option<hir::HirId>,
+    // Output-only enum variants also admit proven forwarding callers.
+    pub variant_output: Option<VariantOutput>,
     // A single-variant loan with a fieldless state enum is split across
     // the boundary. The owner always stays in the first mutable argument.
     pub state_input: bool,
@@ -3931,6 +3934,7 @@ impl<'tcx> Function<'tcx> {
         self.todo.is_none()
             && !self.erased_borrows
             && self.output_constructor.is_none()
+            && self.variant_output.is_none()
             && !self.state_input && !self.state_output
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
@@ -5169,13 +5173,10 @@ impl<'tcx> Function<'tcx> {
                     if types.is_partial_view(output) {
                         types.partial_view_type(output)?
                     } else {
-                        let Some(tail) = direct_tail(body.value) else {
+                        let Some((proof, name)) = VariantOutput::prove(types, body, output) else {
                             return Err(reason);
                         };
-                        let Some(name) = types.output_variant(body, tail, output) else {
-                            return Err(reason);
-                        };
-                        self.output_constructor = Some(tail.hir_id);
+                        self.variant_output = Some(proof);
                         name
                     }
                 }
@@ -8714,6 +8715,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         enum_views: HashMap::new(),
         imported_crates: HashSet::new(),
         imported_functions: HashSet::new(),
+        imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
         witness_declarations: Default::default(),

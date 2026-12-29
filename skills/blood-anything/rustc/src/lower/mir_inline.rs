@@ -4033,6 +4033,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     && let Some(function) = self.lower.program.functions.get(&key)
                     && function.generics.is_empty()
                     && function.output_constructor.is_none()
+                    && function.variant_output.is_none()
                     && self.tcx().fn_sig(id).skip_binder().safety().is_safe()
                     && function.params.len() == 1
                     && function.owned.contains(&0)
