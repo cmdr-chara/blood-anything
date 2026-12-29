@@ -20,7 +20,7 @@ CHECKOUT = Path(os.environ["BA_ITERTOOLS_CHECKOUT"]) if os.environ.get("BA_ITERT
 )
 
 REAL_ORACLE = r'''
-use itertools::{chain, cloned};
+use itertools::{chain, cloned, zip};
 
 struct In { tag: u64 }
 struct It { tag: u64, done: bool }
@@ -43,6 +43,14 @@ fn main() {
     println!("chain:{}:{}", chained[0], chained[1]);
     let cloned_values: Vec<u64> = cloned(&[3u64, 4]).collect();
     println!("cloned:{}:{}", cloned_values[0], cloned_values[1]);
+    for i in 0..256u64 {
+        let left = i * 13007;
+        let right = (255 - i) * 1009;
+        let mut pairs = zip(In { tag: left }, In { tag: right });
+        let (a, b) = pairs.next().unwrap();
+        assert!(pairs.next().is_none());
+        println!("{left} {right} {a} {b}");
+    }
 }
 '''
 
@@ -52,6 +60,8 @@ pub struct LeftIn { tag: u64 }
 pub struct RightIn { tag: u64 }
 pub struct LeftIt { tag: u64, done: bool }
 pub struct RightIt { tag: u64, done: bool }
+
+impl BaDefaultZipSource for LeftIn {}
 
 impl BaTrait_std_iter_Iterator<u64> for LeftIt {
     fn count(move arg0: Self) -> u64 { if arg0.done { 0 } else { 1 } }
@@ -197,15 +207,24 @@ fn cloned_caller_tag() -> u64 {
     c.it.tag
 }
 
-test "std chain and cloned constructors store converted iterators" {
+test "std constructors store converted iterators" {
     assert direct_chain_tags() == 101102
     assert direct_cloned_tag() == 107
     assert chain_caller_tags() == 103104
     assert cloned_caller_tag() == 109
 }
+
+fn check_zip(left: u64, right: u64, a: u64, b: u64) {
+    let z = zip<u64, LeftIt, LeftIn, u64, RightIt, RightIn>(move LeftIn { tag: left }, move RightIn { tag: right })
+    assert !z.a.done && !z.b.done
+    assert BaTrait_std_iter_Iterator.next(mut z.a) == Option<u64>.Some(a)
+    assert BaTrait_std_iter_Iterator.next(mut z.b) == Option<u64>.Some(b)
+    assert BaTrait_std_iter_Iterator.next(mut z.a) == Option<u64>.None
+    assert BaTrait_std_iter_Iterator.next(mut z.b) == Option<u64>.None
+}
 '''
 
-ZIP_NEGATIVE = r'''
+ZIP_DISPATCH = r'''
 use std::iter::Zip;
 pub fn zip_generic<I, J>(i: I, j: J) -> Zip<I::IntoIter, J::IntoIter>
 where
@@ -214,6 +233,33 @@ where
 {
     i.into_iter().zip(j)
 }
+
+pub struct Plain { pub tag: u64 }
+impl Iterator for Plain {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+}
+pub struct Custom { pub tag: u64 }
+impl Iterator for Custom {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn zip<U: IntoIterator>(self, _: U) -> Zip<Self, U::IntoIter> { panic!() }
+}
+pub struct Source;
+impl IntoIterator for Source {
+    type Item = u64;
+    type IntoIter = Custom;
+    fn into_iter(self) -> Custom { Custom { tag: 8 } }
+}
+pub fn forward<I: IntoIterator, J: IntoIterator>(a: I, b: J) -> Zip<I::IntoIter, J::IntoIter> {
+    zip_generic(a, b)
+}
+pub fn overridden(a: Source, b: Plain) -> Zip<Custom, Plain> { forward(a, b) }
+pub fn reversed(a: Plain, b: Custom) -> Zip<Plain, Custom> { forward(a, b) }
+pub fn partial_left<I: IntoIterator>(a: Source, b: I) -> Zip<Custom, I::IntoIter> { forward(a, b) }
+pub fn partial_right<I: IntoIterator>(a: I, b: Plain) -> Zip<I::IntoIter, Plain> { forward(a, b) }
+use std::ops::Range;
+pub fn ranges(a: Range<u32>, b: Range<u32>) -> Zip<Range<u32>, Range<u32>> { forward(a, b) }
 '''
 
 LOCAL_CHAIN = r'''
@@ -259,7 +305,7 @@ def native_and_check(port):
 @unittest.skipUnless(installed(), "requires Blood and rustup")
 class StdIterConstructors(unittest.TestCase):
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
-    def test_itertools_chain_and_cloned_direct_generic(self):
+    def test_itertools_chain_cloned_and_zip_direct_generic(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             (root / "oracle/src").mkdir(parents=True)
@@ -276,8 +322,9 @@ class StdIterConstructors(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(oracle_run.returncode, 0, oracle_run.stdout + oracle_run.stderr)
-            rows = dict(line.split(":", 1) for line in oracle_run.stdout.splitlines())
-            self.assertEqual(rows, {"chain": "101:102", "cloned": "3:4"})
+            chain, cloned, *pairs = oracle_run.stdout.splitlines()
+            self.assertEqual((chain, cloned), ("chain:101:102", "cloned:3:4"))
+            self.assertEqual(len(pairs), 256)
 
             port = root / "port"
             translated = subprocess.run(
@@ -288,28 +335,88 @@ class StdIterConstructors(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["free::chain"]["todo"])
             self.assertIsNone(items["free::cloned"]["todo"])
-            self.assertEqual(items["free::zip"]["todo"], "generic trait operation")
+            self.assertIsNone(items["free::zip"]["todo"])
 
             test = port / "ctor_test.blood"
-            test.write_text("namespace baport\n" + REAL_WITNESS)
+            cases = []
+            for index, row in enumerate(pairs):
+                left, right, a, b = map(int, row.split())
+                cases.append(f'test "zip pair {index}" {{ check_zip({left}, {right}, {a}, {b}) }}')
+            test.write_text("namespace baport\n" + REAL_WITNESS + "\n".join(cases))
             native, check = native_and_check(port)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            self.assertIn("listed=0 picked=257 executed=257 passed=257 failed=0 skipped=0 refused=0", native.stdout)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
 
-    def test_zip_stays_conservative_and_same_named_local_chain_is_user_code(self):
+            test.write_text(test.read_text().replace("impl BaDefaultZipSource for LeftIn {}", ""))
+            missing = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "missing-db"],
+                cwd=port, capture_output=True, text=True, env=blood_env(),
+            )
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("BaDefaultZipSource", missing.stdout)
+
+    def test_zip_uses_converted_left_cursor_for_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             zip_source = root / "zip.rs"
-            zip_source.write_text(ZIP_NEGATIVE)
+            zip_source.write_text(ZIP_DISPATCH)
+            oracle = root / "oracle.rs"
+            oracle.write_text(ZIP_DISPATCH + '''
+fn main() {
+    let _ = reversed(Plain { tag: 7 }, Custom { tag: 9 });
+    let _ = zip_generic(Plain { tag: 3 }, Custom { tag: 4 });
+    assert!(std::panic::catch_unwind(|| overridden(Source, Plain { tag: 1 })).is_err());
+}
+''')
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", root / "oracle"],
+                check=True,
+            )
+            subprocess.run([root / "oracle"], check=True, capture_output=True)
             zip_port = root / "zip-port"
             translated = subprocess.run([*CLI, zip_source, zip_port], capture_output=True, text=True)
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((zip_port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            self.assertEqual(items["zip_generic"]["todo"], "generic trait operation")
+            for name in ["zip_generic", "forward", "overridden", "reversed"]:
+                self.assertIsNone(items[name]["todo"], name)
+            self.assertIsNotNone(items["ranges"]["todo"])
+            for name in ["partial_left", "partial_right"]:
+                self.assertEqual(items[name]["todo"], "projected zip requires specialization")
+            source = (zip_port / "port.blood").read_text()
+            for name in ["zip_generic", "forward"]:
+                self.assertRegex(source, rf"pub fn {name}<[^\n]+I: [^\n]+ \+ BaDefaultZipSource,")
+            test = zip_port / "zip_test.blood"
+            test.write_text('''namespace baport
 
+test "zip only dispatches on the left" {
+    let z = reversed(move Plain { tag: 7 }, move Custom { tag: 9 })
+    assert z.a.tag == 7 && z.b.tag == 9
+    let direct = zip_generic__Plain_Custom(move Plain { tag: 3 }, move Custom { tag: 4 })
+    assert direct.a.tag == 3 && direct.b.tag == 4
+}
+''')
+            native, check = native_and_check(zip_port)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
+            test.write_text('''namespace baport
+
+test "converted iterator override traps" {
+    let z = overridden(move Source {}, move Plain { tag: 1 })
+}
+''')
+            trap, check = native_and_check(zip_port)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("blood trap", trap.stdout + trap.stderr)
+
+    def test_same_named_local_chain_is_user_code(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
             local_source = root / "local.rs"
             local_source.write_text(LOCAL_CHAIN)
             local_port = root / "local-port"

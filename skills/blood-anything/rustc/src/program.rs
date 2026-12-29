@@ -10640,6 +10640,32 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             break;
         }
     }
+    // A handwritten source may use the structural Zip constructor only
+    // when its converted left cursor uses default zip and lacks the
+    // random-access specialization. Carry that contract through forwarders.
+    let trait_method = |owner: DefId, name: &str| {
+        tcx.associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.is_fn() && item.name().as_str() == name)
+            .map(|item| item.def_id)
+    };
+    let zip = iterator.and_then(|tr| trait_method(tr, "zip"));
+    let conversion = into_iterator.and_then(|tr| trait_method(tr, "into_iter"));
+    let mut needs_default_zip = false;
+    for (&key, required) in &composite_indices {
+        for &(owner, index) in required {
+            if Some(owner) == zip {
+                let param = tcx.generics_of(key.id).param_at(index as usize, tcx);
+                let function = program.functions.get_mut(&key).unwrap();
+                let source = type_param_name(param.name, index);
+                ensure_generic_bound(&mut function.generics, &source, "BaDefaultZipSource");
+                needs_default_zip = true;
+            }
+        }
+    }
+    if needs_default_zip {
+        definitions.push("pub trait BaDefaultZipSource {}".into());
+    }
     let mut transitive_witnesses: HashMap<Key, Vec<(DefId, Ty)>> = HashMap::new();
     for (caller, callee, args) in &composite_edge_list {
         let Some(indices) = composite_indices.get(callee) else {
@@ -10650,6 +10676,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             else {
                 continue;
             };
+            // A fixed operand of a projected Zip needs an exact instance:
+            // neither the left override nor a right blanket conversion can
+            // be inferred from the generic Blood witnesses alone.
+            if Some(owner) == zip || Some(owner) == conversion {
+                if !matches!(actual.kind(), ty::Param(_)) {
+                    program.functions.get_mut(caller).unwrap().todo =
+                        Some("projected zip requires specialization".into());
+                }
+                continue;
+            }
             // A composite cursor such as Fuse<I> cannot forward this
             // obligation as if its size_hint were the default on I.
             let size_hint = tcx.def_kind(owner) == DefKind::AssocFn

@@ -2234,6 +2234,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
                 self.program.types.is_copy(t)
                     || (snapshot == Some(t) && self.program.types.snapshot_cloneable_data(t))
+                    // A projected Zip needs the actual IntoIterator conversions
+                    // and possibly a user override of Iterator::zip. Keep owned
+                    // local cursors in the specialization even when affine.
+                    || (projected_output.is_some_and(|output| {
+                        crate::types::std_iter_adaptor(self.tcx, output) == Some("zip")
+                    }) && !t.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                        && self.tcx.get_diagnostic_item(sym::IntoIterator)
+                            .is_some_and(|tr| self.trait_bound_proven(tr, t)))
                     || (def.is_struct()
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))

@@ -2968,6 +2968,14 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             return Ok(None);
         }
         let implementor_ty = self.normalize_ty(first_type);
+        // A concrete IntoIterator may be the standard identity blanket impl.
+        // Resolve its MIR instead of requiring a local Blood witness or
+        // declaring a borrowed operation for a consuming conversion.
+        if self.tcx().is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+            && !implementor_ty.has_non_region_param()
+        {
+            return Ok(None);
+        }
         let operation_args = if fmt_protocol {
             method_args
         } else {

@@ -1283,8 +1283,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{owner}.{name}<{implementor}>()"))
     }
 
-    // These std iterator constructors are structural. They do not depend on
-    // the inner iterator implementation, unlike the other trait operations.
+    // Structural std iterator constructors. Zip additionally requires proof
+    // of the default dispatch and layout on the concrete cursors.
     fn iterator_constructor(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1303,7 +1303,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let rendered = self.ty(output).ok()?;
-        let chained_input = if adaptor == "chain" {
+        // With two projected IntoIter types, zip converts its right operand
+        // exactly like chain. Track the left source through generic callers.
+        let projected_zip = adaptor == "zip"
+            && projected_into_iter(self.tcx, self.check.expr_ty(receiver))
+            && matches!(self.check.expr_ty(&args[0]).kind(), ty::Param(_));
+        let converted_input = if adaptor == "chain" || projected_zip {
             let other = &args[0];
             let other_ty = self.check.expr_ty(other).peel_refs();
             let ty::Param(param) = other_ty.kind() else {
@@ -1330,6 +1335,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return None;
             }
+            if projected_zip {
+                let E::MethodCall(_, source, [], _) = receiver.kind else {
+                    return None;
+                };
+                let conversion = self.check.type_dependent_def_id(receiver.hir_id)?;
+                let ty::Param(left) = self.check.expr_ty(source).kind() else {
+                    return None;
+                };
+                if self.tcx.trait_of_assoc(conversion) != Some(owner)
+                    || self.tcx.item_name(conversion).as_str() != "into_iter"
+                    || !self.check.expr_adjustments(source).is_empty()
+                    || !self.check.expr_adjustments(receiver).is_empty()
+                    || !self.check.expr_adjustments(other).is_empty()
+                    || output_args.type_at(0) != self.check.expr_ty(receiver)
+                {
+                    return None;
+                }
+                let method = self.check.type_dependent_def_id(e.hir_id)?;
+                self.default_reductions.insert((method, left.index));
+                self.default_reductions.insert((conversion, param.index));
+            }
             let other_value = self.direct_value(other).ok()?;
             let other_value = if matches!(other.kind, E::Path(_) | E::Field(..))
                 && !self.program.types.is_copy(other_ty)
@@ -1346,7 +1372,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
-        let zip_input = if adaptor == "zip" {
+        let zip_input = if adaptor == "zip" && !projected_zip {
             let other = &args[0];
             if !self.check.expr_adjustments(receiver).is_empty()
                 || !self.check.expr_adjustments(other).is_empty()
@@ -1463,11 +1489,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let body = match adaptor {
             "chain" => {
-                let other = chained_input?;
+                let other = converted_input?;
                 format!("a: .Some({value}), b: .Some({other})")
             }
             "zip" => {
-                let other = zip_input?;
+                let other = zip_input.or(converted_input)?;
                 format!("a: {value}, b: {other}, index: 0, len: 0")
             }
             "cloned" => format!("it: {value}"),
