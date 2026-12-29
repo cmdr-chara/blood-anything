@@ -1,4 +1,5 @@
 mod atomic;
+mod branch_choice;
 mod byte_cursor;
 mod byte_search;
 pub(crate) use atomic::atomic_store_wrapper;
@@ -1437,6 +1438,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AddrOf(hir::BorrowKind::Ref, _, place) => self.exclusive_place(place, lines),
             E::MethodCall(_, inner, [], _) if self.as_mut_identity_place(expr, inner) => {
+                self.exclusive_place(inner, lines)
+            }
+            // Box::as_mut on a content-erased box local: blood cannot borrow
+            // inside a Box, so tree nodes materialized by branch extraction
+            // are plain struct values and the borrow is the place itself.
+            // Real box values never reach here: mutable projection inside a
+            // box is rejected on every other path.
+            E::MethodCall(_, inner, [], _)
+                if self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| self.tcx.item_name(id).as_str() == "as_mut")
+                    && self.check.expr_ty(inner).peel_refs().is_box() =>
+            {
                 self.exclusive_place(inner, lines)
             }
             // The standard blanket IntoIterator for Iterator returns self.
@@ -6363,6 +6378,9 @@ let {pair} = {value}[{at}].clone()
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 format!("{owner_place}.{field} = .Some({payload})")
+            }
+            crate::program::LoanProjectionKind::BranchChoice(_) => {
+                return Err("branch choice writeback".into())
             }
         })
     }
@@ -11301,10 +11319,18 @@ let {pair} = {value}[{at}].clone()
                             view.output_type(&self.program.types, ty)?
                         } else if self.program.types.is_partial_view(ty) {
                             self.program.types.partial_view_type(ty)?
+                        } else if local.init.is_some_and(|init| self.branch_take_unwrap_shape(init)) {
+                            // The materialized branch content is the bare
+                            // struct; the Rust box type would misannotate.
+                            String::new()
                         } else {
                             self.program.types.signature_type(ty)?
                         };
-                        format!("let {pat}: {local_ty} = {value}")
+                        if local.init.is_some_and(|init| self.branch_take_unwrap_shape(init)) {
+                            format!("let {pat} = {value}")
+                        } else {
+                            format!("let {pat}: {local_ty} = {value}")
+                        }
                     };
                     if pat == "_" {
                         line = format!("let ignored{} = {value}", stmt.hir_id.local_id.as_u32());
@@ -11525,6 +11551,9 @@ let {pair} = {value}[{at}].clone()
                 Ok(block(&[format!(
                     "match {owner}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
                 )]))
+            }
+            crate::program::LoanProjectionKind::BranchChoice(_) => {
+                Err("branch choice extraction".into())
             }
         }
     }
@@ -12894,6 +12923,12 @@ let {pair} = {value}[{at}].clone()
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
             return code;
         }
+        if let Some(code) = self.branch_choice_take_unwrap(e) {
+            return code;
+        }
+        if let Some(code) = self.branch_choice_take(e) {
+            return code;
+        }
         if self.indexed_loan_arms.remove(&e.hir_id) {
             return self.return_value(e);
         }
@@ -13724,6 +13759,9 @@ let {pair} = {value}[{at}].clone()
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.branch_choice_assignment(x, y) {
+                    return code;
+                }
                 if let Some(key) = self.expr_local(x)
                     && self.tree_cursors.contains(&key)
                 {

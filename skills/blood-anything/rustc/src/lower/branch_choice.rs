@@ -1,0 +1,236 @@
+//! Atomic operations through a proven two-variant branch projection
+//! (`match side { V1 => &mut self.f1, V2 => &mut self.f2 }`). The packed
+//! rows in each field are the representation itself: operations rewrite to
+//! conditional rows extraction or replacement, so the loan value never
+//! materializes and no writeback window exists. The selector is evaluated
+//! once per operation because each shape emits exactly one match on it,
+//! and the two fields are proven distinct by the recognition.
+use super::*;
+
+impl<'b, 'tcx> Lower<'b, 'tcx> {
+    // A method call of the shape `receiver.projection(selector)` where the
+    // callee body is the proven branch projection.
+    fn branch_choice_projection(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Vec<(String, String)>)> {
+        let E::MethodCall(_, receiver, args, _) = expr.kind else {
+            return None;
+        };
+        let [selector] = args else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        let function = self
+            .program
+            .functions
+            .get(&crate::program::Key::original(id))?;
+        let pairs = function.branch_choice.as_ref()?;
+        Some((receiver, selector, pairs.clone()))
+    }
+
+    // Whether the expression is the combined take+unwrap shape: the blood
+    // value is the bare struct while the Rust type is the box, so typed let
+    // annotations would mismatch and blood must infer instead.
+    pub(super) fn branch_take_unwrap_shape(&self, e: &Expr<'tcx>) -> bool {
+        let E::MethodCall(_, take_call, [], _) = e.kind else {
+            return false;
+        };
+        let Some(unwrap_id) = self.check.type_dependent_def_id(e.hir_id) else {
+            return false;
+        };
+        if self.tcx.item_name(unwrap_id).as_str() != "unwrap" {
+            return false;
+        }
+        let E::MethodCall(_, inner, [], _) = take_call.kind else {
+            return false;
+        };
+        let Some(take_id) = self.check.type_dependent_def_id(take_call.hir_id) else {
+            return false;
+        };
+        if self.tcx.item_name(take_id).as_str() != "take" {
+            return false;
+        }
+        self.branch_choice_projection(inner).is_some()
+    }
+
+    // Emit the projection receiver. A builtin Box autoderef adjustment on
+    // it denotes the boxed content in Rust; the materialized representation
+    // is already the content, so the box-copy path must not fire.
+    fn branch_receiver(&mut self, receiver: &'tcx Expr<'tcx>) -> Code {
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let base = self.expr(receiver);
+        self.suppress_box_copy = previous;
+        base
+    }
+
+    // `receiver.projection(selector).take().unwrap()` materializes the
+    // branch content as a bare struct value: the box is pure indirection
+    // here and blood cannot project mutably inside one, so the affine
+    // take/rewrap erases it exactly. Intercepted at the unwrap call so the
+    // intermediate Option never types the chain.
+    pub(super) fn branch_choice_take_unwrap(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, take_call, [], _) = e.kind else {
+            return None;
+        };
+        let unwrap_id = self.check.type_dependent_def_id(e.hir_id)?;
+        if self.tcx.item_name(unwrap_id).as_str() != "unwrap" {
+            return None;
+        }
+        let E::MethodCall(_, inner, [], _) = take_call.kind else {
+            return None;
+        };
+        let take_id = self.check.type_dependent_def_id(take_call.hir_id)?;
+        if self.tcx.item_name(take_id).as_str() != "take" {
+            return None;
+        }
+        let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
+        Some(self.branch_take_unwrap_emission(e, receiver, selector, &pairs))
+    }
+
+    fn branch_take_unwrap_emission(
+        &mut self,
+        e: &Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: &[(String, String)],
+    ) -> Code {
+        let sel = self.expr(selector)?;
+        let node = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let item = self.tree_item(node)?;
+        let base = self.branch_receiver(receiver)?;
+        let rows = self.unique_local(format!("baBranchRows{}", e.hir_id.local_id.as_u32()));
+        let opt = self.unique_local(format!("baBranchOpt{}", e.hir_id.local_id.as_u32()));
+        let mut arms = Vec::new();
+        for (variant, field) in pairs {
+            arms.push(format!(
+                ".{variant} => std.mem.replace(mut ({base}).{field}, [])",
+                variant = variant,
+                field = ident(field),
+            ));
+        }
+        if arms.len() != 2 {
+            return Err("branch choice arity".into());
+        }
+        Ok(block(&[
+            format!("let {rows} = match {sel} {{ {}, {} }}", arms[0], arms[1]),
+            format!("let {opt} = baOpenBranch<{item}>(mut {rows})"),
+            format!("match {opt} {{ .Some(baBoxed) => baBoxed.take(), .None => {{ assert false }} }}"),
+        ]))
+    }
+
+    // `receiver.projection(selector).take()` extracts the branch rows and
+    // materializes them. Extraction is atomic: std.mem.replace swaps the
+    // rows with the empty vector in one step, so even a later observable
+    // panic (unwrap on the empty branch) sees exactly the state Rust would
+    // after its own take.
+    pub(super) fn branch_choice_take(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, inner, [], _) = e.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(e.hir_id)?;
+        if self.tcx.item_name(id).as_str() != "take" {
+            return None;
+        }
+        let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
+        Some(self.branch_take_emission(e, receiver, selector, &pairs))
+    }
+
+    fn branch_take_emission(
+        &mut self,
+        e: &Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: &[(String, String)],
+    ) -> Code {
+        let sel = self.expr(selector)?;
+        let node = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let item = self.tree_item(node)?;
+        let base = self.branch_receiver(receiver)?;
+        let mut arms = Vec::new();
+        for (variant, field) in pairs {
+            let rows = self.unique_local(format!("baBranchRows{}", e.hir_id.local_id.as_u32()));
+            arms.push(format!(
+                ".{variant} => {{ let {rows} = std.mem.replace(mut ({base}).{field}, [])\nbaOpenBranch<{item}>(mut {rows}) }}",
+                variant = variant,
+                field = ident(field),
+            ));
+        }
+        if arms.len() != 2 {
+            return Err("branch choice arity".into());
+        }
+        Ok(format!("match {sel} {{ {}, {} }}", arms[0], arms[1]))
+    }
+
+    // `*receiver.projection(selector) = value` replaces the branch rows with
+    // the packed value. The pack consumes the materialized value exactly
+    // once, and the conditional assignment is a single-step write.
+    pub(super) fn branch_choice_assignment(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let E::Unary(UnOp::Deref, inner) = x.kind else {
+            return None;
+        };
+        let mut inner = inner;
+        while let E::DropTemps(temp) | E::Use(temp, _) = inner.kind {
+            inner = temp;
+        }
+        let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
+        Some(self.branch_assign_emission(x, y, receiver, selector, &pairs))
+    }
+
+    fn branch_assign_emission(
+        &mut self,
+        x: &Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: &[(String, String)],
+    ) -> Code {
+        let sel = self.expr(selector)?;
+        let node = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let item = self.tree_item(node)?;
+        let base = self.branch_receiver(receiver)?;
+        // A `Some(boxed)` construction assigns a materialized node: the
+        // local is the bare struct because blood cannot project into a box,
+        // so the box wrapper is rebuilt exactly here.
+        let mut reboxed = false;
+        let value = if let E::Call(fun, [arg]) = y.kind
+            && self.check.expr_ty(arg).is_box()
+            && let E::Path(ref path) = fun.kind
+            && matches!(
+                self.check.qpath_res(path, fun.hir_id),
+                Res::Def(hir::def::DefKind::Ctor(..), _)
+            )
+        {
+            reboxed = true;
+            format!("std.Box.new({})", self.expr(arg)?)
+        } else {
+            self.expr(y)?
+        };
+        let value = if reboxed {
+            format!("Option<std.Box<{}>>.Some({value})", self.ty(node)?)
+        } else {
+            value
+        };
+        let packed = self.unique_local(format!("baBranchPack{}", x.hir_id.local_id.as_u32()));
+        let mut arms = Vec::new();
+        for (variant, field) in pairs {
+            arms.push(format!(
+                ".{variant} => {{ ({base}).{field} = {packed} }}",
+                variant = variant,
+                field = ident(field),
+            ));
+        }
+        if arms.len() != 2 {
+            return Err("branch choice arity".into());
+        }
+        Ok(block(&[
+            format!("let {packed} = baPackBranch<{item}>(move {value})"),
+            format!("match {sel} {{ {}, {} }}", arms[0], arms[1]),
+            "()".into(),
+        ]))
+    }
+}

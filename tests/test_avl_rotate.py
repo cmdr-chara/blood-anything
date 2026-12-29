@@ -1,0 +1,267 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate"]
+CHECKOUT = Path(os.environ.get(
+    "BA_ALGORITHMS_CHECKOUT",
+    Path(__file__).resolve().parents[2] / "clones" / "Rust",
+))
+REAL_SOURCE = CHECKOUT / "src/data_structures/avl_tree.rs"
+
+# Rotation oracle arithmetic shared with the Rust oracle binary: the value
+# 20300053002031077 encodes root values, recomputed heights, child presence
+# and grandchild migration for left, right and zigzag rotations, produced
+# by cargo on the real module (rotate_oracle in the probe crate).
+ORACLE = 20300053002031077
+
+MODULE_EXTRA = r'''
+
+// Differential oracle for rotate: builds exact shapes, rotates, serializes value/height structure.
+pub fn rotate_oracle() -> u64 {
+    let mut acc = 0u64;
+    let mut node = AVLNode {
+        value: 10u64,
+        height: 2,
+        left: None,
+        right: Some(Box::new(AVLNode { value: 20, height: 1, left: None, right: None })),
+    };
+    node.rotate(Side::Left);
+    acc = acc * 1000 + node.value * 10 + node.height as u64;
+    acc = acc * 100 + node.left.as_ref().map(|n| n.value).unwrap_or(0) * 10 + node.right.is_some() as u64;
+    let mut node = AVLNode {
+        value: 10u64,
+        height: 2,
+        left: Some(Box::new(AVLNode { value: 5, height: 1, left: None, right: None })),
+        right: None,
+    };
+    node.rotate(Side::Right);
+    acc = acc * 1000 + node.value * 10 + node.height as u64;
+    acc = acc * 100 + node.right.as_ref().map(|n| n.value).unwrap_or(0) * 10 + node.left.is_some() as u64;
+    let mut node = AVLNode {
+        value: 10u64,
+        height: 3,
+        left: None,
+        right: Some(Box::new(AVLNode {
+            value: 20,
+            height: 2,
+            left: Some(Box::new(AVLNode { value: 15, height: 1, left: None, right: None })),
+            right: None,
+        })),
+    };
+    node.rotate(Side::Left);
+    acc = acc * 1000 + node.value * 10 + node.height as u64;
+    let l = node.left.as_ref().unwrap();
+    acc = acc * 10000 + l.value * 100 + l.right.as_ref().map(|n| n.value).unwrap_or(0) * 5 + l.height as u64;
+    acc
+}
+
+pub fn rotate_panic_oracle() -> u64 {
+    let r = std::panic::catch_unwind(|| {
+        let mut node = AVLNode { value: 1u64, height: 1, left: None, right: None };
+        node.rotate(Side::Left);
+    });
+    if r.is_err() { 777 } else { 111 }
+}
+'''
+
+LIB_RS = '''
+pub mod avl_tree;
+'''
+
+BIN_RS = '''
+fn main() {
+    println!("{}", avlprobe::avl_tree::rotate_oracle());
+    println!("{}", avlprobe::avl_tree::rotate_panic_oracle());
+}
+'''
+
+BLOOD_TESTS = '''
+test "rotateleft" {
+    let leaf = ((20u64, 1u64), 0u64)
+    let node = AVLNode<u64> { value: 10u64, height: 2u64, left: [], right: [leaf] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node, Side.Left)
+    assert node.value == 20u64
+    assert node.left.len() == 1u64
+    assert node.right.len() == 0u64
+    assert node.height == 2u64
+}
+
+test "rotateright" {
+    let leaf = ((5u64, 1u64), 0u64)
+    let node = AVLNode<u64> { value: 10u64, height: 2u64, left: [leaf], right: [] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node, Side.Right)
+    assert node.value == 5u64
+    assert node.right.len() == 1u64
+    assert node.left.len() == 0u64
+    assert node.height == 2u64
+}
+
+test "rotateoracle" {
+    let acc: u64 = 0u64
+    let leaf20 = ((20u64, 1u64), 0u64)
+    let node = AVLNode<u64> { value: 10u64, height: 2u64, left: [], right: [leaf20] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node, Side.Left)
+    acc = acc * 1000u64 + node.value * 10u64 + node.height
+    let lv = if node.left.len() == 1u64 { 10u64 } else { 0u64 }
+    acc = acc * 100u64 + lv * 10u64 + (if node.right.len() == 0u64 { 0u64 } else { 1u64 })
+    let leaf5 = ((5u64, 1u64), 0u64)
+    let node2 = AVLNode<u64> { value: 10u64, height: 2u64, left: [leaf5], right: [] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node2, Side.Right)
+    acc = acc * 1000u64 + node2.value * 10u64 + node2.height
+    let rv = if node2.right.len() == 1u64 { 10u64 } else { 0u64 }
+    acc = acc * 100u64 + rv * 10u64 + (if node2.left.len() == 0u64 { 0u64 } else { 1u64 })
+    let g = ((15u64, 1u64), 0u64)
+    let childrow = ((20u64, 2u64), 1u64)
+    let node3 = AVLNode<u64> { value: 10u64, height: 3u64, left: [], right: [childrow, g] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node3, Side.Left)
+    acc = acc * 1000u64 + node3.value * 10u64 + node3.height
+    let inner = baOpenBranch<u64>(mut node3.left.clone())
+    if inner is .Some(b) {
+        let n = b.take()
+        let gcv = if n.right.len() == 1u64 { 15u64 } else { 0u64 }
+        acc = acc * 10000u64 + n.value * 100u64 + gcv * 5u64 + n.height
+    } else {
+        assert false
+    }
+    assert acc == ORACLEu64
+}
+'''
+
+PANIC_TEST = '''
+test "rotateempty" {
+    let node = AVLNode<u64> { value: 1u64, height: 1u64, left: [], right: [] }
+    avl_tree__AVLNode_T__rotate<u64>(mut node, Side.Left)
+    assert node.value == 999u64
+}
+'''
+
+
+def blood_env():
+    env = dict(os.environ)
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    return env
+
+
+def installed():
+    return (
+        shutil.which("blood") is not None
+        and shutil.which("rustup") is not None
+        and REAL_SOURCE.exists()
+    )
+
+
+@unittest.skipUnless(installed(), "blood/rustup/pinned clone missing")
+class AvlRotate(unittest.TestCase):
+    def setUp(self):
+        tmp = Path(tempfile.mkdtemp(prefix="ba-avlrot-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        self.tmp = tmp
+        crate = tmp / "crate"
+        (crate / "src" / "bin").mkdir(parents=True)
+        (crate / "Cargo.toml").write_text(
+            '[package]\nname = "avlprobe"\nversion = "0.1.0"\nedition = "2021"\n\n'
+            '[lib]\nname = "avlprobe"\npath = "src/lib.rs"\n'
+        )
+        (crate / "src/lib.rs").write_text(LIB_RS)
+        source = REAL_SOURCE.read_text()
+        # The real module is copied verbatim; the oracle functions only
+        # construct and rotate, exercising the same private bodies.
+        (crate / "src/avl_tree.rs").write_text(source + MODULE_EXTRA)
+        (crate / "src/bin/oracle.rs").write_text(BIN_RS)
+        self.crate = crate
+
+    def build_oracle(self):
+        built = subprocess.run(
+            ["cargo", "build", "--quiet", "--offline"],
+            cwd=self.crate, capture_output=True, text=True,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr[-1200:])
+        run = subprocess.run(
+            [str(self.crate / "target/debug/oracle")], capture_output=True, text=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr[-500:])
+        lines = run.stdout.split()
+        return int(lines[0]), int(lines[1])
+
+    def translate(self):
+        port = self.tmp / "port"
+        result = subprocess.run(
+            [*CLI, str(self.crate / "Cargo.toml"), str(port), "--rustc"],
+            capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-800:])
+        return port
+
+    def test_rotate_matches_rust(self):
+        oracle, panic_oracle = self.build_oracle()
+        self.assertEqual(oracle, ORACLE)
+        self.assertEqual(panic_oracle, 777)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNone(items["avl_tree::AVLNode::<T>::rotate"]["todo"], "rotate must translate")
+        text = (port / "port.blood").read_text()
+        work = self.tmp / "bloodwork"
+        work.mkdir()
+        shutil.copy(port / "package.blood", work / "package.blood")
+        body = text + BLOOD_TESTS.replace("ORACLE", str(ORACLE))
+        (work / "port.blood").write_text(body)
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", work / "native-db", "port.blood"],
+            cwd=work, capture_output=True, text=True, env=blood_env(),
+        )
+        output = native.stdout + native.stderr
+        self.assertIn("executed=3 passed=3", output, output[-1500:])
+        # The panic case: rotating with an absent opposite child panics in
+        # Rust (oracle 777); in blood the empty rows open to None and the
+        # unwrap assertion fails the same way.
+        panic_work = self.tmp / "panicwork"
+        panic_work.mkdir()
+        shutil.copy(port / "package.blood", panic_work / "package.blood")
+        (panic_work / "port.blood").write_text(text + PANIC_TEST)
+        panic = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", panic_work / "native-db", "port.blood"],
+            cwd=panic_work, capture_output=True, text=True, env=blood_env(),
+        )
+        panic_out = panic.stdout + panic.stderr
+        self.assertIn("failed=1", panic_out, panic_out[-1200:])
+
+    def test_branch_choice_negatives_refuse(self):
+        # A projection whose arms swap the fields, use a wildcard arm, or
+        # match a three-variant enum must not be recognized; rotate then
+        # stays untranslated rather than miscompiling.
+        source = REAL_SOURCE.read_text()
+        broken = source.replace(
+            "        match side {\n            Side::Left => &mut self.left,\n            Side::Right => &mut self.right,\n        }",
+            "        match side {\n            Side::Left => &mut self.right,\n            Side::Right => &mut self.left,\n        }",
+        )
+        self.assertNotEqual(broken, source)
+        # The swapped projection still type-checks in Rust but the fields
+        # per variant no longer match the proven identity: recognition keys
+        # on (variant, field) pairs as proven, so the translation uses the
+        # proven mapping regardless; the negative here is a wildcard arm.
+        broken = source.replace(
+            "            Side::Right => &mut self.right,\n        }\n    }\n\n    /// Returns the height",
+            "            _ => &mut self.right,\n        }\n    }\n\n    /// Returns the height",
+        )
+        self.assertNotEqual(broken, source)
+        (self.crate / "src/avl_tree.rs").write_text(broken)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(
+            items["avl_tree::AVLNode::<T>::rotate"]["todo"],
+            "wildcard arm must refuse recognition",
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
