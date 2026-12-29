@@ -121,6 +121,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             affine_aliases: Default::default(),
             machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),

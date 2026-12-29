@@ -218,6 +218,8 @@ struct MirInline<'a, 'b, 'tcx> {
     affine_aliases: std::cell::RefCell<std::collections::HashSet<mir::Local>>,
     machine_in_entry_prelude: std::cell::Cell<bool>,
     machine_loop_writes: std::cell::RefCell<std::collections::HashSet<mir::Local>>,
+    machine_write_blocks: std::cell::RefCell<std::collections::HashMap<mir::Local, Vec<mir::BasicBlock>>>,
+    machine_current_bb: std::cell::Cell<mir::BasicBlock>,
     machine_cyclic_blocks: std::cell::RefCell<std::collections::HashSet<mir::BasicBlock>>,
     // True when this machine's block is emitted outside every enclosing
     // dispatch loop — a top-level machine always is, a nested one only
@@ -287,6 +289,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             affine_aliases: Default::default(),
             machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -1073,11 +1077,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 // prelude of the top-level machine, whose re-execution
                 // re-evaluates the machine block as a whole. Anything
                 // else refuses rather than emitting invalid Blood.
+                // A move inside the dispatch loop chains only when the
+                // slot is rewritten on every path that returns to this use:
+                // the writing block must dominate the use in the machine
+                // CFG. Dominance covers conditionality — a write behind an
+                // if never dominates a use outside it — and ordering, since
+                // any cyclic path re-enters through dominated blocks.
+                // Writes in the separated entry prelude do not count: they
+                // execute before the loop, not within each iteration.
+                let use_bb = self.machine_current_bb.get();
+                let rewrite_proven = self.machine_write_blocks.borrow()
+                    .get(&place.local)
+                    .is_some_and(|blocks| {
+                        let dominators = self.body.basic_blocks.dominators();
+                        blocks.iter().any(|wb| *wb == use_bb || dominators.dominates(*wb, use_bb))
+                    });
                 if self.machine
                     && place.projection.is_empty()
                     && !matches!(self.place_ty_of(operand).kind(), ty::Ref(..))
                     && self.machine_current_cyclic.get()
-                    && !self.machine_loop_writes.borrow().contains(&place.local)
+                    && !rewrite_proven
                     && !(self.depth == 0 && self.machine_in_entry_prelude.get())
                 {
                     // A slot never written inside the dispatch loop cannot
@@ -4172,6 +4191,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             affine_aliases: Default::default(),
             machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -5033,6 +5054,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -6250,6 +6273,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
             *self.machine_loop_writes.borrow_mut() = loop_writes;
+            let mut write_blocks: std::collections::HashMap<mir::Local, Vec<mir::BasicBlock>> = std::collections::HashMap::new();
+            for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+                if separate_entry && bb == mir::START_BLOCK {
+                    continue;
+                }
+                for statement in data.statements.iter() {
+                    if let mir::StatementKind::Assign(assign) = &statement.kind
+                        && assign.0.projection.is_empty()
+                    {
+                        write_blocks.entry(assign.0.local).or_default().push(bb);
+                    }
+                }
+                if let mir::TerminatorKind::Call { destination, .. } = &data.terminator().kind
+                    && destination.projection.is_empty()
+                {
+                    write_blocks.entry(destination.local).or_default().push(bb);
+                }
+            }
+            *self.machine_write_blocks.borrow_mut() = write_blocks;
             // A move inside a block that cannot execute twice is not a
             // re-move hazard even textually: control reaches it once per
             // machine evaluation, exactly as the separated entry. Blood's
@@ -6288,6 +6330,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .set(separate_entry && bb == mir::START_BLOCK);
             self.machine_current_cyclic
                 .set(self.machine_cyclic_blocks.borrow().contains(&bb));
+            self.machine_current_bb.set(bb);
             let mut lines = Vec::new();
             let proven_diverging_trap = match &data.terminator().kind {
                 mir::TerminatorKind::Call { func, args, target: None, .. } => {
@@ -7857,6 +7900,8 @@ else "
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -9434,6 +9479,8 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_current_cyclic: std::cell::Cell::new(false),
             machine: false,
@@ -9470,6 +9517,8 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -9652,6 +9701,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -9826,6 +9877,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -9867,6 +9920,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -9953,6 +10008,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -10086,6 +10143,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             affine_aliases: Default::default(),
             machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -10299,6 +10358,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
@@ -10668,6 +10729,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         affine_aliases: Default::default(),
                         machine_in_entry_prelude: std::cell::Cell::new(false),
             machine_loop_writes: Default::default(),
+            machine_write_blocks: Default::default(),
+            machine_current_bb: std::cell::Cell::new(mir::BasicBlock::ZERO),
             machine_cyclic_blocks: Default::default(),
             machine_emitted_sound: true,
             machine_current_cyclic: std::cell::Cell::new(false),
