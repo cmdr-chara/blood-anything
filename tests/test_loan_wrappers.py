@@ -189,6 +189,132 @@ pub fn entry(seed: u64) -> u64 {
 
 
 class LoanWrapperTest(unittest.TestCase):
+    def test_partial_loan_adapters(self):
+        source = r"""
+#![allow(dead_code)]
+use std::rc::Rc;
+pub struct Node { value: i32, parent: Option<u32> }
+pub struct Layer { nodes: Vec<Node>, hidden: Box<dyn Fn()> }
+pub struct Graph { left: Layer, right: Layer, cache: Rc<u32> }
+pub struct A<'a> { graph: &'a mut Graph }
+pub struct B<'a>(&'a mut Graph);
+pub trait Visit {
+    fn value(&self, at: u32) -> i32;
+    fn update(&mut self, at: u32, value: i32, edge: Option<u32>);
+}
+impl Visit for A<'_> {
+    fn value(&self, at: u32) -> i32 { self.graph.left.nodes[at as usize].value }
+    fn update(&mut self, at: u32, value: i32, edge: Option<u32>) {
+        self.graph.left.nodes[at as usize].value = value;
+        self.graph.left.nodes[at as usize].parent = edge;
+    }
+}
+impl Visit for B<'_> {
+    fn value(&self, at: u32) -> i32 { self.0.right.nodes[at as usize].value }
+    fn update(&mut self, at: u32, value: i32, edge: Option<u32>) {
+        self.0.right.nodes[at as usize].parent = edge;
+        self.0.right.nodes[at as usize].value = value;
+    }
+}
+impl Graph {
+    fn lookup(&self, at: u32) -> i32 { self.right.nodes[at as usize].value }
+}
+pub fn read(a: &A, at: u32) -> i32 { a.graph.lookup(at) }
+pub fn maybe(a: &mut A, at: u32, edge: Option<u32>) -> bool {
+    if edge.is_none() { return false; }
+    a.graph.left.nodes[at as usize].parent = edge;
+    true
+}
+pub fn hidden(a: &A) { (a.graph.left.hidden)() }
+pub fn escape<'a>(a: &'a A) -> &'a Node { &a.graph.left.nodes[0] }
+pub fn redirect<'a>(a: &mut A<'a>, g: &'a mut Graph) { a.graph = g; }
+pub fn replace(a: &mut A, b: &mut A) { std::mem::swap(a.graph, b.graph); }
+pub fn select<T: Visit>(v: &T) -> i32 { v.value(0) }
+pub fn dispatch(a: &A) -> i32 { select(a) }
+pub fn keep<'a, 'b>(a: &'b A<'a>) -> &'b A<'a> { a }
+pub fn stash<'a, 'b>(a: &'b A<'a>) -> (&'b A<'a>,) { (a,) }
+pub fn array<'a, 'b>(a: &'b A<'a>) -> [&'b A<'a>; 1] { [a] }
+pub fn capture<'a, 'b>(a: &'b A<'a>) -> impl Fn() -> i32 + 'b {
+    move || a.graph.lookup(0)
+}
+pub fn overwrite(a: &mut A, g: Graph) { *a.graph = g; }
+pub fn alias(a: &mut A, at: u32) { let other = a; other.graph.left.nodes[at as usize].value += 1; }
+pub fn indirect(a: &A, at: u32) -> i32 { read(a, at) }
+pub struct Bad<'a> { graph: &'a mut Graph }
+impl Drop for Bad<'_> {
+    fn drop(&mut self) { (self.graph.left.hidden)(); }
+}
+pub fn drop_adapter(a: Bad) -> i32 { a.graph.lookup(0) }
+pub struct Target { data: Layer }
+impl std::ops::Deref for Graph {
+    type Target = Target;
+    fn deref(&self) -> &Target { panic!("read") }
+}
+impl std::ops::DerefMut for Graph {
+    fn deref_mut(&mut self) -> &mut Target { panic!("write") }
+}
+pub fn custom(a: &mut A) { a.graph.data.nodes[0].value = 9; }
+pub struct Pair<'a>(pub &'a mut Graph, pub &'a mut Graph);
+pub fn second(a: &mut Pair) { a.1.left.nodes[0].value = 5; }
+impl Graph {
+    fn swap(&mut self, other: &mut Graph) { std::mem::swap(self, other); }
+}
+pub fn forward(a: &mut A, other: &mut Graph) { a.graph.swap(other); }
+"""
+        bridge = r"""
+namespace baport
+extern service Probe {
+    fn observe(value: i32, edge: i32) = "observe"
+}
+@export("visit")
+pub fn visit(mode: i32, at: u32, value: i32, linked: bool) -> i32 {
+    let g = GraphView {
+        left: LayerView { nodes: [Node { value: 3, parent: .Some(1) }, Node { value: 4, parent: .None }] },
+        right: LayerView { nodes: [Node { value: 5, parent: .None }, Node { value: 6, parent: .Some(0) }] }
+    }
+    let edge: Option<u32> = if linked { .Some(7u32) } else { .None }
+    let result = if mode == 0 {
+        A_____update(mut g, at, value, edge)
+        A_____value(g, at)
+    } else if mode == 1 {
+        B_____update(mut g, at, value, edge)
+        B_____value(g, at)
+    } else if mode == 2 {
+        if maybe(mut g, at, edge) { 1 } else { 0 }
+    } else if mode == 3 {
+        read(g, at)
+    } else {
+        A_____value(g, at)
+    }
+    provide { Probe } {
+        for n in g.left.nodes { Probe.observe(n.value, n.parent.unwrap_or(100u32).to_i32()) }
+        for n in g.right.nodes { Probe.observe(n.value, n.parent.unwrap_or(100u32).to_i32()) }
+    }
+    result
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, items, out = translate(source, root)
+            for name in ("hidden", "escape", "redirect", "replace", "dispatch",
+                         "keep", "stash", "array", "capture", "overwrite", "alias",
+                         "indirect", "drop_adapter", "custom", "second", "forward"):
+                self.assertTrue(items[name]["todo"], name)
+            for name in ("A_____value", "B_____value", "A_____update", "B_____update", "read", "maybe"):
+                self.assertIsNone(items[name]["todo"], items[name])
+            package = out / "package.blood"
+            package.write_text(package.read_text().replace(
+                "\n}", '\n    ffi: Ffi { symbols: ["observe", "visit"] }\n}'))
+            (out / "bridge.blood").write_text(bridge)
+            subprocess.run(["blood", "build", "baport", "--db", root / "ffi.db", "--release",
+                            "--emit", "staticlib", "-o", root / "libprobe.a"], cwd=out, check=True)
+            host = root / "host.rs"
+            host.write_text(source + Path(__file__).with_name("partial_loan_host.rs").read_text())
+            subprocess.run(["rustc", "+nightly-2026-10-01", "--edition=2024", host,
+                            "-L", root, "-o", root / "host"], check=True)
+            run = subprocess.run([root / "host"], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+
     def test_writeback_exactness_against_rust(self):
         with tempfile.TemporaryDirectory() as root:
             report, items, out = translate(WRAPPER, root, "--verify", "--edges", "--count", "40")
