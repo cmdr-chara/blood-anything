@@ -14931,7 +14931,7 @@ let {pair} = {value}[{at}].clone()
                     if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
                         if !def_has_drop
                             && (self.representation_empty_expr(field.expr)
-                                || self.empty_weak_constructor(field.expr).is_some())
+                                || self.empty_field_constructor(field.expr).is_some())
                         {
                             continue;
                         }
