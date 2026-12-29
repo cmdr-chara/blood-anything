@@ -454,6 +454,12 @@ pub struct Lower<'a, 'tcx> {
     // take+unwrap: their Rust type is a Box but the blood value is the bare
     // struct, so reboxing and as_mut erasure are exact only for these.
     erased_boxes: HashSet<hir::HirId>,
+    // The rows extraction currently emitting its Some arm: the root local
+    // HirId and the blood name of the materialized node. Inside the arm the
+    // node IS the place content, so `root.take().unwrap()` in the wholesale
+    // reassignment value is exactly the node reboxed.
+    rows_extraction: Option<(hir::HirId, String)>,
+    suppress_branch_open: bool,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -826,6 +832,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
             erased_boxes: HashSet::new(),
+            rows_extraction: None,
+            suppress_branch_open: false,
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -1189,6 +1197,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // no mutable field projection, so these places need an explicit writeback
     // and are rejected until one is emitted.
     fn box_write_place(&self, place: &Expr<'tcx>) -> bool {
+        // An erased branch materialization is already the plain struct:
+        // writes through it carry no box indirection at all.
+        if self
+            .place_root(place)
+            .is_some_and(|key| self.erased_boxes.contains(&key))
+        {
+            return false;
+        }
         if self.box_copy_adjustment(place) {
             return true;
         }
@@ -1455,6 +1471,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AddrOf(hir::BorrowKind::Ref, _, place) => self.exclusive_place(place, lines),
             E::MethodCall(_, inner, [], _) if self.as_mut_identity_place(expr, inner) => {
+                self.exclusive_place(inner, lines)
+            }
+            // Box::as_mut on a content-erased box local: blood cannot borrow
+            // inside a Box, so tree nodes materialized by branch extraction
+            // are plain struct values and the borrow is the place itself.
+            // Only the standard AsMut proof on a proven erased local: a
+            // custom implementation could run effects, and a real box value
+            // has no mutable projection here.
+            E::MethodCall(_, inner, [], _)
+                if self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| {
+                        self.tcx.item_name(id).as_str() == "as_mut"
+                            && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                self.tcx.is_diagnostic_item(rustc_span::sym::AsMut, tr)
+                            })
+                    })
+                    && self.check.expr_ty(inner).peel_refs().is_box()
+                    && let E::Path(ref path) = inner.kind
+                    && matches!(
+                        self.check.qpath_res(path, inner.hir_id),
+                        Res::Local(key) if self.erased_boxes.contains(&key)
+                    ) =>
+            {
                 self.exclusive_place(inner, lines)
             }
             // The standard blanket IntoIterator for Iterator returns self.
@@ -13133,6 +13174,12 @@ let {pair} = {value}[{at}].clone()
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
             return code;
         }
+        if let Some(code) = self.branch_rows_if_let(e) {
+            return code;
+        }
+        if let Some(code) = self.extraction_take_unwrap(e) {
+            return code;
+        }
         if let Some(code) = self.branch_choice_presence(e) {
             return code;
         }
@@ -13197,6 +13244,21 @@ let {pair} = {value}[{at}].clone()
                     return Err("stored loan wrapper".into());
                 }
                 return self.expr(arg);
+            }
+            // A `Some(node)` over a proven erased local rebuilds the box the
+            // materialization removed: the blood option stores real boxes.
+            if self.check.expr_ty(arg).is_box()
+                && let E::Path(ref arg_path) = arg.kind
+                && matches!(
+                    self.check.qpath_res(arg_path, arg.hir_id),
+                    Res::Local(key) if self.erased_boxes.contains(&key)
+                )
+                && self.tcx.is_lang_item(
+                    self.tcx.parent(_ctor),
+                    crate::LangItem::OptionSome,
+                )
+            {
+                return Ok(format!("{}.Some(std.Box.new({}))", self.ty(self.check.expr_ty(e).peel_refs())?, self.expr(arg)?));
             }
         }
         let erased_path = self.erased_box_local(e);
@@ -13976,6 +14038,101 @@ let {pair} = {value}[{at}].clone()
                 if let Some(code) = self.branch_choice_assignment(x, y) {
                     return code;
                 }
+                // Assignment through a rows place (`*tree = Some(Box::new(..))`
+                // or `*tree = node.right.take()` inside a branch borrow) stores
+                // the packed representation: the place already is the rows.
+                if self.program.types.branch_rows(self.check.expr_ty(x)).is_some()
+                    && let Some((tree, item)) =
+                        self.program.types.branch_rows(self.check.expr_ty(x))
+                {
+                    let inner_place = if let E::Unary(UnOp::Deref, inner) = x.kind {
+                        inner
+                    } else {
+                        x
+                    };
+                    if self.rows_assign_place(inner_place) && self.inert_place(inner_place) {
+                        let pack = &tree.pack;
+                        let item_text = self.ty(item)?;
+                        // A rows field behind a real Box cannot be projected
+                        // mutably in blood: the content is taken out, the
+                        // rows write happens on the materialized struct and
+                        // the box is restored within the same statement.
+                        let box_base = if let E::Field(base, _) = inner_place.kind {
+                            // The unadjusted type keeps the Box the autoderef
+                            // would erase: only then is the projection a real
+                            // write through the box.
+                            let base_ty = self.check.expr_ty(base).peel_refs();
+                            if base_ty.is_box()
+                                && !matches!(base.kind, E::Path(ref p)
+                                    if matches!(self.check.qpath_res(p, base.hir_id),
+                                        Res::Local(key) if self.erased_boxes.contains(&key)))
+                            {
+                                Some(base)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(base) = box_base {
+                            if !self.inert_place(base) {
+                                return Err("branch rows box base with effects".into());
+                            }
+                            let E::Field(_, field) = inner_place.kind else {
+                                return Err("branch rows box projection".into());
+                            };
+                            let suppress = std::mem::replace(&mut self.suppress_box_copy, true);
+                            let base_text = self.expr(base);
+                            self.suppress_box_copy = suppress;
+                            let base_text = base_text?;
+                            let tmp = self.unique_local(format!("baBoxRows{}", x.hir_id.local_id.as_u32()));
+                            let value = self.expr(y)?;
+                            return Ok(block(&[
+                                format!("let {tmp} = {base_text}.take()"),
+                                format!("{tmp}.{} = {pack}<{item_text}>(move {value})", ident(field)),
+                                format!("{base_text}.set(move {tmp})"),
+                            ]));
+                        }
+                        let previous = std::mem::replace(&mut self.suppress_branch_open, true);
+                        let place = self.expr(inner_place);
+                        self.suppress_branch_open = previous;
+                        let place = place?;
+                        // A `Some(node)` construction over a proven erased
+                        // local rebuilds the box wrapper exactly here: the
+                        // materialized representation is the bare struct.
+                        let value = if let E::Call(fun, [arg]) = y.kind
+                            && self.check.expr_ty(arg).is_box()
+                            && let E::Path(ref path) = fun.kind
+                            && matches!(
+                                self.check.qpath_res(path, fun.hir_id),
+                                Res::Def(hir::def::DefKind::Ctor(..), _)
+                            )
+                            && let E::Path(ref arg_path) = arg.kind
+                            && matches!(
+                                self.check.qpath_res(arg_path, arg.hir_id),
+                                Res::Local(key) if self.erased_boxes.contains(&key)
+                            )
+                        {
+                            let node_ty = self.check.expr_ty(arg);
+                            let ty::Adt(_, box_args) = node_ty.kind() else {
+                                return Err("branch rows rebox type".into());
+                            };
+                            format!(
+                                "Option<std.Box<{}>>.Some(std.Box.new({}))",
+                                self.ty(box_args.type_at(0))?,
+                                self.expr(arg)?,
+                            )
+                        } else {
+                            self.expr(y)?
+                        };
+                        return Ok(format!(
+                            "{place} = {pack}<{item_text}>(move {value})"
+                        ));
+                    }
+                    if self.rows_assign_place(inner_place) {
+                        return Err("branch rows assignment with effects".into());
+                    }
+                }
                 if let Some(key) = self.expr_local(x)
                     && self.tree_cursors.contains(&key)
                 {
@@ -14438,7 +14595,10 @@ let {pair} = {value}[{at}].clone()
             }
             E::Field(x, field) => {
                 let node = self.check.expr_ty_adjusted(x).peel_refs();
-                if let Some(tree) = self.program.types.binary_edge(node, field.name) {
+                if let Some(tree) = self.program.types.binary_edge(node, field.name)
+                    && !self.rows_param_borrow(e)
+                    && !self.suppress_branch_open
+                {
                     let item = self.tree_item(node)?;
                     let rows = self.unique_local(format!("baBranch{}", e.hir_id.local_id.as_u32()));
                     let base = self.expr(x)?;

@@ -182,6 +182,51 @@ impl<'tcx> Types<'tcx> {
     pub(crate) fn tree(&self, ty: Ty<'tcx>) -> Option<&VectorTree> {
         self.vector_trees.get(&ty.ty_adt_def()?.did())
     }
+
+    // A mutable parameter or place typed `Option<Box<N>>` where N is a
+    // binary tree node is representationally the packed rows themselves:
+    // the empty sequence is None and the rows otherwise. Recognition is
+    // purely type-driven, so callers and callees agree on the ABI without
+    // any body analysis.
+    // Strict mutable form: only an exact `&mut Option<Box<N>>` is the rows
+    // representation. A shared borrow cannot write rows back, so it is not
+    // the same representation and must not be recognized here.
+    pub(crate) fn branch_rows_mut(&self, ty: Ty<'tcx>) -> Option<(&BinaryTree, Ty<'tcx>)> {
+        if !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            return None;
+        }
+        self.branch_rows(ty)
+    }
+
+    pub(crate) fn branch_rows(&self, ty: Ty<'tcx>) -> Option<(&BinaryTree, Ty<'tcx>)> {
+        let inner = match ty.kind() {
+            ty::Ref(_, inner, _) => *inner,
+            _ => ty,
+        };
+        let ty::Adt(option, args) = inner.kind() else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(option.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let boxed = args.type_at(0);
+        // The structural peel ignores the erased-box discipline: the rows
+        // representation is exactly the erased shape, and this helper is the
+        // one that recognizes it.
+        let ty::Adt(box_def, box_args) = boxed.kind() else {
+            return None;
+        };
+        if !box_def.is_box() || !self.global_allocator(box_args) {
+            return None;
+        }
+        let node = box_args.type_at(0);
+        let def = node.ty_adt_def()?;
+        let tree = self.binary_trees.get(&def.did())?;
+        let ty::Adt(_, node_args) = node.kind() else {
+            return None;
+        };
+        Some((tree, node_args.type_at(0)))
+    }
 }
 
 impl BinaryTree {

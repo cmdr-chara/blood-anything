@@ -477,6 +477,118 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only a Box update or a shared snapshot consumed by a direct call
     // can pass through the private representation. A mutable projection
     // into a temporary would discard the caller's write.
+    // A `?` inside an argument evaluation leaves the enclosing block early.
+    // The boundary conversion cannot span such an exit because the place
+    // would stay emptied while the caller still observes it.
+    pub(super) fn has_try_desugar(&self, expr: &Expr<'tcx>) -> bool {
+        struct TryScan {
+            found: bool,
+        }
+        impl<'v> intravisit::Visitor<'v> for TryScan {
+            fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                // `?` desugars to a match; explicit return/break/continue in
+                // an argument would escape with the place emptied exactly the
+                // same way. Closures cannot escape their own body, so their
+                // interiors are skipped.
+                if matches!(expr.kind, E::Closure(_)) {
+                    return;
+                }
+                if let E::Match(_, _, hir::MatchSource::TryDesugar(_)) = expr.kind {
+                    self.found = true;
+                }
+                if matches!(expr.kind, E::Ret(..) | E::Break(..) | E::Continue(..)) {
+                    self.found = true;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = TryScan { found: false };
+        // visit_expr on the expression itself: walk_expr alone would only
+        // descend into the children, missing a top-level `?` match.
+        intravisit::Visitor::visit_expr(&mut scan, expr);
+        scan.found
+    }
+
+    // The place behind a mutable branch borrow already stores packed rows
+    // when its final projection is a binary edge field: node children are
+    // rows in the struct representation, while wrapper roots and plain
+    // locals keep the materialized option.
+    pub(super) fn rows_represented_place(&self, arg: &Expr<'tcx>) -> bool {
+        let place = if let E::AddrOf(_, _, inner) = arg.kind {
+            inner
+        } else {
+            arg
+        };
+        let E::Field(base, field) = place.kind else {
+            return false;
+        };
+        // The base may still type as the Box when the field access is
+        // reached through a builtin autoderef: the erased representation is
+        // the payload struct, so peel the box as well as the references.
+        let mut node = self.check.expr_ty_adjusted(base).peel_refs();
+        if let ty::Adt(def, args) = node.kind()
+            && def.is_box()
+        {
+            node = args.type_at(0);
+        }
+        self.program.types.binary_edge(node, field.name).is_some()
+    }
+
+    // The edge field is the direct target of a mutable borrow passed as a
+    // call argument whose parameter is representationally the packed rows:
+    // the rows place must reach the callee untouched, since the writeback
+    // discipline of mutable parameters is the propagation channel.
+    pub(super) fn rows_param_borrow(&self, edge: &Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(edge.hir_id);
+        let Some((_, hir::Node::Expr(parent))) = parents.next() else {
+            return false;
+        };
+        if !matches!(parent.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, target)
+            if target.hir_id == edge.hir_id)
+        {
+            return false;
+        }
+        let Some((_, hir::Node::Expr(call))) = parents.next() else {
+            return false;
+        };
+        let E::Call(fun, cargs) = call.kind else {
+            return false;
+        };
+        let Some(position) = cargs.iter().position(|arg| arg.hir_id == parent.hir_id) else {
+            return false;
+        };
+        let ty::FnDef(id, fn_args) = self.check.expr_ty(fun).kind() else {
+            return false;
+        };
+        // The callee parameter must be an exact mutable branch borrow in the
+        // caller's own instantiation: a shared reference cannot propagate
+        // the rows writeback and is not the same representation.
+        let sig = self.tcx.fn_sig(*id).instantiate(self.tcx, fn_args.skip_binder());
+        let sig = sig.skip_binder();
+        let Some(input) = sig.inputs().get(position) else {
+            return false;
+        };
+        self.program.types.branch_rows_mut(*input).is_some()
+    }
+
+    // Whether the base types as a Box of a recognized binary tree node.
+    // The rows representation erases exactly this box into the plain struct,
+    // so field writes through it are direct data movement with no box
+    // indirection — unlike a real Box, which blood cannot project into.
+    fn binary_tree_box_base(&self, base: &Expr<'tcx>) -> bool {
+        let mut node = self.check.expr_ty_adjusted(base).peel_refs();
+        if let ty::Adt(def, args) = node.kind()
+            && def.is_box()
+        {
+            node = args.type_at(0);
+        }
+        if let ty::Adt(def, _) = node.kind() {
+            self.program.types.binary_trees.contains_key(&def.did())
+        } else {
+            false
+        }
+    }
+
     fn binary_edge_use(&self, edge: &Expr<'tcx>, base: &Expr<'tcx>) -> bool {
         if self.expr_local(base).is_none() {
             return false;
@@ -486,7 +598,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         match parent.kind {
-            E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => self.box_copy_adjustment(base),
+            E::Assign(lhs, ..) if lhs.hir_id == edge.hir_id => {
+                self.box_copy_adjustment(base) || self.binary_tree_box_base(base)
+            }
             E::MethodCall(_, receiver, [], _) if receiver.hir_id == edge.hir_id => {
                 if self.cursor_child(edge, base) {
                     return true;
@@ -498,13 +612,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     return true;
                 }
-                self.box_copy_adjustment(base)
-                    && self
-                        .check
-                        .type_dependent_def_id(parent.hir_id)
-                        .is_some_and(|id| {
-                            self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
-                        })
+                self.check
+                    .type_dependent_def_id(parent.hir_id)
+                    .is_some_and(|id| {
+                        self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
+                    })
+                    && (self.box_copy_adjustment(base)
+                        || self.rows_represented_place(edge))
+            }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _)
+                if matches!(parent.kind, E::AddrOf(_, _, target) if target.hir_id == edge.hir_id) =>
+            {
+                self.rows_param_borrow(edge)
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => {
                 if let Some(cursor) = self.branch_destination(parent) {
