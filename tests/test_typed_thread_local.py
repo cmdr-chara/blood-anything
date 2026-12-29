@@ -1833,6 +1833,187 @@ pub fn relay(token: u64, mode: i32, x: i32, y: i32) -> i64 {{
         self.run_owner_host(source, "\n".join(bridge), "field_dispatch_host.rs",
                             ["relay", "select_field", "run_field"])
 
+    def test_temporary_decode(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Events = Rc<RefCell<Vec<u8>>>;
+pub struct Frame { pub mode: u8, pool: Events }
+pub struct Temp { mode: u8, pool: Events }
+pub struct Fault { code: i32, pool: Events }
+impl Drop for Fault {
+    fn drop(&mut self) { self.pool.borrow_mut().push(255); }
+}
+impl Frame {
+    pub fn get(&self, i: usize) -> Temp {
+        self.pool.borrow_mut().push(i as u8);
+        if self.mode == 4 { panic!("get") }
+        Temp { mode: self.mode, pool:self.pool.clone() }
+    }
+}
+impl Drop for Temp {
+    fn drop(&mut self) {
+        self.pool.borrow_mut().push(128);
+        if self.mode == 7 { panic!("temporary") }
+    }
+}
+#[derive(Copy,Clone,PartialEq,Eq)]
+pub enum Key { Unit, Pair(i32,i32), Single(u32) }
+fn decode(v: &Temp) -> Result<Key,Fault> {
+    v.pool.borrow_mut().push(17);
+    match v.mode {
+        0 => Ok(Key::Pair(-37, 5)),
+        1 => Ok(Key::Single(4_000_000_000)),
+        2 | 6 => Ok(Key::Unit),
+        5 => panic!("decode"),
+        _ => Err(Fault { code: 127, pool:v.pool.clone() }),
+    }
+}
+fn wrong(f: &Frame, at: usize, label: &str) -> Fault {
+    f.pool.borrow_mut().extend([29, at as u8, Rc::strong_count(&f.pool) as u8]);
+    f.pool.borrow_mut().extend(label.bytes());
+    if f.mode == 6 { panic!("wrong") }
+    Fault { code: label.len() as i32, pool:f.pool.clone() }
+}
+pub fn coord<T: Copy>(f: &Frame, i: usize, _tag: T) -> Result<(i32,i32),Fault> {
+    match decode(&f.get(i))? {
+        Key::Pair(x,y) => Ok((x,y)),
+        _ => Err(wrong(f,i,"Pair")),
+    }
+}
+pub fn inner(f: &Frame, i: usize) -> Result<(i32,i32),Fault> { coord(f,i,1u8) }
+pub fn outer(f: &Frame) -> Result<(i32,i32),Fault> { inner(f,0) }
+pub fn single(f:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok(i as usize),
+        _ => Err(wrong(f,1,"Single")),
+    }
+}
+pub fn unit(f:&Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+const SENTINEL: Key = Key::Unit;
+pub fn by_constant(f:&Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        SENTINEL => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+pub fn guard(f: &Frame) -> Result<(),Fault> {
+    match decode(&f.get(2))? {
+        Key::Unit if f.mode == 2 => Ok(()),
+        _ => Err(wrong(f,2,"guarded")),
+    }
+}
+pub fn wrong_input(f:&Frame, other:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok(i as usize),
+        _ => Err(wrong(other,1,"Single")),
+    }
+}
+#[track_caller]
+fn checked(v:&Temp) -> Result<Key,Fault> { decode(v) }
+pub fn tracked(f:&Frame) -> Result<(),Fault> {
+    match checked(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(wrong(f,2,"Unit")),
+    }
+}
+pub fn early(f:&Frame) -> Result<(),Fault> {
+    f.pool.borrow_mut().clear();
+    unit(f)
+}
+pub fn side_effect(f:&Frame) -> Result<usize,Fault> {
+    match decode(&f.get(1))? {
+        Key::Single(i) => Ok({f.pool.borrow_mut().clear(); i as usize}),
+        _ => Err(wrong(f,1,"Single")),
+    }
+}
+pub struct Other(Fault);
+impl From<Fault> for Other { fn from(f:Fault)->Self { Self(f) } }
+pub fn convert(f:&Frame) -> Result<(), Other> {
+    match decode(&f.get(2))? {
+        Key::Unit => Ok(()),
+        _ => Err(Other(wrong(f,2,"Unit"))),
+    }
+}
+"""
+        report = self.translate(source)
+        by_name = {entry["rust"]: entry for entry in report["functions"]}
+        for name in ("coord", "inner", "outer", "single", "unit"):
+            self.assertIsNone(by_name[name]["todo"], name)
+        for name in ("guard", "wrong_input", "tracked", "early", "side_effect", "convert",
+                     "by_constant"):
+            self.assertTrue(by_name[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "coord"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        service, = by_name["coord"]["needs"]
+        lease = service + "Lease"
+        failure = re.search(r"pub linear struct (BaDynamicError\w+)", code)[1]
+        frame = re.search(r"fn outer\(f: (\w+)", code)[1]
+        bridge = f"""
+namespace baport
+extern service Host {{
+    fn get(token: u64, index: u64) -> bool = "get_temp"
+    fn decode(token: u64) -> i32 = "decode_temp"
+    fn wrong(token: u64, index: u64, label: i32) -> bool = "wrong_temp"
+    fn release(token: u64) -> bool = "drop_temp"
+}}
+layer TempAccess: {service} needs {{ Host }} {{
+    fn get(token: u64, index: u64) -> {lease} {{
+        assert Host.get(token, index)
+        move {lease} {{ ticket: token }}
+    }}
+    fn decode(ticket: u64) -> std.Result<Key, {failure}> {{
+        let mode = Host.decode(ticket)
+        assert mode >= 0
+        if mode == 3 {{ .Err(move {failure} {{ ticket: ticket }}) }}
+        else if mode == 0 {{ .Ok(Key.Pair {{ field0: -37, field1: 5 }}) }}
+        else if mode == 1 {{ .Ok(Key.Single {{ field0: 4000000000u32 }}) }}
+        else {{ .Ok(Key.Unit) }}
+    }}
+    fn failure(token: u64, index: u64, label: str) -> {failure} {{
+        let op: i32 = if label == "Pair" {{ 0 }} else if label == "Single" {{ 1 }}
+            else {{ assert label == "Unit"; 2 }}
+        assert Host.wrong(token, index, op)
+        move {failure} {{ ticket: token }}
+    }}
+    fn release(move value: {lease}) {{
+        let {lease} {{ ticket: ticket }} = move value
+        assert Host.release(ticket)
+    }}
+}}
+"""
+        for mode, call in enumerate(["coord<u8>(f, 9, move 11u8)", instance["name"] + "(f, 9, 11)",
+                                     "inner(f, 9)", "outer(f)", "single(f)", "unit(f)"]):
+            success = ("let (x, y) = v; (x + y).to_i64()" if mode < 4
+                       else "v.to_i64()" if mode == 4 else "42i64")
+            bridge += f"""
+@export("invoke{mode}")
+pub fn invoke{mode}(token: u64) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ TempAccess }} {{
+            let f = {frame} {{ token: token }}
+            match move {call} {{
+                .Ok(v) => {{ {success} }},
+                .Err(e) => {{
+                    let {failure} {{ ticket: id }} = move e
+                    assert id == token
+                    -1i64
+                }}
+            }}
+        }}
+    }}
+}}
+"""
+        self.run_owner_host(source, bridge, "temporary_decode_host.rs",
+                            [f"invoke{i}" for i in range(6)] +
+                            ["get_temp", "decode_temp", "wrong_temp", "drop_temp"])
+
     def test_guard_scope(self):
         source = r"""
 #![allow(dead_code)]

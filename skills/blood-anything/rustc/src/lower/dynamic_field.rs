@@ -10,25 +10,33 @@ use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 use hir::HirId;
 
+mod decode;
 mod lookup;
+
+#[derive(PartialEq)]
+struct Projection {
+    method: DefId,
+    target: DefId,
+    field: DefId,
+}
 
 enum Source<'tcx> {
     Variant {
         getter: Option<(DefId, &'tcx Expr<'tcx>)>,
         variant: DefId,
+        projection: Projection,
     },
     Lookup {
         function: DefId,
         error: DefId,
+        projection: Projection,
     },
+    Decode(Box<decode::Decoded<'tcx>>),
 }
 
 pub(crate) struct DynamicField<'tcx> {
     input: DefId,
     source: Source<'tcx>,
-    method: DefId,
-    target: DefId,
-    field: DefId,
     payload: Ty<'tcx>,
     forward: Option<(DefId, HirId)>,
 }
@@ -301,10 +309,15 @@ impl<'tcx> Proof<'_, 'tcx> {
         let field = self.project(map, target, payload)?;
         Some(DynamicField {
             input: owner.ty_adt_def()?.did(),
-            source: Source::Variant { getter, variant },
-            method: accessor,
-            target: dest.did(),
-            field,
+            source: Source::Variant {
+                getter,
+                variant,
+                projection: Projection {
+                    method: accessor,
+                    target: dest.did(),
+                    field,
+                },
+            },
             payload,
             forward,
         })
@@ -322,8 +335,8 @@ impl<'tcx> DynamicField<'tcx> {
             Some((payload, error)) => (payload, Some(error)),
             None => (types.option_payload(output)?, None),
         };
-        if !scalar(payload) && types.rc_target(payload).is_none() || payload.has_non_region_param()
-        {
+        let projectable = scalar(payload) || types.rc_target(payload).is_some();
+        if payload.has_non_region_param() || (!projectable && error.is_none()) {
             return None;
         }
         let mut seen = HashSet::new();
@@ -365,7 +378,8 @@ impl<'tcx> DynamicField<'tcx> {
                 {
                     return None;
                 }
-                if let Some(error) = error
+                if projectable
+                    && let Some(error) = error
                     && let [map] = others
                     && matches!(map.kind, E::Closure(_))
                 {
@@ -384,7 +398,7 @@ impl<'tcx> DynamicField<'tcx> {
             } else if error.is_none() {
                 return Proof { types, body, check }.resolve(owner, payload, forward);
             } else {
-                return None;
+                return Proof { types, body, check }.decode(owner, payload, error?, forward);
             }
         }
         None
@@ -392,20 +406,34 @@ impl<'tcx> DynamicField<'tcx> {
 
     pub(super) fn forwards(&self, next: &Self, id: DefId, args: &[&Expr<'_>]) -> bool {
         self.input == next.input
-            && self.field == next.field
-            && self.method == next.method
             && match (&self.source, &next.source) {
-                (Source::Variant { variant: a, .. }, Source::Variant { variant: b, .. }) => a == b,
+                (
+                    Source::Variant {
+                        variant: a,
+                        projection: x,
+                        ..
+                    },
+                    Source::Variant {
+                        variant: b,
+                        projection: y,
+                        ..
+                    },
+                ) => a == b && x == y,
                 (
                     Source::Lookup {
                         function: a,
                         error: x,
+                        projection: u,
                     },
                     Source::Lookup {
                         function: b,
                         error: y,
+                        projection: v,
                     },
-                ) => a == b && x == y,
+                ) => a == b && x == y && u == v,
+                (Source::Decode(a), Source::Decode(b)) => {
+                    a.subject.hir_id == b.subject.hir_id && self.payload == next.payload
+                }
                 _ => false,
             }
             && args
@@ -424,10 +452,15 @@ impl<'tcx> DynamicField<'tcx> {
     }
 
     fn result(&self, types: &Types<'tcx>) -> Code {
-        if scalar(self.payload) {
-            return types.blood(self.payload);
-        }
-        let name = format!("BaDynamicOwner{}", identity(self.field));
+        let projection = match &self.source {
+            Source::Variant { projection, .. } | Source::Lookup { projection, .. }
+                if !scalar(self.payload) =>
+            {
+                projection
+            }
+            _ => return types.blood(self.payload),
+        };
+        let name = format!("BaDynamicOwner{}", identity(projection.field));
         types
             .witness_declarations
             .borrow_mut()
@@ -438,18 +471,18 @@ impl<'tcx> DynamicField<'tcx> {
 
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let result = self.result(types)?;
-        match self.source {
-            Source::Variant { .. } => Ok(format!("Option<{result}>")),
-            Source::Lookup { error, .. } => {
-                let name = format!("BaDynamicError{}", identity(error));
-                types
-                    .witness_declarations
-                    .borrow_mut()
-                    .entry(name.clone())
-                    .or_insert_with(|| format!("pub linear struct {name} {{ ticket: u64 }}"));
-                Ok(format!("std.Result<{result}, {name}>"))
-            }
-        }
+        let error = match &self.source {
+            Source::Variant { .. } => return Ok(format!("Option<{result}>")),
+            Source::Lookup { error, .. } => *error,
+            Source::Decode(proof) => proof.error,
+        };
+        let name = format!("BaDynamicError{}", identity(error));
+        types
+            .witness_declarations
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| format!("pub linear struct {name} {{ ticket: u64 }}"));
+        Ok(format!("std.Result<{result}, {name}>"))
     }
 }
 
@@ -466,8 +499,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let Source::Variant { getter, variant } = proof.source else {
-            return self.dynamic_lookup(proof);
+        let (getter, variant, projection) = match &proof.source {
+            Source::Variant {
+                getter,
+                variant,
+                projection,
+            } => (*getter, *variant, projection),
+            Source::Lookup { .. } => return self.dynamic_lookup(proof),
+            Source::Decode(decoded) => return self.decode_body(decoded),
         };
         let (get, params, argument, source) = if let Some((method, index)) = getter {
             (
@@ -482,8 +521,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = format!(
             "BaDynamic{get}Variant{}Via{}Field{}",
             identity(variant),
-            identity(proof.method),
-            identity(proof.field)
+            identity(projection.method),
+            identity(projection.field)
         );
         let lease = format!("{name}Lease");
         if self.unique_local(name.clone()) != name {
@@ -505,9 +544,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn {operation}(move object: {lease}) -> {result};
 }}",
             self.tcx.def_path_str(variant),
-            self.tcx.def_path_str(proof.method),
-            self.tcx.def_path_str(proof.target),
-            self.tcx.def_path_str(proof.field)
+            self.tcx.def_path_str(projection.method),
+            self.tcx.def_path_str(projection.target),
+            self.tcx.def_path_str(projection.field)
         );
         if self
             .program

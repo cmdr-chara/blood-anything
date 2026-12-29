@@ -138,10 +138,12 @@ impl<'tcx> Proof<'_, 'tcx> {
             source: Source::Lookup {
                 function,
                 error: err.did(),
+                projection: Projection {
+                    method,
+                    target: dest.did(),
+                    field,
+                },
             },
-            method,
-            target: dest.did(),
-            field,
             payload,
             forward,
         })
@@ -150,14 +152,19 @@ impl<'tcx> Proof<'_, 'tcx> {
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn dynamic_lookup(&mut self, proof: &DynamicField<'tcx>) -> Code {
-        let Source::Lookup { function, error } = proof.source else {
+        let Source::Lookup {
+            function,
+            error,
+            ref projection,
+        } = proof.source
+        else {
             unreachable!()
         };
         let name = format!(
             "BaLookup{}Via{}Field{}",
             identity(function),
-            identity(proof.method),
-            identity(proof.field)
+            identity(projection.method),
+            identity(projection.field)
         );
         if self.unique_local(name.clone()) != name {
             return Err("shadowed dynamic lookup provider".into());
@@ -170,7 +177,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             ("retain", "move ")
         };
-        let target = self.tcx.def_path_str(proof.target);
+        let target = self.tcx.def_path_str(projection.target);
         let decl = format!(
             "pub linear struct {lease} {{ ticket: u64 }}\n\npub service {name} {{
     // {}::<{target}>
@@ -181,8 +188,8 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn {action}(move object: {lease}) -> {result};
 }}",
             self.tcx.def_path_str(function),
-            self.tcx.def_path_str(proof.method),
-            self.tcx.def_path_str(proof.field),
+            self.tcx.def_path_str(projection.method),
+            self.tcx.def_path_str(projection.field),
         );
         if self
             .program
