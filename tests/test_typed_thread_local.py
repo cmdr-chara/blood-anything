@@ -2145,6 +2145,145 @@ pub fn scoped(token: u64, mode: i32, w: f64, n: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "guard_scope_host.rs",
                             ["scoped", "lock_frame", "read_frame", "write_frame", "unlock_frame"])
 
+    def test_rc_field_slot_and_owner(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Nested { data: Handle }
+pub struct Frame {
+    id: usize,
+    first: Handle,
+    second: Option<Handle>,
+    nested: Rc<Nested>,
+}
+pub fn slot<T: Copy>(s: &Frame, _tag: T) -> &Handle { &s.first }
+pub fn inner(s: &Frame) -> &Handle { slot(s, 3u8) }
+pub fn outer(s: &Frame) -> &Handle { inner(s) }
+pub fn maybe(s: &Frame) -> Option<&Handle> { s.second.as_ref() }
+pub fn get<T: Copy>(s: &Frame, _tag: T) -> Handle { Rc::clone(&s.first) }
+pub fn indirect(s: &Frame) -> Handle { get(s, 5u16) }
+pub fn forwarded(s: &Frame) -> Handle { indirect(s) }
+pub fn clone_second(s: &Frame) -> Option<Handle> { s.second.clone() }
+pub fn nested(s: &Frame) -> Handle { s.nested.data.clone() }
+pub fn nested_slot(s: &Frame) -> &Handle { &s.nested.data }
+pub fn noisy(s: &Frame) -> &Handle { s.first.borrow_mut().push(4); &s.first }
+pub fn effect(s: &Frame) -> Handle { s.first.borrow_mut().clear(); s.first.clone() }
+pub fn wrong<'a>(_: &'a Frame, other: &'a Frame) -> &'a Handle { &other.first }
+pub fn swap(s: &mut Frame) -> &mut Handle { &mut s.first }
+pub struct Custom(Nested);
+impl std::ops::Deref for Custom {
+    type Target = Nested;
+    fn deref(&self) -> &Nested { self.0.data.borrow_mut().push(9); &self.0 }
+}
+pub fn changed(s: &Custom) -> &Handle { &s.data }
+pub fn changed_clone(s: &Custom) -> Handle { s.data.clone() }
+pub struct Borrowed<'a> { id: usize, value: Rc<RefCell<&'a str>> }
+pub fn lifetime<'a>(s: &Borrowed<'a>) -> Rc<RefCell<&'a str>> { s.value.clone() }
+pub struct Trick(Handle);
+impl Trick {
+    fn clone(&self) -> Handle { panic!("custom") }
+    fn as_ref(&self) -> Option<&Handle> { panic!("custom") }
+}
+pub struct Tricky { id: i32, data: Trick }
+pub fn fake_clone(s: &Tricky) -> Handle { s.data.clone() }
+pub fn fake_ref(s: &Tricky) -> Option<&Handle> { s.data.as_ref() }
+pub fn moved(s: &Frame, _payload: Vec<u8>) -> &Handle { &s.first }
+#[track_caller]
+pub fn observed(s: &Frame) -> &Handle { &s.first }
+pub fn tracked(s: &Frame) -> &Handle { observed(s) }
+#[derive(Clone)]
+pub struct Metadata { pub entries: Vec<u8> }
+pub struct State { pub meta: Rc<Metadata>, pub other: Handle, pub id: u32 }
+pub fn metadata(s: &State) -> &Rc<Metadata> { &s.meta }
+pub fn other_field(s: &State) -> &Handle { &s.other }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        accessors = ("slot", "get", "maybe", "clone_second", "nested_slot", "nested")
+        for name in (*accessors, "inner", "outer", "indirect", "forwarded"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("changed", "changed_clone", "swap", "noisy", "effect", "wrong",
+                     "lifetime", "fake_clone", "fake_ref", "moved", "tracked"):
+            self.assertTrue(functions[name]["todo"], name)
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("slot", "get"):
+            self.assertIsNone(instances[name]["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        self.assertIn("fn metadata(s: StateView) -> Metadata {", code)
+        self.assertRegex(code, r"fn other_field\(s: BaSharedInput\w+\) -> BaRcFieldSlot\w+")
+        layers = []
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn project(token: u64, op: i32) -> u64 = "project_handle"
+    fn release(ticket: u64) = "release_handle"
+}
+"""]
+        for op, name in enumerate(accessors):
+            service, = functions[name]["needs"]
+            layer = f"FieldLayer{op}"
+            layers.append(layer)
+            method = "borrow" if op % 2 == 0 else "retain"
+            ticket = re.search(r"fn release\(move value: (\w+)\)",
+                               code.split(f"pub service {service} {{")[1])[1]
+            self.assertTrue(ticket.startswith("BaRcFieldSlot" if op % 2 == 0 else "BaRcFieldOwner"))
+            result = ticket
+            value = f"move {ticket} {{ ticket: ticket }}"
+            if op in (2, 3):
+                result = f"Option<{ticket}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn {method}(token: u64) -> {result} {{
+        let ticket = Host.project(token, {op})
+        {value}
+    }}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: ticket }} = move value
+        Host.release(ticket)
+    }}
+}}""")
+        calls = [
+            ("slot", "slot<u8>(s, move 3u8)"), ("slot", instances["slot"]["name"] + "(s, 3u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("get", "get<u16>(s, move 5u16)"), ("get", instances["get"]["name"] + "(s, 5u16)"),
+            ("indirect", "indirect(s)"), ("forwarded", "forwarded(s)"),
+            ("maybe", "maybe(s)"), ("clone_second", "clone_second(s)"),
+            ("nested_slot", "nested_slot(s)"), ("nested", "nested(s)"),
+            ("outer", "outer(s)"), ("forwarded", "forwarded(s)"),
+        ]
+        cases = []
+        for name, call in calls:
+            service, = functions[name]["needs"]
+            if name in ("maybe", "clone_second"):
+                cases.append(f"""match move {call} {{
+                    .None => 0,
+                    .Some(v) => {{ {service}.release(move v); 1 }}
+                }}""")
+            else:
+                cases.append(f"""{{
+                    let live = move {call}
+                    assert mode < 12
+                    {service}.release(move live)
+                    1
+                }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("project")
+pub fn project(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "rc_slot_owner_host.rs",
+                            ["project", "project_handle", "release_handle"])
+
     def test_transfer_guard(self):
         source = r"""
 #![allow(dead_code)]
@@ -3298,6 +3437,7 @@ fn reentrant(s: &Stream) { s.data.borrow_mut().push(s.misses.borrow()[0]); }
 fn overlap(s: &Stream) -> ((), Vec<u8>) { (s.data.borrow_mut().push(5), s.misses.borrow().clone()) }
 fn moved(s: &mut Stream) { s.data = s.misses.clone(); }
 fn escapes(s: &Stream) -> Rc<RefCell<Vec<u8>>> { s.data.clone() }
+fn lost_clone(s: &Stream) { drop(escapes(s)); }
 fn hidden(s: &Stream) -> usize { let read = || s.index.get(); read() }
 fn observed(s: &Stream) -> usize { s.index.get() + Rc::strong_count(&s.data) }
 struct Wrapper(Cell<usize>);
@@ -3324,7 +3464,10 @@ fn drop_value(s: &Owned, v: Dropped) { s.a.borrow_mut().push(v); }
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("Stream::record", "Stream::rest", "Stream::bytes", "middle", "outer", "ok"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("side", "reentrant", "overlap", "moved", "escapes", "hidden", "observed",
+        self.assertIsNone(functions["escapes"]["todo"])
+        owner_service, = functions["escapes"]["needs"]
+        self.assertTrue(owner_service.startswith("BaGetRcFieldOwner"))
+        for name in ("side", "reentrant", "overlap", "moved", "lost_clone", "hidden", "observed",
                      "fake", "drop_value", "coercion", "via_trait"):
             self.assertTrue(functions[name]["todo"], name)
         self.assertIn("effectful argument", functions["side"]["todo"])

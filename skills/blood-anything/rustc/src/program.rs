@@ -4873,6 +4873,10 @@ impl<'tcx> Function<'tcx> {
                     }
                     ref mapped if index == 0
                         && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        // A validated partial view can already expose the immutable
+                        // pointee. Keep that ABI for its existing callers.
+                        && !(mapped.is_ok() && types.rc_target(sig.output().peel_refs()).is_some()
+                            && types.snapshot_ref(sig.output()))
                         && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
                     {
                         self.erased_borrows = true;

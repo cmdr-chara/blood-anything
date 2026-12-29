@@ -1,4 +1,4 @@
-//! Resolve a Cell or RefCell reached by fields, builtin dereferences and standard Rc dereferences.
+//! Resolve a field reached by projections, builtin dereferences and standard Rc dereferences.
 use super::dynamic_field::identity;
 use super::rc_dispatch::parameter;
 use super::*;
@@ -124,11 +124,11 @@ impl CellPath {
         Some((path, payload))
     }
 
-    pub(super) fn resolve<'tcx>(
+    pub(super) fn field<'tcx>(
         types: &Types<'tcx>,
         body: &'tcx hir::Body<'tcx>,
         place: &'tcx Expr<'tcx>,
-    ) -> Option<(Self, Ty<'tcx>)> {
+    ) -> Option<Self> {
         let check = types.tcx.typeck_body(body.id());
         let ty::Ref(_, owner, hir::Mutability::Not) =
             *check.pat_ty(body.params.first()?.pat).kind()
@@ -146,19 +146,26 @@ impl CellPath {
             return None;
         }
         let fields = field_path(types, body, check, place)?;
+        Some(Self {
+            root: def.did(),
+            fields,
+        })
+    }
+
+    pub(super) fn resolve<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        place: &'tcx Expr<'tcx>,
+    ) -> Option<(Self, Ty<'tcx>)> {
+        let path = Self::field(types, body, place)?;
+        let check = types.tcx.typeck_body(body.id());
         let handle = check.expr_ty(place).peel_refs();
         let cell = types.rc_target(handle).unwrap_or(handle);
         if !matches!(*check.expr_ty_adjusted(place).kind(),ty::Ref(_,t,hir::Mutability::Not) if t==cell)
         {
             return None;
         }
-        Some((
-            Self {
-                root: def.did(),
-                fields,
-            },
-            cell,
-        ))
+        Some((path, cell))
     }
 
     pub(crate) fn input(&self, types: &Types<'_>) -> String {

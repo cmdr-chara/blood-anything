@@ -154,6 +154,7 @@ fn clone_handle(a: &Slot<u32>) -> bool { Rc::ptr_eq(a, &Rc::clone(a)) }
 fn read(a: &Handle) -> bool { Rc::ptr_eq(&a.0, &a.0) && *a.0.borrow() == 12 }
 fn write(a: &Slot<u32>) { *a.borrow_mut() = 7; }
 fn leak(a: &Handle) -> &Slot<u32> { &a.0 }
+fn raw_slot(a: &Handle) -> *const Slot<u32> { leak(a) }
 fn take(a: Handle, b: &Handle) -> bool { Rc::ptr_eq(&a.0, &b.0) }
 fn mutable(a: &mut Slot<u32>) -> bool { Rc::ptr_eq(a, a) }
 fn indirect(a: &Slot<u32>, n: &mut u32) -> bool {
@@ -266,10 +267,13 @@ class RcIdentity(unittest.TestCase):
     def test_reject_other_uses_and_effectful_projections(self):
         todos = self.translate(REJECTED)
         self.assertIsNone(todos["snapshot"])
+        self.assertIsNone(todos["leak"])
+        code = (self.port / "port.blood").read_text()
+        self.assertRegex(code, r"fn leak\(a: BaSharedInput\w+\) -> BaRcFieldSlot\w+ needs")
         for name in (
             "raw", "truncated", "prep", "side", "clone_address", "false_address", "deref_address",
             "capture_address",
-            "count", "clone_handle", "read", "write", "leak", "take", "mutable",
+            "count", "clone_handle", "read", "write", "raw_slot", "take", "mutable",
             "indirect", "effect", "implicit", "explicit", "through_method", "through_call", "impostor",
             "shadow", "coerce", "captured",
             "to_snapshot", "mixed", "bad_argument", "bad_callee", "effectful_arg",
