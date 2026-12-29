@@ -5288,6 +5288,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
         if !rows_writebacks.is_empty() {
+            if !uninit_writebacks.is_empty() {
+                // Both writeback disciplines on one invocation would need
+                // interleaved restoration ordering; reject conservatively.
+                return Err("branch rows and uninit writeback composition".into());
+            }
             let mut lines = setup.clone();
             lines.push(format!("let baRowsResult = {invocation}"));
             for (place, open_expr, _) in rows_writebacks {
