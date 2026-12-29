@@ -611,6 +611,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
                     if self.tcx.is_diagnostic_item(sym::IteratorItem, def_id))));
         if matches!(ty.peel_refs().kind(), ty::Tuple(_))
+            && !matches!(root.kind, PatKind::Wild)
             && !whole_pair
             && !matches!(pat.kind, PatKind::Tuple(parts, _) if parts.iter().all(|part| {
                 match part.kind {
