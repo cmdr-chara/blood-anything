@@ -172,6 +172,118 @@ fn main() {
 '''
 
 
+EXTRAS_HOST = '''
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+thread_local! {
+    static EVENTS: RefCell<Vec<(i32, u64)>> = RefCell::new(Vec::new());
+    static MAP: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn host_record(step: i32, key: u64) -> i32 {
+    EVENTS.with(|e| e.borrow_mut().push((step, key)));
+    0
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_len(token: u64) -> u64 {
+    let _ = token;
+    MAP.with(|m| m.borrow().len() as u64)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn map_key_at(token: u64, at: u64) -> u64 {
+    let _ = token;
+    MAP.with(|m| m.borrow().keys().copied().nth(at as usize).unwrap())
+}
+
+#[link(name = "owner", kind = "static")]
+unsafe extern "C" {
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn blood_last_trap_code() -> i32;
+    fn early_exit(token: u64, stop: u64) -> i32;
+    fn panic_scan(token: u64) -> i32;
+}
+
+fn main() {
+    for k in [37u64, 5, 91, 12, 68, 23, 50, 84, 1, 77] {
+        MAP.with(|m| { m.borrow_mut().insert(k, k * 10); });
+    }
+    let order: Vec<u64> = MAP.with(|m| m.borrow().keys().copied().collect());
+
+    let target = order[4];
+    unsafe {
+        assert_eq!(blood_thread_enter(), 0);
+        let pos = early_exit(1, target);
+        blood_thread_leave();
+        assert_eq!(pos, 4, "exit position must match the true iteration position");
+    }
+    let events = EVENTS.with(|e| e.borrow().clone());
+    let scanned: Vec<u64> = events.iter().map(|(_, k)| *k).collect();
+    assert_eq!(scanned, order[..4], "only keys before the exit key are visited, in exact order");
+
+    EVENTS.with(|e| e.borrow_mut().clear());
+    let code = unsafe {
+        assert_eq!(blood_thread_enter(), 0);
+        panic_scan(1);
+        let c = blood_last_trap_code();
+        blood_thread_leave();
+        c
+    };
+    assert!(code != 0, "the mid-scan assert must trap");
+    let after: Vec<u64> = MAP.with(|m| m.borrow().keys().copied().collect());
+    assert_eq!(after, order, "panic during scan leaves the real collection intact");
+    let events2 = EVENTS.with(|e| e.borrow().clone());
+    assert_eq!(events2.len(), 3, "exactly the keys before the panic index were recorded");
+    println!("HASH-EXTRAS-ABI-OK");
+}
+'''
+
+EXTRAS_BRIDGE = '''
+namespace baport
+extern service Host {
+    fn map_len(token: u64) -> u64 = "map_len"
+    fn map_key_at(token: u64, at: u64) -> u64 = "map_key_at"
+    fn record(step: i32, key: u64) -> i32 = "host_record"
+}
+@export("early_exit")
+pub fn early_exit(token: u64, stop: u64) -> i32 {
+    provide { Host } {
+        let len = Host.map_len(token)
+        let at = 0u64
+        while at < len {
+            let key = Host.map_key_at(token, at)
+            if key == stop {
+                return at.to_i32()
+            }
+            assert Host.record(at.to_i32(), key) == 0
+            at = at + 1u64
+        }
+        -1i32
+    }
+}
+@export("panic_scan")
+pub fn panic_scan(token: u64) -> i32 {
+    provide { Host } {
+        let len = Host.map_len(token)
+        let at = 0u64
+        while at < len {
+            let key = Host.map_key_at(token, at)
+            assert Host.record(at.to_i32(), key) == 0
+            if at == 2u64 {
+                assert key > 1000000u64
+            }
+            at = at + 1u64
+        }
+        0
+    }
+}
+'''
+
+
 @unittest.skipUnless(shutil.which("blood"), "blood required")
 class HashOrderAbi(unittest.TestCase):
     def test_token_borrowed_order_exact(self):
@@ -203,6 +315,41 @@ class HashOrderAbi(unittest.TestCase):
         run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
         self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
         self.assertIn("HASH-ORDER-ABI-OK", run.stdout)
+
+
+    def test_early_exit_and_panic_dimensions(self):
+        # early exit stops at exactly the true iteration position and visits
+        # only the keys before it in exact order; a mid-scan panic is
+        # reported through the trap channel with exactly the keys before the
+        # panic index recorded, and the real collection is left intact.
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        port = tmp / "port"
+        port.mkdir()
+        (port / "package.blood").write_text(
+            'Package {\n    name: "baport"\n    version: "0.1.0"\n'
+            '    toolchain: "0.0.23"\n'
+            '    ffi: Ffi { symbols: ["early_exit", "panic_scan", "map_len", "map_key_at", "host_record"] }\n}\n'
+        )
+        (port / "port.blood").write_text("namespace baport\n")
+        (port / "bridge.blood").write_text(EXTRAS_BRIDGE)
+        build = subprocess.run(
+            ["blood", "build", "baport", "--db", str(tmp / "ffi.db"), "--release",
+             "--emit", "staticlib", "-o", str(tmp / "libowner.a")],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, (build.stderr or build.stdout)[-400:])
+        host = tmp / "host.rs"
+        host.write_text(EXTRAS_HOST)
+        compile = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
+             str(host), "-L", str(tmp), "-o", str(tmp / "host")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile.returncode, 0, compile.stderr[-300:])
+        run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
+        self.assertIn("HASH-EXTRAS-ABI-OK", run.stdout)
 
 
     def test_mutations_through_token_exact_order(self):
