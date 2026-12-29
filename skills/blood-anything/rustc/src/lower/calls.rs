@@ -4254,6 +4254,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved trait field reborrow".into());
             }
+        } else if let Some(take) = &function.field_take {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].field_take.as_ref()
+                    .is_some_and(|caller| caller.forwards(take, key.id, args))
+            {
+                return Err("unproved mutable field transfer".into());
+            }
         } else if let Some(read) = &function.shared_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].shared_read.as_ref()

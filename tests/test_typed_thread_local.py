@@ -2145,6 +2145,142 @@ pub fn scoped(token: u64, mode: i32, w: f64, n: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "guard_scope_host.rs",
                             ["scoped", "lock_frame", "read_frame", "write_frame", "unlock_frame"])
 
+    def test_field_take(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell};
+type Handle = Rc<RefCell<Vec<u8>>>;
+pub struct Wrap(Handle);
+impl Drop for Wrap {
+    fn drop(&mut self) { self.0.borrow_mut().push(9); }
+}
+pub struct Bin {
+    a: Option<Handle>,
+    b: Option<Handle>,
+    v: Vec<Handle>,
+    w: Option<Wrap>,
+    ready: Vec<u8>,
+    id: usize,
+}
+pub fn ready(s: &mut Bin) -> Vec<u8> { std::mem::take(&mut s.ready) }
+pub fn forward_ready(s: &mut Bin) -> Vec<u8> { ready(s) }
+pub fn hidden(s: &mut Bin) -> impl std::any::Any { (s.a.take(), s.b.take()) }
+pub fn take<T: Copy>(s: &mut Bin, _tag: T) -> Option<Handle> { s.a.take() }
+pub fn inner(s: &mut Bin) -> Option<Handle> { take(s, 42u16) }
+pub fn outer(s: &mut Bin) -> Option<Handle> { inner(s) }
+pub fn both(s: &mut Bin) -> (Option<Handle>, Option<Handle>) { (s.b.take(), s.a.take()) }
+pub fn twice(s: &mut Bin) -> (Option<Handle>, Option<Handle>) { (s.a.take(), s.a.take()) }
+pub fn mix(s: &mut Bin) -> (Vec<Handle>, Option<Handle>) {
+    (std::mem::take(&mut s.v), std::mem::take(&mut s.b))
+}
+pub fn wrapped(s: &mut Bin) -> Option<Wrap> { s.w.take() }
+pub struct Group { data: Bin }
+pub fn nested(s: &mut Group) -> Option<Handle> { s.data.a.take() }
+pub fn effect(s: &mut Bin) -> Option<Handle> { s.id += 1; s.a.take() }
+pub fn wrong(_s: &mut Bin, t: &mut Bin) -> Option<Handle> { t.a.take() }
+pub fn alias(s: &mut Bin) -> Option<Handle> { let r = &mut s.a; r.take() }
+pub fn lost(s: &mut Bin) { drop(s.a.take()); }
+pub fn changed(s: &mut Bin) -> Option<Handle> { s.a.replace(Rc::default()) }
+pub fn with_drop(s: &mut Bin, _token: Wrap) -> Option<Handle> { s.a.take() }
+#[track_caller]
+pub fn tracked(s: &mut Bin) -> Option<Handle> { s.a.take() }
+pub fn tracking(s: &mut Bin) -> Option<Handle> { tracked(s) }
+pub struct Fake(Handle);
+impl Fake { fn take(&mut self) -> Option<Handle> { panic!("custom") } }
+impl Default for Fake { fn default() -> Self { panic!("effectful") } }
+pub struct Test { fake: Fake }
+pub fn custom(s: &mut Test) -> Option<Handle> { s.fake.take() }
+pub fn custom_default(s: &mut Test) -> Fake { std::mem::take(&mut s.fake) }
+pub struct Proxy(Bin);
+impl std::ops::Deref for Proxy { type Target = Bin; fn deref(&self) -> &Bin { &self.0 } }
+impl std::ops::DerefMut for Proxy {
+    fn deref_mut(&mut self) -> &mut Bin { panic!("redirect") }
+}
+pub fn redirect(s: &mut Proxy) -> Option<Handle> { s.a.take() }
+pub struct Source<'a> { data: Option<Rc<&'a str>> }
+pub fn lifetime<'a>(s: &mut Source<'a>) -> Option<Rc<&'a str>> { s.data.take() }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("take", "inner", "outer", "both", "twice", "mix", "wrapped", "nested"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("effect", "wrong", "alias", "lost", "changed", "with_drop", "tracking",
+                     "custom", "custom_default", "redirect", "lifetime", "hidden"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "take"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        holder = re.search(r"fn outer\(mut s: (\w+)", code)[1]
+        self.assertIn("fn ready(mut s: BinView) -> Vec<u8>", code)
+        self.assertIn("fn forward_ready(mut s: BinView) -> Vec<u8>", code)
+        self.assertIn("// Group::data -> Bin::a", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn take(token: u64, op: i32) -> u64 = "take_field"
+    fn release(token: u64, op: i32) -> i32 = "release_field"
+}
+"""]
+        services = {}
+        for op, field in enumerate("abvw"):
+            service = re.search(r"pub service (\w+) \{\s*// Bin::" + field + r"\n", code)[1]
+            services[field] = service
+            owner = re.search(r"fn release\(move value: (\w+)\)",
+                              code.split(f"pub service {service} {{")[1])[1]
+            result = owner
+            value = f"move {owner} {{ ticket: ticket }}"
+            if field != "v":
+                result = f"Option<{owner}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer Layer{op}: {service} needs {{ Host }} {{
+    fn take(token: u64) -> {result} {{
+        let ticket = Host.take(token, {op})
+        {value}
+    }}
+    fn release(move value: {owner}) {{
+        let {owner} {{ ticket: ticket }} = move value
+        assert Host.release(ticket, {op}) == 0
+    }}
+}}""")
+
+        def release(field, binding):
+            if field == "v":
+                return f"{services[field]}.release(move {binding})"
+            return f"""match move {binding} {{
+                .Some(v) => {{ {services[field]}.release(move v) }},
+                .None => {{}}
+            }}"""
+
+        cases = []
+        for call, fields in [
+            ("take<u16>(mut s, move 42u16)", "a"), (instance["name"] + "(mut s, 42u16)", "a"),
+            ("inner(mut s)", "a"), ("outer(mut s)", "a"), ("both(mut s)", "ba"),
+            ("twice(mut s)", "aa"), ("mix(mut s)", "vb"), ("wrapped(mut s)", "w"),
+            ("both(mut s)", "ba"), ("wrapped(mut s)", "w"),
+        ]:
+            pattern = "first" if len(fields) == 1 else "(first, second)"
+            releases = "\n".join(release(f, v) for f, v in zip(fields, ["first", "second"]))
+            cases.append(f"""{{
+                let {pattern} = move {call}
+                assert mode < 8
+                {releases}
+            }}""")
+        branches = "".join(f"if mode == {i} {case} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("extract")
+pub fn extract(token: u64, mode: i32) {{
+    provide {{ Host }} {{
+        provide {{ Layer0, Layer1, Layer2, Layer3 }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{cases[-1]}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "field_take_host.rs",
+                            ["extract", "take_field", "release_field"])
+
     def test_rc_field_slot_and_owner(self):
         source = r"""
 #![allow(dead_code)]

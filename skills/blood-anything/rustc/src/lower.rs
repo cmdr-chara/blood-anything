@@ -14,6 +14,8 @@ mod global_objects;
 mod hook_dispatch;
 mod field_dispatch;
 pub(crate) use field_dispatch::FieldDispatch;
+mod field_take;
+pub(crate) use field_take::FieldTake;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;

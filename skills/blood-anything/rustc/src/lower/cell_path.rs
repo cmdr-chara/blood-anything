@@ -129,16 +129,24 @@ impl CellPath {
         body: &'tcx hir::Body<'tcx>,
         place: &'tcx Expr<'tcx>,
     ) -> Option<Self> {
+        Self::project(types, body, place, hir::Mutability::Not)
+    }
+
+    pub(super) fn project<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        place: &'tcx Expr<'tcx>,
+        mode: hir::Mutability,
+    ) -> Option<Self> {
         let check = types.tcx.typeck_body(body.id());
-        let ty::Ref(_, owner, hir::Mutability::Not) =
-            *check.pat_ty(body.params.first()?.pat).kind()
-        else {
+        let ty::Ref(_, owner, actual) = *check.pat_ty(body.params.first()?.pat).kind() else {
             return None;
         };
         let ty::Adt(def, params) = *owner.kind() else {
             return None;
         };
-        if !def.is_struct()
+        if actual != mode
+            || !def.is_struct()
             || !def.did().is_local()
             || params.types().next().is_some()
             || params.consts().next().is_some()
