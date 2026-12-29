@@ -1109,6 +1109,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             // The iterator item binding is produced for this single call and
@@ -4827,6 +4828,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }
@@ -5468,6 +5470,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         crate::types::trait_name(self.tcx, owner)
@@ -7230,6 +7233,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     method_types: Vec::new(),
                     concrete_witness: false,
                     nested_witness: None,
+                    witness: None,
                     byte_buffer_args: Vec::new(),
                 });
                 self.propagated_refs

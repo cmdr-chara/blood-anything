@@ -1139,9 +1139,21 @@ def array_witness(n, clone_from):
 impl BaTrait_std_clone_Clone for [u8; {n}] {{
 {clone}    fn clone_op(value: [u8; {n}]) -> [u8; {n}] {{ value }}
 }}
-impl BaTrait_std_convert_AsRef<[u8]> for [u8; {n}] {{
+impl BaTrait_std_convert_AsRefSlice<[u8]> for [u8; {n}] {{
     fn as_ref_T(value: [u8; {n}]) -> [u8] {{ value }}
 }}
+'''
+
+STR_ASREF_WITNESS = '''
+impl BaTrait_std_convert_AsRef for str {
+    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
+        Ext_std__ffi__OsStr { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_std__path__Path(arg0: Self) -> Ext_std__path__Path {
+        Ext_std__path__Path { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_str(arg0: Self) -> str { (arg0).clone() }
+}
 '''
 
 
@@ -1213,8 +1225,29 @@ fn main() {
             self.assertIsNone(functions["images::flat::FlatSamples::<Buffer>::to_vec"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("fn as_ref_T(arg0: Self) -> T from { arg0 }", blood)
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_extension<S: BaTrait_std_convert_AsRef>(move ext: S) -> Option<ImageFormat> {",
+                blood,
+            )
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_path<P: BaTrait_std_convert_AsRef>(move path: P) -> ImageFormat fails { BaError0 } {",
+                blood,
+            )
+            self.assertIn(
+                "pub fn io__format__ImageFormat_from_mime_type<M: BaTrait_std_convert_AsRef>(move mime_type: M) -> Option<ImageFormat> {",
+                blood,
+            )
+            self.assertIn(
+                "pub trait BaTrait_std_convert_AsRef {\n"
+                "    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr\n"
+                "    fn as_ref_std__path__Path(arg0: Self) -> Ext_std__path__Path\n"
+                "    fn as_ref_str(arg0: Self) -> str\n"
+                "}",
+                blood,
+            )
+            self.assertNotIn("pub trait BaTrait_std_convert_AsRef<T>", blood)
             clone_from = "    fn clone_from(mut arg0: Self, arg1: Self) -> ()\n" in blood
-            witnesses = array_witness(3, clone_from) + array_witness(0, clone_from)
+            witnesses = array_witness(3, clone_from) + array_witness(0, clone_from) + STR_ASREF_WITNESS
             (port / "flat_samples_test.blood").write_text(f'''namespace baport
 {witnesses}
 fn input(samples: [u8; 3]) -> FlatSamples_2<[u8; 3]> {{
@@ -1241,6 +1274,8 @@ test "flat samples to vec" {{
     assert empty.samples.len() == 0u64
     assert empty.layout.width == 0u32
     assert match empty.color_hint {{ .Some(color) => false, .None => true }}
+    let format = io__format__ImageFormat_from_mime_type<str>("image/png")
+    assert match format {{ .Some(value) => match value {{ .Png => true, _ => false }}, .None => false }}
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

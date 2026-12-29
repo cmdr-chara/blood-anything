@@ -641,6 +641,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            witness: None,
             byte_buffer_args: Vec::new(),
             nested_witness: Some(witness),
         });

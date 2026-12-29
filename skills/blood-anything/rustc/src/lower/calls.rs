@@ -1061,6 +1061,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: concrete,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         Some(crate::types::trait_name(self.tcx, owner))

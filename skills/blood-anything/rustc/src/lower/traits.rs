@@ -272,6 +272,9 @@ pub struct Operation<'tcx> {
     // the instantiation is concrete enough to render inside the impl.
     pub method_types: Vec<(String, Ty<'tcx>)>,
     pub concrete_witness: bool,
+    // Witness trait override for operations whose correct encoding is not
+    // the trait's default witness family (notably slice-target AsRef).
+    pub witness: Option<String>,
     // Mutable inputs passed as mutable byte slices because their
     // associated Rust type is a fixed MaybeUninit<u8> array.
     pub byte_buffer_args: Vec<(usize, DefId)>,
@@ -763,6 +766,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         Some(trait_name(self.tcx, owner))
@@ -799,6 +803,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         // The default implementation calls clone, including for Fuse.
@@ -1271,6 +1276,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);
@@ -1580,6 +1586,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
     }
@@ -1924,6 +1931,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     method_types: Vec::new(),
                     concrete_witness: false,
                     nested_witness: None,
+                    witness: None,
                     byte_buffer_args: Vec::new(),
                 });
             }
@@ -2038,6 +2046,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{}(move {{value}})", method_name.as_str())
@@ -2073,6 +2082,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{method_name}(mut {{value}})")
@@ -2110,6 +2120,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         method_types: Vec::new(),
                         concrete_witness: false,
                         nested_witness: None,
+                        witness: None,
                         byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{method_name}({{value}})")
@@ -3494,9 +3505,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        if tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner)
+            && let Some(target) = site.get(1).and_then(|arg| arg.as_type())
+            && matches!(target.kind(), ty::Slice(_))
+            && crate::types::asref_slice_target(tcx, owner, site).is_none()
+        {
+            return Err("unsupported AsRef slice target".into());
+        }
+        let parametric_asref = crate::types::asref_slice_target(tcx, owner, site)
+            .is_some_and(|target| target.has_non_region_param());
+        let encode_trait_parameters = self.program.types.encodes_trait_type_parameters(tr)
+            || parametric_asref;
         let formal_trait_parameter = |index: usize| {
             owner == tr
-                && self.program.types.encodes_trait_type_parameters(tr)
+                && encode_trait_parameters
                 && index < parents
                 && index != 0
                 && identity.get(index).and_then(|arg| arg.as_type()).is_some_and(|ty| {
@@ -3532,7 +3554,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if crate::types::contains_opaque_trait_return(tcx, declaration_sig.output()) {
             return Err("opaque trait method return".into());
         }
-        let trait_args = if owner == tr && self.program.types.encodes_trait_type_parameters(tr) {
+        let trait_args = if owner == tr && encode_trait_parameters {
             site.iter()
                 .take(parents)
                 .skip(1)
@@ -4691,8 +4713,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unsupported nested trait operation".into());
             }
         }
-        let owner_name =
-            nested.map_or_else(|| trait_name(tcx, owner), |(path, _)| path.witness(tcx));
+        let owner_name = if parametric_asref {
+            crate::types::ASREF_SLICE_WITNESS.to_string()
+        } else {
+            nested.map_or_else(|| trait_name(tcx, owner), |(path, _)| path.witness(tcx))
+        };
         // A shared slice returned by a trait method borrows its sole shared
         // input. Blood must see that provenance in the witness row; otherwise
         // correct implementations look like escaping views. `Deref` is the
@@ -4709,8 +4734,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // instantiate to a view; otherwise correct implementations look like
         // escaping views. This is a conservative provenance refinement even
         // for implementations backed by longer-lived storage.
-        let as_ref_view = tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner)
-            && method_name == "as_ref";
+        let as_ref_view = parametric_asref && method_name == "as_ref";
         let view_row = if slice_loan {
             " from { arg0 }"
         } else if shared_slice_output || deref_view || as_ref_view || snapshot_conversion {
@@ -4772,6 +4796,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
+            witness: parametric_asref.then(|| crate::types::ASREF_SLICE_WITNESS.to_string()),
             nested_witness: nested.map(|(path, index)| crate::program::NestedWitness {
                 path,
                 index,
@@ -4835,6 +4860,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
         }

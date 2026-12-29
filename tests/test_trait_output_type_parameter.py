@@ -147,6 +147,14 @@ pub struct BufU8(pub [u8; 3]);
 impl AsRef<[u8]> for BufU8 {
     fn as_ref(&self) -> &[u8] { &self.0 }
 }
+impl AsRef<str> for BufU8 {
+    fn as_ref(&self) -> &str {
+        if self.0[0] == 88 {
+            panic!("text guard");
+        }
+        "x"
+    }
+}
 #[derive(Copy, Clone)]
 pub struct BufInc(pub [IncCopy; 2]);
 impl AsRef<[IncCopy]> for BufInc {
@@ -194,8 +202,22 @@ pub fn mixed_u8(values: &Multi) -> Vec<u8> {
 pub fn mixed_u16(values: &Multi) -> Vec<u16> {
     clone_slice::<u16, Multi>(values)
 }
+pub fn text_len<B: AsRef<str> + ?Sized>(values: &B) -> usize {
+    values.as_ref().len()
+}
+pub fn text_caller(values: &BufU8) -> usize {
+    text_len(values)
+}
 pub fn caller_inc(values: &BufInc) -> Vec<IncCopy> {
     clone_slice(values)
+}
+pub struct Hidden<'a>(pub &'a u8);
+pub fn hidden_len<'a, B: AsRef<[Hidden<'a>]> + ?Sized>(values: &B) -> usize {
+    values.as_ref().len()
+}
+pub struct Fixed<const N: usize>(pub [u8; N]);
+pub fn fixed_len<B: AsRef<[Fixed<3>]> + ?Sized>(values: &B) -> usize {
+    values.as_ref().len()
 }
 '''
 
@@ -208,6 +230,8 @@ fn main() {
     assert_eq!(app::caller_two(&buf), vec![1, 2, 3]);
     assert_eq!(app::temp_array(), vec![13, 14, 15]);
     assert_eq!(app::temp_vec(), vec![16, 17]);
+    assert_eq!(app::text_len(&buf), 1);
+    assert_eq!(app::text_caller(&buf), 1);
     let multi = app::Multi([7], [300]);
     assert_eq!(app::mixed_u8(&multi), vec![7]);
     assert_eq!(app::mixed_u16(&multi), vec![300]);
@@ -246,9 +270,11 @@ class AsRefToVec(unittest.TestCase):
             subprocess.run([*CLI, package / "Cargo.toml", port], check=True, capture_output=True)
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["BufU8_as_ref", "BufInc_as_ref", "Guarded_as_ref", "Multi_as_ref", "Multi_as_ref_2", "clone_slice", "caller", "direct", "caller_two", "temp_array", "temp_vec", "mixed_u8", "mixed_u16"]:
+            for name in ["BufU8_as_ref", "BufInc_as_ref", "Guarded_as_ref", "Multi_as_ref", "Multi_as_ref_2", "clone_slice", "caller", "direct", "caller_two", "temp_array", "temp_vec", "mixed_u8", "mixed_u16", "text_len", "text_caller"]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertIsNotNone(functions["caller_inc"]["todo"])
+            self.assertIsNotNone(functions["hidden_len"]["todo"])
+            self.assertIsNotNone(functions["fixed_len"]["todo"])
             instances = {item["name"]: item for item in report["instances"]}
             self.assertIsNone(instances["clone_slice__u8_BufU8"]["todo"])
             self.assertIsNone(instances["clone_slice__u8_Multi"]["todo"])
@@ -256,11 +282,13 @@ class AsRefToVec(unittest.TestCase):
             self.assertIsNotNone(instances["clone_slice__IncCopy_BufInc"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("fn as_ref_T(arg0: Self) -> T from { arg0 }", blood)
-            self.assertIn("impl BaTrait_std_convert_AsRef<[u8]> for BufU8", blood)
-            self.assertIn("impl BaTrait_std_convert_AsRef<[IncCopy]> for BufInc", blood)
-            self.assertIn("impl BaTrait_std_convert_AsRef<[u8]> for Guarded", blood)
-            self.assertNotIn("impl BaTrait_std_convert_AsRef<[u8]> for Multi", blood)
-            self.assertNotIn("impl BaTrait_std_convert_AsRef<[u16]> for Multi", blood)
+            self.assertIn("impl BaTrait_std_convert_AsRefSlice<[u8]> for BufU8", blood)
+            self.assertIn("impl BaTrait_std_convert_AsRefSlice<[IncCopy]> for BufInc", blood)
+            self.assertIn("impl BaTrait_std_convert_AsRefSlice<[u8]> for Guarded", blood)
+            self.assertNotIn("impl BaTrait_std_convert_AsRefSlice<[u8]> for Multi", blood)
+            self.assertNotIn("impl BaTrait_std_convert_AsRefSlice<[u16]> for Multi", blood)
+            self.assertNotIn("impl BaTrait_std_convert_AsRef for BufU8", blood)
+            self.assertNotIn("impl BaTrait_std_convert_AsRefSlice<str> for BufU8", blood)
 
             clone_from = "    fn clone_from(mut arg0: Self, arg1: Self) -> ()\n" in blood
             def clone_impl(ty):
@@ -269,6 +297,12 @@ class AsRefToVec(unittest.TestCase):
             clone_impls = clone_impl("BufU8") + clone_impl("BufInc") + clone_impl("Guarded")
             (port / "asref_test.blood").write_text(f'''namespace baport
 {clone_impls}
+impl BaTrait_std_convert_AsRef for BufU8 {{
+    fn as_ref_str(arg0: Self) -> str {{
+        if arg0.field0[0] == 88u8 {{ assert false }}
+        "x"
+    }}
+}}
 test "asref to vec" {{
     let direct_generic = clone_slice<u8, BufU8>(BufU8 {{ field0: [1u8, 2u8, 3u8] }})
     assert direct_generic == [1u8, 2u8, 3u8]
@@ -282,6 +316,8 @@ test "asref to vec" {{
     assert two_level == [18u8, 19u8, 20u8]
     assert temp_array() == [13u8, 14u8, 15u8]
     assert temp_vec() == [16u8, 17u8]
+    assert text_len<BufU8>(BufU8 {{ field0: [21u8, 0u8, 0u8] }}) == 1u64
+    assert text_caller(BufU8 {{ field0: [22u8, 0u8, 0u8] }}) == 1u64
     let mixed = Multi {{ field0: [7u8], field1: [300u16] }}
     assert clone_slice__u8_Multi(mixed) == [7u8]
     assert clone_slice__u16_Multi(mixed) == [300u16]

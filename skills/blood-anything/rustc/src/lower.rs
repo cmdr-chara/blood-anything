@@ -5007,6 +5007,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
@@ -8164,6 +8165,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -8258,6 +8260,7 @@ let {pair} = {value}[{at}].clone()
                 method_types: Vec::new(),
                 concrete_witness: false,
                 nested_witness: None,
+                witness: None,
                 byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
