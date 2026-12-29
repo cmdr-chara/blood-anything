@@ -10,7 +10,7 @@ import unittest
 
 from test_branch_insert import native, translate_and_run
 from test_recursive_branch_argument import CHECKOUT
-from test_tree_lookup import graph, source
+from test_tree_lookup import LINK_UPDATES, graph, source
 from test_typed import CLI, installed
 
 
@@ -115,7 +115,8 @@ class TreeCursor(unittest.TestCase):
             self.assertEqual(len(rows), 13)
             meta = json.loads((port / "translation.json").read_text())
             free = {f["rust"]: f["todo"] for f in meta["functions"] if "::" not in f["rust"]}
-            self.assertEqual({f for f in free if not free[f]}, {"start", "begin", "step", "advance"})
+            self.assertEqual({f for f in free if not free[f]},
+                             LINK_UPDATES | {"start", "begin", "step", "advance"})
             for name in ("local", "alias", "changed", "affine", "twice", "overlap", "callback", "escape", "pointer", "edit"):
                 self.assertTrue(free[name])
             native(root, port, cases(rows))

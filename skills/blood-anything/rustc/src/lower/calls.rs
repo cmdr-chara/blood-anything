@@ -2486,10 +2486,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty.ty_adt_def().is_some_and(|def| def.did().is_local())
                     && self.program.types.is_copy(ty)
             });
-        let binder = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Closure(..))
+        // A partial caller can forward its checked callback when the callee
+        // also needs concrete substitutions to disambiguate trait bounds.
+        let repeated = self.program.functions.get(&Key::original(target))
+            .is_some_and(|f| f.repeated_bound);
+        let callback = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Closure(..))
+            || (repeated && self.key.is_partial()
+                && matches!(ty.kind(), ty::Param(p)
+                    if self.program.functions[&self.key].callables.contains_key(&p.index)));
+        let binder = |ty: Ty<'tcx>| callback(ty)
             || (local_item && matches!(ty.kind(), ty::FnDef(..))
                 && !ty.has_non_region_param() && !ty.has_escaping_bound_vars());
-        let projected_closure = args.types().any(|ty| matches!(ty.kind(), ty::Closure(..)))
+        let projected_closure = args.types().any(callback)
             && args.types().any(|ty| {
                 ty.ty_adt_def().is_some_and(|def| !def.did().is_local())
                     && self.program.types.is_copy(ty)
@@ -2501,6 +2509,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match arg.as_type() {
                     Some(t) if binder(t) => {
                         function.callables.contains_key(&(i as u32))
+                            || (repeated && callback(t)
+                                && crate::program::retry_callback(self.tcx, target, i as u32))
                     }
                     Some(t) => !t.has_non_region_param() && (supported(t) || local_witness(i, arg)),
                     None => arg.as_region().is_some(),
@@ -3302,6 +3312,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{{ () -> {} => ({value}).clone() }}", self.ty(ty)?));
         }
         for capture in self.tcx.closure_captures(closure.def_id) {
+            if self.copied_capture == Some(closure.def_id.to_def_id()) {
+                continue;
+            }
             if self.slice_store_capture(capture, body) {
                 continue;
             }
@@ -4930,6 +4943,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if function.link_view.is_some() && self.program.functions[&self.key].link_view.is_none() {
             return Err("missing pointer identity snapshot".into());
+        }
+        if function.tree_write.is_some() && self.program.functions[&self.key].tree_write.is_none() {
+            return Err("missing mutable pointer table".into());
         }
         if function.pointer_lookup.is_some() && self.program.functions[&self.key].pointer_lookup.is_none() {
             return Err("missing pointer lookup snapshot".into());
@@ -9611,7 +9627,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // of every trait used by a generic constructor. Re-check the constructor
     // with its actual arguments instead. Only accept dependencies resolved
     // without adding a witness to the caller.
-    fn inline_constructor(
+    pub(super) fn inline_local_value(
         &mut self,
         target: DefId,
         types: ty::GenericArgsRef<'tcx>,
@@ -9642,6 +9658,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("inline binding".into());
             };
             let actual = self.check.expr_ty_adjusted(expr);
+            // The shared reader has one stable, effect-free receiver. Keep
+            // the original binding so the returned slice retains its lender.
+            if args.len() == 1 && crate::types::shared_slice(self.tcx.fn_sig(target)
+                .instantiate(self.tcx, types).skip_normalization().skip_binder().output())
+                && matches!(actual.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                && self.check.expr_ty(expr) == actual
+                && self.expr_local(expr).is_some()
+                && crate::program::builtin_reborrow(self.check.expr_adjustments(expr))
+            {
+                nested.bindings.insert(binding, self.expr(expr)?);
+                continue;
+            }
             if !self.check.expr_adjustments(expr).is_empty()
                 || (!actual.is_integral() && self.program.types.vec_element(actual).is_none())
             {
@@ -9694,7 +9722,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(actual.kind(), ty::Adt(def, _) if def.did().is_local())
             })
         {
-            return self.inline_constructor(target, types, args);
+            return self.inline_local_value(target, types, args);
         }
         if args.is_empty() && crate::program::panic_location_caller(self.tcx, target) {
             return self.caller_location(site.span);

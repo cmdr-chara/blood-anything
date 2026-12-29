@@ -1,4 +1,4 @@
-//! Immutable point lookups on externally numbered nodes.
+//! Lookups and link updates on externally numbered nodes.
 //! Zero denotes null. Other pointers are 1-based indices into the same
 //! node vector, including back links. No allocation or address arithmetic.
 use super::pointer_cursor::LevelSearch;
@@ -9,6 +9,7 @@ use crate::types::{
     owned_chain::{binding, last},
 };
 mod cursor;
+mod write;
 pub(crate) use cursor::TreeCursor;
 
 pub(crate) enum PointerLookup<'tcx> {
@@ -65,6 +66,10 @@ impl<'tcx> TreeLookup<'tcx> {
         let ty::Ref(_, header, hir::Mutability::Not) = *owner.kind() else {
             return None;
         };
+        Self::table(types, header)
+    }
+
+    fn table(types: &Types<'tcx>, header: Ty<'tcx>) -> Option<Self> {
         let ty::Adt(def, args) = *header.kind() else {
             return None;
         };

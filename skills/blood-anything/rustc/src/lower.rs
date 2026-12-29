@@ -57,7 +57,7 @@ mod owned_chain;
 mod link_view;
 pub(crate) use link_view::LinkView;
 mod tree_lookup;
-pub(crate) use tree_lookup::PointerLookup;
+pub(crate) use tree_lookup::{PointerLookup, TreeLookup};
 mod pointer_cursor;
 pub(crate) use pointer_cursor::PointerCursor;
 mod slice_origin;
@@ -537,6 +537,7 @@ pub struct Lower<'a, 'tcx> {
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
     expr_substitutions: HashMap<hir::HirId, String>,
+    copied_capture: Option<DefId>,
     // Structured MIR getter whose Option<&T> is matched at the call site.
     borrowed_option_getter: Option<DefId>,
     chain_uses: HashSet<hir::HirId>,
@@ -1081,6 +1082,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             inline_depth: 0,
             bindings,
             expr_substitutions,
+            copied_capture: None,
             borrowed_option_getter: None,
             chain_uses: HashSet::new(),
             decimal_buffers: HashSet::new(),
@@ -11077,6 +11079,12 @@ let {pair} = {value}[{at}].clone()
                         && let Some(code) = self.take_projected_slot(b, local, tail)?
                     {
                         self.expr_substitutions.insert(tail.hir_id, code);
+                        continue;
+                    }
+                    if let Some(code) = self.bound_projected_zip(b, statement_index, local)? {
+                        lines.push(code);
+                        statements.next();
+                        statements.next();
                         continue;
                     }
                     if self.projected_slice_pair(b, statement_index, local, &mut lines)? {

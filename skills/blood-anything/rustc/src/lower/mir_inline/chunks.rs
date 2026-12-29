@@ -4,6 +4,7 @@ use super::*;
 use mir::{Operand, PlaceElem, Rvalue, StatementKind, TerminatorKind};
 
 mod fill;
+mod tuple_zip;
 pub(super) use fill::Fill;
 
 #[derive(Clone)]
@@ -62,13 +63,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // Follow control flow, including forwarders and let bindings. Reject
     // stores, branches, cleanup on the normal path, and any overwritten local.
     fn steps(&self) -> Result<Vec<Step<'tcx>>, String> {
+        self.linear_steps(true)
+    }
+
+    fn linear_steps(&self, single_assignment: bool) -> Result<Vec<Step<'tcx>>, String> {
         let mut seen = HashSet::new();
         let mut bb = mir::START_BLOCK;
         let mut out = Vec::new();
         let dest = |place: mir::Place<'tcx>| {
             place
                 .as_local()
-                .filter(|&l| self.assignments(l) == 1)
+                .filter(|&l| !single_assignment || self.assignments(l) == 1)
                 .ok_or("chunk place write")
         };
         while seen.insert(bb) {
@@ -2230,6 +2235,51 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         method.is_some_and(|id| self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter))
     }
 
+    // Fuse two adjacent single-use bindings with the loop. Their initializers
+    // run in source order before the first read, even for an empty zip.
+    pub(in crate::lower) fn bound_projected_zip(
+        &mut self, block: &'tcx hir::Block<'tcx>, index: usize, first: &'tcx hir::LetStmt<'tcx>
+    ) -> Result<Option<String>, String> {
+        let Some(left) = first.init else { return Ok(None) };
+        let E::MethodCall(_, factory, [], _) = left.kind else { return Ok(None) };
+        if !self.check.type_dependent_def_id(left.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+            || !self.check.type_dependent_def_id(factory.hir_id)
+                .and_then(|id| self.program.functions.get(&Key::original(id)))
+                .and_then(|f| f.field_slice.as_ref()).is_some_and(|view| view.projected())
+        {
+            return Ok(None);
+        }
+        let Some(StmtKind::Let(second)) = block.stmts.get(index + 1).map(|s| s.kind) else { return Ok(None) };
+        let Some(StmtKind::Expr(loop_expr) | StmtKind::Semi(loop_expr)) =
+            block.stmts.get(index + 2).map(|s| s.kind) else { return Ok(None) };
+        let Some(source) = second.init else { return Ok(None) };
+        let PatKind::Binding(hir::BindingMode::NONE, iter_id, _, None) = first.pat.kind else { return Ok(None) };
+        let PatKind::Binding(hir::BindingMode::NONE, slice_id, _, None) = second.pat.kind else { return Ok(None) };
+        let E::Match(head, [outer], MatchSource::ForLoopDesugar) = crate::program::strip_trivial_hir(loop_expr).kind
+            else { return Ok(None) };
+        let E::Call(_, [zip]) = head.kind else { return Ok(None) };
+        let E::MethodCall(_, dest, [right], _) = zip.kind else { return Ok(None) };
+        let E::MethodCall(_, src, [], _) = right.kind else { return Ok(None) };
+        if first.els.is_some() || second.els.is_some()
+            || !self.single_local_use(block, iter_id) || !self.single_local_use(block, slice_id)
+            || !self.into_iter_identity_conversion(head, zip) || !self.iterator_method(zip, "zip")
+            || self.expr_local(dest) != Some(iter_id) || self.expr_local(src) != Some(slice_id)
+            || !self.check.expr_adjustments(dest).is_empty()
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(src))
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(factory))
+            || !self.check.expr_adjustments(source).is_empty()
+            || !self.check.type_dependent_def_id(right.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+        {
+            return Err("zip sites".into());
+        }
+        let E::Loop(b, None, LoopSource::ForLoop, _) = outer.body.kind else { return Ok(None) };
+        let (_, arm) = Self::for_loop_step(b)?;
+        let PatKind::Struct(_, [field], _) = arm.pat.kind else { return Ok(None) };
+        self.with_projection_witnesses(|lower| lower.projected_zip(factory, source, field.pat, arm.body)).map(Some)
+    }
+
     // Zip a projected mutable slice of a local owner with a shared snapshot.
     // A single call consuming the two bindings for one iteration cannot
     // retain either loan. Write the updated value back before advancing.
@@ -2265,23 +2315,54 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         {
             action = expr;
         }
-        let E::MethodCall(_, dest, [arg], _) = action.kind else {
+        let E::MethodCall(_, dest, args, _) = action.kind else {
             return Err("projected zip update".into());
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
         use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
         let builtin = |expr| self.check.expr_adjustments(expr).iter().all(|adj|
             matches!(adj.kind, Adjust::Borrow(_) | Adjust::Deref(DerefAdjustKind::Builtin)));
-        if self.expr_local(dest) != Some(to) || self.expr_local(arg) != Some(from)
+        let copied = match args {
+            [arg] if self.expr_local(arg) == Some(from) && builtin(arg)
+                && self.check.expr_ty_adjusted(arg) == self.check.pat_ty(right) => None,
+            [identity, capture] => {
+                let (E::Closure(first), E::Closure(second)) = (identity.kind, capture.kind)
+                    else { return Err("zip closures".into()) };
+                if !self.tcx.closure_captures(first.def_id).is_empty()
+                    || !matches!(self.tcx.closure_captures(second.def_id), [capture]
+                        if capture.get_root_variable() == from)
+                {
+                    return Err("unexpected zip captures".into());
+                }
+                let a = self.tcx.hir_body(first.body);
+                let b = self.tcx.hir_body(second.body);
+                let [p] = a.params else { return Err("identity arity".into()) };
+                let PatKind::Binding(hir::BindingMode::NONE, x, _, None) = p.pat.kind else { return Err("identity param".into()) };
+                let E::Unary(hir::UnOp::Deref, input) = b.value.kind else { return Err("capture value".into()) };
+                if self.expr_local(a.value) != Some(x) || self.expr_local(input) != Some(from)
+                    || !self.check.expr_adjustments(a.value).is_empty()
+                    || self.check.pat_ty(p.pat) != item
+                    || !matches!(b.params, [param] if matches!(param.pat.kind, PatKind::Wild))
+                    || !self.check.expr_adjustments(input).is_empty()
+                    || !self.check.expr_adjustments(b.value).is_empty()
+                    || self.check.type_dependent_def_id(b.value.hir_id).is_some()
+                    || self.check.expr_ty(b.value) != item || self.check.expr_ty(a.value) != item
+                {
+                    return Err("zip capture".into());
+                }
+                Some((second.def_id.to_def_id(), b.value.hir_id))
+            }
+            _ => return Err("zip args".into()),
+        };
+        if self.expr_local(dest) != Some(to)
             || !self.check.expr_ty(action).is_unit()
-            || !builtin(arg) || !builtin(dest) || !builtin(owner)
+            || !builtin(dest) || !builtin(owner)
             || !matches!(*self.check.expr_ty_adjusted(dest).kind(),
                 ty::Ref(_, t, hir::Mutability::Mut) if t == target)
-            || self.check.expr_ty_adjusted(arg) != self.check.pat_ty(right)
             || !self.tcx.type_is_copy_modulo_regions(env, item)
-            || self.expr_local(owner).is_none() || !self.check.expr_ty(owner).is_adt()
+            || self.expr_local(owner).is_none() || !self.check.expr_ty(owner).peel_refs().is_adt()
             || !matches!(*self.check.expr_ty_adjusted(owner).kind(),
-                ty::Ref(_, t, hir::Mutability::Mut) if t == self.check.expr_ty(owner))
+                ty::Ref(_, t, hir::Mutability::Mut) if t == self.check.expr_ty(owner).peel_refs())
             || !matches!(*self.check.expr_ty(source).kind(),
                 ty::Ref(_, ty, hir::Mutability::Not) if matches!(*ty.kind(), ty::Slice(t) if t == item))
         {
@@ -2318,9 +2399,23 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return Err("projected zip target".into());
         }
         let begin = self.calls.len();
-        let values = self.expr(source)?;
         let reader = self.check.type_dependent_def_id(source.hir_id).ok_or("zip snapshot method")?;
-        if !self.calls[begin..].iter().any(|call| call.target.id == reader
+        let values = if copied.is_some() {
+            let E::MethodCall(_, receiver, [], _) = source.kind else { return Err("zip read".into()) };
+            if !reader.is_local() || self.expr_local(receiver).is_none()
+                || self.expr_local(receiver) == self.expr_local(owner)
+                || !matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Not))
+                || !crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+            {
+                return Err("zip requires independent shared owner".into());
+            }
+            if self.key.is_original() {
+                self.inline_local_value(reader, self.check.node_args(source.hir_id), &[receiver])?
+            } else {
+                self.expr(source)?
+            }
+        } else { self.expr(source)? };
+        if copied.is_none() && !self.calls[begin..].iter().any(|call| call.target.id == reader
             && self.program.functions[&call.target].snapshot_borrows)
         {
             return Err("projected zip requires a snapshot".into());
@@ -2350,10 +2445,24 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         };
         self.bindings.insert(to, current.clone());
         self.bindings.insert(from, format!("{held}[{at}]"));
+        let mut steps = vec![format!("let {current}: {} = {read}", self.ty(target)?)];
+        // Only the verified dereference is replaced. The rest of the update
+        // still goes through ordinary method resolution and closure lowering.
+        if let Some((closure, site)) = copied {
+            let copy = self.chunk_local("baZipShared");
+            steps.push(format!("let {copy}: {} = {held}[{at}]", self.ty(item)?));
+            self.copied_capture = Some(closure);
+            self.expr_substitutions.insert(site, copy);
+        }
         let update = self.expr(action);
+        if let Some((_, site)) = copied {
+            self.copied_capture = None;
+            self.expr_substitutions.remove(&site);
+        }
         self.bindings.remove(&to);
         self.bindings.remove(&from);
-        let steps = [format!("let {current}: {} = {read}", self.ty(target)?), update?, write];
+        steps.push(update?);
+        steps.push(write);
         lines.push(format!("for {at} in 0u64..{limit} {}", block(&steps)));
         Ok(block(&lines))
     }

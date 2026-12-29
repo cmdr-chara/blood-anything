@@ -11,9 +11,29 @@ import unittest
 from test_image_field_slice_views import FROM_FN_LUMA_WITNESS, FROM_FN_RGB_IMPLS, NATIVE
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 from test_image_row_counts import GRAY_PIXEL
+from test_pixel_alpha_callbacks import ALPHA_TEST
 
 
 CALLERS = r"""
+/// A nested write cannot be replaced with a copied channel.
+pub fn side_effect(dst: &mut GrayAlphaImage, src: &GrayImage) -> u32 {
+    let mut count = 0;
+    let pixels = dst.pixels_mut().iter_mut();
+    let values = src.subpixels();
+    for (p, value) in pixels.zip(values.iter()) {
+        p.apply_with_alpha(|x| x, |_| { count += 1; *value });
+    }
+    count
+}
+/// A different capture cannot be replaced with the zipped input.
+pub fn other_channel(dst: &mut GrayAlphaImage, src: &GrayImage) {
+    let fixed = &src.subpixels()[0];
+    let pixels = dst.pixels_mut().iter_mut();
+    let values = src.subpixels();
+    for (p, _value) in pixels.zip(values.iter()) {
+        p.apply_with_alpha(|x| x, |_| *fixed);
+    }
+}
 /// Evaluate each argument exactly once, including a move out of a block.
 pub fn ordered_mask<P: Pixel>(
     src: &ImageBuffer<P, Vec<P::Subpixel>>, data: Vec<P::Subpixel>, trace: &mut u32
@@ -301,6 +321,42 @@ use image::{ImageBuffer, Luma, Rgb};
 
 fn main() {
     std::panic::set_hook(Box::new(|_| {}));
+    for (w, h, mw, mh) in [(0, 2, 0, 2), (2, 0, 2, 0), (1, 1, 1, 1),
+                            (3, 2, 3, 2), (3, 2, 2, 2), (3, 2, 3, 1)] {
+        macro_rules! input {
+            (u8, $samples:expr) => { (1..=26).collect() };
+            ($ty:ty, $samples:expr) => { $samples.iter().copied().cycle().skip(2).take(26).collect() };
+        }
+        macro_rules! check {
+            ($pixel:ident, $ty:ident, $samples:expr, $bits:expr) => {{
+                let samples: Vec<$ty> = $samples;
+                let data: Vec<$ty> = input!($ty, samples);
+                let mask = ImageBuffer::<Luma<$ty>, _>::from_raw(mw, mh, samples.clone()).unwrap();
+                let mut dst = ImageBuffer::<image::$pixel<$ty>, _>::from_raw(w, h, data.clone()).unwrap();
+                let result = match dst.set_alpha_channel(&mask) {
+                    Ok(()) => "Ok".to_owned(),
+                    Err(image::ImageError::Parameter(err)) => format!("{:?}", err.kind()),
+                    Err(err) => panic!("{err}"),
+                };
+                let bits = |v: &[$ty]| v.iter().copied().map($bits).collect::<Vec<_>>();
+                assert_eq!(bits(mask.as_raw()), bits(&samples));
+                println!("{} {} {w} {h} {mw} {mh} {result}|{:?}|{:?}|{:?}",
+                         stringify!($pixel), stringify!($ty), bits(&data), bits(&samples), bits(dst.as_raw()));
+            }};
+        }
+        let bytes = vec![255, 9, 71, 0, 4, 1, 32];
+        let words = vec![0xffff, 0x8000, 0x7fff, 0, 1, 0x12fe, 0xff00];
+        // Both signs of zero, NaNs with payloads, a subnormal, infinity and a trailing sentinel.
+        let floats = vec![0x80000000, 0, 0x7fc12345, 0xffc54321, 1, 0x7f800000, 0x3f000000]
+            .into_iter().map(f32::from_bits).collect::<Vec<_>>();
+        check!(Luma, u8, bytes.clone(), |x| x);
+        check!(LumaA, u8, bytes.clone(), |x| x);
+        check!(Rgba, u8, bytes, |x| x);
+        check!(LumaA, u16, words.clone(), |x| x);
+        check!(Rgba, u16, words, |x| x);
+        check!(LumaA, f32, floats.clone(), f32::to_bits);
+        check!(Rgba, f32, floats, f32::to_bits);
+    }
     for (w, h) in [(0, 3), (2, 0), (1, 1), (3, 2), (2, 3)] {
         let data = vec![0, 4, 72, 255, 201, 18, 90, 7, 9, 13, 58, 0, 83, 111];
         let mut gray = image::GrayImage::from_raw(w, h, data.clone()).unwrap();
@@ -599,6 +655,104 @@ impl {ITEM}<u8> for {pixel}<u8> {{
 """
 
 
+def wide_alpha_pixel(name, width, ty):
+    # Only the alpha update is needed. Trap if the generic body takes another path.
+    return f"""
+impl BaTrait_traits_Pixel<{ty}> for {name}<{ty}> {{
+    fn CHANNEL_COUNT() -> u8 {{ {width}u8 }}
+    fn HAS_ALPHA() -> bool {{ true }}
+    fn alpha(p: Self) -> {ty} {{ p.field0[{width - 1}] }}
+    fn apply_with_alpha(mut p: Self, f: ({ty}) -> {ty}, g: ({ty}) -> {ty}) {{
+        color__{name}_T__apply_with_alpha<{ty}>(mut p, f, g)
+    }}
+    fn channels(p: Self) -> [{ty}] {{ p.field0[..] }}
+    fn apply(mut p: Self, f: ({ty}) -> {ty}) {{ assert false }}
+    fn apply2(mut p: Self, other: Self, f: ({ty}, {ty}) -> {ty}) {{ assert false }}
+    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({ty}) -> {ty}, g: (move {ty}) -> {ty}) {{ assert false }}
+    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(p: Self, f: ({ty}) -> {ty}, g: (move {ty}) -> {ty}) -> Self {{ assert false }}
+    fn broadcast(move x: {ty}) -> Self {{ assert false }}
+    fn from_slice(data: [{ty}]) -> Self {{ assert false }}
+    fn pixels_from_channels(data: [{ty}]) -> [Self] {{ assert false }}
+    fn subpixel_DEFAULT_MAX_VALUE() -> {ty} {{ assert false }}
+    fn subpixel_zero() -> {ty} {{ assert false }}
+    fn to_luma_alpha(p: Self) -> LumaA<{ty}> {{ assert false }}
+}}"""
+
+
+def float_samples(raw):
+    return "[" + ", ".join(f"f32.from_bits({v}u32)" for v in json.loads(raw)) + "]"
+
+
+def alpha_updates(expected, lines):
+    function = "images__buffer__ImageBuffer_P__Container__set_alpha_channel"
+    lines.append(ALPHA_TEST.split('\ntest "', 1)[0].split("namespace baport", 1)[1])
+    for name, width in (("LumaA", 2), ("Rgba", 4)):
+        channels = ", ".join(f"data[base + {i}u64]" for i in range(width))
+        for ty in ("u8", "u16", "f32"):
+            if ty != "u8":
+                lines.append(wide_alpha_pixel(name, width, ty))
+            lines.append(f"""
+impl BaSliceView_BaTrait_traits_Pixel_pixels_from_channels_mut<{ty}> for {name}<{ty}> {{
+    fn prepare(mut data: [{ty}], start: u64, end: u64, tag: Option<Self>) -> u64 {{
+        assert end <= data.len()
+        (end - start) / {width}u64
+    }}
+    fn get(data: [{ty}], start: u64, end: u64, at: u64) -> Self {{
+        let base = start + at * {width}u64
+        assert base + {width}u64 <= end
+        {name}<{ty}> {{ field0: [{channels}] }}
+    }}
+    fn put(mut data: [{ty}], start: u64, end: u64, at: u64, move value: Self) {{
+        let base = start + at * {width}u64
+        assert base + {width}u64 <= end
+        for i in 0u64..{width}u64 {{ data[base + i] = value.field0[i] }}
+    }}
+}}""")
+    for i, row in enumerate(expected):
+        dims, data, mask, result = row.split("|")
+        name, ty, w, h, mw, mh, status = dims.split()
+        calls = [function + f"<{ty}, {name}<{ty}>>"]
+        if name != "Luma":
+            calls.append(function + f"__color__{name}_{ty}__std__vec__Vec_{ty}__std__vec__Vec_{ty}_")
+        mask_input = mask
+        bits = ty
+        convert = ""
+        if ty == "f32":
+            data, mask_input = float_samples(data), float_samples(mask)
+            bits, convert = "u32", ".to_bits()"
+        check = "assert outcome.is_ok()" if status == "Ok" else f"""
+    match outcome {{
+        .Ok(_) => {{ assert false }},
+        .Err(err) => {{
+            match err.value {{
+                .Parameter {{ field0 }} => {{
+                    match field0.kind {{ .{status} => (), _ => {{ assert false }} }}
+                }},
+                _ => {{ assert false }},
+            }}
+        }},
+    }}"""
+        for j, call in enumerate(calls):
+            lines.append(f"""
+test "set alpha {name} {ty} {i} {j}" {{
+    let rgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+    let dst = ImageBuffer<{name}<{ty}>, Vec<{ty}>> {{
+        width: {w}, height: {h}, _phantom: (), color: rgb, data: {data}
+    }}
+    let mask = ImageBuffer<Luma<{ty}>, Vec<{ty}>> {{
+        width: {mw}, height: {mh}, _phantom: (), color: rgb, data: {mask_input}
+    }}
+    let outcome = try {call}(mut dst, mask)
+    {check}
+    let expected: Vec<{bits}> = {result}
+    assert dst.data.len() == expected.len()
+    for k in 0u64..expected.len() {{ assert dst.data[k]{convert} == expected[k] }}
+    let original: Vec<{bits}> = {mask}
+    assert mask.data.len() == original.len()
+    for k in 0u64..original.len() {{ assert mask.data[k]{convert} == original[k] }}
+}}""")
+
+
 def alpha_masks(expected, lines):
     mask = "images__buffer__ImageBuffer_P__Container__to_alpha_mask"
     for i, row in enumerate(expected):
@@ -873,6 +1027,9 @@ class ProjectedPixels(unittest.TestCase):
             self.assertTrue(items["read_external"])
             self.assertTrue(items["partial"])
             self.assertTrue(items["escaping_mask"])
+            self.assertTrue(items["side_effect"])
+            self.assertTrue(items["other_channel"])
+            self.assertIsNone(items["images__buffer__ImageBuffer_P__Container__set_alpha_channel"])
             self.assertIsNone(items["ordered_mask"])
             self.assertIsNone(items["images__buffer__ImageBuffer_P__Container__to_alpha_mask"])
             self.assertIsNone(items["windows"])
@@ -891,11 +1048,13 @@ class ProjectedPixels(unittest.TestCase):
                 ["cargo", "+" + TOOLCHAIN, "run", "--quiet", "--bin", "projection"],
                 cwd=crate, env=env, text=True,
             ).splitlines()
-            self.assertEqual(len(expected), 80)
+            self.assertEqual(len(expected), 122)
             prelude = [NATIVE.split('\ntest "', 1)[0], FROM_FN_LUMA_WITNESS, FROM_FN_RGB_IMPLS,
                        item_witness("Luma", 1), item_witness("Rgb", 3), NUMERIC_WITNESSES]
             lines = prelude.copy()
             traps = prelude.copy()
+            alpha_updates(expected[:42], lines)
+            expected = expected[42:]
             alpha_masks(expected[:15], lines)
             expected = expected[15:]
             strided_windows(expected[:8], lines)
@@ -1090,7 +1249,7 @@ test "pixels {mode} {i}" {{
                                   root / "test.db", test.name], cwd=port, env=env,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-            self.assertIn("executed=137 passed=137 failed=0 skipped=0 refused=0", run.stdout)
+            self.assertIn("executed=215 passed=215 failed=0 skipped=0 refused=0", run.stdout)
             # A read from the returned slice after mutating its lender must be rejected.
             conflict = "\n".join(lines).replace(
                 "assert view.inner.layout == layout",

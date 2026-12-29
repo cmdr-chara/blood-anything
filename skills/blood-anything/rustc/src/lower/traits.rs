@@ -1101,7 +1101,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let mut inputs = Vec::new();
         for input in sig_inputs {
-            let mode = if matches!(input.kind(), ty::Ref(..)) { "" } else { "move " };
+            let mode = if input.is_ref() || self.copied_capture.is_some() { "" } else { "move " };
             inputs.push(format!("{mode}{}", render(input)?));
         }
         let output = render(sig.output())?;
@@ -3989,6 +3989,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let identity_sig = tcx.instantiate_bound_regions_with_erased(
             tcx.fn_sig(method).instantiate_identity().skip_normalization(),
         );
+        // The projected pair can reuse the forwarding ABI only when the
+        // trait requires Copy inputs and outputs of the same projection.
+        let copied_pair = self.copied_capture.is_some();
+        if copied_pair && (owner != tr || !callback_bounds(tcx, method, owner, identity_sig.inputs())) {
+            return Err("unproven projected callbacks".into());
+        }
         // A formal by-value T instantiated with &'a I::Item is a shared
         // read of the item. Keep it distinct from the owned operation.
         let shared_input = if tr == owner
@@ -4047,7 +4053,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return false;
                 }
             }
-            if closure_args.as_closure().upvar_tys().is_empty() {
+            if self.copied_capture == Some(*def_id) || closure_args.as_closure().upvar_tys().is_empty() {
                 return true;
             }
             let Some(local_def_id) = def_id.as_local() else {
@@ -4264,6 +4270,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     byte_buffer_args.push((index, assoc));
                     self.byte_buffer_cast_arg(arg)?
+                } else if let E::Closure(closure) = function_arg.kind && copied_pair {
+                    if self.copied_capture == Some(closure.def_id.to_def_id()) {
+                        self.function_value(function_arg, Some(&[false]))?
+                    } else {
+                        // A literal returning a borrowed generic argument is
+                        // rejected by Blood. The named Copy function can
+                        // return the same value without lending its argument.
+                        let input = self.tcx.hir_body(closure.body).params[0].pat;
+                        let ty = self.ty(self.check.pat_ty(input))?;
+                        self.program.types.witness_declarations.borrow_mut().insert(
+                            "baCopyIdentity".into(),
+                            "priv fn baCopyIdentity<T: Copy>(item: T) -> T { item }".into(),
+                        );
+                        format!("baCopyIdentity<{ty}>")
+                    }
                 } else if let E::Closure(closure) = function_arg.kind {
                     // The operation's callback ABI consumes by-value inputs,
                     // including concrete Copy items and generic Copy projections.
@@ -4951,7 +4972,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 arg
             });
         }
-        if !forwarded {
+        if !forwarded && !copied_pair {
             suffix_input.extend(site.iter().skip(parents));
         }
         let suffix: String = suffix_input

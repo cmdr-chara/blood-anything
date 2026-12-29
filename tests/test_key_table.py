@@ -78,12 +78,36 @@ impl Other {
     pub fn with_hasher<S>(_: S) -> HashMap<i32, (), S> { panic!("different constructor") }
 }
 pub fn fake<S>(s: S) -> Store<u32, i32, S> { Store { tag: 1, cache: Other::with_hasher(s) } }
+
+pub struct Flags<K, S> { pub tag: u32, table: HashMap<K, bool, S> }
+pub struct Nested<K, S> { inner: Flags<K, S> }
+pub fn flags<K, S>(tag: u32, seed: S) -> Nested<K, S> {
+    Nested { inner: Flags { tag, table: HashMap::with_hasher(seed) } }
+}
+pub fn init(n: &mut u32) -> Nested<i32, Seed> {
+    flags(touch(n, 1), Seed(touch(n, 2)))
+}
+pub fn modify(s: &mut Nested<Parity, Seed>, k: Parity) {
+    s.inner.table.insert(k, true);
+}
+pub fn detach(s: Nested<i32, RandomState>) -> HashMap<i32, bool> {
+    let Flags { table, .. } = s.inner;
+    table
+}
+pub fn transfer<K, S>(table: HashMap<K, bool, S>) -> Flags<K, S> {
+    Flags { tag: 42, table }
+}
 """
 
 ORACLE = """
 fn main() {
     let mut n = 0;
     let result = ordered(&mut n);
+    let mut steps = 0;
+    let flags = init(&mut steps);
+    assert!(flags.inner.table.is_empty());
+    assert_eq!((flags.inner.tag, flags.inner.table.hasher().0, steps),
+               (result.tag, result.cache.hasher().0, n));
     assert_eq!(show(&result), (0, true));
     let mut again = 0;
     let second = direct(&mut again);
@@ -382,6 +406,11 @@ use std::hash::RandomState;
 use itertools::Itertools;
 
 struct Cursor(std::vec::IntoIter<i32>, bool);
+struct UnusedSeed(u32);
+impl std::hash::BuildHasher for UnusedSeed {
+    type Hasher = std::hash::DefaultHasher;
+    fn build_hasher(&self) -> Self::Hasher { panic!("unexpected hash with {}", self.0) }
+}
 impl Iterator for Cursor {
     type Item = i32;
     fn next(&mut self) -> Option<i32> { self.0.next() }
@@ -445,6 +474,15 @@ fn main() {
         for start in 0..=4 {
             let data = [5, 5, 7, 8];
             let input = || Cursor(data[start..].to_vec().into_iter(), exact);
+            let identity = input().duplicates_with_hasher(UnusedSeed(13));
+            let mut projections = 0;
+            let projected = input().duplicates_by_with_hasher(
+                |v| { projections += 1; *v - projections }, UnusedSeed(31),
+            );
+            assert_eq!(identity.size_hint(), projected.size_hint());
+            let (dup_low, dup_high) = projected.size_hint();
+            drop(projected);
+            assert_eq!(projections, 0);
             let mut plain = input().unique_with_hasher(RandomState::new());
             let mut by = input().unique_by_with_hasher(|v| *v % 2, RandomState::new());
             for step in 0..=1 {
@@ -463,7 +501,8 @@ fn main() {
             let _ = changing.next();
             let projected = changing.count();
             assert_eq!(at as usize, data.len() - start);
-            println!("{} {} {}", plain.count(), by.count(), projected);
+            println!("{} {} {} {} {} {}", plain.count(), by.count(), projected,
+                     dup_low, dup_high.unwrap_or(99), projections);
         }
     }
 }
@@ -622,10 +661,12 @@ test "mapped count {method}" {{
             out = root / "port"
             report = translate(src, out)
             todo = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("assemble", "inspect", "custom", "show", "ordered", "direct", "effect"):
+            for name in ("assemble", "inspect", "custom", "show", "ordered", "direct", "effect",
+                         "flags", "init"):
                 self.assertIsNone(todo[name], name)
             for name in ("change", "insert", "entry", "leak", "replace", "rebuild", "lookup",
-                         "alias", "from_default", "fake", "inherited", "concrete_insert", "closure"):
+                         "alias", "from_default", "fake", "inherited", "concrete_insert", "closure",
+                         "modify", "detach", "transfer"):
                 self.assertTrue(todo[name], name)
             tests = ""
             for index, call in enumerate([
@@ -661,7 +702,20 @@ test "receiver and cardinality" {{
     assert inspect__u32_i32_Seed(s) == ({size}u64, false)
 }}
 """
-            self.native(out, tests, 5)
+            for index, call in enumerate([
+                "flags<Parity, Seed>(touch(mut n, 1), Seed { field0: touch(mut n, 2) })",
+                "flags__i32_Seed(touch(mut n, 1), Seed { field0: touch(mut n, 2) })",
+                "init(mut n)",
+            ]):
+                tests += f"""
+test "nested flags and builder {index}" {{
+    let n: u32 = 0
+    let s = {call}
+    assert n == {trace} && s.inner.tag == {tag}
+    assert s.inner.table.0.is_empty() && s.inner.table.1.field0 == {seed}
+}}
+"""
+            self.native(out, tests, 8)
 
     @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
     def test_real_constructors_and_size_hints(self):
@@ -687,6 +741,9 @@ test "receiver and cardinality" {{
             todo = {f["name"]: f["todo"] for f in report["functions"]}
             for name in ("unique_with_hasher", "unique_by_with_hasher", "all_unique_with_hasher",
                          "unique_with_hasher_2", "unique_by_with_hasher_2", "counts_by_with_hasher",
+                         "duplicates_with_hasher", "duplicates_by_with_hasher",
+                         "duplicates_with_hasher_2", "duplicates_by_with_hasher_2",
+                         "duplicates_impl__private__DuplicatesBy_I__Key__F__S__new",
                          "unique_impl__UniqueBy_I__V__F__S__size_hint",
                          "unique_impl__Unique_I__S__size_hint"):
                 self.assertIsNone(todo[name], name)
@@ -723,7 +780,7 @@ test "iterator, key function and builder expressions run once in order" {{
             for i in range(0, len(rows), 3):
                 exact, start, _, low, high = rows[i].split()
                 _, _, _, after_low, after_high = rows[i + 1].split()
-                count, by_count, changing = rows[i + 2].split()
+                count, by_count, changing, dup_low, dup_high, projections = rows[i + 2].split()
                 probe = "ScalarProbe" if exact == "true" else "InexactProbe"
                 cursor = f"{probe} {{ v0: 5, v1: 5, v2: 7, v3: 8, at: {start} }}"
                 tail = [5, 5, 7, 8][int(start):]
@@ -743,7 +800,27 @@ test "remaining count {i}" {{
                         by_types = "i32, " + by_types
                     plain_hint = f"unique_impl__Unique_I__S__size_hint<i32, {probe}, u32>(p)"
                     by_hint = f"unique_impl__UniqueBy_I__V__F__S__size_hint<i32, {probe}, i32, u32, u32>(b)"
+                    dup_types = f"{probe}, i32, ChangingKey, u32"
+                    if suffix:
+                        dup_types = "i32, " + dup_types
                     tests += f"""
+test "lazy duplicates {i} via constructor{suffix}" {{
+    let plain = duplicates_with_hasher{suffix}<i32, {probe}, u32>({cursor}, 13)
+    let by = duplicates_by_with_hasher{suffix}<{dup_types}>(
+        {cursor}, ChangingKey {{ at: 0, order: 0 }}, 31)
+    assert plain.iter.at == {start} && by.iter.at == {start}
+    assert plain.meta.used.0.is_empty() && by.meta.used.0.is_empty()
+    assert plain.meta.used.1 == 13 && by.meta.used.1 == 31
+    assert plain.meta.pending == 0 && by.meta.pending == 0
+    assert by.meta.key_method.field0.at == {projections} && by.meta.key_method.field0.order == 0
+    // The read-only host view carries the Copy callback state inside ByFn.
+    let view = DuplicatesByView<{probe}, ChangingKey> {{
+        iter: by.iter,
+        meta: MetaView<ChangingKey> {{ pending: by.meta.pending, key_method: by.meta.key_method.field0 }}
+    }}
+    assert duplicates_impl__private__DuplicatesBy_I__Key__F__S__size_hint<
+        i32, {probe}, i32, ChangingKey, u32>(view) == {hint(dup_low, dup_high)}
+}}
 test "state {i} via constructor{suffix}" {{
     let p = unique_with_hasher{suffix}<i32, {probe}, u32>({cursor}, 13)
     let b = unique_by_with_hasher{suffix}<{by_types}>({cursor}, 23, 31)
@@ -807,4 +884,4 @@ test "stateful mapping {i}" {{
                 for key, total in enumerate(totals):
                     tests += f"    assert (try counts.get({key}i32)).ok().unwrap_or(0) == {total}\n"
                 tests += "}\n"
-            self.native(out, tests, 45)
+            self.native(out, tests, 65)

@@ -103,6 +103,8 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "    fn channels(p: Self) -> [u8] { p.field0[..] }",
                 "    fn CHANNEL_COUNT() -> u8 { 1u8 }",
                 "    fn HAS_ALPHA() -> bool { false }",
+                "    fn alpha(p: Self) -> u8 { 255u8 }",
+                "    fn pixels_from_channels(data: [u8]) -> [Self] { assert false }",
                 "    fn apply(mut arg0: Luma<u8>, arg1: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }",
                 "    fn apply2(mut arg0: Luma<u8>, arg1: Luma<u8>, arg2: (u8, u8) -> u8) -> () { arg0.field0[0] = arg2(arg0.field0[0], arg1.field0[0]) }",
                 "    fn apply_with_alpha(mut arg0: Luma<u8>, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () { arg0.field0[0] = arg1(arg0.field0[0]) }",

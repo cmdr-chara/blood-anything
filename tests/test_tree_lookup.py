@@ -13,6 +13,8 @@ from test_recursive_branch_argument import CHECKOUT
 from test_typed import CLI, installed
 
 
+LINK_UPDATES = {"left_rotate", "right_rotate", "replace_node", "insert_fixup", "delete_fixup"}
+
 WRAPPERS = """
 type Tree = RBTree<i32, u32>;
 pub fn read<'a>(tree: &'a Tree, key: &i32) -> Option<&'a u32> { tree.find(key) }
@@ -113,7 +115,7 @@ class TreeLookup(unittest.TestCase):
             self.assertEqual(len(rows), 110)
             meta = json.loads((port / "translation.json").read_text())
             free = {f["rust"]: f["todo"] for f in meta["functions"] if "::" not in f["rust"]}
-            self.assertEqual({f for f in free if not free[f]}, {"read", "forward"})
+            self.assertEqual({f for f in free if not free[f]}, LINK_UPDATES | {"read", "forward"})
             for name in ("local", "mutation", "alias", "computed", "callback", "raw", "overlap", "affine", "custom"):
                 self.assertTrue(free[name])
             native(root, port, cases(rows))

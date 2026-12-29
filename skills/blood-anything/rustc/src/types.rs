@@ -1235,6 +1235,7 @@ pub struct Types<'tcx> {
     pub mutable_chunk_sources: HashMap<DefId, ChunkSource>,
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
+    pub owned_table_records: HashSet<DefId>,
     pub visit_set: Option<String>,
     pub map_trees: HashMap<DefId, MapTree>,
     pub vector_trees: HashMap<DefId, VectorTree>,
@@ -4078,7 +4079,7 @@ impl<'tcx> Types<'tcx> {
 
     // Record the declaration, not an instance. Even after substituting
     // RandomState the field still owns the builder alongside the entries.
-    pub(crate) fn register_key_tables(&mut self, id: DefId) {
+    pub(crate) fn register_key_tables(&mut self, id: DefId, value: Ty<'tcx>) {
         if !id.is_local() || self.tcx.def_kind(id) != hir::def::DefKind::Struct {
             return;
         }
@@ -4094,11 +4095,48 @@ impl<'tcx> Types<'tcx> {
                 .skip_normalization();
             if let ty::Adt(map, args) = ty.kind()
                 && self.tcx.is_diagnostic_item(sym::HashMap, map.did())
-                && args.type_at(1).is_unit()
+                && args.type_at(1) == value
                 && matches!(args.type_at(2).kind(), ty::Param(_))
                 && self.global_allocator(args)
             {
                 self.key_tables.insert((id, field.name));
+            }
+        }
+    }
+
+    // A shared read can already have an ABI that omits the table and
+    // builder. Keep that projection, then retry the owned declarations
+    // from the innermost table up through the enclosing records.
+    pub(crate) fn owned_table_declarations(
+        &mut self,
+        mut pending: Vec<(DefId, String)>,
+    ) -> Vec<String> {
+        for &(id, _) in &pending {
+            self.register_key_tables(id, self.tcx.types.bool);
+        }
+        let mut declarations = Vec::new();
+        loop {
+            let count = pending.len();
+            pending.retain(|(id, name)| {
+                let def = self.tcx.adt_def(*id);
+                if !def.all_fields().any(|field| {
+                    self.key_tables.contains(&(*id, field.name))
+                        || self.tcx.type_of(field.did).instantiate_identity().skip_normalization()
+                            .ty_adt_def().is_some_and(|d| self.owned_table_records.contains(&d.did()))
+                }) {
+                    return true;
+                }
+                self.names.insert(*id, name.clone());
+                let Ok(declaration) = self.declaration(*id) else {
+                    self.names.remove(id);
+                    return true;
+                };
+                self.owned_table_records.insert(*id);
+                declarations.push(declaration);
+                false
+            });
+            if pending.len() == count {
+                return declarations;
             }
         }
     }
@@ -4698,7 +4736,8 @@ impl<'tcx> Types<'tcx> {
                 {
                     let key = self.blood(args.type_at(0))?;
                     let builder = self.blood(args.type_at(2))?;
-                    format!("(Map<{key}, ()>, {builder})")
+                    let value = self.blood(args.type_at(1))?;
+                    format!("(Map<{key}, {value}>, {builder})")
                 } else if let Some(chain) = self.owned_chains.get(&id) {
                     format!("Vec<{}>", self.blood(chain.element)?)
                 } else if let Some(tree) = self.vector_trees.get(&id)

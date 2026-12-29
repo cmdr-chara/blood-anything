@@ -963,6 +963,72 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .or_else(|| element_range(types, key))
         .or_else(|| shared_read(types, key))
         .or_else(|| strided_slices(types, key))
+        .or_else(|| projected_iteration(types, key))
+}
+
+fn projected_iteration<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    use hir::ExprKind as E;
+    let tcx = types.tcx;
+    let id = key.id.as_local()?;
+    let body = tcx.hir_maybe_body_owned_by(id)?;
+    let [owner, other] = body.params else { return None };
+    let PatKind::Binding(_, root, _, None) = owner.pat.kind else { return None };
+    let check = tcx.typeck_body(body.id());
+    let ty::Ref(_, rhs, hir::Mutability::Not) = *check.pat_ty(other.pat).kind() else {
+        return None;
+    };
+    let ty::Adt(rhs_def, rhs_args) = *rhs.kind() else { return None };
+    if !rhs_def.did().is_local() || !rhs_def.is_struct() || rhs_def.has_dtor(tcx) {
+        return None;
+    }
+    let ty::Ref(_, receiver, hir::Mutability::Mut) = *check.pat_ty(owner.pat).kind()
+        else { return None };
+    let ty::Adt(_, params) = *receiver.kind() else { return None };
+    let E::Block(block, None) = body.value.kind else { return None };
+    for stmt in block.stmts {
+        if let hir::StmtKind::Let(local) = stmt.kind
+            && let Some(iter) = local.init
+            && let E::MethodCall(_, project, [], _) = iter.kind
+            && let E::MethodCall(_, base, [], _) = project.kind
+            && loan_path_local(check, base) == Some(root)
+            && builtin_reborrow(check.expr_adjustments(base))
+            && check.type_dependent_def_id(iter.hir_id)
+                .is_some_and(|def| inherent_slice_method(tcx, def, &["iter_mut"]))
+            && check.node_args(project.hir_id) == params
+        {
+            let target = check.type_dependent_def_id(project.hir_id)?;
+            let lender = prove_view(types, Key::original(target), true)?;
+            if !lender.projected() { return None }
+            let mut view = bind_container(types, key, params, params.type_at(lender.container),
+                lender.element, ViewResult::Mutation, project.hir_id, None)?;
+            // Bind only the second owner's independent Deref<Target=[T]>
+            // parameter to Vec<T>. Concrete custom Deref remains observable.
+            let env = ty::TypingEnv::post_analysis(tcx, key.id);
+            let normalize = |t| tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(t)).ok();
+            let channel = normalize(lender.element)?;
+            let mut candidates = tcx.param_env(id).caller_bounds().filter_map(|clause| {
+                let bound = clause.as_projection_clause()?.skip_binder();
+                let storage = bound.projection_term.self_ty();
+                let ty::Param(p) = *storage.kind() else { return None };
+                (tcx.parent(bound.def_id()) == tcx.lang_items().deref_trait()?
+                    && matches!(*bound.term.as_type()?.kind(), ty::Slice(item) if normalize(item) == Some(channel))
+                    && rhs_args.types().any(|arg| arg == storage)
+                    && !params.types().any(|arg| arg == storage)).then_some(p.index as usize)
+            });
+            let storage = candidates.next()?;
+            if candidates.next().is_some() { return None }
+            if key.is_original() {
+                let mut args = view.args.to_vec();
+                args[storage] = standard_vec(tcx, lender.element)?.into();
+                view.args = tcx.mk_args(&args);
+                if !valid_substitution(tcx, key.id, view.args) { return None }
+            } else if types.vec_element(view.args.type_at(storage)) != Some(view.element) {
+                return None;
+            }
+            return Some(view);
+        }
+    }
+    None
 }
 
 // A range map may lend overlapping windows from a single immutable

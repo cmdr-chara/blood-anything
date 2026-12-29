@@ -291,6 +291,7 @@ pub struct Function<'tcx> {
     pub chain_view: Option<hir::Mutability>,
     pub chain_cursor: bool,
     pub link_view: Option<crate::lower::LinkView<'tcx>>,
+    pub tree_write: Option<crate::lower::TreeLookup<'tcx>>,
     pub pointer_lookup: Option<crate::lower::PointerLookup<'tcx>>,
     pub pointer_cursor: Option<crate::lower::PointerCursor<'tcx>>,
     pub map_visit: Option<crate::lower::MapVisit>,
@@ -989,6 +990,17 @@ fn callable_parameter<'tcx>(
         return Some(if invoked && direct { CallbackUse::Direct } else { CallbackUse::Forwarded });
     }
     (invoked && receiver_parameter).then_some(CallbackUse::Forwarded)
+}
+
+// A repeated bound may reject the original signature before its callbacks
+// are collected. Check the actual parameter use before retrying with only
+// the callback left abstract. The partial signature checks its Fn contract.
+pub(crate) fn retry_callback(tcx: TyCtxt<'_>, id: DefId, index: u32) -> bool {
+    let Ok(sig) = normalized_signature(tcx, Key::original(id)) else {
+        return false;
+    };
+    let body = tcx.hir_body_owned_by(id.expect_local());
+    callable_parameter(tcx, body, sig, index).is_some()
 }
 
 pub(crate) fn item_callback<'tcx>(
@@ -4798,8 +4810,12 @@ impl<'tcx> Function<'tcx> {
         if sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
+        // A raw-link write requires the dedicated body proof below. Never
+        // send it through ordinary lowering or a MIR fallback.
+        self.tree_write = crate::lower::TreeLookup::write_input(types, sig);
         if sig.safety().is_unsafe()
             && unsafe_outparams.is_empty()
+            && self.tree_write.is_none()
             && byte_cursor_input.is_none()
             && !unsafe_utf8::proven(types, id)
             && !crate::lower::shared_read_wrapper(types, id, sig)
@@ -4932,7 +4948,11 @@ impl<'tcx> Function<'tcx> {
         let whole = |index| whole_parameter(sig, index);
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
-            if let Some(view) = &self.field_slice && view.container == i {
+            if let Some(view) = &self.field_slice
+                && (view.container == i || (key.is_original()
+                    && matches!(view.result, field_slice::ViewResult::Mutation)
+                    && view.args[i].as_type().is_some_and(|t| types.vec_element(t).is_some())))
+            {
                 if view.element_range() && key.args.is_none() {
                     self.generics.push(type_param_name(param.name, param.index));
                 }
@@ -5307,6 +5327,27 @@ impl<'tcx> Function<'tcx> {
                 self.shared_view_input = Some(0);
                 return Ok(());
             }
+        }
+        if let Some(view) = &self.tree_write {
+            for ty in [view.rows.key, view.rows.value] {
+                if let ty::Param(param) = *ty.kind() {
+                    self.copies.insert(param.index);
+                    let name = type_param_name(param.name, param.index);
+                    ensure_generic_bound(&mut self.generics, &name, "Copy");
+                }
+            }
+            for (i, param) in body.params.iter().enumerate() {
+                let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, name, None) =
+                    param.pat.kind
+                else {
+                    return Err("pointer update parameter".into());
+                };
+                let ty = if i == 0 { view.layout.clone() } else { "u64".into() };
+                self.params.push((ident(name), ty));
+            }
+            self.output = types.blood(sig.output())?;
+            self.effects.mutable.insert(0);
+            return Ok(());
         }
         if let [first, second] = body.params
             && let PatKind::Binding(hir::BindingMode::NONE, _, owner, None) = first.pat.kind
@@ -5933,7 +5974,15 @@ impl<'tcx> Function<'tcx> {
                         self.rc_slots = Some(slots);
                         continue;
                     }
-                    Ok(mapped) => mapped,
+                    Ok(mapped) => {
+                        if let ty::Ref(_, inner, hir::Mutability::Not) = *ty.kind()
+                            && inner.ty_adt_def().is_some_and(|d| types.owned_table_records.contains(&d.did()))
+                            && types.partial_view_type(inner).is_ok_and(|view| view == mapped)
+                        {
+                            self.erased_borrows = true;
+                        }
+                        mapped
+                    }
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;
                         self.params.push((name, "()".into()));
@@ -8477,6 +8526,11 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if !self.functions[&key].callback_record.is_empty() {
             lower.local_effect_machine()
+        } else if let Some(view) = &self.functions[&key].tree_write {
+            lower.tree_write_body(body, view).ok_or_else(|| {
+                lower.fatal = true;
+                "unproven pointer update".to_string()
+            })
         } else if let Some(pairs) = &self.functions[&key].branch_choice {
             lower.branch_choice_body(pairs)
         } else if let Some(view) = &self.functions[&key].field_slice
@@ -10524,6 +10578,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         names: HashMap::new(),
         helpers: Default::default(),
         key_tables: Default::default(),
+        owned_table_records: Default::default(),
         witness_declarations: Default::default(),
         opaque_error_payloads: Default::default(),
         io_error_used: false.into(),
@@ -10725,7 +10780,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         false
     });
     for &id in &data {
-        types.register_key_tables(id);
+        types.register_key_tables(id, tcx.types.unit);
         if let Some(tree) = types.map_tree(id) {
             types.map_trees.insert(id, tree);
         }
@@ -10759,7 +10814,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         data.retain(|&id| match types.declaration(id) {
             Ok(_) => true,
             Err(reason) => {
-                diagnostics.push(format!("{}: {reason}", tcx.def_path_str(id)));
+                diagnostics.push((id, reason));
                 if let Some(name) = types.names.remove(&id) {
                     match tcx.def_kind(id) {
                         DefKind::Struct => pruned_structs.push((id, name)),
@@ -10794,7 +10849,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             types.initial_records.insert(*id, name.clone());
         }
     }
-    types.prepare_views(pruned_structs, &ids, |name| unique_name(name, &mut used));
+    types.prepare_views(&pruned_structs, &ids, |name| unique_name(name, &mut used));
+    definitions.extend(types.owned_table_declarations(pruned_structs));
+    let diagnostics: Vec<_> = diagnostics.into_iter()
+        .filter(|(id, _)| !types.owned_table_records.contains(id))
+        .map(|(id, reason)| format!("{}: {reason}", tcx.def_path_str(id)))
+        .collect();
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(&types, &ids);
     let empty_traits = TraitUses::default();

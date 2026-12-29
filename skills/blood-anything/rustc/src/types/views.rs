@@ -185,12 +185,12 @@ fn applied(name: &str, args: &[String]) -> String {
 impl<'tcx> Types<'tcx> {
     pub fn prepare_views(
         &mut self,
-        pruned: Vec<(DefId, String)>,
+        pruned: &[(DefId, String)],
         functions: &[DefId],
         mut unique: impl FnMut(String) -> String,
     ) {
         let mut pending = HashMap::new();
-        for (id, name) in &pruned {
+        for (id, name) in pruned {
             let def = self.tcx.adt_def(*id);
             if def.has_dtor(self.tcx)
                 || self
@@ -282,7 +282,7 @@ impl<'tcx> Types<'tcx> {
         // discover new candidates, so remember incomplete and rejected
         // definitions too. Each external struct is visited at most once.
         let mut discovered = HashSet::new();
-        for id in pruned.into_iter().map(|(id, _)| id).chain(roots) {
+        for id in pruned.iter().map(|&(id, _)| id).chain(roots) {
             self.prepare_view(id, &mut pending, &summaries, &payloads, &mut discovered);
         }
     }
@@ -1611,7 +1611,8 @@ impl<'tcx> Types<'tcx> {
             .views
             .get(&root)
             .filter(|view| !self.names.contains_key(&root)
-                || (mutability == hir::Mutability::Not && (!view.cells.is_empty() || !view.summaries.is_empty())));
+                || (mutability == hir::Mutability::Not && (!view.cells.is_empty()
+                    || !view.summaries.is_empty() || self.owned_table_records.contains(&root))));
         let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
         if rc.is_some() {
             if !self.tcx.adt_def(root).is_struct()

@@ -7479,6 +7479,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    fn zip_item_dereferenced(&self, key: hir::HirId, body: &'tcx Expr<'tcx>) -> bool {
+        // An iterator item may outlive the callback in Rust. Only dereference
+        // it in place, never bind or pass the reference itself.
+        struct Uses<'a, 'tcx> {
+            key: hir::HirId,
+            check: &'a Checked<'tcx>,
+            escapes: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
+            fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
+                self.escapes |= matches!(pat.kind, PatKind::Binding(mode, ..)
+                    if mode != hir::BindingMode::NONE && mode != hir::BindingMode::MUT);
+                intravisit::walk_pat(self, pat);
+            }
+
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                let is_item = |e: &Expr<'_>| matches!(e.kind, E::Path(hir::QPath::Resolved(_, path))
+                    if path.res == Res::Local(self.key));
+                if matches!(expr.kind, E::Unary(UnOp::Deref, inner) if is_item(inner)) {
+                    self.escapes |= !self.check.expr_adjustments(expr).is_empty();
+                    return;
+                }
+                self.escapes |= is_item(expr) || matches!(expr.kind, E::Closure(..) | E::AddrOf(..));
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses { key, check: &self.check, escapes: false };
+        uses.visit_expr(body);
+        !uses.escapes
+    }
+
     // Keep the exclusive half of a zip as a place. Materializing the pair
     // would detach writes from the slice, even when both elements are Copy.
     fn mutable_zip_for_each(
@@ -7579,34 +7610,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => None,
         };
-        // An iterator item may outlive the callback in Rust. Only dereference
-        // it in place, never bind or pass the reference itself.
-        struct Uses<'a, 'tcx> {
-            key: hir::HirId,
-            check: &'a Checked<'tcx>,
-            escapes: bool,
-        }
-        impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
-            fn visit_pat(&mut self, pat: &'tcx Pat<'tcx>) {
-                self.escapes |= matches!(pat.kind, PatKind::Binding(mode, ..)
-                    if mode != hir::BindingMode::NONE && mode != hir::BindingMode::MUT);
-                intravisit::walk_pat(self, pat);
-            }
-
-            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
-                let is_item = |e: &Expr<'_>| matches!(e.kind, E::Path(hir::QPath::Resolved(_, path))
-                    if path.res == Res::Local(self.key));
-                if matches!(expr.kind, E::Unary(UnOp::Deref, inner) if is_item(inner)) {
-                    self.escapes |= !self.check.expr_adjustments(expr).is_empty();
-                    return;
-                }
-                self.escapes |= is_item(expr) || matches!(expr.kind, E::Closure(..) | E::AddrOf(..));
-                intravisit::walk_expr(self, expr);
-            }
-        }
-        let mut uses = Uses { key, check: &self.check, escapes: false };
-        uses.visit_expr(body.value);
-        if uses.escapes {
+        if !self.zip_item_dereferenced(key, body.value) {
             return Err("escaping mutable zip item".into());
         }
         if plain_shared_binding
@@ -11293,6 +11297,62 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
+        // A proven tuple iterator has no effects between successive slice
+        // accesses. Evaluate each slice once in tuple order and bind the
+        // dereferenced items to their actual storage until the shortest ends.
+        if let E::Call(callee, [tuple]) = source.kind
+            && matches!(callee.kind, E::Path(_))
+            && let E::Tup(parts) = tuple.kind
+            && let ty::FnDef(id, args) = *self.check.expr_ty(callee).kind()
+            && let PatKind::Tuple(bindings, dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && parts.len() == bindings.len()
+            && parts.iter().zip(bindings).all(|(input, pat)| {
+                matches!((self.check.expr_ty(input).kind(), self.check.pat_ty(pat).kind()),
+                    (ty::Ref(_, slice, access), ty::Ref(_, item, mode)) if access == mode
+                        && matches!(slice.kind(), ty::Slice(t) if t == item && t.is_integral() && !wide_int(*t)))
+            })
+            && self.prove_slice_zip(
+                id, args.skip_binder(), self.check.expr_ty(source), parts.len(),
+            ).is_some()
+        {
+            let mut length: Option<String> = None;
+            for (input, pat) in parts.iter().zip(bindings) {
+                let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+                    return Err("slice zip binding".into());
+                };
+                if !self.zip_item_dereferenced(key, some.body) {
+                    return Err("escaping tuple iterator item".into());
+                }
+                let place = if crate::types::mutable_slice(self.check.expr_ty(input)) {
+                    let E::MethodCall(_, receiver, [], _) = input.kind else {
+                        return Err("slice zip mutable input".into());
+                    };
+                    let method = self.check.type_dependent_def_id(input.hir_id)
+                        .ok_or("slice zip method")?;
+                    let (implementation, site) =
+                        self.resolved(method, self.check.node_args(input.hir_id));
+                    let owner = self.exclusive_place(receiver, &mut setup)?
+                        .ok_or("slice zip owner")?;
+                    self.mir_mut_slice_place(implementation, site, owner)?
+                } else {
+                    let temp = self.unique_local(format!("baZipView{}", input.hir_id.local_id.as_u32()));
+                    setup.push(format!("let {temp} = {}", self.expr(input)?));
+                    temp
+                };
+                self.bindings.insert(key, format!("{place}[{binder}]"));
+                let next = format!("{place}.len()");
+                length = Some(match length {
+                    Some(previous) => self.zip_length(input, &previous, &next, None, &mut setup)?,
+                    None => next,
+                });
+            }
+            let len = length.ok_or("empty slice zip")?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+
         // zip with one mutable fixed-size-chunk side. The mutable target is
         // not materialized: element writes go straight to the original slice
         // at the zip ordinal, while the other side must be an indexed source
