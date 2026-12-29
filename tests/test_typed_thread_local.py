@@ -1678,6 +1678,161 @@ pub fn shared_write(token: u64, mode: i32) {{
         self.run_owner_host(source, "\n".join(bridge), "shared_write_host.rs",
                             ["shared_write", "start_write", "finish_write"])
 
+    def test_field_dispatch(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::Cell;
+pub trait Device {
+    fn change(&mut self, x: i32, y: i32) -> Result<i32, u8>;
+    fn read(&self, x: i32) -> Option<i32>;
+    #[track_caller]
+    fn tracked(&self) -> Result<i32, u8> { Ok(3) }
+}
+pub struct Panel<'a> {
+    pub left: &'a mut dyn Device,
+    pub right: &'a mut dyn Device,
+}
+pub fn apply<T: Copy>(p: &mut Panel<'_>, x: i32, y: i32, _tag: T) -> Result<i32, u8> {
+    p.left.change(y, x)
+}
+pub fn middle(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    apply(p, y, x, 2u8)
+}
+pub fn outer(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    middle(p, x, y)
+}
+pub fn second(p: &mut Panel<'_>, x: i32, y: i32) -> Result<i32, u8> {
+    p.right.change(x, y)
+}
+pub struct Part(pub Cell<i32>, pub std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+struct Finish(i32);
+impl Drop for Finish {
+    fn drop(&mut self) { assert_ne!(self.0, -7, "drop after mutation"); }
+}
+impl Device for Part {
+    fn change(&mut self, x: i32, y: i32) -> Result<i32, u8> {
+        let mut bytes = self.1.borrow_mut();
+        let _finish = Finish(y);
+        bytes.extend_from_slice(&x.to_le_bytes());
+        self.0.set(self.0.get().wrapping_add(x));
+        if y == 9 { return Err(253); }
+        if y == -4 { panic!("after mutation"); }
+        Ok(self.0.get().wrapping_sub(y))
+    }
+    fn read(&self, x: i32) -> Option<i32> {
+        let _bytes = self.1.borrow();
+        (x != 17).then(|| self.0.get().wrapping_add(x))
+    }
+}
+pub struct Fixed(pub Part);
+impl Drop for Fixed {
+    fn drop(&mut self) { self.0.0.set(0); }
+}
+pub fn fixed(p: &Fixed, x: i32) -> Option<i32> { p.0.read(x) }
+pub fn direct(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> { p.0.change(x, y) }
+pub fn use_tracked(p: &Fixed) -> Result<i32, u8> { p.0.tracked() }
+pub fn effect(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    p.0.0.set(x);
+    p.0.change(x, y)
+}
+pub fn arg(p: &mut Fixed, x: i32) -> Result<i32, u8> {
+    p.0.change(x, p.0.0.replace(2))
+}
+pub fn altered(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    p.0.change(x, y).map_err(|_| 11)
+}
+pub fn leak(p: &Fixed) -> &Part { &p.0 }
+pub fn other(_p: &mut Fixed, p: &mut Fixed) -> Result<i32, u8> { direct(p, 3, 4) }
+pub fn indirect(p: &mut Fixed, x: i32, y: i32) -> Result<i32, u8> {
+    let f = direct;
+    f(p, x, y)
+}
+pub struct Proxy(Part);
+impl std::ops::Deref for Proxy {
+    type Target = Part;
+    fn deref(&self) -> &Part { panic!("custom deref") }
+}
+pub struct Hidden(Proxy);
+impl Drop for Hidden { fn drop(&mut self) {} }
+pub fn adjusted(p: &Hidden, x: i32) -> Option<i32> { p.0.read(x) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("apply", "middle", "outer", "second", "fixed", "direct"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("use_tracked", "effect", "arg", "altered", "leak", "other", "adjusted", "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "apply"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        panel = re.search(r"fn apply<.*?mut p: (BaTraitHolder\w+)", code)[1]
+        fixed = re.search(r"fn fixed\(p: (BaTraitHolder\w+)", code)[1]
+        mutable, = re.findall(r"pub linear struct (BaTraitMut\w+)", code)
+        shared, = re.findall(r"pub linear struct (BaTraitShared\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select(token: u64, index: i32) -> u64 = "select_field"
+    fn run(token: u64, x: i32, y: i32) -> i64 = "run_field"
+}
+"""]
+        methods = []
+        projections = set()
+        for i, name in enumerate(("apply", "second", "direct", "fixed")):
+            project, invoke = sorted(functions[name]["needs"])
+            methods.append(invoke)
+            projections.add(project)
+            lease = shared if name == "fixed" else mutable
+            bridge.append(f"""
+layer Field{i}: {project} needs {{ Host }} {{
+    fn borrow(token: u64) -> {lease} {{
+        {lease} {{ ticket: Host.select(token, {i}) }}
+    }}
+}}""")
+        self.assertEqual(len(projections), 4)
+        self.assertEqual(len(set(methods[:3])), 1)
+        bridge.append(f"""
+layer Change: {methods[0]} needs {{ Host }} {{
+    fn invoke(move loan: {mutable}, arg0: i32, arg1: i32) -> std.Result<i32, u8> {{
+        let {mutable} {{ ticket: token }} = move loan
+        let result = Host.run(token, arg0, arg1)
+        assert result != 4294967296i64
+        if result > 2147483647i64 {{ .Err((result - 2147483648i64).to_u8()) }}
+        else {{ .Ok(result.to_i32()) }}
+    }}
+}}
+layer Read: {methods[3]} needs {{ Host }} {{
+    fn invoke(move loan: {shared}, arg0: i32) -> Option<i32> {{
+        let {shared} {{ ticket: token }} = move loan
+        let result = Host.run(token, arg0, 0)
+        assert result != 4294967296i64
+        if result == 2147483648i64 {{ .None }} else {{ .Some(result.to_i32()) }}
+    }}
+}}
+@export("relay")
+pub fn relay(token: u64, mode: i32, x: i32, y: i32) -> i64 {{
+    provide {{ Host }} {{
+        provide {{ Field0, Field1, Field2, Field3, Change, Read }} {{
+            let p = {panel} {{ token: token }}
+            let f = {fixed} {{ token: token }}
+            if mode == 6 {{
+                match fixed(f, x) {{ .Some(v) => v.to_i64(), .None => 2147483648i64 }}
+            }} else {{
+                let result = if mode == 0 {{ apply<u8>(mut p, x, y, move 2u8) }}
+                    else if mode == 1 {{ {instance["name"]}(mut p, x, y, 2u8) }}
+                    else if mode == 2 {{ middle(mut p, x, y) }}
+                    else if mode == 3 {{ outer(mut p, x, y) }}
+                    else if mode == 4 {{ second(mut p, x, y) }}
+                    else {{ direct(mut f, x, y) }}
+                match result {{ .Ok(v) => v.to_i64(), .Err(e) => 2147483648i64 + e.to_i64() }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "field_dispatch_host.rs",
+                            ["relay", "select_field", "run_field"])
+
     def test_shared_read(self):
         source = r"""
 #![allow(dead_code)]

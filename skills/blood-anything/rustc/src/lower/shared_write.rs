@@ -22,7 +22,7 @@ pub(crate) struct SharedWrite {
     forward: Option<(DefId, hir::HirId)>,
 }
 
-fn single<'tcx>(mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+pub(super) fn single<'tcx>(mut expr: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
     while let E::Block(block, None) = expr.kind {
         expr = match (block.stmts, block.expr) {
             ([], Some(tail)) => tail,

@@ -12,6 +12,8 @@ mod clock;
 mod constants;
 mod global_objects;
 mod hook_dispatch;
+mod field_dispatch;
+pub(crate) use field_dispatch::FieldDispatch;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;

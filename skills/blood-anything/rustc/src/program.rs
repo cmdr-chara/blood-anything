@@ -181,6 +181,7 @@ pub struct Function<'tcx> {
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
+    pub field_dispatch: Option<crate::lower::FieldDispatch>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
@@ -4859,6 +4860,17 @@ impl<'tcx> Function<'tcx> {
                         self.params.push((name, signature));
                         continue;
                     }
+                    // Let the Copy retry choose an existing bound callback before
+                    // changing a partial receiver into a projection witness.
+                    ref mapped if index == 0 && !self.copy_relaxed
+                        && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
+                        && let Some(dispatch) = crate::lower::FieldDispatch::prove(types, body, ty, sig.output()) =>
+                    {
+                        self.erased_borrows = true;
+                        let input = dispatch.input(types);
+                        self.field_dispatch = Some(dispatch);
+                        input
+                    }
                     ref mapped if index == 0
                         && (mapped.is_err() || types.is_partial_view(ty.peel_refs()))
                         && let Some(read) = crate::lower::SharedRead::prove(types, body, sig.output()) =>
@@ -4980,6 +4992,11 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if self.field_dispatch.is_some() {
+            self.error_value = result_parts(tcx, output).is_some();
+            self.output = types.blood(output)?;
+            return Ok(());
+        }
         if let Some(read) = &self.shared_read {
             self.output = read.output(types)?;
             return Ok(());
@@ -7119,6 +7136,8 @@ impl<'tcx> Program<'tcx> {
             lower.rc_loan_body(body, loan)
         } else if let Some(write) = &self.functions[&key].shared_write {
             lower.shared_write_body(body, write)
+        } else if let Some(dispatch) = &self.functions[&key].field_dispatch {
+            lower.field_dispatch_body(body, dispatch)
         } else if let Some(read) = &self.functions[&key].shared_read {
             lower.shared_read_body(body, read)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {

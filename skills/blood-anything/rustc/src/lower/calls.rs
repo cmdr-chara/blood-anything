@@ -4247,6 +4247,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved shared cell assignment".into());
             }
+        } else if let Some(dispatch) = &function.field_dispatch {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].field_dispatch.as_ref()
+                    .is_some_and(|caller| caller.forwards(dispatch, key.id, args))
+            {
+                return Err("unproved trait field reborrow".into());
+            }
         } else if let Some(read) = &function.shared_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].shared_read.as_ref()
