@@ -1589,15 +1589,20 @@ fn resolve_hash_host<'tcx>(
                 }
                 let direct = scan.for_looped.contains(binding);
                 let uses = scan.forwarded.get(binding);
-                let forwarding = uses.is_some_and(|uses| {
-                    !uses.is_empty()
-                        && uses.iter().all(|(callee, position)| {
-                            qualified
-                                .get(callee)
-                                .is_some_and(|set| set.contains(position))
-                        })
+                let forwards_clean = uses.is_none_or(|uses| {
+                    uses.iter().all(|(callee, position)| {
+                        qualified
+                            .get(callee)
+                            .is_some_and(|set| set.contains(position))
+                    })
                 });
-                if direct || forwarding {
+                // mixing is unsound in both directions: a direct loop types
+                // the parameter as a token, so every forwarding use must
+                // target a host-backed position too — a native callee would
+                // receive the u64 where it expects the map. Likewise pure
+                // forwarding qualifies only when every target is backed.
+                let forwarding = uses.is_some_and(|uses| !uses.is_empty()) && forwards_clean;
+                if (direct || forwarding) && forwards_clean {
                     qualified.entry(*id).or_default().insert(*index);
                     grew = true;
                 }
