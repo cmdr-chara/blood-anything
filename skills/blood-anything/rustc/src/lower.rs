@@ -11,6 +11,8 @@ pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
 mod constants;
 mod global_objects;
+mod hook_dispatch;
+pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod decimal;

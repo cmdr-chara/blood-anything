@@ -1343,6 +1343,149 @@ pub fn boxed(token: u64, mode: i32, n: i32) -> i32 {
         self.run_owner_host(source, bridge, "box_dispatch_host.rs",
                             ["boxed", "has_engine", "clear_engine", "step_engine"])
 
+    def test_optional_virtual_dispatch(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{rc::Rc, cell::RefCell};
+pub trait Hook {
+    fn run(&self, node: &Node, ctx: &mut Ctx, x: i32, y: i32) -> i32;
+    fn notify(&self, node: &Node, ctx: &mut Ctx) { node.notify_base(ctx) }
+    #[track_caller]
+    fn tracked(&self, node: &Node, ctx: &mut Ctx) -> i32;
+}
+pub struct Ctx { data: Rc<RefCell<Vec<u8>>>, n: i32 }
+pub struct Node { id: i32, slot: Option<Box<dyn Hook>>, log: Rc<RefCell<Vec<u8>>> }
+impl Node {
+    pub fn callback(&self) -> Option<&dyn Hook> { self.slot.as_deref() }
+    pub fn base(&self, ctx: &mut Ctx, x: i32, y: i32) -> i32 {
+        ctx.n += x;
+        self.log.borrow_mut().push(y as u8);
+        if x == 9 { panic!("base") }
+        self.id + ctx.n
+    }
+    pub fn notify_base(&self, ctx: &mut Ctx) { ctx.data.borrow_mut().push(7); }
+    pub fn fallback(&self, ctx: &mut Ctx) -> i32 { ctx.n }
+    pub fn show(&self, ctx: &mut Ctx) {
+        match &self.slot {
+            Some(hook) => hook.notify(self, ctx),
+            None => self.notify_base(ctx),
+        }
+    }
+}
+pub fn tagged<T: Copy>(node: &Node, ctx: &mut Ctx, x: i32, y: i32, _tag: T) -> i32 {
+    match &node.slot {
+        Some(hook) => hook.run(node, ctx, y, x),
+        None => node.base(ctx, x, y),
+    }
+}
+pub fn middle(node: &Node, ctx: &mut Ctx, x: i32, y: i32, tag: u8) -> i32 {
+    tagged(node, ctx, x, y, tag)
+}
+pub fn outer(node: &Node, ctx: &mut Ctx, x: i32, y: i32, tag: u8) -> i32 {
+    middle(node, ctx, x, y, tag)
+}
+pub fn tracked(node: &Node, ctx: &mut Ctx) -> i32 {
+    match &node.slot {
+        Some(hook) => hook.tracked(node, ctx),
+        None => node.fallback(ctx),
+    }
+}
+pub fn guarded(node: &Node, ctx: &mut Ctx, x: i32, y: i32) -> i32 {
+    match &node.slot {
+        Some(hook) if x != 0 => hook.run(node, ctx, x, y),
+        _ => node.base(ctx, x, y),
+    }
+}
+pub fn effect(node: &Node, ctx: &mut Ctx, x: i32, y: i32) -> i32 {
+    match &node.slot {
+        Some(hook) => hook.run(node, ctx, {node.log.borrow_mut().push(6); x}, y),
+        None => node.base(ctx, x, y),
+    }
+}
+pub fn wrong(node: &Node, ctx: &mut Ctx, other: &Node, x: i32, y: i32) -> i32 {
+    match &node.slot {
+        Some(hook) => hook.run(other, ctx, x, y),
+        None => node.base(ctx, x, y),
+    }
+}
+pub fn wrong_context(node: &Node, ctx: &mut Ctx, other: &mut Ctx, x: i32, y: i32) -> i32 {
+    match &node.slot {
+        Some(hook) => hook.run(node, ctx, x, y),
+        None => node.base(other, x, y),
+    }
+}
+pub fn other_owner(node: &Node, ctx: &mut Ctx, other: &Node, x: i32, y: i32, tag: u8) -> i32 {
+    outer(other, ctx, x, y, tag)
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("tagged", "middle", "outer", "Node_show"):
+            self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions[name]["mut_params"], [1])
+        for name in ("tracked", "guarded", "effect", "wrong", "wrong_context", "other_owner"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        invoke, = functions["tagged"]["needs"]
+        notify, = functions["Node_show"]["needs"]
+        code = (self.port / "port.blood").read_text()
+        owner = re.search(r"pub struct (BaHookOwner\d+)", code)[1]
+        context = re.search(r"pub struct (BaHookContext\d+_\d+)", code)[1]
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn check_slot(owner: u64) -> i32 = "has_hook"
+    fn execute(owner: u64, context: u64, arm: i32, x: i32, y: i32) -> i32 = "invoke_hook"
+}
+layer Number: INVOKE needs { Host } {
+    fn present(owner: u64) -> bool { Host.check_slot(owner) == 1 }
+    fn invoke(owner: u64, context: u64, x: i32, y: i32) -> Option<i32> {
+        let value = Host.execute(owner, context, 1, x, y)
+        if value == -1000 { .None } else { .Some(value) }
+    }
+    fn fallback(owner: u64, context: u64, x: i32, y: i32) -> Option<i32> {
+        let value = Host.execute(owner, context, 0, x, y)
+        if value == -1000 { .None } else { .Some(value) }
+    }
+}
+layer Notify: NOTIFY needs { Host } {
+    fn present(owner: u64) -> bool { Host.check_slot(owner) == 1 }
+    fn invoke(owner: u64, context: u64) -> Option<()> {
+        if Host.execute(owner, context, 3, 0, 0) == -1000 { .None } else { .Some(()) }
+    }
+    fn fallback(owner: u64, context: u64) -> Option<()> {
+        if Host.execute(owner, context, 2, 0, 0) == -1000 { .None } else { .Some(()) }
+    }
+}
+@export("route")
+pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
+    let node = OWNER { token: owner }
+    let ctx = CONTEXT { token: context }
+    provide { Host } {
+        provide { Number, Notify } {
+            if mode == 0 { tagged<u8>(node, mut ctx, x, y, move 2u8) }
+            else if mode == 1 { SPECIAL(node, mut ctx, x, y, 2u8) }
+            else if mode == 2 { outer(node, mut ctx, x, y, 2u8) }
+            else { Node_show(node, mut ctx); 0 }
+        }
+    }
+}
+"""
+        bridge = bridge.replace("OWNER", owner).replace("CONTEXT", context)
+        bridge = bridge.replace("INVOKE", invoke).replace("NOTIFY", notify).replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "hook_dispatch_host.rs", ["route", "has_hook", "invoke_hook"])
+        # A same-typed accessor with an observable effect cannot prove the projection.
+        for invalid in (
+            source.replace("self.slot.as_deref()", "self.log.borrow_mut().push(7); self.slot.as_deref()"),
+            source.replace("slot: Option", "second: Option<Box<dyn Hook>>, slot: Option")
+                  .replace("self.slot.as_deref()", "self.second.as_deref()"),
+        ):
+            report = self.translate(invalid)
+            functions = {f["name"]: f for f in report["functions"]}
+            for name in ("tagged", "middle", "outer", "Node_show"):
+                self.assertTrue(functions[name]["todo"], name)
+
     def test_indexed_temporary_conversion(self):
         source = r"""
 #![allow(dead_code)]

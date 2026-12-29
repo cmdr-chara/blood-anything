@@ -180,6 +180,7 @@ pub struct Function<'tcx> {
     pub rc_loan: Option<crate::types::views::RcLoan>,
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
+    pub hook_dispatch: Option<crate::lower::HookDispatch>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
@@ -4485,6 +4486,7 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
+        self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
                 Some(LoanProjection {
@@ -4549,6 +4551,12 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if index < 2 && let Some(hook) = &self.hook_dispatch {
+                self.params.push((name, hook.input(types, index)));
+                self.effects.mutable.insert(1);
+                self.erased_borrows = true;
+                continue;
+            }
             if index == 0
                 && let Some(view) = &self.field_slice
                 && view.consumed()
@@ -7042,6 +7050,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(hook) = &self.functions[&key].hook_dispatch {
+            lower.hook_dispatch_body(body, hook)
         } else if let Some(dispatch) = &self.functions[&key].box_dispatch {
             lower.box_dispatch_body(body, dispatch)
         } else if let Some(dispatch) = &self.functions[&key].rc_dispatch
