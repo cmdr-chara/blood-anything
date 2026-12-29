@@ -1277,6 +1277,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{owner}.{name}<{implementor}>()"))
     }
 
+    // Declare the into_iter witness operation so the trait carries the
+    // method and instantiation registers the concrete demand.
+    fn register_into_iter_witness_operation(&mut self) -> Option<(rustc_span::def_id::DefId, String)> {
+        let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
+        if let Some(into_iter_method) = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "into_iter")
+            && !self.operations.iter().any(|operation| {
+                operation.owner == owner && operation.name == "into_iter"
+            })
+        {
+            self.operations.push(Operation {
+                owner,
+                method: into_iter_method.def_id,
+                name: "into_iter".into(),
+                declaration: "fn into_iter(move arg0: Self) -> Self_IntoIter".into(),
+                result: "Self_IntoIter".into(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+                nested_witness: None,
+                byte_buffer_args: Vec::new(),
+            });
+        }
+        Some((owner, trait_name(self.tcx, owner)))
+    }
+
     // These std iterator constructors are structural. They do not depend on
     // the inner iterator implementation, unlike the other trait operations.
     fn iterator_constructor(
@@ -1373,9 +1406,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             if iterator_method_overridden(self.tcx, env, method, left_input) {
                 // A parameter receiver cannot resolve the impl in the
                 // definition; the obligation is verified on the concrete
-                // type at instantiation instead.
-                let ty::Param(param) = left_input.kind() else {
-                    return None;
+                // type at instantiation instead. For a projected IntoIter
+                // the checked type is the underlying parameter: exact for
+                // iterators through the identity blanket, conservative for
+                // exotic IntoIterator implementations because resolution on
+                // a non-iterator type always fails closed.
+                let param = match left_input.kind() {
+                    ty::Param(param) => *param,
+                    ty::Alias(_, alias)
+                        if let ty::Param(param) = alias.args.type_at(0).kind() =>
+                    {
+                        *param
+                    }
+                    _ => return None,
                 };
                 self.default_reductions.insert((method, param.index));
             }
@@ -1445,38 +1488,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // The right iterator's zip-specialization and override state
                 // is verified on the concrete type at instantiation as well.
                 self.default_reductions.insert((method, param.index));
-                let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
                 let implementor = type_param_name(param.name, param.index);
-                let owner_name = trait_name(self.tcx, owner);
-                // The conversion dispatches through the witness: declare the
-                // operation so the trait carries the method and instantiation
-                // registers the concrete demand.
-                if let Some(into_iter_method) = self
-                    .tcx
-                    .associated_items(owner)
-                    .in_definition_order()
-                    .find(|item| item.name().as_str() == "into_iter")
-                    && !self.operations.iter().any(|operation| {
-                        operation.owner == owner && operation.name == "into_iter"
-                    })
-                {
-                    self.operations.push(Operation {
-                        owner,
-                        method: into_iter_method.def_id,
-                        name: "into_iter".into(),
-                        declaration: "fn into_iter(move arg0: Self) -> Self_IntoIter".into(),
-                        result: "Self_IntoIter".into(),
-                        arg_count: 1,
-                        fallible: false,
-                        error_value: false,
-                        constant: false,
-                        projection: None,
-                        method_types: Vec::new(),
-                        concrete_witness: false,
-                        nested_witness: None,
-                        byte_buffer_args: Vec::new(),
-                    });
-                }
+                let (_, owner_name) = self.register_into_iter_witness_operation()?;
                 Some(format!("{owner_name}.into_iter<{implementor}>({other_value})"))
             } else {
                 Some(other_value)
@@ -1493,7 +1506,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
-        let value = if let Some(chars_value) = chars_value {
+        // A `param.into_iter()` receiver of zip is the witness conversion
+        // itself: the value is the converted parameter, exact for iterators
+        // through the identity blanket and honest for exotic implementations
+        // because instantiation validation fails closed on them.
+        let peeled_zip_receiver = if adaptor == "zip"
+            && let E::MethodCall(_, inner, [], _) = receiver.kind
+            && self.check.expr_adjustments(inner).is_empty()
+            && let Some(conversion) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.tcx.item_name(conversion).as_str() == "into_iter"
+            && self
+                .tcx
+                .trait_of_assoc(conversion)
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr))
+            && matches!(inner.kind, E::Path(_))
+            && let ty::Param(param) = self.check.expr_ty(inner).kind()
+        {
+            let implementor = type_param_name(param.name, param.index);
+            let inner_value = self.direct_value(inner).ok()?;
+            let inner_value = if self.program.types.is_copy(self.check.expr_ty(inner)) {
+                inner_value
+            } else {
+                format!("move {inner_value}")
+            };
+            self.register_into_iter_witness_operation()
+                .map(|(_, owner_name)| format!("{owner_name}.into_iter<{implementor}>({inner_value})"))
+        } else {
+            None
+        };
+        let value = if let Some(peeled) = peeled_zip_receiver {
+            peeled
+        } else if let Some(chars_value) = chars_value {
             chars_value
         } else {
             self.direct_value(receiver).ok()?
