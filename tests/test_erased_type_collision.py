@@ -19,17 +19,32 @@ CLI = [
     "--rustc",
 ]
 
-HEADER = """
+def target_fixed_int():
+    """The fixed-width integer erasing to the same Blood type as usize."""
+    cfg = subprocess.run(
+        ["rustc", "--print", "cfg"], capture_output=True, text=True
+    ).stdout
+    width = "64"
+    for line in cfg.splitlines():
+        if line.startswith("target_pointer_width="):
+            width = line.split('"')[1]
+    return {"64": "u64", "32": "u32", "16": "u16"}[width]
+
+
+FIXED = target_fixed_int()
+
+HEADER = (
+    """
 pub trait Token {
     fn token(&self) -> u64;
 }
 
-// usize and u64 erase to the same Blood type on x86-64 (the test target)
-// but are distinct Rust types with genuinely different behavior here.
+// usize and %s erase to the same Blood type on this target but are
+// distinct Rust types with genuinely different behavior here.
 impl Token for usize {
     fn token(&self) -> u64 { 11 }
 }
-impl Token for u64 {
+impl Token for %s {
     fn token(&self) -> u64 { 22 }
 }
 
@@ -37,6 +52,8 @@ pub fn call_token<T: Token>(v: &T) -> u64 {
     v.token()
 }
 """
+    % (FIXED, FIXED)
+)
 
 CALLERS = {
     "use_usize": """
@@ -47,20 +64,53 @@ pub fn use_usize(x: u32) -> u32 {
 """,
     "use_u64": """
 pub fn use_u64(x: u32) -> u32 {
-    let v: u64 = (x % 7) as u64;
+    let v: FIXEDTY = (x % 7) as FIXEDTY;
     (call_token(&v) % 50) as u32
 }
-""",
+""".replace("FIXEDTY", FIXED),
     "use_both": """
 pub fn use_both(x: u32) -> u32 {
     let a: usize = (x % 7) as usize;
-    let b: u64 = (x % 7) as u64;
+    let b: FIXEDTY = (x % 7) as FIXEDTY;
     ((call_token(&a) + call_token(&b)) % 50) as u32
 }
-""",
+""".replace("FIXEDTY", FIXED),
 }
 
-EXPECTED = {"use_usize": 11, "use_u64": 22, "use_both": 33}
+def rust_oracle():
+    """Run the callers under rustc itself: the ground truth dispatch."""
+    source = (
+        HEADER
+        + "".join(CALLERS.values())
+        + """
+fn main() {
+    for x in [0u32, 5] {
+        println!("{} {} {}", use_usize(x), use_u64(x), use_both(x));
+    }
+}
+"""
+    )
+    with tempfile.TemporaryDirectory() as temporary:
+        src = Path(temporary) / "oracle.rs"
+        src.write_text(source)
+        binary = Path(temporary) / "oracle"
+        result = subprocess.run(
+            ["rustc", str(src), "-o", str(binary)],
+            capture_output=True, text=True,
+        )
+        if result.returncode != 0:
+            return None
+        lines = subprocess.check_output([str(binary)], text=True).splitlines()
+    oracle = {}
+    for line in lines:
+        a, b, c = line.split()
+        oracle.setdefault("use_usize", int(a))
+        oracle.setdefault("use_u64", int(b))
+        oracle.setdefault("use_both", int(c))
+    return oracle
+
+
+EXPECTED = rust_oracle() or {"use_usize": 11, "use_u64": 22, "use_both": 33}
 
 
 def translate(temporary, source):
