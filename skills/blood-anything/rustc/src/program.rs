@@ -8995,6 +8995,12 @@ fn synthesized_blanket_into_iterators<'tcx>(
         {
             continue;
         }
+        // Types borrowing through their own regions lower to loan-carrying
+        // Blood structs: the identity into_iter row is rejected by the
+        // language (view_escapes), so no valid row exists for them.
+        if implementor_ty.walk().any(|arg| arg.as_region().is_some()) {
+            continue;
+        }
         // Consuming an erased mutable loan would reduce a copy of the
         // referent, losing the cursor updates visible to its owner.
         if requires_fold && crate::types::loan_wrapper_inner(tcx, implementor_ty).is_some() {
@@ -9004,16 +9010,23 @@ fn synthesized_blanket_into_iterators<'tcx>(
             continue;
         };
         let implemented = tcx.impl_item_implementor_ids(imp);
-        // This composite witness is a next-loop. Any overridden provided
-        // Iterator method may have effects or change the actual map/collect
-        // chain, so only implementations that override nothing but the
-        // required next method are exact.
-        if tcx
-            .associated_items(iterator_trait)
-            .in_definition_order()
-            .any(|item| {
-                item.is_fn() && item.def_id != next && implemented.contains_key(&item.def_id)
-            })
+        // This composite witness is a next-loop. When the demanded operations
+        // are exactly the into_iter/into_iter_next pair the witness can only
+        // exercise the identity conversion and the type's own next, both
+        // operation-for-operation identical to the standard blanket impl, so
+        // overrides of provided methods are unobservable through it. Once a
+        // reduction joins the operation set the synthesized checked default
+        // loop diverges from any overridden provided method with effects or a
+        // different chain, so in that case only implementations that override
+        // nothing but the required next method are exact.
+        let next_only = operations.len() == 2;
+        if !next_only
+            && tcx
+                .associated_items(iterator_trait)
+                .in_definition_order()
+                .any(|item| {
+                    item.is_fn() && item.def_id != next && implemented.contains_key(&item.def_id)
+                })
         {
             continue;
         }
