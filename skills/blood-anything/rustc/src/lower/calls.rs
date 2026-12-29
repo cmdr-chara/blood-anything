@@ -14054,7 +14054,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let key_ty = params.type_at(0);
             let value_ty = params.type_at(1);
-            let hash_entry = self.program.types.concrete_hash_map(map_ty);
+            let hash_entry = self.program.types.hash_map(map_ty);
             if wide_int(key_ty)
                 || !self.program.types.is_copy(key_ty)
                 || !self.program.types.snapshot_cloneable_data(value_ty)
@@ -14095,15 +14095,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ok = self.unique_local(format!("baModifyKey{suffix}"));
             let cur = self.unique_local(format!("baModifyValue{suffix}"));
             lines.push(format!("let {ok}: {key_blood} = {}", self.expr(key)?));
-            if self.program.types.concrete_hash_map(map_ty) {
+            if self.program.types.hash_map(map_ty) {
                 // Hash entry: the same copy-out/writeback argument as the
                 // ordered map — the entry borrow is exclusive, so no observer
                 // can distinguish the deferred reinsertion. Copy keys only:
                 // the key is needed for both the lookup and the reinsertion.
                 if matches!(key_ty.kind(), ty::Param(_)) {
+                    if self.check.expr_ty(key) != key_ty {
+                        return Err("entry modifier key".into());
+                    }
                     self.require_hash_bounds(key_ty)?;
                 } else if !self.program.types.hash_key(key_ty) {
                     return Err("entry modifier key".into());
+                } else if matches!(key_ty.kind(), ty::Adt(..))
+                    && !self.program.types.derived_hash_key(key_ty)
+                    && !self.program.types.shared_text(key_ty)
+                {
+                    // A handwritten Hash or Eq can run user code with
+                    // effects or panics; the exact ordering of those calls
+                    // inside lookup and insertion is unproven here.
+                    return Err("entry modifier custom hash".into());
                 }
                 let probe = self.unique_local(format!("baModifyProbe{suffix}"));
                 let wrapped = self.unique_local(format!("baModifyWrapped{suffix}"));
@@ -14139,6 +14150,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(or_id) = self.check.type_dependent_def_id(e.hir_id)
             && self.tcx.item_name(or_id).as_str() == "or_insert"
+
             && let [default] = args
             && let Some(chain) = (match self.hash_entry_place(receiver)? {
                 Some((map, key)) => Some((map, key, None)),
@@ -14171,15 +14183,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let key_ty = params.type_at(0);
             let value_ty = params.type_at(1);
+            let abstract_key = matches!(key_ty.kind(), ty::Param(_));
             if !self.program.types.is_copy(key_ty)
                 || !self.program.types.cloneable_data(value_ty)
             {
                 return Err("or_insert copy".into());
             }
-            if matches!(key_ty.kind(), ty::Param(_)) {
+            if abstract_key {
+                if self.check.expr_ty(key) != key_ty {
+                    // Borrow<Q> could select a different contract; the map
+                    // only represents lookups by the stored key type.
+                    return Err("or_insert key".into());
+                }
                 self.require_hash_bounds(key_ty)?;
             } else if !self.program.types.hash_key(key_ty) {
                 return Err("or_insert key".into());
+            } else if matches!(key_ty.kind(), ty::Adt(..))
+                && !self.program.types.derived_hash_key(key_ty)
+                && !self.program.types.shared_text(key_ty)
+            {
+                return Err("or_insert custom hash".into());
             }
             if let Some(callback) = chain_callback {
                 // Chained and_modify(..).or_insert(..): the closure runs on
@@ -14293,6 +14316,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             let key_ty = self.check.expr_ty(key).peel_refs();
             if !self.program.types.is_copy(elem_ty) || !self.program.types.is_copy(key_ty) {
                 return Err("entry push copy".into());
+            }
+            let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+            let ty::Adt(_, map_params) = map_ty.kind() else {
+                return Err("entry push receiver".into());
+            };
+            let stored_key = map_params.type_at(0);
+            if matches!(stored_key.kind(), ty::Param(_)) {
+                if self.check.expr_ty(key) != stored_key {
+                    return Err("entry push key".into());
+                }
+                self.require_hash_bounds(stored_key)?;
+            } else if !self.program.types.hash_key(stored_key) {
+                return Err("entry push key".into());
             }
             let mut lines = Vec::new();
             let Some(map) = self.exclusive_place(map_receiver, &mut lines)? else {
@@ -19819,7 +19855,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.concrete_hash_map(map_ty) {
+        if !self.program.types.hash_map(map_ty) {
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
@@ -20534,12 +20570,18 @@ let {mapped}: {output_text} = {value}
         Ok(Some((map_receiver, key, callback)))
     }
 
-    // Write-ordering scan for chained entry closures: every write through
-    // the entry parameter must sit in the closure's final statement. Within
-    // one statement the write is atomic with respect to panics in both
-    // semantics — evaluation completes before the single store — so no
-    // trap can expose a partially mutated map value, which makes the
-    // copy-out/deferred-writeback indistinguishable from Rust's &mut.
+    // Write-ordering scan for chained entry closures. The only write
+    // through the entry parameter admitted is a bare assignment or
+    // compound assignment forming the closure's final statement in
+    // full: `*d = rhs` or `*d op= rhs` as the whole statement. Evaluation
+    // of the receiver and the right-hand side completes before the single
+    // store in both semantics, so a trap anywhere inside can only happen
+    // before the store — never between mutation and completion — which
+    // makes the copy-out/deferred-writeback indistinguishable from the
+    // Rust &mut even when the closure fails. Anything else (writes in
+    // nested blocks, writes followed by trailing expressions, multiple
+    // writes) is refused: a panic after a completed write would persist
+    // in the Rust map but not in the copy.
     fn entry_writes_final_only(&self, closure: &hir::Closure<'_>) -> bool {
         let body = self.tcx.hir_body(closure.body);
         let Some(param) = body.params.first() else {
@@ -20548,47 +20590,60 @@ let {mapped}: {output_text} = {value}
         let PatKind::Binding(hir::BindingMode::NONE, entry_key, _, None) = param.pat.kind else {
             return false;
         };
+        // collect every write expression whose place root is the entry binding
         struct Scan {
             writes: Vec<hir::HirId>,
         }
         impl<'v> hir::intravisit::Visitor<'v> for Scan {
             fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
-                if let hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, ..) =
-                    expr.kind
-                {
-                    let mut base = lhs;
-                    while let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind {
-                        base = inner;
-                    }
-                    if matches!(base.kind, hir::ExprKind::Path(_)) {
-                        self.writes.push(base.hir_id);
-                    }
+                if matches!(
+                    expr.kind,
+                    hir::ExprKind::Assign(..) | hir::ExprKind::AssignOp(..)
+                ) {
+                    self.writes.push(expr.hir_id);
                 }
                 hir::intravisit::walk_expr(self, expr);
             }
         }
         let mut scan = Scan { writes: Vec::new() };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-        let mut write_spans = Vec::new();
-        for base_id in scan.writes {
-            if let hir::Node::Expr(base_expr) = self.tcx.hir_node(base_id)
-                && let hir::ExprKind::Path(ref qpath) = base_expr.kind
-                && let Res::Local(binding) = self.check.qpath_res(qpath, base_id)
+        let mut entry_writes = Vec::new();
+        for write_id in scan.writes {
+            let hir::Node::Expr(write_expr) = self.tcx.hir_node(write_id) else {
+                continue;
+            };
+            let lhs = match write_expr.kind {
+                hir::ExprKind::Assign(lhs, ..) | hir::ExprKind::AssignOp(_, lhs, ..) => lhs,
+                _ => continue,
+            };
+            let mut base = lhs;
+            while let hir::ExprKind::Unary(hir::UnOp::Deref, inner) = base.kind {
+                base = inner;
+            }
+            if let hir::ExprKind::Path(ref qpath) = base.kind
+                && let Res::Local(binding) = self.check.qpath_res(qpath, base.hir_id)
                 && binding == entry_key
             {
-                write_spans.push(base_expr.span);
+                entry_writes.push(write_id);
             }
         }
-        if write_spans.is_empty() {
+        if entry_writes.is_empty() {
             return true;
         }
+        if entry_writes.len() != 1 {
+            return false;
+        }
+        // the single write must be the complete final statement
         let hir::ExprKind::Block(blk, _) = body.value.kind else {
             return false;
         };
         let Some(last) = blk.stmts.last() else {
             return false;
         };
-        write_spans.iter().all(|span| last.span.contains(*span))
+        let hir::StmtKind::Semi(final_expr) = last.kind else {
+            return false;
+        };
+        final_expr.hir_id == entry_writes[0]
     }
 
     // The same immediate-chain shape for concrete hash maps: the Entry
@@ -20613,7 +20668,7 @@ let {mapped}: {output_text} = {value}
             return Ok(None);
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
-        if !self.program.types.concrete_hash_map(map_ty) {
+        if !self.program.types.hash_map(map_ty) {
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
