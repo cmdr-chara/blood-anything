@@ -1770,7 +1770,7 @@ impl<'tcx> Types<'tcx> {
             if block.stmts.is_empty() && matches!(tail.kind, hir::ExprKind::Match(..)) {
                 // Enum fieldwise derive: each arm clones the variant's
                 // fields in order and rebuilds the same variant.
-                if self.enum_clone_body_fieldwise(method, tail, binding, check) {
+                if self.enum_clone_body_fieldwise(tail, binding, check) {
                     return DerivedCloneSemantics::Fieldwise;
                 }
             }
@@ -1877,7 +1877,6 @@ impl<'tcx> Types<'tcx> {
 
     fn enum_clone_body_fieldwise(
         &self,
-        method: DefId,
         tail: &hir::Expr<'_>,
         binding: hir::HirId,
         check: &rustc_middle::ty::TypeckResults<'_>,

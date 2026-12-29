@@ -6602,43 +6602,10 @@ impl<'tcx> Program<'tcx> {
             ));
             associated_arguments.push(rendered);
         }
-        // The row binds the implementor's own parameters, so the forwarding
-        // body must be written in exactly those parameters: a body whose
-        // parameters merely coincide in position but differ in name from the
-        // impl's cannot reuse the impl method's bounds verbatim.
         let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-        let impl_params: HashMap<u32, String> = tcx
-            .generics_of(imp)
-            .own_params
-            .iter()
-            .filter_map(|param| match param.kind {
-                ty::GenericParamDefKind::Type { .. } if param.name != rustc_span::kw::SelfUpper => {
-                    Some((param.index, type_param_name(param.name, param.index)))
-                }
-                _ => None,
-            })
-            .collect();
-        for (imp_arg, actual) in self_ty
-            .walk()
-            .filter_map(|part| part.as_type())
-            .filter_map(|ty| match ty.kind() {
-                ty::Param(param) => Some(param),
-                _ => None,
-            })
-            .zip(
-                arg.walk()
-                    .filter_map(|part| part.as_type())
-                    .filter_map(|ty| match ty.kind() {
-                        ty::Param(param) => Some(param),
-                        _ => None,
-                    }),
-            )
-        {
-            let _ = (imp_arg, actual);
-        }
-        // Name agreement: every formal parameter appearing in the implementor
-        // type must render under the same Blood name as the impl parameter it
-        // is bound to, so the method bounds can be reused verbatim.
+        // The row is expressible only when the implementor type and the
+        // instantiation expose the same number of generic positions; the
+        // positional names below come from rustc's impl generics.
         let impl_order: Vec<u32> = self_ty
             .walk()
             .filter_map(|part| part.as_type())
@@ -9361,7 +9328,6 @@ fn derived_clone_row_renderable<'tcx>(
                 .skip_normalization();
             // The proof walks the same decision the renderer makes: inert
             // data needs no row, anything else must resolve recursively.
-            let clone_fn = tcx.lang_items().clone_fn()?;
             let inert = program.types.cloneable_data(field_ty)
                 && !program
                     .types
