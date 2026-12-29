@@ -265,32 +265,39 @@ class ZipGenericOracleTest(unittest.TestCase):
         self.assertIn("TODO drive_override", port)
         self.assertIn("TODO drive_tra", port)
 
-        # Current limit, pinned exactly: the drives emit the instantiation
-        # zip_paths<CountIt, CountIt, CountIt> but the IntoIterator witness
-        # demand for the user type never reaches the blanket synthesis (the
-        # requirement propagation covers only direct demands), so blood
-        # refuses the probe at load time. When the propagation is fixed this
-        # pin must flip to the bitwise assertions of the cargo oracle.
+        # End-to-end bitwise against the cargo oracle: the generic zip
+        # construction, instantiation witness rows and consumption must
+        # reproduce poll order, unequal lengths and panics exactly.
         self.assertNotIn("TODO zip_paths", port)
         self.assertIn("pub fn zip_paths<I:", port)
         self.assertIn("into_iter<J>(move j)", port)
-        probe = target / "probe_order.blood"
-        probe.write_text(
-            f'test "probe order" {{\n    assert baport.drive_order() == {oracle["drive_order"][1]}u64\n}}\n'
-        )
-        db = work / "db_order"
-        db.mkdir()
-        outcome = subprocess.run(
-            [blood, "--db", str(db), "test", "--engine", "native", probe.name],
-            capture_output=True, text=True, cwd=target, env=env,
-        )
-        counts = parse_counters(outcome.stdout + outcome.stderr)
-        for counter in COUNTERS:
-            self.assertIn(counter, counts, f"counter {counter} missing")
-        combined = outcome.stdout + outcome.stderr
-        self.assertIn("no impl of", combined)
-        self.assertIn("IntoIterator", combined)
-        self.assertEqual(counts.get("refused"), 1, counts)
+        for name, (kind, expected) in sorted(oracle.items()):
+            self.assertNotIn(f"TODO {name}", port, f"{name} stayed TODO")
+            probe = target / f"probe_{name}.blood"
+            probe.write_text(
+                f'test "probe {name}" {{\n    assert baport.{name}() == {expected}u64\n}}\n'
+            )
+            db = work / f"db_{name}"
+            db.mkdir()
+            outcome = subprocess.run(
+                [blood, "--db", str(db), "test", "--engine", "native", probe.name],
+                capture_output=True, text=True, cwd=target, env=env,
+            )
+            counts = parse_counters(outcome.stdout + outcome.stderr)
+            for counter in COUNTERS:
+                self.assertIn(counter, counts, f"{name}: counter {counter} missing")
+            if kind == "value":
+                self.assertEqual(
+                    counts,
+                    {"listed": counts["listed"], "picked": 1, "executed": 1, "passed": 1,
+                     "failed": 0, "skipped": 0, "refused": 0},
+                    f"{name}: counters {counts} in {outcome.stdout[-200:]}{outcome.stderr[-200:]}",
+                )
+                self.assertEqual(outcome.returncode, 0, f"{name}: {outcome.stdout[-200:]}{outcome.stderr[-200:]}")
+            else:
+                self.assertEqual(counts.get("executed"), 1, f"{name}: {counts}")
+                self.assertEqual(counts.get("passed"), 0, f"{name}: {counts}")
+                self.assertNotEqual(outcome.returncode, 0, f"{name}: expected panic, run succeeded")
 
 
 if __name__ == "__main__":
