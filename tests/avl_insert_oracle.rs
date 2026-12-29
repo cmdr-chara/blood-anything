@@ -54,5 +54,15 @@ pub fn insert_oracle() -> String {
         let mark = taken.as_ref().map(|n| n.value).unwrap_or(0);
         out.push_str(&format!("T{}={}:{};", step, mark, rows_of(&tmin)));
     }
+    // remove: present values in mixed order, absent values, repeated removal;
+    // result and complete rows after every operation
+    let mut tr = AVLTree::new();
+    for v in [8u32, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15] {
+        tr.insert(v);
+    }
+    for v in [1u32, 15, 8, 4, 4, 99, 12, 2, 14, 6, 10, 5, 7, 9, 11, 13, 3] {
+        let r = tr.remove(&v);
+        out.push_str(&format!("R{}={}:{};", v, r as u8, rows_of(&tr.root)));
+    }
     out
 }

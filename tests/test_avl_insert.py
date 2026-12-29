@@ -119,6 +119,20 @@ class AvlInsert(unittest.TestCase):
                 lines.append(f"    assert rows{key} == {literal}")
                 count = rows.count("u64),") // 2 if rows else 0
                 lines.append(f"    assert {tree}.length == {count}u64")
+        # remove: present and absent values, duplicates, full rows per step
+        lines.append("    let treeR = avl_tree__AVLTree_T__new<u32>()")
+        for v in [8, 4, 12, 2, 6, 10, 14, 1, 3, 5, 7, 9, 11, 13, 15]:
+            lines.append(f"    let ignoredR{v} = avl_tree__AVLTree_T__insert<u32>(mut treeR, move {v}u32)")
+        for key, result, rows in steps.get("R", []):
+            value = int(key[1:])
+            lines.append(
+                f"    let r{key} = avl_tree__AVLTree_T__remove<u32>(mut treeR, {value}u32)"
+            )
+            lines.append(f"    assert r{key} == {str(result).lower()}")
+            literal = "[" + rows + "]" if rows else "[]"
+            lines.append(
+                f"    assert baPackBranch<u32>(move treeR.root.clone()) == {literal}"
+            )
         # take_min drains in ascending order: value and full rows per step
         lines.append("    let rowsT: Vec<((u32, u64), u64)> = []")
         for v in [5, 3, 8, 2, 4, 7, 9]:
@@ -226,10 +240,20 @@ class AvlInsert(unittest.TestCase):
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        for name in ("avl_tree::nll_write", "avl_tree::nll_read"):
-            entry = items.get(name)
-            self.assertIsNotNone(entry, f"{name} must be listed")
-            self.assertIsNotNone(entry["todo"], f"{name} must be conservatively rejected")
+        # The wholesale reassignment followed immediately by the return is
+        # exactly the provable dominance shape: the restoration is dead on
+        # that path, so the translation is correct and must exist.
+        write = items.get("avl_tree::nll_write")
+        self.assertIsNotNone(write, "nll_write must be listed")
+        self.assertIsNone(
+            write["todo"],
+            "nll_write is the provable dominance shape and must translate",
+        )
+        # A read of the emptied place can never be proven: it must stay
+        # conservatively rejected.
+        read = items.get("avl_tree::nll_read")
+        self.assertIsNotNone(read, "nll_read must be listed")
+        self.assertIsNotNone(read["todo"], "nll_read must be conservatively rejected")
 
 
 if __name__ == "__main__":

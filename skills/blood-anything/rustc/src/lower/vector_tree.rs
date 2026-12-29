@@ -580,13 +580,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     return true;
                 }
-                self.box_copy_adjustment(base)
-                    && self
-                        .check
-                        .type_dependent_def_id(parent.hir_id)
-                        .is_some_and(|id| {
-                            self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
-                        })
+                self.check
+                    .type_dependent_def_id(parent.hir_id)
+                    .is_some_and(|id| {
+                        self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
+                    })
+                    && (self.box_copy_adjustment(base)
+                        || self.rows_represented_place(edge))
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _)
                 if matches!(parent.kind, E::AddrOf(_, _, target) if target.hir_id == edge.hir_id) =>

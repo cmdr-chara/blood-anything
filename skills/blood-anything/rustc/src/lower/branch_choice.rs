@@ -157,6 +157,116 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
     }
 
+    // Structural dominance proof for early exits in a writeback arm. A
+    // return is correct exactly when control reaches it only through a
+    // complete reassignment of the extracted place: the restoration is then
+    // dead on that path. The proof threads a covered flag through the
+    // statements of every block in order; match arms and branches inherit
+    // only the enclosing state, never a sibling's. Anything the walker does
+    // not understand is treated as uncovered.
+    fn reassigns_place(&self, expr: &Expr<'tcx>, root: hir::HirId) -> bool {
+        let E::Assign(target, _, _) = expr.kind else {
+            return false;
+        };
+        let inner = if let E::Unary(UnOp::Deref, inner) = target.kind {
+            inner
+        } else {
+            target
+        };
+        self.place_root(inner) == Some(root)
+    }
+
+    fn exits_uncovered_expr(&self, expr: &Expr<'tcx>, root: hir::HirId, covered: bool) -> bool {
+        match expr.kind {
+            E::Ret(..) | E::Break(..) => !covered,
+            E::Block(block, _) => self.exits_uncovered_block(block, root, covered),
+            E::If(cond, then, otherwise) => {
+                self.exits_uncovered_expr(cond, root, covered)
+                    || self.exits_uncovered_expr(then, root, covered)
+                    || otherwise.is_some_and(|alt| self.exits_uncovered_expr(alt, root, covered))
+            }
+            E::Match(scrutinee, arms, _) => {
+                if self.exits_uncovered_expr(scrutinee, root, covered) {
+                    return true;
+                }
+                arms.iter().any(|arm| self.exits_uncovered_expr(arm.body, root, covered))
+            }
+            E::Loop(block, _, _, _) => self.exits_uncovered_block(block, root, covered),
+            E::Call(_, args) => args.iter().any(|arg| self.exits_uncovered_expr(arg, root, covered)),
+            E::MethodCall(_, receiver, args, _) => {
+                self.exits_uncovered_expr(receiver, root, covered)
+                    || args.iter().any(|arg| self.exits_uncovered_expr(arg, root, covered))
+            }
+            E::Assign(target, value, _) => {
+                self.exits_uncovered_expr(value, root, covered)
+                    || self.exits_uncovered_expr(target, root, covered)
+            }
+            E::Unary(_, inner) | E::DropTemps(inner) | E::Use(inner, _) => {
+                self.exits_uncovered_expr(inner, root, covered)
+            }
+            E::Binary(_, left, right) => {
+                self.exits_uncovered_expr(left, root, covered)
+                    || self.exits_uncovered_expr(right, root, covered)
+            }
+            E::Struct(_, fields, rest) => {
+                fields.iter().any(|field| self.exits_uncovered_expr(field.expr, root, covered))
+                    || match rest {
+                        hir::StructTailExpr::None => false,
+                        _ => true,
+                    }
+            }
+            E::Tup(items) | E::Array(items) => {
+                items.iter().any(|item| self.exits_uncovered_expr(item, root, covered))
+            }
+            E::AddrOf(_, _, inner) => self.exits_uncovered_expr(inner, root, covered),
+            E::Index(base, index, _) => {
+                self.exits_uncovered_expr(base, root, covered)
+                    || self.exits_uncovered_expr(index, root, covered)
+            }
+            E::Field(base, _) => self.exits_uncovered_expr(base, root, covered),
+            E::Let(let_expr) => self.exits_uncovered_expr(let_expr.init, root, covered),
+            E::Closure(_) => {
+                // closure bodies execute later or never; an exit inside
+                // cannot leave this arm
+                false
+            }
+            _ => {
+                // literals, paths and constants carry no exits
+                matches!(expr.kind, E::Ret(..) | E::Break(..)) && !covered
+            }
+        }
+    }
+
+    fn exits_uncovered_block(&self, block: &'tcx hir::Block<'tcx>, root: hir::HirId, covered: bool) -> bool {
+        let mut covered = covered;
+        for stmt in block.stmts {
+            match stmt.kind {
+                hir::StmtKind::Let(local) => {
+                    if let Some(init) = local.init
+                        && self.exits_uncovered_expr(init, root, covered)
+                    {
+                        return true;
+                    }
+                }
+                hir::StmtKind::Semi(expr) | hir::StmtKind::Expr(expr) => {
+                    if self.exits_uncovered_expr(expr, root, covered) {
+                        return true;
+                    }
+                    if self.reassigns_place(expr, root) {
+                        covered = true;
+                    }
+                }
+                hir::StmtKind::Item(_) => {}
+            }
+        }
+        if let Some(tail) = block.expr {
+            if self.exits_uncovered_expr(tail, root, covered) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn scan_local_block(
         &self,
         key: hir::HirId,
@@ -395,7 +505,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         // emptied exactly as in Rust and the arms manage it explicitly.
         if writeback {
             let (_, closure_escape, early_exit) = self.scan_local_block(key, then_block);
-            if early_exit || closure_escape {
+            let root = self.place_root(init);
+            let uncovered = root.is_some_and(|root| self.exits_uncovered_block(then_block, root, false));
+            if (early_exit && uncovered) || closure_escape {
                 return Err("branch rows extraction with unproven exit".into());
             }
             // The original place is emptied for the whole arm and restored
@@ -408,8 +520,43 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 // Only the Some arm borrows the node: the None arm observes
                 // the empty rows exactly as Rust observes the none place,
                 // and reassigning it wholesale is the same shape in both.
-                let (root_uses, _, _) = self.scan_local_block(root, then_block);
-                if root_uses > 0 {
+                // Inside the Some arm a wholesale reassignment is the one
+                // access the dominance proof can cover; every read of the
+                // place root would observe the emptied rows and is rejected.
+                struct ReadScan<'r, 't> {
+                    check: &'r ty::TypeckResults<'t>,
+                    root: hir::HirId,
+                    reads: usize,
+                }
+                impl<'v, 'r> intravisit::Visitor<'v> for ReadScan<'r, 'v> {
+                    fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+                        if let E::Assign(target, value, _) = expr.kind {
+                            // the target place is written, not read: walk the
+                            // value normally but skip the target's root read
+                            intravisit::walk_expr(self, value);
+                            let inner = if let E::Unary(UnOp::Deref, inner) = target.kind {
+                                inner
+                            } else {
+                                target
+                            };
+                            if !matches!(inner.kind, E::Path(ref path)
+                                if self.check.qpath_res(path, inner.hir_id) == Res::Local(self.root))
+                            {
+                                intravisit::walk_expr(self, target);
+                            }
+                            return;
+                        }
+                        if let E::Path(ref path) = expr.kind
+                            && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.root)
+                        {
+                            self.reads += 1;
+                        }
+                        intravisit::walk_expr(self, expr);
+                    }
+                }
+                let mut scan = ReadScan { check: self.check.raw, root, reads: 0 };
+                intravisit::walk_block(&mut scan, then_block);
+                if scan.reads > 0 {
                     return Err("branch rows place accessed during extraction".into());
                 }
             }
