@@ -1019,7 +1019,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty.to_string(),
                 );
             }
-            return Err("generic trait operation".into());
+            return Err("generic trait operation projections".into());
         }
         let mut declarations = std::collections::HashSet::new();
         if !replacements
@@ -3695,7 +3695,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     site.iter().filter_map(|a| a.as_type()).map(|t| t.to_string()).collect::<Vec<_>>(),
                 );
             }
-            return Err("generic trait operation".into());
+            return Err("generic trait operation dispatch".into());
         }
         if sig.inputs().len() != args.len() + usize::from(payload.is_some()) {
             return Err("unsupported trait operation".into());

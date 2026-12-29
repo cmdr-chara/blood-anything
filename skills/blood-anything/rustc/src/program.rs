@@ -7193,7 +7193,7 @@ impl<'tcx> Program<'tcx> {
         }
         self.types.nested_projections.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
-        if (dispatch_only || matches!(&code, Err(reason) if reason == "generic trait operation"))
+        if (dispatch_only || matches!(&code, Err(reason) if matches!(reason.as_str(), "generic trait operation" | "generic trait operation dispatch" | "generic trait operation projections")))
             && lower.request.is_none()
             && !lower.fatal
             && let Some((operation, call)) = self.float_dispatch(key)
