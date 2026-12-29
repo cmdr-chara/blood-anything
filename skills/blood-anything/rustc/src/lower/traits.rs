@@ -1367,10 +1367,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Even an override that panics has the standard Zip return type.
             let method = self.check.type_dependent_def_id(e.hir_id)?;
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-            if output_args.type_at(0) != left_input
-                || iterator_method_overridden(self.tcx, env, method, left_input)
-            {
+            if output_args.type_at(0) != left_input {
                 return None;
+            }
+            if iterator_method_overridden(self.tcx, env, method, left_input) {
+                // A parameter receiver cannot resolve the impl in the
+                // definition; the obligation is verified on the concrete
+                // type at instantiation instead.
+                let ty::Param(param) = left_input.kind() else {
+                    return None;
+                };
+                self.default_reductions.insert((method, param.index));
             }
             // Iterators use the identity IntoIterator impl. An owned Vec
             // instead enters vec::IntoIter inside Zip; the translator already
@@ -1382,7 +1389,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && self.program.types.global_allocator(args)
                         && args.type_at(0) == item)
             });
-            if right != other_ty && !vec_backed {
+            let projected_iterator = matches!(other_ty.kind(), ty::Param(_))
+                && matches!(right.kind(), ty::Alias(_, alias)
+                    if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                        && alias.args.type_at(0) == other_ty);
+            if right != other_ty && !vec_backed && !projected_iterator {
                 return None;
             }
             // The random-access specialization changes both construction and
@@ -1406,7 +1417,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 output_args.type_at(0),
                 0,
             );
-            if !definite_default(left) && !definite_default(right) {
+            let deferred = |part: Ty<'tcx>| {
+                matches!(part.kind(), ty::Param(_))
+                    || matches!(part.kind(), ty::Alias(_, alias)
+                        if matches!(alias.args.type_at(0).kind(), ty::Param(_)))
+            };
+            // The default construction state is exact whenever at least one
+            // side is proven out of the random-access specialization: the
+            // specialized impl requires both. Parameters defer the question
+            // to instantiation validation, which refuses std cursors
+            // conservatively; a side that is neither provable nor deferred
+            // needs the other side proven.
+            let ok = |part: Ty<'tcx>| definite_default(part) || deferred(part);
+            if !definite_default(left) && !definite_default(right) && !(ok(left) && ok(right)) {
                 return None;
             }
             let other_value = self.direct_value(other).ok()?;
@@ -1417,7 +1440,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 other_value
             };
-            Some(other_value)
+            if projected_iterator && right != other_ty {
+                let ty::Param(param) = other_ty.kind() else { return None };
+                // The right iterator's zip-specialization and override state
+                // is verified on the concrete type at instantiation as well.
+                self.default_reductions.insert((method, param.index));
+                let owner = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)?;
+                let implementor = type_param_name(param.name, param.index);
+                let owner_name = trait_name(self.tcx, owner);
+                Some(format!("{owner_name}.into_iter<{implementor}>({other_value})"))
+            } else {
+                Some(other_value)
+            }
         } else {
             None
         };

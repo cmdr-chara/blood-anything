@@ -7017,7 +7017,11 @@ impl<'tcx> Program<'tcx> {
             let Some(iterator) = tcx.lang_items().iterator_trait() else {
                 return false;
             };
-            if !self.concrete_local_witness_supported(iterator, actual) {
+            // The Iterator row the blanket requires either is synthesized
+            // or comes from the user's own translated local implementation.
+            if !self.concrete_local_witness_supported(iterator, actual)
+                && self.concrete_local_witness(iterator, actual).is_none()
+            {
                 return false;
             }
             let Ok(implementor) = self.types.blood(actual) else {
@@ -7034,7 +7038,15 @@ impl<'tcx> Program<'tcx> {
                 {
                     self.types.blood(sig_tys.skip_binder().output()).ok()
                 } else {
-                    None
+                    // A plain user iterator: the identity blanket is still
+                    // the only candidate, and the item type is the Iterator
+                    // implementation's own associated type.
+                    tcx.associated_items(iterator)
+                        .in_definition_order()
+                        .find(|assoc| assoc.name().as_str() == "Item")
+                        .and_then(|assoc| implemented_type(tcx, actual, assoc.def_id))
+                        .filter(|ty| !ty.has_non_region_param())
+                        .and_then(|ty| self.types.blood(ty).ok())
                 }
             } else {
                 None
@@ -7337,7 +7349,20 @@ impl<'tcx> Program<'tcx> {
                                     let tcx = self.types.tcx;
                                     if tcx.def_kind(owner) == DefKind::AssocFn {
                                         let env = ty::TypingEnv::post_analysis(tcx, id.id);
-                                        crate::lower::iterator_method_overridden(tcx, env, owner, actual)
+                                        // The zip specialization in std requires both sides
+                                        // random-access; only core/std/alloc types can carry
+                                        // the sealed trait, so user types are always safe.
+                                        let tra_risk = tcx.item_name(owner).as_str() == "zip"
+                                            && actual.ty_adt_def().is_some_and(|def| {
+                                                matches!(
+                                                    tcx.crate_name(def.did().krate).as_str(),
+                                                    "core" | "std" | "alloc"
+                                                )
+                                            });
+                                        let overridden = crate::lower::iterator_method_overridden(
+                                            tcx, env, owner, actual,
+                                        );
+                                        tra_risk || overridden
                                             // Enumerated comparisons use the concrete cursor's
                                             // next and potentially an associated item comparison.
                                             // Check the complete impl even through forwarders.
@@ -13059,6 +13084,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if vec_iter_seen.insert(element.clone())
                     && let Some(row) = vec_iter_implementation(tcx, &name, element, &operations)
                 {
+                    // The row implements the nominal cursor type; declare it
+                    // even when no signature happened to reference it.
+                    program
+                        .types
+                        .witness_declarations
+                        .borrow_mut()
+                        .entry("BaVecIter".to_string())
+                        .or_insert_with(|| {
+                            "pub struct BaVecIter<T> { data: Vec<T>, pos: u64 }".into()
+                        });
                     definitions.push(row);
                 }
             }
