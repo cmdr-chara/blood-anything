@@ -6544,6 +6544,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned opaque local".into());
                                 }
+                                // A copy through a capture projection still
+                                // resolves to the virtual closure: the local
+                                // is second-class exactly like the capture it
+                                // copies, so it joins the closure table
+                                // instead of materialising a slot whose type
+                                // the machine cannot even name.
+                                if let MirShape::Closure(id, closure_args, captures) = &value.shape
+                                    && value.text.is_empty()
+                                {
+                                    self.closures.borrow_mut().insert(
+                                        dest.local,
+                                        (*id, *closure_args, captures.clone()),
+                                    );
+                                    continue;
+                                }
                                 if !matches!(value.shape, MirShape::MutSliceAddress { .. })
                                     && let Err(type_error) = self.machine_local_type(value.ty)
                                 {
@@ -10326,7 +10341,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_) => return Ok(None),
+                        Err(cause) => {
+                            if std::env::var("BA_TRACE_MIR").is_ok() {
+                                eprintln!(
+                                    "mir-machine-fail {}: {}",
+                                    self.tcx.def_path_str(id),
+                                    cause
+                                );
+                            }
+                            return Ok(None);
+                        }
                     }
                 }
             };
