@@ -340,6 +340,125 @@ assert remaining == {owner}u64
 }
 '''
 
+KEY_INSERT_ORACLE = r'''
+use serde_json::{json, value::Index, Value};
+
+fn main() {
+    let mut rows = Vec::new();
+    let input = r#"Value.Object(Map<str, Value> { map: [
+        ("a", Value.Bool(true)), ("é", Value.Bool(false))
+    ] })"#;
+    let object = json!({"a": true, "é": false});
+    for (mut value, source, key) in [
+        (Value::Null, "Value.Null", "new"),
+        (object.clone(), input, "a"),
+        (object.clone(), input, "é"),
+        (object.clone(), input, ""),
+        (object.clone(), input, "e\u{301}"),
+        (object, input, "🦀"),
+    ] {
+        let selected = key.index_or_insert(&mut value);
+        let score = selected.as_bool().map_or(0, |bit| if bit { 2 } else { 1 });
+        let map = value.as_object().unwrap();
+        let mut expected = format!("assert obj.map.len() == {}u64\n", map.len());
+        for (index, (stored, payload)) in map.iter().enumerate() {
+            let bit = payload.as_bool().map_or(0, |bit| if bit { 2 } else { 1 });
+            expected.push_str(&format!(r#"
+            assert obj.map[{index}].0 == "{stored}"
+            assert match obj.map[{index}].1 {{
+                .Bool {{ field0: bit }} => if bit {{ {bit}u64 == 2u64 }} else {{ {bit}u64 == 1u64 }},
+                .Null => {bit}u64 == 0u64,
+                _ => false
+            }}
+"#));
+        }
+        let body = format!(r#"
+let v: Value = {source}
+let pair: Vec<Value> = str_index_or_insert("{key}", mut v)
+assert pair.len() == 2
+let score: u64 = match pair[0] {{
+    .Bool {{ field0: bit }} => if bit {{ 2u64 }} else {{ 1u64 }},
+    .Null => 0u64,
+    _ => 99u64
+}}
+assert score == {score}u64
+match pair[1] {{
+    .Object {{ field0: obj }} => {{ {expected} }},
+    _ => {{ assert false }}
+}}
+"#);
+        rows.push(json!({"symbol": "str_index_or_insert", "kind": "state", "body": body}));
+    }
+    let mut value = json!(false);
+    let key = "x";
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = key.index_or_insert(&mut value);
+    })).is_err());
+    let body = r#"
+let v: Value = Value.Bool(false)
+let pair: Vec<Value> = str_index_or_insert("x", mut v)
+let _: u64 = pair.len()
+"#;
+    rows.push(json!({"symbol": "str_index_or_insert", "kind": "panic", "body": body}));
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
+
+INDEX_OR_INSERT_ORACLE = r'''
+use serde_json::{json, value::Index, Value};
+
+fn main() {
+    let mut rows = Vec::new();
+    for (mut value, input, index) in [
+        (json!([null,true,false]), "Value.Array([Value.Null, Value.Bool(true), Value.Bool(false)])", 1usize),
+        (json!([null,false]), "Value.Array([Value.Null, Value.Bool(false)])", 0),
+        (json!([[true]]), "Value.Array([Value.Array([Value.Bool(true)])])", 0),
+    ] {
+        let selected = match index.index_or_insert(&mut value) {
+            Value::Bool(true) => 3,
+            Value::Bool(false) => 2,
+            Value::Array(a) => 10 + a.len(),
+            Value::Null => 1,
+            _ => unreachable!(),
+        };
+        let owner = if let Value::Array(items) = value { items.len() } else { 7 };
+        let body = format!(r#"
+let v: Value = {input}
+let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+assert pair.len() == 2u64
+let original: u64 = match pair[1] {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
+assert original == {owner}u64
+let score: u64 = match pair[0] {{
+    .Bool {{ field0: bit }} => if bit {{ 3u64 }} else {{ 2u64 }},
+    .Array {{ field0: nested }} => 10u64 + nested.len(),
+    .Null => 1u64,
+    _ => 99u64
+}}
+assert score == {selected}u64
+"#);
+        rows.push(json!({"symbol": "usize_index_or_insert", "kind": "state", "body": body}));
+    }
+    for (mut value, input, index) in [
+        (json!(true), "Value.Bool(true)", 0usize),
+        (json!([false]), "Value.Array([Value.Bool(false)])", 1usize),
+        (json!([]), "Value.Array([])", usize::MAX),
+    ] {
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = index.index_or_insert(&mut value);
+        })).is_err());
+        let body = format!(r#"
+let v: Value = {input}
+let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+let _: u64 = pair.len()
+"#);
+        rows.push(json!({"symbol": "usize_index_or_insert", "kind": "panic", "body": body}));
+    }
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
@@ -419,6 +538,31 @@ class JsonNumberCoverage(unittest.TestCase):
         body = report["bodies"][symbol]
         self.assertEqual(len(body["comparisons"]), 7)
         self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+
+    def test_keyed_insert_loan(self):
+        for symbol in ["str_index_or_insert", "alloc__string__String_index_or_insert"]:
+            source = KEY_INSERT_ORACLE
+            if symbol != "str_index_or_insert":
+                source = source.replace("key.index_or_insert", "key.to_owned().index_or_insert")
+                source = source.replace("str_index_or_insert", symbol)
+            with self.subTest(symbol=symbol), tempfile.TemporaryDirectory() as tmp:
+                rows, report = self.coverage(Path(tmp), source, symbol)
+                self.assertEqual(len(rows), 7)
+                body = report["bodies"][symbol]
+                self.assertEqual(len(body["comparisons"]), 7)
+                self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+
+    def test_index_or_insert_required_loan(self):
+        symbol = "usize_index_or_insert"
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), INDEX_OR_INSERT_ORACLE, symbol)
+        self.assertEqual(len(rows), 6)
+        body = report["bodies"][symbol]
+        self.assertEqual(len(body["comparisons"]), 6)
+        self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+        kinds = [comparison["kind"] for comparison in body["comparisons"].values()]
+        self.assertEqual(kinds.count("panic"), 3)
+        self.assertEqual(kinds.count("state"), 3)
 
     def test_unicode_escape_coverage(self):
         symbol = "read__StrRead__a__decode_hex_escape"

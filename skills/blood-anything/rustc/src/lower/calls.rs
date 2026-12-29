@@ -9694,7 +9694,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         if can_inline
             && let Some(code) =
-                self.inline_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
+                self.inline_mir_call(target, types, e, &args.iter().collect::<Vec<_>>(), false)?
         {
             return Ok(code);
         }
@@ -9894,7 +9894,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        let key = self.call_key(target, types)?;
+        let key = match self.call_key(target, types) {
+            Ok(key) => key,
+            // An unavailable Blood witness can still have a concrete Rust
+            // implementation. Re-prove the call from its acyclic MIR on
+            // a by-value input with no destructor or borrowed storage.
+            Err(error) if target.is_local() && error == "unresolved trait argument" => {
+                if let [arg] = args
+                    && let input = self.check.expr_ty_adjusted(arg)
+                    && let ty::Adt(def, params) = input.kind()
+                    && def.is_struct()
+                    && self.check.expr_adjustments(arg).is_empty()
+                    && !self.program.types.borrowed(self.check.expr_ty(site))
+                    && def.all_fields().all(|field| {
+                        let ty = self.tcx.type_of(field.did).instantiate(self.tcx, params).skip_normalization();
+                        ty.is_integral() || ty.is_floating_point() || ty.is_bool() || ty.is_phantom_data()
+                    })
+                    && !self.program.types.borrowed(input)
+                    && !input.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                    && let Some(code) = self.inline_mir_call(target, types, site, args, true)?
+                {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if key.is_original()
             && self.program.functions.get(&key).is_some_and(|f| !f.loan_operations.is_empty())
             && let Some(result) = self.loan_writeback(site, key, types, args)
@@ -14628,11 +14653,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_instantiated(key, &[receiver], None, Some(site), None, Some((expr.hir_id, expr.span)))
     }
 
-    pub(super) fn mutable_loan_receiver(
+    pub(super) fn mutable_loan_receiver_parts(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
-    ) -> Result<Option<(String, String, String, Option<String>)>, String> {
+    ) -> Result<Option<(String, String, String, Option<String>, Vec<String>)>, String> {
         if !matches!(
             self.check.expr_ty(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
@@ -14644,7 +14669,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let name = self.unique_local(format!("baField{}", receiver.hir_id.local_id.as_u32()));
             let value = self.reference_field_call(receiver, base)?;
-            return Ok(Some((name, value, String::new(), None)));
+            return Ok(Some((name, value, String::new(), None, Vec::new())));
         }
         let mut extraction = receiver;
         let mut unwrapped = false;
@@ -14720,11 +14745,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             self.loan_writeback_place(&owner_place, &loan, &loan_name, extraction, &mut setup)?
         };
+        Ok(Some((loan_name, extraction_code, writeback, direct_place, setup)))
+    }
+
+    pub(super) fn mutable_loan_receiver(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<(String, String, String, Option<String>)>, String> {
+        let Some((name, extraction, writeback, direct, setup)) =
+            self.mutable_loan_receiver_parts(receiver, args)?
+        else {
+            return Ok(None);
+        };
         // Only a match arm currently has a slot for the captured position.
         if !setup.is_empty() {
             return Err("indexed loan requires direct match".into());
         }
-        Ok(Some((loan_name, extraction_code, writeback, direct_place)))
+        Ok(Some((name, extraction, writeback, direct)))
     }
 
     // Extending a Vec with a borrowed associated slice copies its elements
@@ -17981,7 +18019,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if target.is_local()
                 && all.len() == 2
                 && self.inline_dynamic_argument(target, all[1])
-                && let Some(code) = self.inline_mir_call(target, types, e, &all)?
+                && let Some(code) = self.inline_mir_call(target, types, e, &all, false)?
             {
                 return Ok(code);
             }

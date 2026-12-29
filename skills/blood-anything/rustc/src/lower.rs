@@ -6997,7 +6997,8 @@ let {pair} = {value}[{at}].clone()
 }}, _ => () }} }}"
                 )
             }
-            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, param, field) => {
+            crate::program::LoanProjectionKind::EnumVariantKeyed(variant, _, param, field)
+            | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(variant, _, param, field, ..) => {
                 let argument = self.loan_index_argument(head, *param, true)?;
                 let key = self.unique_local("baLoanKey".into());
                 let map = self.unique_local("baLoanMap".into());
@@ -7062,15 +7063,20 @@ let {pair} = {value}[{at}].clone()
     // A local copy-out loan must write back before the owner becomes
     // observable. Only accept a direct parameter with no later reads or
     // writes. In a nested block a loop could return to an earlier use.
-    fn optional_field_alias(
+    fn copy_out_loan_alias(
         &mut self,
         init: &'tcx Expr<'tcx>,
         key: hir::HirId,
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
         let (owner, direct) = if let Some((loan, owner)) = self.loan_source(init) {
-            if !matches!(loan.kind, crate::program::LoanProjectionKind::OptionalField(_))
-                || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
+            if !matches!(
+                loan.kind,
+                crate::program::LoanProjectionKind::OptionalField(_)
+                    | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(..)
+                    | crate::program::LoanProjectionKind::EnumVariantIndexed(..)
+                    | crate::program::LoanProjectionKind::EnumVariantKeyed(_, None, ..)
+            ) || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
             {
                 return Ok(false);
             }
@@ -7138,9 +7144,12 @@ let {pair} = {value}[{at}].clone()
             let writeback = format!("{base}.{field} = .Some({name}[0].clone())");
             (name, value, writeback)
         } else {
-            let Some((name, value, writeback, _)) = self.mutable_loan_receiver(init, &[])? else {
+            let Some((name, value, writeback, _, setup)) =
+                self.mutable_loan_receiver_parts(init, &[])?
+            else {
                 return Ok(false);
             };
+            lines.extend(setup);
             (name, value, writeback)
         };
         lines.push(format!("let {name} = {value}"));
@@ -11872,7 +11881,7 @@ let {pair} = {value}[{at}].clone()
                             if mode == hir::BindingMode::NONE
                                 && (self.try_slice_alias(init, key, &mut lines)?
                                     || self.indexed_loan_alias(init, key, &mut lines)?
-                                    || self.optional_field_alias(init, key, &mut lines)?)
+                                    || self.copy_out_loan_alias(init, key, &mut lines)?)
                             {
                                 continue;
                             }
@@ -12553,16 +12562,26 @@ let {pair} = {value}[{at}].clone()
             }
             crate::program::LoanProjectionKind::EnumVariantIndexed(variant, index_id, _) => {
                 let payload_ty = self.ty(loan.payload)?;
-                let option = format!("Option<Vec<{payload_ty}>>");
                 let index_expr = match self.tcx.hir_node(*index_id) {
                     hir::Node::Expr(expr) => expr,
                     _ => return Err("loan index expression".into()),
                 };
                 let index = self.expr(index_expr)?;
                 let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
-                Ok(block(&[format!(
-                    "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
-                )]))
+                let optional = normalized_signature(self.tcx, self.key).is_ok_and(|sig| {
+                    matches!(sig.output().kind(), ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+                });
+                if optional {
+                    let option = format!("Option<Vec<{payload_ty}>>");
+                    Ok(block(&[format!(
+                        "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                    )]))
+                } else {
+                    Ok(block(&[format!(
+                        "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ [(baLoanVec[{idx_local}]).clone(), ({owner}).clone()] }} else {{ assert false }} }}, _ => {{ assert false }} }}"
+                    )]))
+                }
             }
             crate::program::LoanProjectionKind::EnumVariantKeyed(_, None, ..) => {
                 let body = self.tcx.hir_body_owned_by(self.key.id.expect_local());
@@ -12594,6 +12613,71 @@ let {pair} = {value}[{at}].clone()
     }} else {{ {option}.None }}
 }}, _ => {option}.None }}"
                 )]))
+            }
+            crate::program::LoanProjectionKind::EnumVariantKeyedInsert(variant, key_id, _, field, default_id, premutation) => {
+                let payload_ty = self.ty(loan.payload)?;
+                let hir::Node::Expr(key_expr) = self.tcx.hir_node(*key_id) else {
+                    return Err("loan key expression".into());
+                };
+                let hir::Node::Expr(default_expr) = self.tcx.hir_node(*default_id) else {
+                    return Err("loan default expression".into());
+                };
+                // Rust evaluates the probe key inside the entry call before
+                // the or_insert argument, so bind them in that order.
+                let argument = self.expr(key_expr)?;
+                let default = self.expr(default_expr)?;
+                let key = self.unique_local("baLoanKey".into());
+                let map = self.unique_local("baLoanMap".into());
+                let copy = self.unique_local("baLoanCopy".into());
+                let at = self.unique_local("baLoanPosition".into());
+                let default_local = self.unique_local("baLoanDefault".into());
+                let ins = self.unique_local("baLoanInsert".into());
+                let shift = self.unique_local("baLoanShift".into());
+                let pairs = field.as_ref().map_or_else(|| map.clone(), |name| format!("{map}.{name}"));
+                let probe = Self::loan_tree_probe(&pairs, &at, &key);
+                let rebuild = field.as_ref().map_or_else(
+                    || format!(".{variant}(move {ins})"),
+                    |name| format!(
+                        "{{ let {copy} = ({map}).clone(); {copy}.{name} = move {ins}; .{variant}({copy}) }}"
+                    ),
+                );
+                let mut lines = Vec::new();
+                if let Some((pre_variant, replacement_id)) = premutation {
+                    let hir::Node::Expr(replacement_expr) = self.tcx.hir_node(*replacement_id) else {
+                        return Err("loan premutation replacement".into());
+                    };
+                    let replacement = self.expr(replacement_expr)?;
+                    // Run the re-varianting on the owned copy exactly where
+                    // Rust runs it on the borrowed owner: before the probe.
+                    lines.push(format!(
+                        "match {owner} {{ .{pre_variant} => {{ {owner} = {replacement} }}, _ => () }}"
+                    ));
+                }
+                // On a miss, insert the default into the owner snapshot at
+                // the sorted position. The ordinary keyed writeback can then
+                // rely on the key being present, while slot zero loans the
+                // inserted default itself.
+                lines.push(format!(
+                    "match {owner} {{ .{variant} {{ field0: {map} }} => {{
+    let {key} = {argument}
+    let {default_local}: {payload_ty} = {default}
+    {probe}
+    if {at} < {pairs}.len() && {pairs}[{at}].0 == {key} {{
+        [({pairs}[{at}].1).clone(), ({owner}).clone()]
+    }} else {{
+        let {ins} = ({pairs}).clone()
+        {ins}.push((({key}).clone(), ({default_local}).clone()))
+        let {shift}: u64 = {ins}.len() - 1
+        while {shift} > {at} {{
+            {ins}[{shift}] = ({ins}[{shift} - 1]).clone()
+            {shift} = {shift} - 1
+        }}
+        {ins}[{at}] = (({key}).clone(), ({default_local}).clone())
+        [({default_local}).clone(), {rebuild}]
+    }}
+}}, _ => {{ assert false }} }}"
+                ));
+                Ok(block(&lines))
             }
             crate::program::LoanProjectionKind::OptionalField(field) => {
                 Ok(block(&[format!(
@@ -17163,7 +17247,8 @@ let {pair} = {value}[{at}].clone()
                 if let Some((loan, _, _, _)) = &loan_match
                     && matches!(loan.kind, crate::program::LoanProjectionKind::MapValue(_)
                         | crate::program::LoanProjectionKind::EnumVariantIndexed(..)
-                        | crate::program::LoanProjectionKind::EnumVariantKeyed(..))
+                        | crate::program::LoanProjectionKind::EnumVariantKeyed(..)
+                        | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(..))
                     && arms.iter().any(|arm| {
                         arm.guard.is_some()
                             || !(matches!(arm.pat.kind, PatKind::Wild)
@@ -18397,6 +18482,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, '_, 'tcx> {
                 && let Some((loan, owner)) = self.lower.loan_source(call)
                 && owner.hir_id == e.hir_id
                 && matches!(loan.kind, crate::program::LoanProjectionKind::EnumVariantKeyed(..)
+                    | crate::program::LoanProjectionKind::EnumVariantKeyedInsert(..)
                     | crate::program::LoanProjectionKind::EnumVariantIndexed(..))
             {
                 return;

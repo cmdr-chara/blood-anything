@@ -1114,13 +1114,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             {
                 let inner = self.instantiate_ty(field.ty(self.tcx(), args).skip_norm_wip());
                 let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                if let Some(width) = self.lower.scalar_width(inner)
-                    && let Ok(layout) = self.tcx().layout_of(env.as_query_input(ty))
+                if let Ok(layout) = self.tcx().layout_of(env.as_query_input(ty))
+                    && let Ok(inner_layout) = self.tcx().layout_of(env.as_query_input(inner))
                     && layout.fields.offset(0) == Size::ZERO
-                    && layout.size == Size::from_bits(width)
+                    && layout.size == inner_layout.size
+                    && layout.size.bits() != 0
                     && let Some(bits) = value.try_to_bits(layout.size)
                 {
-                    let payload = self.scalar_const_value(inner, bits)?;
+                    let payload = if self.lower.scalar_width(inner).is_some() {
+                        self.scalar_const_value(inner, bits)?
+                    } else {
+                        self.const_value(value, inner)?
+                    };
                     let name = self.lower.ty(ty)?;
                     let types = &self.lower.program.types;
                     if types.name(def.did()).as_ref() != Ok(&name)
@@ -3468,6 +3473,13 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             let Ok(rendered) = self.lower.program.types.signature_type(*actual) else {
                 return Ok(None);
             };
+            // Match the HIR suffix for shared string arguments. Blood
+            // renders both String and &str as str in the ABI.
+            let rendered = if crate::types::shared_str(*actual) {
+                format!("{actual}")
+            } else {
+                rendered
+            };
             suffix.push_str(&format!("_{rendered}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"));
         }
         let base_name = if self.tcx().is_lang_item(owner, LangItem::Clone) && method_name == "clone" {
@@ -5029,19 +5041,29 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     value
                 } else {
                     let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
-                    // A resolved Fn* method can be a closure. Its signature
-                    // lives in the closure args and is invalid for fn_sig.
-                    if !matches!(self.tcx().def_kind(resolved),
+                    // FnOnce passes its arguments as a tuple. For a
+                    // capture-free nullary closure the receiver is the
+                    // only MIR input. A closure has no ordinary fn_sig.
+                    let mut inputs = inputs;
+                    if self.depth >= 7 || !self.tcx().is_mir_available(resolved) {
+                        return Err("mir call depth or missing body".into());
+                    }
+                    if self.tcx().def_kind(resolved) == hir::def::DefKind::Closure {
+                        let [receiver, tuple] = inputs.as_slice() else {
+                            return Err("mir closure ABI".into());
+                        };
+                        if !tuple.ty.is_unit()
+                            || !matches!(receiver.ty.kind(), ty::Closure(id, args)
+                                if *id == resolved && args.as_closure().upvar_tys().is_empty())
+                            || self.tcx().optimized_mir(resolved).arg_count != 1
+                        {
+                            return Err("mir captured or non-nullary closure".into());
+                        }
+                        inputs.pop();
+                    } else if !matches!(self.tcx().def_kind(resolved),
                         hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
-                        || !self.tcx().is_mir_available(resolved)
                         || self.tcx().intrinsic(resolved).is_some()
-                        || self
-                            .tcx()
-                            .fn_sig(resolved)
-                            .skip_binder()
-                            .safety()
-                            .is_unsafe()
-                        || self.depth >= 7
+                        || self.tcx().fn_sig(resolved).skip_binder().safety().is_unsafe()
                     {
                         return Err(format!("mir call {}", self.tcx().def_path_str(resolved)));
                     }
@@ -9928,7 +9950,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if id.is_local() {
             return Ok(None);
         }
-        self.inline_mir_call(id, args, e, hir_args)
+        self.inline_mir_call(id, args, e, hir_args, false)
     }
 
     // An immediate Some binding can keep the view into a shared local
@@ -10099,6 +10121,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
         e: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
+        allow_local_structured: bool,
     ) -> Result<Option<String>, String> {
         if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
@@ -10355,7 +10378,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.borrowed_option_getter = prior;
         let result = match structured_result {
                 Err(_) if getter.is_some() => return Ok(None),
-                Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
+                Ok(result) if id.is_local() && !allow_local_structured
+                    && !matches!(result.shape, MirShape::LocalTail(_)) => {
                     return Ok(None);
                 }
                 Err(_) if id.is_local() => return Ok(None),

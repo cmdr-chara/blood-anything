@@ -9,6 +9,7 @@ use hir::{
     def_id::DefId,
 };
 use rustc_abi::Size;
+use rustc_middle::ty::adjustment::Adjust;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod variant_output;
+mod variant_loan;
 mod initial_record;
 use variant_output::VariantOutput;
 mod virtual_input;
@@ -130,6 +132,10 @@ pub enum LoanProjectionKind {
     // A direct lookup has a key expression. A forwarder returns the
     // callee's loan unchanged. The final field identifies a map wrapper.
     EnumVariantKeyed(String, Option<hir::HirId>, usize, Option<String>),
+    // A probe-or-insert keyed loan. The expression ids are the probe key
+    // and the inserted default; the last component is an inert owner
+    // re-varianting performed before the probe.
+    EnumVariantKeyedInsert(String, hir::HirId, usize, Option<String>, hir::HirId, Option<(String, hir::HirId)>),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
     Indexed(hir::HirId),
@@ -3982,6 +3988,14 @@ fn loan_projection<'tcx>(
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
+    if matches!(*output.kind(), ty::Ref(_, payload, hir::Mutability::Mut) if payload == owner)
+        && body.params.len() == 2
+        && owner.ty_adt_def().is_some_and(|def| def.is_enum())
+        && !sig.inputs_and_output.iter().any(|ty| ty.has_non_region_param())
+        && let Some(kind) = variant_loan::insertion(types, check, body, root, owner)
+    {
+        return Some(LoanProjection { input: input_index, payload: owner, kind });
+    }
     if let Some((lookup, pair)) = map_value_loan(types, check, body, root, output) {
         return Some(LoanProjection {
             input: input_index,
@@ -4113,7 +4127,15 @@ fn loan_projection<'tcx>(
         });
     }
     let tail = direct_tail(body.value)?;
-    if !optional {
+    if !matches!(tail.kind, hir::ExprKind::Match(..)) {
+        if payload == owner && body.params.len() == 2
+            && let Some(kind) = forwarded_keyed_loan(types, check, body, tail, input_index, owner)
+        {
+            return Some(LoanProjection { input: input_index, payload, kind });
+        }
+        if optional {
+            return None;
+        }
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
             && check.expr_ty(base).peel_refs() == owner
@@ -4138,11 +4160,7 @@ fn loan_projection<'tcx>(
         });
     }
     let hir::ExprKind::Match(scrutinee, arms, source) = tail.kind else {
-        if payload != owner || body.params.len() != 2 {
-            return None;
-        }
-        let kind = forwarded_keyed_loan(types, check, body, tail, input_index, owner)?;
-        return Some(LoanProjection { input: input_index, payload, kind });
+        return None;
     };
     if !matches!(source, hir::MatchSource::Normal | hir::MatchSource::Postfix) || arms.len() != 2 {
         return None;
@@ -4168,9 +4186,12 @@ fn loan_projection<'tcx>(
         if arm.guard.is_some() {
             return None;
         }
-        if matches!(arm.pat.kind, PatKind::Wild) && loan_option_none(tcx, check, arm.body) {
+        if matches!(arm.pat.kind, PatKind::Wild)
+            && (loan_option_none(tcx, check, arm.body)
+                || (!optional && variant_loan::inert_panic(types, check, arm.body, key.id)))
+        {
             none = true;
-        } else if let Some((name, _)) = loan_some_binding(tcx, check, arm) {
+        } else if optional && let Some((name, _)) = loan_some_binding(tcx, check, arm) {
             if none {
                 return None;
             }
@@ -4180,7 +4201,7 @@ fn loan_projection<'tcx>(
         } else if payload == owner
             && body.params.len() == 2
             && let Some(kind) =
-                loan_indexed_variant_binding(tcx, types, check, arm, owner, body)
+                loan_indexed_variant_binding(tcx, types, check, arm, owner, body, optional)
         {
             if none || variant.is_some() {
                 return None;
@@ -4224,6 +4245,7 @@ fn loan_indexed_variant_binding<'tcx>(
     arm: &hir::Arm<'tcx>,
     owner: Ty<'tcx>,
     fn_body: &hir::Body<'tcx>,
+    optional: bool,
 ) -> Option<LoanProjectionKind> {
     if arm.guard.is_some() {
         return None;
@@ -4252,6 +4274,41 @@ fn loan_indexed_variant_binding<'tcx>(
     while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
         body = inner;
     }
+    if !optional {
+        if types.handwritten_clone_data(owner) {
+            return None;
+        }
+        if let hir::ExprKind::Block(block, _) = body.kind {
+            // Only drop inert length reads of the exact borrowed vector.
+            for stmt in block.stmts {
+                let hir::StmtKind::Let(local) = stmt.kind else { return None };
+                let init = local.init?;
+                let hir::ExprKind::MethodCall(_, receiver, [], _) = init.kind else { return None };
+                let method = check.type_dependent_def_id(init.hir_id)?;
+                let imp = tcx.impl_of_assoc(method)?;
+                let target = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                if local.els.is_some() || loan_path_local(check, receiver) != Some(key)
+                    || tcx.trait_of_assoc(method).is_some()
+                    || !target.ty_adt_def().is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+                    || tcx.item_name(method).as_str() != "len"
+                {
+                    return None;
+                }
+            }
+            body = block.expr?;
+        }
+        let hir::ExprKind::MethodCall(_, lookup, [fallback], _) = body.kind else { return None };
+        let method = check.type_dependent_def_id(body.hir_id)?;
+        let hir::ExprKind::Closure(closure) = fallback.kind else { return None };
+        if !types.is_option_method(method)
+            || check.expr_ty(fallback).needs_drop(tcx, ty::TypingEnv::post_analysis(tcx, closure.def_id))
+            || tcx.item_name(method).as_str() != "unwrap_or_else"
+            || !variant_loan::inert_panic(types, check, tcx.hir_body(closure.body).value, closure.def_id.to_def_id())
+        {
+            return None;
+        }
+        body = lookup;
+    }
     let hir::ExprKind::MethodCall(_, receiver, [index], _) = body.kind else {
         return None;
     };
@@ -4270,7 +4327,7 @@ fn loan_indexed_variant_binding<'tcx>(
     {
         return Some(LoanProjectionKind::EnumVariantIndexed(variant, index.hir_id, param));
     }
-    if !check.expr_ty(index).peel_refs().is_str()
+    if !optional || !check.expr_ty(index).peel_refs().is_str()
         || adjusted_deref(check, receiver) || adjusted_deref(check, index)
     {
         return None;
@@ -4337,8 +4394,26 @@ fn forwarded_keyed_loan<'tcx>(
     let instance = ty::Instance::try_resolve(tcx, env, id, args).ok()??;
     let id = instance.def_id();
     let callee = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
-    if !matches!(direct_tail(callee.value)?.kind, hir::ExprKind::Match(..))
-        || !check.expr_adjustments(tail).is_empty()
+    // A direct keyed lookup has no statements; the insertion shape may have
+    // its proven inert owner replacement before the same match tail. The
+    // projection call below validates those statements: here the match tail
+    // only proves that this callee is not itself a forwarder, so projection
+    // recursion cannot cycle.
+    let hir::ExprKind::Block(block, _) = callee.value.kind else {
+        return None;
+    };
+    let callee_tail = block.expr;
+    // The result of a non-optional mutable-reference forward is often an
+    // implicit builtin reborrow (`*&mut T` spelled by rustc's adjustments).
+    // That reborrow is the same loan; any other adjustment can change the
+    // value and rejects the composition.
+    let adjustments = check.expr_adjustments(tail);
+    let transparent_result = adjustments.is_empty()
+        || matches!(adjustments, [deref, borrow]
+            if matches!(deref.kind, Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin))
+                && matches!(borrow.kind, Adjust::Borrow(_)));
+    if !callee_tail.is_some_and(|tail| matches!(tail.kind, hir::ExprKind::Match(..)))
+        || !transparent_result
         || actual.iter().any(|arg| adjusted_deref(check, arg))
     {
         return None;
@@ -4346,8 +4421,12 @@ fn forwarded_keyed_loan<'tcx>(
     let sig = tcx.fn_sig(id).instantiate(tcx, instance.args).skip_binder();
     let key = Key { id, args: None, array_views: 0 };
     let loan = loan_projection(tcx, types, key, sig)?;
-    let LoanProjectionKind::EnumVariantKeyed(variant, Some(_), param, field) = loan.kind else {
-        return None;
+    let (variant, param, field) = match loan.kind {
+        LoanProjectionKind::EnumVariantKeyed(variant, Some(_), param, field)
+        | LoanProjectionKind::EnumVariantKeyedInsert(variant, _, param, field, ..) => {
+            (variant, param, field)
+        }
+        _ => return None,
     };
     let value = actual[loan.input];
     if loan.payload != owner || loan_param_position(check, value, body)? != input {
@@ -8816,6 +8895,7 @@ impl<'tcx> Program<'tcx> {
                     LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
                         | LoanProjectionKind::EnumVariantIndexed(..)
                         | LoanProjectionKind::EnumVariantKeyed(..)
+                        | LoanProjectionKind::EnumVariantKeyedInsert(..)
                         | LoanProjectionKind::OptionalField(_)
                 )
             })

@@ -2904,19 +2904,23 @@ pub fn external(_: std::slice::ArrayWindows<'_, u8, 2>) {}
 pub fn effect<const N: u64>(out: &mut u32) -> i64 {
     N.try_into().expect({ *out = 4; "over" })
 }
+pub fn effect_probe(mut x: u32) -> u32 {
+    let value = effect::<7>(&mut x);
+    x ^ value as u32
+}
 pub fn affine<const N: usize>(a: [String; N]) -> usize { a[0].len() }
 pub fn refs<const N: usize>(a: [&u32; N]) -> u32 { *a[0] }
 """)
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["concrete", "array_probe"])
-        self.assertEqual(report["verified_samples"], 64)
+        self.assertCountEqual(report["verified_symbols"], ["concrete", "array_probe", "effect_probe"])
+        self.assertEqual(report["verified_samples"], 96)
         for name in ("storage", "mutate", "affine"):
             self.assertIsNone(items[name]["todo"], name)
         self.assertEqual(items["refs"]["todo"], "borrowed symbolic array element")
         self.assertIn("unsupported const parameter type", items["wide"]["todo"])
         self.assertIn("external const generic", items["external"]["todo"])
-        self.assertIn("expect", items["effect"]["todo"])
+        self.assertIsNone(items["effect"]["todo"])
         self.assertEqual(items["pass"]["mut_params"], [0])
         (port / "generic_test.blood").write_text("""namespace baport
 struct Off {}
@@ -2927,6 +2931,9 @@ test "mixed const parameters" {
     assert forward<BaConst_bool_true, BaConst_i16_neg5>(1) == 4294967292
     assert forward<Off, BaConst_i16_neg5>(1) == 0
     assert checked<High>() == 9223372036854775807
+    let output = 0u32
+    assert effect<High>(mut output) == 9223372036854775807
+    assert output == 4
     assert code<BaConst_char_955>() == 955
     assert select<u32, BaConst_usize_2, BaConst_char_955>(move 5, move 6) == 5
     assert relay<u32>(move 8, move 9) == 8
@@ -2944,10 +2951,14 @@ test "mixed const parameters" {
 struct TooLarge {}
 impl BaConst_u64 for TooLarge { fn value() -> u64 { 9223372036854775808 } }
 test "checked conversion overflows" { let ignored = checked<TooLarge>() }
+test "effectful conversion overflows" {
+    let output = 0u32
+    let ignored = effect<TooLarge>(mut output)
+}
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("passed=0 failed=1", result.stdout + result.stderr)
+        self.assertIn("executed=2 passed=0 failed=2", result.stdout + result.stderr)
 
     def test_specialized_defaults_propagate_mutation(self):
         source = self.root / "defaults.rs"

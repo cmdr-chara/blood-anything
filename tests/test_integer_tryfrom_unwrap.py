@@ -250,7 +250,7 @@ test "negative try_into overflow" {
             rust = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(rust.returncode, 0, rust.stdout + rust.stderr)
 
-    def test_effectful_expect_and_wide_integer_conversion_stay_todo(self):
+    def test_expect_evaluates_message_once_and_wide_conversions_stay_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "negative.rs"
@@ -259,13 +259,18 @@ test "negative try_into overflow" {
 pub fn expect_conversion(x: u32, y: &mut u32) -> i32 {
     i32::try_from(x).expect({ *y += 1; "small" })
 }
+pub fn probe(x: u32) -> u32 {
+    let mut count = 0;
+    let n = expect_conversion(x & 0x7fff_ffff, &mut count);
+    (n as u32) ^ count
+}
 pub fn wide(x: u128) -> u64 { u64::try_from(x).unwrap() }
 pub fn wide_into(x: u128) -> u64 { x.try_into().unwrap() }
 """)
-            report = self.translate(source, port)
+            report = self.translate(source, port, "--verify", "--edges")
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            self.assertEqual(
-                todos["expect_conversion"], "method std::result::Result::<T, E>::expect"
-            )
+            self.assertIsNone(todos["expect_conversion"])
+            self.assertEqual(report["verified_symbols"], ["probe"])
+            self.assertEqual(report["verified_samples"], 32)
             self.assertEqual(todos["wide"], "unsupported integer conversion")
             self.assertEqual(todos["wide_into"], "unsupported integer conversion")

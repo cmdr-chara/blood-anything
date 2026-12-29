@@ -48,6 +48,16 @@ pub fn ba_probe_unit_owned(value: Option<Value>) -> Result<(), Error> {
 pub fn ba_probe_unit_ref(value: Option<Value>) -> Result<(), Error> {
     VariantAccess::unit_variant(VariantRefDeserializer { value: value.as_ref() })
 }
+/// Probe.
+pub fn ba_probe_i128_value(value: i128) -> Result<Value, Error> {
+    let de = serde::de::value::I128Deserializer::<Error>::new(value);
+    Value::deserialize(de)
+}
+/// Probe.
+pub fn ba_probe_u128_value(value: u128) -> Result<Value, Error> {
+    let de = serde::de::value::U128Deserializer::<Error>::new(value);
+    Value::deserialize(de)
+}
 
 /// Probe.
 pub struct BaProbeBoolVisitor;
@@ -92,14 +102,29 @@ impl<'de> Visitor<'de> for BaProbeStringVisitor {
 }
 '''
 
-REEXPORT = "\npub use self::de::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref};\n"
+REEXPORT = "\npub use self::de::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref, ba_probe_i128_value, ba_probe_u128_value};\n"
 
 ORACLE = r'''
 use serde_json::Value;
-use serde_json::value::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref};
+use serde_json::value::{ba_probe_bool_owned, ba_probe_bool_ref, ba_probe_i8_ref, ba_probe_key_bool, ba_probe_string_owned, ba_probe_unit_owned, ba_probe_unit_ref, ba_probe_i128_value, ba_probe_u128_value};
 fn show<T: std::fmt::Debug>(label: &str, r: Result<T, serde_json::Error>) {
     match r {
         Ok(v) => println!("{label}: ok {v:?}"),
+        Err(e) => println!("{label}: err {} line {} col {}", e, e.line(), e.column()),
+    }
+}
+fn show_value(label: &str, r: Result<Value, serde_json::Error>) {
+    match r {
+        Ok(Value::Number(n)) => {
+            if let Some(v) = n.as_i64() {
+                println!("{label}: i64 {v}");
+            } else if let Some(v) = n.as_u64() {
+                println!("{label}: u64 {v}");
+            } else {
+                println!("{label}: number");
+            }
+        }
+        Ok(v) => println!("{label}: other {v:?}"),
         Err(e) => println!("{label}: err {} line {} col {}", e, e.line(), e.column()),
     }
 }
@@ -122,6 +147,14 @@ fn main() {
     show("unit_ref_null", ba_probe_unit_ref(Some(Value::Null)));
     show("unit_ref_str", ba_probe_unit_ref(Some(Value::String("x".into()))));
     show("unit_ref_seq", ba_probe_unit_ref(Some(Value::Array(Vec::new()))));
+    show_value("i128_pos", ba_probe_i128_value(42i128));
+    show_value("i128_neg", ba_probe_i128_value(-5i128));
+    show_value("i128_u64max", ba_probe_i128_value(u64::MAX as i128));
+    show_value("i128_over", ba_probe_i128_value((u64::MAX as i128) + 1));
+    show_value("i128_min", ba_probe_i128_value(i128::MIN));
+    show_value("u128_pos", ba_probe_u128_value(42u128));
+    show_value("u128_max", ba_probe_u128_value(u64::MAX as u128));
+    show_value("u128_over", ba_probe_u128_value((u64::MAX as u128) + 1));
 }
 '''
 
@@ -192,7 +225,7 @@ class JsonExpectedDynamic(unittest.TestCase):
             oracle_output = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=oracle_crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle_output), 18)
+            self.assertEqual(len(oracle_output), 26)
             oracle = {}
             for line in oracle_output:
                 label, result = line.split(": ", 1)
@@ -203,6 +236,13 @@ class JsonExpectedDynamic(unittest.TestCase):
                 oracle["key_bool_x"],
                 'err invalid type: string "x", expected bool witness line 0 col 0',
             )
+            self.assertEqual(oracle["i128_pos"], "i64 42")
+            self.assertEqual(oracle["i128_neg"], "i64 -5")
+            self.assertEqual(oracle["i128_u64max"], f"u64 {2**64 - 1}")
+            self.assertEqual(oracle["u128_pos"], "i64 42")
+            self.assertEqual(oracle["u128_max"], f"u64 {2**64 - 1}")
+            for label in ["i128_over", "i128_min", "u128_over"]:
+                self.assertEqual(oracle[label], "err JSON number out of range line 0 col 0")
 
             port = root / "port"
             translated = subprocess.run(
@@ -219,6 +259,8 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "ba_probe_key_bool",
                 "ba_probe_unit_owned",
                 "ba_probe_unit_ref",
+                "value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128",
+                "value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_u128",
                 "value__de__VariantDeserializer_unit_variant",
                 "value__de__VariantRefDeserializer__de__unit_variant",
             ]:
@@ -247,6 +289,9 @@ class JsonExpectedDynamic(unittest.TestCase):
 
             lines = [
                 "namespace baport",
+                "impl BaTrait_serde_de_Error for Error {",
+                "    fn custom__str(arg0: str) -> Error { error__Error_custom<str>(move (arg0).clone()) }",
+                "}",
                 *visitor_impls(generated, "BaProbeBoolVisitor", "bool", {"visit_bool"}),
                 *visitor_impls(generated, "BaProbeI8Visitor", "i8", {"visit_i64", "visit_u64", "visit_f64"}),
                 "",
@@ -275,6 +320,24 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "    assert (value__de__VariantDeserializer_unit_variant(move VariantDeserializer { value: Option<Value>.Some(Value.Null) }))? == ()",
                 "    assert (value__de__VariantRefDeserializer__de__unit_variant(move VariantRefDeserializer { value: Option<Value>.Some(Value.Null) }))? == ()",
             ]
+            lines.extend([
+                "    let pi128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128<Error>(move ValueVisitor {}, (42u64, 0u64))",
+                "    match pi128 { .Ok(v) => assert value__Value_as_u64(v) == Option<u64>.Some(42u64), .Err(_) => assert false }",
+                "    let ni128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128<Error>(move ValueVisitor {}, (18446744073709551611u64, 18446744073709551615u64))",
+                "    match ni128 { .Ok(v) => assert value__Value_as_i64(v) == Option<i64>.Some(-5i64), .Err(_) => assert false }",
+                "    let mi128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128<Error>(move ValueVisitor {}, (18446744073709551615u64, 0u64))",
+                "    match mi128 { .Ok(v) => assert value__Value_as_u64(v) == Option<u64>.Some(18446744073709551615u64), .Err(_) => assert false }",
+                "    let pu128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_u128<Error>(move ValueVisitor {}, (42u64, 0u64))",
+                "    match pu128 { .Ok(v) => assert value__Value_as_u64(v) == Option<u64>.Some(42u64), .Err(_) => assert false }",
+                "    let mu128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_u128<Error>(move ValueVisitor {}, (18446744073709551615u64, 0u64))",
+                "    match mu128 { .Ok(v) => assert value__Value_as_u64(v) == Option<u64>.Some(18446744073709551615u64), .Err(_) => assert false }",
+                "    let oi128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128<Error>(move ValueVisitor {}, (0u64, 1u64))",
+                "    match oi128 { .Ok(_) => assert false, .Err(e) => assert error__Error_fmt(e) == \"JSON number out of range\" }",
+                "    let min128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i128<Error>(move ValueVisitor {}, (0u64, 9223372036854775808u64))",
+                "    match min128 { .Ok(_) => assert false, .Err(e) => assert error__Error_fmt(e) == \"JSON number out of range\" }",
+                "    let ou128: std.Result<Value, Error> = value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_u128<Error>(move ValueVisitor {}, (0u64, 1u64))",
+                "    match ou128 { .Ok(_) => assert false, .Err(e) => assert error__Error_fmt(e) == \"JSON number out of range\" }",
+            ])
             errors = [
                 ("__de_value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(Value.Null, move BaProbeBoolVisitor {})", oracle["bool_ref_null"]),
                 ("value__Value_deserialize_bool<bool, BaProbeBoolVisitor>(move Value.Null, move BaProbeBoolVisitor {})", oracle["bool_owned_null"]),
