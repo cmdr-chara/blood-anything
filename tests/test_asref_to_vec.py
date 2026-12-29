@@ -53,6 +53,21 @@ pub fn caller(values: &BufU8) -> Vec<u8> {
 pub fn direct(values: &BufU8) -> Vec<u8> {
     clone_slice::<u8, BufU8>(values)
 }
+pub fn caller_two(values: &BufU8) -> Vec<u8> {
+    direct(values)
+}
+pub fn temp_array() -> Vec<u8> {
+    [13u8, 14, 15].as_ref().to_vec()
+}
+pub fn temp_vec() -> Vec<u8> {
+    AsRef::<[u8]>::as_ref(&vec![16u8, 17]).to_vec()
+}
+pub fn mixed_u8(values: &Multi) -> Vec<u8> {
+    clone_slice::<u8, Multi>(values)
+}
+pub fn mixed_u16(values: &Multi) -> Vec<u16> {
+    clone_slice::<u16, Multi>(values)
+}
 pub fn caller_inc(values: &BufInc) -> Vec<IncCopy> {
     clone_slice(values)
 }
@@ -64,6 +79,12 @@ fn main() {
     assert_eq!(app::clone_slice::<u8, app::BufU8>(&buf), vec![1, 2, 3]);
     assert_eq!(app::caller(&buf), vec![1, 2, 3]);
     assert_eq!(app::direct(&buf), vec![1, 2, 3]);
+    assert_eq!(app::caller_two(&buf), vec![1, 2, 3]);
+    assert_eq!(app::temp_array(), vec![13, 14, 15]);
+    assert_eq!(app::temp_vec(), vec![16, 17]);
+    let multi = app::Multi([7], [300]);
+    assert_eq!(app::mixed_u8(&multi), vec![7]);
+    assert_eq!(app::mixed_u16(&multi), vec![300]);
     let inc = app::BufInc([app::IncCopy(1), app::IncCopy(3)]);
     assert_eq!(
         app::clone_slice::<app::IncCopy, app::BufInc>(&inc),
@@ -99,11 +120,13 @@ class AsRefToVec(unittest.TestCase):
             subprocess.run([*CLI, package / "Cargo.toml", port], check=True, capture_output=True)
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["BufU8_as_ref", "BufInc_as_ref", "Guarded_as_ref", "clone_slice", "caller", "direct"]:
+            for name in ["BufU8_as_ref", "BufInc_as_ref", "Guarded_as_ref", "Multi_as_ref", "Multi_as_ref_2", "clone_slice", "caller", "direct", "caller_two", "temp_array", "temp_vec", "mixed_u8", "mixed_u16"]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertIsNotNone(functions["caller_inc"]["todo"])
             instances = {item["name"]: item for item in report["instances"]}
             self.assertIsNone(instances["clone_slice__u8_BufU8"]["todo"])
+            self.assertIsNone(instances["clone_slice__u8_Multi"]["todo"])
+            self.assertIsNone(instances["clone_slice__u16_Multi"]["todo"])
             self.assertIsNotNone(instances["clone_slice__IncCopy_BufInc"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("fn as_ref_T(arg0: Self) -> T from { arg0 }", blood)
@@ -129,6 +152,15 @@ test "asref to vec" {{
     assert caller_out == [7u8, 8u8, 9u8]
     let direct_out = direct(BufU8 {{ field0: [10u8, 11u8, 12u8] }})
     assert direct_out == [10u8, 11u8, 12u8]
+    let two_level = caller_two(BufU8 {{ field0: [18u8, 19u8, 20u8] }})
+    assert two_level == [18u8, 19u8, 20u8]
+    assert temp_array() == [13u8, 14u8, 15u8]
+    assert temp_vec() == [16u8, 17u8]
+    let mixed = Multi {{ field0: [7u8], field1: [300u16] }}
+    assert clone_slice__u8_Multi(mixed) == [7u8]
+    assert clone_slice__u16_Multi(mixed) == [300u16]
+    assert mixed_u8(mixed) == [7u8]
+    assert mixed_u16(mixed) == [300u16]
     let effects = clone_slice<IncCopy, BufInc>(BufInc {{ field0: [IncCopy {{ field0: 1u8 }}, IncCopy {{ field0: 3u8 }}] }})
     assert effects.len() == 2u64
     assert effects[0].field0 == 2u8
@@ -155,7 +187,7 @@ test "asref guard panic" {{
             guard_output = guarded.stdout + guarded.stderr
             self.assertNotEqual(guarded.returncode, 0, guard_output)
             self.assertIn("blood trap: assertion_failed", guard_output)
-            self.assertIn("executed=1", guard_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", guard_output)
 
             (port / "asref_overflow_test.blood").write_text(f'''namespace baport
 test "clone overflow panic" {{
@@ -166,7 +198,7 @@ test "clone overflow panic" {{
             overflow_output = overflow.stdout + overflow.stderr
             self.assertNotEqual(overflow.returncode, 0, overflow_output)
             self.assertIn("blood trap: integer_overflow", overflow_output)
-            self.assertIn("executed=1", overflow_output)
+            self.assertIn("listed=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0", overflow_output)
 
 if __name__ == "__main__":
     unittest.main()
