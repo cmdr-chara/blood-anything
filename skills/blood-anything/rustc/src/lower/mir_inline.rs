@@ -8958,7 +8958,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         // correct rendering for affine parametric and projection types
         // that admit neither zero-initialization nor implicit duplication.
         // Multi-block iteration still falls back to the machine, whose own
-        // type gates decide what is representable.
+        // type gates decide what is representable. Both evaluators share
+        // this Lower, so a failed structured attempt must not leak the
+        // operations, calls, witnesses or effects it accumulated into the
+        // machine rendering: snapshot every accumulator and restore it
+        // unless the structured result is the one returned.
+        let saved_operations = std::mem::take(&mut self.operations);
+        let saved_calls = std::mem::take(&mut self.calls);
+        let saved_effects = self.effects.clone();
+        let saved_std_results = std::mem::take(&mut self.std_results);
+        let saved_raw_results = std::mem::take(&mut self.raw_results);
+        let saved_hidden_format_traits = std::mem::take(&mut self.hidden_format_traits);
+        let saved_method_witnesses = std::mem::take(&mut self.method_witnesses);
+        let saved_iterator_methods = std::mem::take(&mut self.iterator_methods);
+        let saved_concrete_witnesses = std::mem::take(&mut self.concrete_witnesses);
+        let saved_visitor_operations = std::mem::take(&mut self.visitor_operations);
+        let saved_propagated_refs = std::mem::take(&mut *self.propagated_refs.borrow_mut());
+        let saved_propagation_edges = std::mem::take(&mut *self.propagation_edges.borrow_mut());
+        let saved_propagation_key_edges = std::mem::take(&mut *self.propagation_key_edges.borrow_mut());
+        let saved_fused_iterator_params = std::mem::take(&mut *self.fused_iterator_params.borrow_mut());
+        let saved_request = self.request.take();
         let structured_result = {
             let mut gas = 220;
             let mut path = HashSet::new();
@@ -8978,6 +8997,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{{\n{}\n}}", result.text));
             }
         }
+        self.operations = saved_operations;
+        self.calls = saved_calls;
+        self.effects = saved_effects;
+        self.std_results = saved_std_results;
+        self.raw_results = saved_raw_results;
+        self.hidden_format_traits = saved_hidden_format_traits;
+        self.method_witnesses = saved_method_witnesses;
+        self.iterator_methods = saved_iterator_methods;
+        self.concrete_witnesses = saved_concrete_witnesses;
+        self.visitor_operations = saved_visitor_operations;
+        *self.propagated_refs.borrow_mut() = saved_propagated_refs;
+        *self.propagation_edges.borrow_mut() = saved_propagation_edges;
+        *self.propagation_key_edges.borrow_mut() = saved_propagation_key_edges;
+        *self.fused_iterator_params.borrow_mut() = saved_fused_iterator_params;
+        self.request = saved_request;
         let mut inline = MirInline {
             lower: self,
             body,

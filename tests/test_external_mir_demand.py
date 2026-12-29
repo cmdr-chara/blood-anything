@@ -268,5 +268,50 @@ class ExternalMirDemand(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_declaration_order_independence(self):
+        # Reversing the dependency declarations changes neither which
+        # bodies translate nor the drain of the demand queue: inventory
+        # composition must be a function of use, not of declaration order.
+        import re
+
+        def blocks(source):
+            parts = re.split(r"\n\n(?=pub )", source)
+            return [p for p in parts if p.strip()]
+
+        with tempfile.TemporaryDirectory() as forward, tempfile.TemporaryDirectory() as backward:
+            outs = []
+            for temporary, reverse in ((forward, False), (backward, True)):
+                root = Path(temporary)
+                dep = root / "dep"
+                app = root / "app"
+                for crate, name in ((dep, "dep"), (app, "app")):
+                    (crate / "src").mkdir(parents=True)
+                    (crate / "Cargo.toml").write_text(
+                        f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                    )
+                dep_parts = blocks(DEP_LIB)
+                if reverse:
+                    dep_parts = list(reversed(dep_parts))
+                (dep / "src/lib.rs").write_text("\n\n".join(dep_parts))
+                (app / "src/lib.rs").write_text(APP_LIB)
+                with open(app / "Cargo.toml", "a") as handle:
+                    handle.write('\n[dependencies]\ndep = { path = "../dep" }\n')
+                out = root / "out"
+                subprocess.run(
+                    ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                     "--rustc", str(app / "Cargo.toml"), str(out)],
+                    cwd=Path(__file__).parent.parent, capture_output=True, text=True,
+                    check=True, timeout=240,
+                )
+                outs.append(out)
+            statuses = []
+            for out in outs:
+                data = json.loads((out / "translation.json").read_text())
+                statuses.append({
+                    f["name"]: bool(f.get("todo")) for f in data["functions"]
+                })
+            self.assertEqual(statuses[0], statuses[1])
+
+
 if __name__ == "__main__":
     unittest.main()
