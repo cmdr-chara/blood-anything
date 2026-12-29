@@ -815,16 +815,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tcx.trait_of_assoc(method).is_none() {
             return false;
         }
-        let resolved_instance = ty::Instance::try_resolve(
+        // Selection failure is never a fallback: Err is a hard refusal.
+        // Ok(None) only means no static instance exists, which is expected
+        // exactly for type-parameter receivers — anything else stops here.
+        let receiver_ty = self.check.node_args(call.hir_id).type_at(0);
+        match ty::Instance::try_resolve(
             tcx,
             ty::TypingEnv::post_analysis(tcx, self.id),
             method,
             self.check.node_args(call.hir_id),
-        )
-        .ok()
-        .flatten();
-        if let Some(instance) = resolved_instance {
-            return instance.def_id() == method && tcx.is_mir_available(method);
+        ) {
+            Ok(Some(instance)) => {
+                return instance.def_id() == method && tcx.is_mir_available(method);
+            }
+            Ok(None) if matches!(receiver_ty.kind(), ty::Param(_) | ty::Alias(..)) => {}
+            _ => return false,
         }
         // Trait selection cannot resolve an instance for a type-parameter
         // receiver: no static impl exists. The dispatch is still exact when
@@ -875,22 +880,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         // instantiated with the real receiver, must be provable in the
         // caller's environment; anything ambiguous, erroneous or conditional
         // on unproven bounds refuses rather than guessing the default body.
-        let receiver = self.check.node_args(call.hir_id).type_at(0);
-        let imp_count = tcx.generics_of(only).count() as u32;
-        let mut instantiation = Vec::new();
-        for index in 0..imp_count {
-            instantiation.push(if index == self_param.index {
-                receiver.into()
-            } else {
-                ty::GenericArg::from(tcx.types.unit)
-            });
-        }
-        // Any other type parameter of the impl would be ambiguous here, so a
-        // blanket taking more than its self parameter is not provable.
-        if imp_count != self_param.index + 1 {
+        let receiver = receiver_ty;
+        // Exactly one type parameter at index 0 and nothing else: a lifetime
+        // or a second parameter would make the substitution below ambiguous
+        // (and substituting unit for a type parameter is a type error, not a
+        // proof). The blanket must implement the trait the method belongs
+        // to, not merely some trait over a type parameter.
+        let imp_generics = tcx.generics_of(only);
+        if imp_generics.count() != 1
+            || self_param.index != 0
+            || !imp_generics.own_params.iter().all(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+            })
+        {
             return false;
         }
-        let impl_args = tcx.mk_args(&instantiation);
+        if tcx
+            .impl_trait_ref(only)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id
+            != owner
+        {
+            return false;
+        }
+        // The trait itself must take no parameter beyond Self: a generic
+        // trait argument could make the receiver's obligation differ from
+        // the blanket's coverage.
+        if tcx.generics_of(owner).count() != 1 {
+            return false;
+        }
+        let impl_args = tcx.mk_args(&[receiver.into()]);
         let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
         let param_env = tcx.param_env(self.id);
         let clauses = tcx.clauses_of(only).instantiate(tcx, impl_args);

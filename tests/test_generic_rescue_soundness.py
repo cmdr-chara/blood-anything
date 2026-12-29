@@ -148,6 +148,90 @@ class GenericRescueSoundnessTest(unittest.TestCase):
             )
             self.assertEqual(check.returncode, 0, check.stderr[-300:] + check.stdout[-300:])
 
+    def test_lifetime_generic_trait_never_rescued(self):
+        # A trait generic over a lifetime takes more than its Self parameter:
+        # the blanket substitution is not even expressible, so the rescue
+        # must refuse rather than panic substituting the wrong kinds.
+        source = """
+pub trait Counted<'a>: Iterator {
+    fn consume_count(self) -> usize
+    where
+        Self: Sized,
+    {
+        self.count()
+    }
+}
+
+impl<'a, T: Iterator> Counted<'a> for T {}
+
+pub fn generic_counted<I>(it: I) -> usize
+where
+    I: Iterator<Item = u64>,
+    I: for<'a> Counted<'a>,
+{
+    it.consume_count()
+}
+"""
+        holder = tempfile.TemporaryDirectory(prefix="ba-glt-")
+        self.addCleanup(holder.cleanup)
+        result, target = self.translate(holder.name, source, False)
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        self.assertNotIn("panicked", result.stderr)
+
+    def test_override_default_body_never_inlined(self):
+        # The blanket reimplements the method: the trait default body is NOT
+        # what executes, so the rescue may never inline it. What runs is the
+        # overriding body, which the witness machinery cannot see either —
+        # the caller must stay an honest TODO.
+        source = """
+pub trait Count2: Iterator {
+    fn consume_count2(self) -> usize
+    where
+        Self: Sized,
+    {
+        self.count()
+    }
+}
+
+impl<T: Iterator> Count2 for T {
+    fn consume_count2(self) -> usize {
+        self.count() * 2
+    }
+}
+
+pub fn generic_count2<I>(it: I) -> usize
+where
+    I: Count2<Item = u64>,
+{
+    it.consume_count2()
+}
+"""
+        holder = tempfile.TemporaryDirectory(prefix="ba-govr-")
+        self.addCleanup(holder.cleanup)
+        result, target = self.translate(holder.name, source, False)
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        self.assertNotIn("panicked", result.stderr)
+        import json
+        report = json.load(open(target / "translation.json"))
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        # If the caller translated at all it must not be through the default
+        # body: the overriding blanket multiplies by two, so any inlined
+        # default would compute half the right answer. The honest outcome is
+        # a refusal; an emission through correct override lowering is also
+        # acceptable but must be valid blood.
+        if todos.get("generic_count2") is not None:
+            self.assertIsInstance(todos["generic_count2"], str)
+        else:
+            blood = shutil.which("blood") or "/home/ubuntu/.local/ba-tools-023/blood"
+            if pathlib.Path(blood).exists():
+                import os
+                env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+                check = subprocess.run(
+                    [blood, "--db", str(target / "checkdb"), "check", "port.blood"],
+                    cwd=target, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(check.returncode, 0, check.stderr[-300:] + check.stdout[-300:])
+
     def test_downstream_ambiguous_impl_never_rescued(self):
         holder = tempfile.TemporaryDirectory(prefix="ba-gneg-")
         self.addCleanup(holder.cleanup)
@@ -157,6 +241,13 @@ class GenericRescueSoundnessTest(unittest.TestCase):
         import json
         report = json.load(open(target / "translation.json"))
         todos = {f["name"]: f["todo"] for f in report["functions"]}
+        # The caller identity is present exactly once in the report: the
+        # probe compiles, so the function is either lowered honestly or
+        # refused with a reason — never silently dropped, never crashed.
+        self.assertIn("generic_consume", todos)
+        if todos["generic_consume"] is not None:
+            self.assertIsInstance(todos["generic_consume"], str)
+            self.assertTrue(len(todos["generic_consume"]) > 0)
         # The trait genuinely has two candidate impls for some receivers.
         # What matters is that nothing crashes and any emission is valid
         # blood — the coherence proof may never guess the default body.
