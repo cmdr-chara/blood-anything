@@ -5275,6 +5275,113 @@ pub fn record_byte(token: u64, mode: i32, x: u8) -> i32 {
         bridge = bridge.replace("OWNER", owner).replace("SPECIAL", instance["name"])
         self.run_owner_host(source, bridge, "rc_slots_host.rs", ["record_byte", "stream_op"])
 
+    def test_mutex_statements(self):
+        source = r"""
+#![allow(dead_code)]
+use std::sync::{Arc, Mutex};
+pub struct Recorder(Vec<i32>);
+impl Recorder {
+    pub fn put(&mut self, x: i32, point: [i32; 2], pair: (i32, bool)) {
+        self.0.extend([x, point[0], point[1], pair.0]);
+        assert!(!pair.1);
+    }
+    #[track_caller]
+    pub fn located(&mut self) { panic!() }
+}
+pub struct Mixer {
+    left: Arc<Mutex<Recorder>>,
+    right: Arc<Mutex<Recorder>>,
+}
+fn index(i: i32) -> Option<i32> {
+    if i > 0 { Some(i - 1) } else { None }
+}
+impl Mixer {
+    pub fn send(&mut self, i: i32, x: i32, first: bool, last: bool) {
+        if let Some(n) = index(i) {
+            self.left.lock().unwrap().put(n, [x, i], (7, first));
+            self.right.lock().unwrap().put(x, [i, n], (9, last));
+        }
+        assert_ne!(x, -8);
+    }
+    fn located(&self) { self.left.lock().unwrap().located(); }
+    fn computed(&self, n: i32) {
+        self.left.lock().unwrap().put(9 / n, [n, n], (n, false));
+    }
+    fn conflict(&self, n: i32) {
+        self.left.lock().unwrap().put(n, [n, n], (n, self.right.try_lock().is_ok()));
+    }
+    fn held(&self) { let mut guard = self.left.lock().unwrap(); guard.located(); }
+    fn wrapped(&self, i: i32) {
+        let _ = (self.left.lock().unwrap().put(i, [i, i], (i, false)), self.left.try_lock());
+    }
+    fn unchecked(&self, i: i32) {
+        self.left.try_lock().unwrap().put(i, [i, i], (i, false));
+    }
+    fn inspected(&self, i: i32) {
+        self.left.lock().unwrap().put(i, [i, i], (i, false));
+        assert!(Arc::strong_count(&self.left) > 1);
+    }
+}
+pub fn middle(m: &mut Mixer, i: i32, x: i32, first: bool, last: bool) {
+    m.send(i, x, first, last);
+}
+pub fn outer(m: &mut Mixer, i: i32, x: i32, first: bool, last: bool) {
+    middle(m, i, x, first, last);
+}
+struct Other(Mutex<Recorder>);
+impl Other {
+    fn lock(&self) -> std::sync::LockResult<std::sync::MutexGuard<'_, Recorder>> {
+        self.0.lock()
+    }
+}
+struct Fake(Arc<Other>);
+impl Fake {
+    fn custom(&self, n: i32) {
+        self.0.lock().unwrap().put(n, [n, n], (n, false));
+    }
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("Mixer_located", "Mixer_computed", "Mixer_conflict", "Mixer_held",
+                     "Mixer_wrapped", "Mixer_unchecked", "Mixer_inspected", "Fake_custom"):
+            self.assertTrue(functions[name]["todo"], name)
+        for name in ("Mixer_send", "middle", "outer"):
+            self.assertIsNone(functions[name]["todo"], functions[name])
+        left, right = sorted(functions["outer"]["needs"])
+        owner = left.split("At")[0]
+        self.assertTrue(owner.startswith("BaMutexMut"))
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn emit(token: u64, side: i32, x: i32, a: i32, b: i32, c: i32, fail: bool) -> bool = "emit_locked"
+}
+layer Left: LEFT needs { Host } {
+    fn run(token: u64, x: i32, p: [i32; 2], pair: (i32, bool)) -> bool {
+        Host.emit(token, 0, x, p[0], p[1], pair.0, pair.1)
+    }
+}
+layer Right: RIGHT needs { Host } {
+    fn run(token: u64, x: i32, p: [i32; 2], pair: (i32, bool)) -> bool {
+        Host.emit(token, 1, x, p[0], p[1], pair.0, pair.1)
+    }
+}
+@export("send_locked")
+pub fn send_locked(mode: i32, i: i32, x: i32, first: bool, last: bool) -> i32 {
+    provide { Host } {
+        provide { Left, Right } {
+            let m = OWNER { token: 73u64 }
+            if mode == 0 { Mixer_send(mut m, i, x, first, last) }
+            else if mode == 1 { middle(mut m, i, x, first, last) }
+            else { outer(mut m, i, x, first, last) }
+            1
+        }
+    }
+}
+"""
+        bridge = bridge.replace("LEFT", left).replace("RIGHT", right).replace("OWNER", owner)
+        self.run_owner_host(source, bridge, "mutex_host.rs", ["emit_locked", "send_locked"])
+
     def test_deferred_virtual_methods(self):
         source = r"""
 #![allow(dead_code)]
