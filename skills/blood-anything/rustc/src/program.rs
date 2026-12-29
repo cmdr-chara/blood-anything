@@ -11536,6 +11536,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 writes.push((*key, owner.unwrap(), bound));
             } else {
+                if std::env::var("BA_EQ_DEBUG").is_ok() {
+                    eprintln!("unwritable: key {:?} owner {:?} bound {:?} writable {} heads {:?}", key.id, owner, bound, writable, program.functions[key].generics);
+                }
                 unwritable.insert(*key);
             }
         }
@@ -11559,6 +11562,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .iter()
                 .any(|(k, o, other)| k == key && o == owner && clashes(other))
         {
+            if std::env::var("BA_EQ_DEBUG").is_ok() {
+                eprintln!("unwritable-clash: key {:?} owner {:?} bound {:?}", key.id, owner, bound);
+            }
             unwritable.insert(*key);
         }
     }

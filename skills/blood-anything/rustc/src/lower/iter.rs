@@ -4785,27 +4785,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         let right_args = self.tcx.mk_args(&[right_ty.into()]);
         let left_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, left_args);
         let right_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, right_args);
+        // IntoIterator::Item is the direct projection on the parameter;
+        // the nested Iterator::Item-of-IntoIter spelling has no witness
+        // representation. Rustc equates them through the blanket impl.
         let item_assoc = self
             .tcx
-            .associated_items(iterator)
+            .associated_items(owner)
             .in_definition_order()
             .find(|item| item.name().as_str() == "Item")
             .map(|item| item.def_id)
-            .ok_or("Iterator::Item")?;
+            .ok_or("IntoIterator::Item")?;
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        let left_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, self.tcx.mk_args(&[left_iterator_ty.into()]));
-        let right_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, self.tcx.mk_args(&[right_iterator_ty.into()]));
+        let left_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, left_args);
+        let right_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, right_args);
         let left_raw = ty::EarlyBinder::bind(self.tcx, left_item).instantiate_identity();
-        let left_item = self
+        let left_normal = self
             .tcx
             .try_normalize_erasing_regions(env, left_raw)
             .unwrap_or(left_item);
         let right_raw = ty::EarlyBinder::bind(self.tcx, right_item).instantiate_identity();
-        let right_item = self
+        let right_normal = self
             .tcx
             .try_normalize_erasing_regions(env, right_raw)
             .unwrap_or(right_item);
+        // The witness itself stays generic: instantiation creates the
+        // concrete rows. Normalization is only for the caller-bound check,
+        // where rustc hands back the reduced equality predicate.
         let witness_args = self.tcx.mk_args(&[left_item.into(), right_item.into()]);
+        let verify_args = self.tcx.mk_args(&[left_normal.into(), right_normal.into()]);
         if std::env::var("BA_EQ_DEBUG").is_ok() {
             for clause in self.tcx.param_env(self.id).caller_bounds() {
                 if let Some(bound) = clause.as_trait_clause() {
@@ -4820,7 +4827,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let verified = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
             clause.as_trait_clause().is_some_and(|bound| {
                 let bound = bound.skip_binder();
-                bound.def_id() == eq_trait && bound.trait_ref.args == witness_args
+                bound.def_id() == eq_trait && bound.trait_ref.args == verify_args
             })
         });
         if !verified {
@@ -4832,6 +4839,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             "BaCrossPartialEq".into(),
             "pub trait BaCrossPartialEq<Rhs> {\n    fn eq(arg0: Self, arg1: Rhs) -> bool\n}".into(),
         );
+        // Witness demand: the conversion needs IntoIterator on each input,
+        // the polls need Iterator on each projection. Without propagation the
+        // signature emitter never declares the symbolic IntoIter generics.
+        // The cursor locals need explicit projection types in the emitted
+        // body, but signatures only register projection names they mention.
+        // IntoIter is implied by the IntoIterator bound, so declare both
+        // names here exactly as the signature emitter would.
+        for param in [left_param, right_param] {
+            let name = crate::types::projection_name(
+                self.tcx,
+                crate::types::projection_owner_name(param.name, param.index),
+                into_iter_assoc,
+            );
+            self.program.types.projections.borrow_mut().insert(name);
+        }
         let n = left.hir_id.local_id.as_u32();
         let left_input = self.expr(left)?;
         let right_input = self.expr(right)?;
