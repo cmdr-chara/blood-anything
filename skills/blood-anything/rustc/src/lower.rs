@@ -19,6 +19,8 @@ mod decimal;
 mod derived_debug;
 mod dynamic_field;
 pub(crate) use dynamic_field::DynamicField;
+mod dynamic_output;
+pub(crate) use dynamic_output::DynamicOutput;
 mod integer;
 mod indexed_read;
 pub(crate) use indexed_read::IndexedRead;
@@ -51,6 +53,32 @@ pub(crate) use transparent::returns_regrouped_slice;
 mod vector_tree;
 mod wide;
 mod wide_division;
+
+// Callers check the result coercion independently (e.g. Rc unsizing).
+fn new_argument<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+    item: rustc_span::Symbol,
+) -> Option<&'tcx Expr<'tcx>> {
+    let E::Call(ctor, [value]) = expr.kind else {
+        return None;
+    };
+    let E::Path(ref path) = ctor.kind else {
+        return None;
+    };
+    let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, ctor.hir_id) else {
+        return None;
+    };
+    let owner = tcx
+        .type_of(tcx.impl_of_assoc(id)?)
+        .skip_binder()
+        .ty_adt_def()?;
+    (tcx.is_diagnostic_item(item, owner.did())
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.item_name(id).as_str() == "new")
+    .then_some(value)
+}
 
 pub(crate) fn debug_sequence(buf: &str, value: &str, at: &str, item: &str) -> String {
     format!(

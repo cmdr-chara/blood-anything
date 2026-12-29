@@ -394,7 +394,7 @@ impl<'tcx> DynamicField<'tcx> {
     }
 }
 
-fn identity(id: DefId) -> String {
+pub(super) fn identity(id: DefId) -> String {
     format!("{}_{}", id.krate.as_u32(), id.index.as_u32())
 }
 

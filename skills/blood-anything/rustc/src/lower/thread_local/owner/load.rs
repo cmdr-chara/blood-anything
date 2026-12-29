@@ -292,24 +292,10 @@ fn unwrap_new<'tcx>(
     expr: &'tcx Expr<'tcx>,
     item: rustc_span::Symbol,
 ) -> Option<&'tcx Expr<'tcx>> {
-    let E::Call(ctor, [value]) = expr.kind else {
+    if !check.expr_adjustments(expr).is_empty() {
         return None;
-    };
-    let E::Path(ref path) = ctor.kind else {
-        return None;
-    };
-    let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, ctor.hir_id) else {
-        return None;
-    };
-    let owner = tcx
-        .type_of(tcx.impl_of_assoc(id)?)
-        .skip_binder()
-        .ty_adt_def()?;
-    (tcx.is_diagnostic_item(item, owner.did())
-        && tcx.trait_of_assoc(id).is_none()
-        && tcx.item_name(id).as_str() == "new"
-        && check.expr_adjustments(expr).is_empty())
-    .then_some(value)
+    }
+    new_argument(tcx, check, expr, item)
 }
 
 impl<'tcx> Lower<'_, 'tcx> {

@@ -182,6 +182,7 @@ pub struct Function<'tcx> {
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
+    pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
@@ -4599,6 +4600,17 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             if index == 0
+                && let Some(output) = crate::lower::DynamicOutput::prove(types, body, sig.output())
+            {
+                let input = output.input(types)?;
+                if output.linear() {
+                    self.owned.insert(0);
+                }
+                self.params.push((name, input));
+                self.dynamic_output = Some(output);
+                continue;
+            }
+            if index == 0
                 && let Some(field) = crate::lower::DynamicField::prove(types, body, sig.output())
             {
                 self.params.push((name, field.input(types)));
@@ -4935,6 +4947,10 @@ impl<'tcx> Function<'tcx> {
             }
         }
         let mut output = sig.output();
+        if let Some(constructor) = &self.dynamic_output {
+            self.output = constructor.output(types);
+            return Ok(());
+        }
         if let Some(field) = &self.dynamic_field {
             self.output = field.output(types)?;
             return Ok(());
@@ -7063,6 +7079,8 @@ impl<'tcx> Program<'tcx> {
             ))
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
+        } else if let Some(constructor) = &self.functions[&key].dynamic_output {
+            lower.dynamic_output_body(body, constructor)
         } else if let Some(field) = &self.functions[&key].dynamic_field {
             lower.dynamic_field_body(body, field)
         } else if let Some(hook) = &self.functions[&key].hook_dispatch {

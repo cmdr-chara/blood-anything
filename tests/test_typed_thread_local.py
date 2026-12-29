@@ -1486,6 +1486,155 @@ pub fn route(owner: u64, context: u64, mode: i32, x: i32, y: i32) -> i32 {
             for name in ("tagged", "middle", "outer", "Node_show"):
                 self.assertTrue(functions[name]["todo"], name)
 
+    def test_dynamic_output(self):
+        source = r"""
+#![allow(dead_code)]
+use std::{any::Any, cell::RefCell, rc::Rc};
+pub trait Dynamic: Any {
+    fn inspect(&self) -> &dyn Any;
+}
+pub enum Atom {
+    Empty,
+    Object(Rc<dyn Dynamic>),
+}
+pub struct Payload(pub Rc<RefCell<Vec<u8>>>);
+pub struct Boxed(pub Rc<RefCell<Payload>>);
+pub struct Number(pub i32);
+impl Dynamic for Boxed {
+    fn inspect(&self) -> &dyn Any {
+        self
+    }
+}
+impl Dynamic for Number {
+    fn inspect(&self) -> &dyn Any {
+        self
+    }
+}
+pub fn convert<T: Copy>(p: Payload, _tag: T) -> Atom {
+    Atom::Object(Rc::new(Boxed(Rc::new(RefCell::new(p)))))
+}
+pub fn middle(x: Payload) -> Atom {
+    convert(x, 1u8)
+}
+pub fn outer(x: Payload) -> Atom {
+    middle(x)
+}
+pub fn integer(i: i32) -> Atom {
+    Atom::Object(Rc::new(Number(i)))
+}
+pub fn existing(n: Number) -> Atom {
+    Atom::Object(Rc::new(n))
+}
+pub fn alias(a: Rc<RefCell<Payload>>) -> Atom {
+    Atom::Object(Rc::new(Boxed(a)))
+}
+pub fn clone_inner(a: Rc<RefCell<Payload>>) -> Atom {
+    Atom::Object(Rc::new(Boxed(a.clone())))
+}
+pub fn effect(a: Payload) -> Atom {
+    a.0.borrow_mut().push(3);
+    outer(a)
+}
+pub fn drop_result(a: Payload) {
+    outer(a);
+}
+pub fn two(a: Payload, _other: Payload) -> Atom {
+    outer(a)
+}
+pub fn wrap<T: Dynamic>(t: T) -> Atom {
+    Atom::Object(Rc::new(t))
+}
+impl Drop for Payload {
+    fn drop(&mut self) {
+        self.0.borrow_mut().push(77);
+        if self.0.borrow()[0] == 1 { panic!("drop payload") }
+    }
+}
+pub fn discard(i: i32) { integer(i); }
+pub fn changed(i: i32) -> Atom { integer(i+1) }
+pub fn ignored(_a: Payload) -> Atom { integer(0) }
+pub fn indirect(a: Payload, f: fn(Payload) -> Atom) -> Atom { f(a) }
+pub fn borrowed(a: &Rc<RefCell<Payload>>) -> Atom { alias(a.clone()) }
+pub fn decoy(a: Payload) -> Atom {
+    fn new(p: Payload) -> Rc<RefCell<Payload>> {
+        p.0.borrow_mut().push(44);
+        Rc::new(RefCell::new(p))
+    }
+    Atom::Object(Rc::new(Boxed(new(a))))
+}
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("convert", "middle", "outer", "integer", "alias", "existing"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("clone_inner", "effect", "drop_result", "two", "wrap", "discard",
+                     "changed", "ignored", "indirect", "borrowed", "decoy"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "convert"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        output, = re.findall(r"pub linear struct (BaOwnedVariant\w+)", code)
+        obj, = re.findall(r"pub linear struct (BaOwnedRc\w+)", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn advance(token: u64, op: i32) -> u64 = "advance"
+    fn number(value: i32) -> u64 = "number"
+}
+"""]
+        services = {}
+        for name, ops in (("convert", [1, 2, 3]), ("alias", [3]),
+                          ("integer", [0]), ("existing", [])):
+            service, = functions[name]["needs"]
+            services[name] = service
+            bridge.append(f"layer Layer{service}: {service} needs {{ Host }} {{")
+            current = service + "Input"
+            for i, op in enumerate(ops):
+                layer = service + "Layer" + str(i)
+                if op == 0:
+                    bridge.append(f"""
+    fn wrap{i}(value: i32) -> {layer} {{
+        {layer} {{ ticket: Host.number(value) }}
+    }}""")
+                else:
+                    bridge.append(f"""
+    fn wrap{i}(move value: {current}) -> {layer} {{
+        let {current} {{ ticket: token }} = move value
+        {layer} {{ ticket: Host.advance(token, {op}) }}
+    }}""")
+                current = layer
+            bridge.append(f"""
+    fn allocate(move value: {current}) -> {obj} {{
+        let {current} {{ ticket: token }} = move value
+        {obj} {{ ticket: Host.advance(token, 4) }}
+    }}
+}}""")
+        layers = ", ".join("Layer" + service for service in services.values())
+        arg = services["convert"] + "Input { ticket: token }"
+        bridge.append(f"""
+fn ticket(move out: {output}) -> u64 {{
+    let {output} {{ object: obj }} = move out
+    let {obj} {{ ticket: id }} = move obj
+    id
+}}
+@export("construct")
+pub fn construct(token: u64, mode: i32, n: i32) -> u64 {{
+    provide {{ Host }} {{
+        provide {{ {layers} }} {{
+            if mode == 0 {{ ticket(move convert<u8>(move {arg}, move 1u8)) }}
+            else if mode == 1 {{ ticket(move {instance['name']}(move {arg}, 1u8)) }}
+            else if mode == 2 {{ ticket(move middle(move {arg})) }}
+            else if mode == 3 {{ ticket(move outer(move {arg})) }}
+            else if mode == 4 {{ ticket(move alias(move {services['alias']}Input {{ ticket: token }})) }}
+            else if mode == 5 {{ ticket(move integer(n)) }}
+            else {{ ticket(move existing(move {services['existing']}Input {{ ticket: token }})) }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "dynamic_output_host.rs",
+                            ["construct", "advance", "number"])
+
     def test_dynamic_field(self):
         source = r"""
 #![allow(dead_code)]
