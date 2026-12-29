@@ -205,6 +205,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     ) -> Code {
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
+        let tree = self
+            .program
+            .types
+            .binary_trees
+            .get(&node.ty_adt_def().ok_or("branch writeback of a non-tree")?.did())
+            .ok_or("branch writeback of a non-tree")?;
         let base = self.branch_receiver(receiver)?;
         let sel = selector_name.to_string();
         let packed = self.unique_local(format!("baBranchRepack{hir_serial}"));
@@ -219,9 +225,10 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if arms.len() != 2 {
             return Err("branch choice arity".into());
         }
+        let pack = &tree.pack;
         Ok(block(&[
             format!(
-                "let {packed} = baPackBranch<{item}>(move Option<std.Box<{}>>.Some(std.Box.new({name})))",
+                "let {packed} = {pack}<{item}>(move Option<std.Box<{}>>.Some(std.Box.new({name})))",
                 self.ty(node)?,
             ),
             format!("match {sel} {{ {}, {} }}", arms[0], arms[1]),
@@ -266,6 +273,42 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         Some(self.branch_take_unwrap_emission(e, receiver, selector, &pairs, None))
     }
 
+    // `receiver.projection(selector).is_none()` / `.is_some()` observes the
+    // branch presence without extracting: rows empty is exactly the None
+    // branch. The selector is evaluated once in the single match, and the
+    // guard does not disturb the owner, so no writeback is needed.
+    pub(super) fn branch_choice_presence(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, inner, [], _) = e.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(e.hir_id)?;
+        let positive = if self.real_option_method(id, "is_none") {
+            false
+        } else if self.real_option_method(id, "is_some") {
+            true
+        } else {
+            return None;
+        };
+        let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
+        Some((|this: &mut Self| {
+            let sel = this.expr(selector)?;
+            let base = this.branch_receiver(receiver)?;
+            let mut arms = Vec::new();
+            for (variant, field) in pairs.iter() {
+                let test = if positive { "!= 0u64" } else { "== 0u64" };
+                arms.push(format!(
+                    ".{variant} => ({base}).{field}.len() {test}",
+                    variant = variant,
+                    field = ident(field),
+                ));
+            }
+            if arms.len() != 2 {
+                return Err("branch choice arity".into());
+            }
+            Ok(format!("match {sel} {{ {}, {} }}", arms[0], arms[1]))
+        })(self))
+    }
+
     fn branch_take_unwrap_emission(
         &mut self,
         e: &Expr<'tcx>,
@@ -281,6 +324,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
         let base = self.branch_receiver(receiver)?;
+        let tree = self
+            .program
+            .types
+            .binary_trees
+            .get(&node.ty_adt_def().ok_or("branch extraction of a non-tree")?.did())
+            .ok_or("branch extraction of a non-tree")?;
+        let open = &tree.open;
         let rows = self.unique_local(format!("baBranchRows{}", e.hir_id.local_id.as_u32()));
         let opt = self.unique_local(format!("baBranchOpt{}", e.hir_id.local_id.as_u32()));
         let mut arms = Vec::new();
@@ -296,7 +346,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
         Ok(block(&[
             format!("let {rows} = match {sel} {{ {}, {} }}", arms[0], arms[1]),
-            format!("let {opt} = baOpenBranch<{item}>(mut {rows})"),
+            format!("let {opt} = {open}<{item}>(mut {rows})"),
             format!("match {opt} {{ .Some(baBoxed) => baBoxed.take(), .None => {{ assert false }} }}"),
         ]))
     }
@@ -328,12 +378,19 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let sel = self.expr(selector)?;
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
+        let tree = self
+            .program
+            .types
+            .binary_trees
+            .get(&node.ty_adt_def().ok_or("branch take of a non-tree")?.did())
+            .ok_or("branch take of a non-tree")?;
+        let open = &tree.open;
         let base = self.branch_receiver(receiver)?;
         let mut arms = Vec::new();
         for (variant, field) in pairs {
             let rows = self.unique_local(format!("baBranchRows{}", e.hir_id.local_id.as_u32()));
             arms.push(format!(
-                ".{variant} => {{ let {rows} = std.mem.replace(mut ({base}).{field}, [])\nbaOpenBranch<{item}>(mut {rows}) }}",
+                ".{variant} => {{ let {rows} = std.mem.replace(mut ({base}).{field}, [])\n{open}<{item}>(mut {rows}) }}",
                 variant = variant,
                 field = ident(field),
             ));
@@ -374,6 +431,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let sel = self.expr(selector)?;
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
+        let tree = self
+            .program
+            .types
+            .binary_trees
+            .get(&node.ty_adt_def().ok_or("branch assignment of a non-tree")?.did())
+            .ok_or("branch assignment of a non-tree")?;
+        let pack = &tree.pack;
         let base = self.branch_receiver(receiver)?;
         // A `Some(boxed)` construction assigns a materialized node: the
         // local is the bare struct because blood cannot project into a box,
@@ -421,7 +485,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return Err("branch choice arity".into());
         }
         Ok(block(&[
-            format!("let {packed} = baPackBranch<{item}>(move {value})"),
+            format!("let {packed} = {pack}<{item}>(move {value})"),
             format!("match {sel} {{ {}, {} }}", arms[0], arms[1]),
             "()".into(),
         ]))
