@@ -186,6 +186,75 @@ class RowsAbiPostTrap(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
         self.assertIn("ABI-POST-TRAP-OK", run.stdout)
 
+    def test_treap_mutations_before_trap_match_catch_unwind(self):
+        treap_src = REAL.parent / "treap.rs"
+        if not treap_src.exists():
+            self.skipTest("treap source missing")
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        crate = tmp / "c"
+        (crate / "src").mkdir(parents=True)
+        shutil.copy(treap_src, crate / "src/treap.rs")
+        (crate / "src/lib.rs").write_text(
+            "pub mod treap;\nuse treap::Treap;\n"
+            "pub fn insert_one(tree: &mut Treap<u32>, x: u32) -> bool { tree.insert(x) }\n"
+            "pub fn fingerprint(tree: &Treap<u32>) -> u64 {\n"
+            "    let mut acc = 0u64;\n"
+            "    for probe in [1u32, 2, 3, 4, 5, 6, 7, 8, 9, 10] {\n"
+            "        acc = acc * 2 + if tree.contains(&probe) { 1u64 } else { 0u64 };\n"
+            "    }\n    acc\n}\n"
+            "pub fn build_tree() -> Treap<u32> { Treap::new() }\n"
+            "pub fn remove_one(tree: &mut Treap<u32>, x: u32) -> bool { tree.remove(&x) }\n"
+        )
+        (crate / "Cargo.toml").write_text(
+            '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2021"\n'
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        subprocess.run(
+            ["python3", "ba.py", "translate", str(crate / "Cargo.toml"), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True,
+        )
+        rep = json.loads((out / "translation.json").read_text())
+        todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+        for key in ("insert_one", "fingerprint", "build_tree", "remove_one"):
+            self.assertIsNone(todos.get(key), f"{key}: {todos.get(key)}")
+        treap_bridge = BRIDGE.replace(
+            "@export(\"scenario\")",
+            """layer FixedClock: BaClock {
+    fn since_unix_epoch() -> std.Result<BaDuration, BaDurationError> {
+        .Ok(BaDuration { secs: 42u64, nanos: 1u32 })
+    }
+}
+@export(\"scenario\")""").replace(
+            "provide { Host } {", "provide { Host, FixedClock } {")
+        (out / "bridge.blood").write_text(treap_bridge)
+        pkg = out / "package.blood"
+        pkg.write_text(pkg.read_text().replace(
+            "\n}", '\n    ffi: Ffi { symbols: ["scenario", "host_record"] }\n}'))
+        build = subprocess.run(
+            ["blood", "build", "baport", "--db", str(tmp / "ffi.db"), "--release",
+             "--emit", "staticlib", "-o", str(tmp / "libowner.a")],
+            cwd=out, capture_output=True, text=True,
+        )
+        self.assertEqual(build.returncode, 0, (build.stderr or build.stdout)[-400:])
+        shutil.copy(treap_src, tmp / "avl_tree.rs")
+        host = tmp / "host.rs"
+        # the host module file is named avl_tree.rs in HOST but carries the
+        # treap source: adjust the type references
+        host_text = HOST.replace("AVLTree", "Treap")
+        host.write_text(host_text)
+        compile = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
+             str(host), "-L", str(tmp), "-o", str(tmp / "host")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(compile.returncode, 0, compile.stderr[-400:])
+        run = subprocess.run([str(tmp / "host")], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr[-300:] + run.stdout[-200:])
+        self.assertIn("ABI-POST-TRAP-OK", run.stdout)
+
+
 
 if __name__ == "__main__":
     unittest.main()
