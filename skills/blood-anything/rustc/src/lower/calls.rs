@@ -10369,6 +10369,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         body.expr.is_some_and(|x| self.retain_value(x))
     }
 
+    // Vec::dedup first scans adjacent elements and then compares with the
+    // last retained value. Primitive scalar equality is pure and transitive,
+    // so a single retained-prefix scan preserves the same final sequence;
+    // comparison counts and self-assignments are unobservable for those types.
+    fn vec_dedup(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Code {
+        if !(element.is_numeric() || element.is_bool() || element.is_char())
+            || wide_int(element)
+        {
+            return Err("Vec::dedup element".into());
+        }
+        let element_ty = self.ty(element)?;
+        let mut lines = Vec::new();
+        let place = self.vector_edit_place(receiver, &mut lines)?;
+        let n = e.hir_id.local_id.as_u32();
+        let [len, read, write, current] = ["baDedupLen", "baDedupRead", "baDedupWrite", "baDedupCurrent"]
+            .map(|x| self.unique_local(format!("{x}{n}")));
+        let scan = block(&[
+            format!("let {current}: {element_ty} = {place}[{read}]"),
+            format!(
+                "if {current} != {place}[{write} - 1] {{ {place}[{write}] = {current}\n{write} += 1 }}"
+            ),
+            format!("{read} += 1"),
+        ]);
+        let truncate = self.truncate_vec(n, &place, &write);
+        lines.push(format!("let {len}: u64 = {place}.len()"));
+        lines.push(format!(
+            "if {len} != 0 {{ let {write}: u64 = 1\nlet {read}: u64 = 1\nwhile {read} < {len} {scan}\n{truncate} }}"
+        ));
+        Ok(block(&lines))
+    }
+
     fn vec_retain(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -16945,6 +16981,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::Adt(_, params) = ty.kind()
         {
             return self.vec_retain(e, receiver, callback, params.type_at(0));
+        }
+        if name == "dedup"
+            && is(sym::Vec)
+            && args.is_empty()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+        {
+            return self.vec_dedup(e, receiver, params.type_at(0));
         }
         // The emulation is a Blood Vec: back operations are the Vec ones.
         let name = if deque && tcx.trait_of_assoc(id).is_none() {
