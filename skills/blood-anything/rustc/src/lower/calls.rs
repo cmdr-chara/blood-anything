@@ -4107,6 +4107,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
+        // A fully concrete instantiation of a generic callee resolves to
+        // its monomorphic seed when one was lowered: rustc instantiates
+        // generic bodies by substitution, so the seeded body IS the same
+        // computation with the chain resolved concretely — and it carries
+        // no witness requirements the generic signature would demand.
+        let key = if key.args.is_none()
+            && let Some(instantiated) = instantiation
+            && !instantiated.has_non_region_param()
+        {
+            let seed = Key {
+                id: key.id,
+                args: Some(instantiated),
+                array_views: 0,
+            };
+            match self.program.functions.get(&seed) {
+                Some(seeded) if seeded.todo.is_none() => seed,
+                _ => key,
+            }
+        } else {
+            key
+        };
         let Some(function) = self.program.functions.get(&key) else {
             if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper, and a
@@ -4342,15 +4363,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
-                if std::env::var("BA_TRACE_WITNESS").is_ok() {
-                    eprintln!(
-                        "obl owner={} actual={actual} local={local} uniqblanket={} args-none={} hasparam={}",
-                        self.tcx.def_path_str(owner),
-                        crate::types::unique_blanket_trait(self.tcx, owner),
-                        key.args.is_none(),
-                        actual.has_non_region_param(),
-                    );
-                }
                 let blanket_seed = !actual.has_non_region_param()
                     && self.program.concrete_local_witness(owner, actual).is_none()
                     && crate::types::unique_blanket_trait(self.tcx, owner)
@@ -4384,11 +4396,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if owner.is_local() || !blanket_seed {
                         self.concrete_witnesses.push((owner, actual));
                     }
-                    if blanket_seed
-                        || (self.program.concrete_local_witness(owner, actual).is_none()
-                            && crate::types::unique_blanket_trait(self.tcx, owner)
-                            && key.args.is_none())
-                    {
+                    if blanket_seed {
                         // No concrete impl exists anywhere and the single
                         // blanket covers every type: the only possible blood
                         // witness forwards to the monomorphic instances of
@@ -4406,16 +4414,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if !self.program.functions.contains_key(&seed) {
                             self.request = Some(seed);
                             return Err("unique blanket instance seed".into());
-                        }
-                        if std::env::var("BA_TRACE_WITNESS").is_ok() {
-                            let seeded = &self.program.functions[&seed];
-                            eprintln!(
-                                "seed-state key-args={} todo={:?} traits={} ops={}",
-                                key.args.is_some(),
-                                seeded.todo.as_deref().map(|t| &t[..t.len().min(40)]),
-                                seeded.traits.len(),
-                                seeded.operations.len(),
-                            );
                         }
                     }
                 }
@@ -4523,12 +4521,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         self.concrete_witnesses.push((owner, actual));
                         continue;
-                    }
-                    if std::env::var("BA_TRACE_WITNESS").is_ok() {
-                        eprintln!(
-                            "stw owner={} actual={actual} local={local}",
-                            self.tcx.def_path_str(owner),
-                        );
                     }
                     return Err("standard trait witness".into());
                 }
