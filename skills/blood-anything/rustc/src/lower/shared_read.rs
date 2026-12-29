@@ -7,14 +7,14 @@ use super::rc_dispatch::{parameter, scalar};
 use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
+mod field;
 mod projection;
-mod rc_field;
 mod scope;
 mod transfer;
 
 #[derive(PartialEq)]
 enum Access {
-    RcField(rc_field::Handle),
+    Handle(field::Handle),
     Scope(scope::Scope),
     Transfer(transfer::Guard),
     Field(DefId),
@@ -100,6 +100,17 @@ impl<'tcx> SharedRead<'tcx> {
             }
             let tail = direct_tail(body.value)?;
             tied &= transfer::tied(tcx, body);
+            if tied_field
+                && let Some((path, handle)) = field::Handle::prove_loan(types, body, tail, result)
+            {
+                return Some(Self {
+                    path,
+                    access: Access::Handle(handle),
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
+            }
             let reborrow = result.is_ref()
                 && builtin_reborrow(check.expr_adjustments(tail))
                 && check.expr_ty(tail) == check.expr_ty_adjusted(tail);
@@ -109,13 +120,13 @@ impl<'tcx> SharedRead<'tcx> {
             {
                 return None;
             }
-            if let Some((path, handle)) = rc_field::Handle::prove(types, body, tail, result) {
-                if handle.borrowed && !tied_field {
+            if let Some((path, handle)) = field::Handle::prove_rc(types, body, tail, result) {
+                if handle.borrowed() && !tied_field {
                     return None;
                 }
                 return Some(Self {
                     path,
-                    access: Access::RcField(handle),
+                    access: Access::Handle(handle),
                     args: Vec::new(),
                     result,
                     forward,
@@ -140,7 +151,7 @@ impl<'tcx> SharedRead<'tcx> {
                     return None;
                 }
                 forward.get_or_insert((id, base.hir_id));
-                tied_field &= rc_field::tied(types, body);
+                tied_field &= field::tied(types, body);
                 body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
                 continue;
             }
@@ -271,7 +282,7 @@ impl<'tcx> SharedRead<'tcx> {
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         let name = match self.access {
-            Access::RcField(ref handle) => return handle.output(types, &self.path),
+            Access::Handle(ref handle) => return handle.output(types, &self.path),
             Access::Scope(_) => return types.blood(self.result),
             Access::Transfer(ref guard) => return guard.output(types, &self.path),
             Access::Projection {
@@ -308,7 +319,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let path_id = proof.path.name();
         let (name, description) = match proof.access {
-            Access::RcField(ref handle) => return handle.lower(self, &proof.path),
+            Access::Handle(ref handle) => return handle.lower(self, &proof.path),
             Access::Scope(ref scope) => return scope.lower(self, body, &proof.path),
             Access::Transfer(ref guard) => return Ok(guard.acquire(self, &proof.path)?.1),
             Access::Projection { field, method, .. } => (

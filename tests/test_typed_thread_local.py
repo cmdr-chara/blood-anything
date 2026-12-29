@@ -1760,7 +1760,9 @@ pub fn adjusted(p: &Hidden, x: i32) -> Option<i32> { p.0.read(x) }
         functions = {f["name"]: f for f in report["functions"]}
         for name in ("apply", "middle", "outer", "second", "fixed", "direct"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("use_tracked", "effect", "arg", "altered", "leak", "other", "adjusted", "indirect"):
+        self.assertIsNone(functions["leak"]["todo"])
+        self.assertRegex(functions["leak"]["needs"][0], r"^BaGetFieldLoan")
+        for name in ("use_tracked", "effect", "arg", "altered", "other", "adjusted", "indirect"):
             self.assertTrue(functions[name]["todo"], name)
         instance, = [f for f in report["instances"] if f["rust"] == "apply"]
         self.assertIsNone(instance["todo"])
@@ -2280,6 +2282,131 @@ pub fn extract(token: u64, mode: i32) {{
 """)
         self.run_owner_host(source, "\n".join(bridge), "field_take_host.rs",
                             ["extract", "take_field", "release_field"])
+
+    def test_opaque_field_loan(self):
+        source = r"""
+#![allow(dead_code)]
+use std::rc::Rc;
+use std::cell::RefCell;
+pub struct Node(Rc<RefCell<Vec<u8>>>);
+pub struct Store {
+    pub first: Node,
+    pub selected: Option<Node>,
+    pub list: Vec<Node>,
+    pub metadata: Vec<u8>,
+}
+pub fn first<T: Copy>(s: &Store, _arg:T) -> &Node { &s.first }
+pub fn inner(s: &Store) -> &Node { first(s, 2u8) }
+pub fn outer(s: &Store) -> &Node { inner(s) }
+pub fn maybe(s: &Store) -> Option<&Node> { s.selected.as_ref() }
+pub fn cell(s: &Store) -> &Option<Node> { &s.selected }
+pub fn list<T: Copy>(s: &Store, _arg:T) -> &[Node] { &s.list }
+pub fn middle(s: &Store) -> &[Node] { list(s, 3u16) }
+pub fn end(s: &Store) -> &[Node] { middle(s) }
+pub fn meta(s: &Store) -> &[u8] { &s.metadata }
+pub fn bad(s:&Store) -> &Node { s.first.0.borrow_mut().push(5); &s.first }
+pub fn wrong<'a>(_s: &'a Store, o: &'a Store) -> &'a Node { &o.first }
+pub struct Wrapper(Vec<Node>);
+impl std::ops::Deref for Wrapper { type Target=[Node]; fn deref(&self)->&[Node] { panic!("fake") } }
+pub struct Custom { data: Wrapper }
+pub fn custom(s:&Custom) -> &[Node] { &s.data }
+pub struct Value<'a>{ x: &'a Node }
+pub struct Nest<'a>{ item: Value<'a> }
+pub fn unrelated<'a,'b>(s:&'a Nest<'b>) -> &'a Value<'b>{ &s.item }
+pub struct Parent { pub child: Store, pub extra: Node }
+pub fn child(s: &Parent) -> &Store { &s.child }
+pub fn sub(s: &Store) -> &[Node] { &s.list[1..] }
+pub fn moved(s: &Store, _extra: Node) -> &Node { &s.first }
+pub fn custom_ref(s: &Store) -> Option<&Node> { s.first.as_ref() }
+impl Node { fn as_ref(&self) -> Option<&Node> { panic!("custom") } }
+#[track_caller]
+pub fn tracked(s:&Store) -> &[Node] { &s.list }
+pub fn tracked_call(s:&Store) -> &[Node] { tracked(s) }
+pub fn choose(s:&Store, x:bool) -> &Node { if x { &s.first } else { &s.list[0] } }
+pub fn alias(s:&Store) -> &[Node] { let other = s; &other.list }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        accessors = ("first", "list", "maybe", "cell")
+        for name in (*accessors, "inner", "outer", "middle", "end", "meta"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("bad", "wrong", "custom", "unrelated", "sub", "moved",
+                     "custom_ref", "tracked_call", "choose", "alias"):
+            self.assertTrue(functions[name]["todo"], name)
+        instances = {f["rust"]: f for f in report["instances"]}
+        for name in ("first", "list"):
+            self.assertIsNone(instances[name]["todo"])
+        code = (self.port / "port.blood").read_text()
+        self.assertIn("fn child(s: ParentView) -> StoreView", code)
+        self.assertIn("fn meta(s: StoreView) -> [u8] from { s }", code)
+        holder = re.search(r"fn outer\(s: (\w+)", code)[1]
+        layers = []
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn lend(token: u64, op: i32) -> u64 = "lend_field"
+    fn release(ticket: u64) = "release_field"
+}
+"""]
+        for op, name in enumerate(accessors):
+            service, = functions[name]["needs"]
+            layer = f"LoanLayer{op}"
+            layers.append(layer)
+            ticket = re.search(r"fn release\(move value: (\w+)\)",
+                               code.split(f"pub service {service} {{")[1])[1]
+            result = ticket
+            value = f"move {ticket} {{ ticket: ticket }}"
+            if name == "maybe":
+                result = f"Option<{ticket}>"
+                value = f"if ticket == 0u64 {{ .None }} else {{ .Some({value}) }}"
+            bridge.append(f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn borrow(token: u64) -> {result} {{
+        let ticket = Host.lend(token, {op})
+        {value}
+    }}
+    fn release(move value: {ticket}) {{
+        let {ticket} {{ ticket: ticket }} = move value
+        Host.release(ticket)
+    }}
+}}""")
+        calls = [
+            ("first", "first<u8>(s, move 2u8)"), ("first", instances["first"]["name"] + "(s, 2u8)"),
+            ("inner", "inner(s)"), ("outer", "outer(s)"),
+            ("list", "list<u16>(s, move 3u16)"), ("list", instances["list"]["name"] + "(s, 3u16)"),
+            ("middle", "middle(s)"), ("end", "end(s)"),
+            ("maybe", "maybe(s)"), ("cell", "cell(s)"),
+            ("outer", "outer(s)"), ("end", "end(s)"),
+        ]
+        cases = []
+        for name, call in calls:
+            service, = functions[name]["needs"]
+            if name == "maybe":
+                cases.append(f"""match move {call} {{
+                    .None => 0,
+                    .Some(v) => {{ {service}.release(move v); 1 }}
+                }}""")
+            else:
+                cases.append(f"""{{
+                    let live = move {call}
+                    assert mode < 10
+                    {service}.release(move live)
+                    1
+                }}""")
+        branches = "".join(f"if mode == {i} {{ {case} }} else " for i, case in enumerate(cases[:-1]))
+        bridge.append(f"""
+@export("loan")
+pub fn loan(token: u64, mode: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {holder} {{ token: token }}
+            {branches}{{ {cases[-1]} }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "opaque_field_host.rs",
+                            ["loan", "lend_field", "release_field"])
 
     def test_rc_field_slot_and_owner(self):
         source = r"""
@@ -3472,7 +3599,9 @@ fn mimic(o: &Other) -> i32 { o.0.get() }
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("Holder::x", "Holder::count", "Holder::mark", "Holder::run", "call", "outer"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("escape", "mixed", "capture", "changed", "callback", "custom"):
+        self.assertIsNone(functions["escape"]["todo"])
+        self.assertRegex(functions["escape"]["needs"][0], r"^BaGetFieldLoan")
+        for name in ("mixed", "capture", "changed", "callback", "custom"):
             self.assertTrue(functions[name]["todo"], name)
         self.assertFalse(any(s.startswith("BaCellSlots") for s in functions["mimic"]["needs"]))
         instance, = [f for f in report["instances"] if f["rust"] == "Holder::run"]
