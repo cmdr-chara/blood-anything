@@ -247,6 +247,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.instantiate_ty(place.ty(&self.body.local_decls, self.tcx()).ty)
     }
 
+    // A drop of a parametric value is inert exactly when rustc proves the
+    // type Copy in the caller's environment: Copy and Drop are mutually
+    // exclusive, so no instantiation can run user drop glue. Clone without
+    // Copy proves nothing about destruction and keeps the refusal.
+    fn copy_proven_in_caller(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Param(_))
+            && self.tcx().type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                ty,
+            )
+    }
+
     fn place_ty_of(&self, operand: &mir::Operand<'tcx>) -> Ty<'tcx> {
         self.instantiate_ty(operand.ty(&self.body.local_decls, self.tcx()))
     }
@@ -3228,6 +3240,19 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             nested_witness: None,
             byte_buffer_args: Vec::new(),
         });
+        // A concrete implementor needs its witness row in the port. Register
+        // the requirement so validation refuses this body when the row
+        // cannot be emitted, instead of leaving a dispatch without a row.
+        if !implementor_ty.has_non_region_param()
+            && implementor_ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| def.did().is_local())
+        {
+            self.lower
+                .concrete_witnesses
+                .push((owner, implementor_ty));
+        }
         let owner_name = trait_name(self.tcx(), owner);
         let implementor = if let ty::Param(param) = implementor_ty.kind() {
             type_param_name(param.name, param.index)
@@ -4233,6 +4258,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
                 if ty.needs_drop(self.tcx(), typing_env)
                     && self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
+                    && !self.copy_proven_in_caller(ty)
                 {
                     path.remove(&start);
                     return Err(format!("mir observable drop {ty}"));
@@ -5822,6 +5848,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         cells.release(ty, cells.slot(*place)?, &mut lines)?;
                     } else if self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                         && !(data.is_cleanup && self.cloned_getter_input(*place, ty))
+                        && !self.copy_proven_in_caller(ty)
                     {
                         return Err("machine observable drop".into());
                     }
@@ -9091,9 +9118,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
                     _ => {
+                        // A type parameter the caller proved Clone for owns
+                        // its value the way cloneable concrete data does:
+                        // Blood's own affine analysis accepts the move when
+                        // the caller never reuses it, and the witness bound
+                        // covers any copy the inlined body performs.
+                        let parametric_cloneable = input.has_non_region_param()
+                            && self.tcx.lang_items().clone_trait().is_some_and(|owner| {
+                                crate::program::Function::implied_trait(
+                                    self.tcx, self.id, owner, *input,
+                                )
+                            });
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
                             && !self.mir_partial_view_mirror(*input)
+                            && !parametric_cloneable
                     }
                 })
         {
@@ -9203,7 +9242,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
-                Err(_structured_error) => {
+                Err(_) => {
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())

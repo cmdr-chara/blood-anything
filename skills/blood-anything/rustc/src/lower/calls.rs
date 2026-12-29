@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use super::*;
 use crate::LangItem;
 use crate::program::strip_trivial_hir;
@@ -2731,6 +2732,127 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
     }
 
+    // A type constructor carrying the forwarding body's own formal
+    // parameters can receive a parametric Blood witness row, because every
+    // variable the row binds appears in the implementor type itself. The
+    // impl must be proven by rustc obligation evaluation for the exact
+    // type as written - never by name or shape - and the requirement is
+    // recorded so emission renders exactly this row.
+    fn carrying_parametric_witness(&self, tr: DefId, arg: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        if !arg.has_non_region_param() {
+            return false;
+        }
+        if !matches!(arg.kind(), ty::Adt(..)) {
+            return false;
+        }
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, tr, [arg]),
+        );
+        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+            return false;
+        }
+        // The row can only bind parameters the implementor actually
+        // carries: every type parameter mentioned by the trait arguments
+        // must occur inside the implementor type itself.
+        let carried: std::collections::HashSet<u32> = arg
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect();
+        let trait_ref_args = ty::TraitRef::new(tcx, tr, [arg]).args;
+        let mentions = trait_ref_args
+            .iter()
+            .filter_map(|a| a.as_type())
+            .flat_map(|ty| ty.walk())
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect::<std::collections::HashSet<u32>>();
+        if !mentions.iter().all(|index| carried.contains(index)) {
+            return false;
+        }
+        // Unified with emission: the rustc-selected impl must be exactly the
+        // one the row renderer will resolve, or the two sides could disagree.
+        if self.program.resolve_carrying_impl(tr, arg).is_none() {
+            return false;
+        }
+        // Every dependent is recorded, not only the first: the post-lowering
+        // consistency pass must refuse each body whose row cannot be emitted.
+        self.program
+            .parametric_rows
+            .borrow_mut()
+            .push((tr, arg, self.key));
+        // The row binds the implementor's own parameters, so instantiating it
+        // is only possible where those parameters satisfy the impl's bounds.
+        // The body must carry the same bounds in its signature, or Blood
+        // cannot prove the row applies at the instantiation. Bounds on
+        // concrete positions are already satisfied by construction.
+        if let Some((imp, mapping)) = self.program.resolve_carrying_impl(tr, arg) {
+            let tcx = self.tcx;
+            for clause in tcx.param_env(imp).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                // Sizedness is implicit in Blood's type encoding; every other
+                // bound is part of the semantic contract.
+                if tcx.lang_items().sized_trait() == Some(bound.skip_binder().def_id())
+                    || matches!(
+                        tcx.def_path_str(bound.skip_binder().def_id()).as_str(),
+                        "core::marker::MetaSized" | "std::marker::MetaSized"
+                    )
+                {
+                    continue;
+                }
+                let bound = bound.skip_binder();
+                let ty::Param(formal) = bound.self_ty().kind() else {
+                    continue;
+                };
+                let Some(&actual) = mapping.get(&formal.index) else {
+                    continue;
+                };
+                let ty::Param(body_param) = actual.kind() else {
+                    continue;
+                };
+                // Only self-type-only traits render as a bare Blood bound for
+                // now; anything richer must not be approximated.
+                if tcx
+                    .generics_of(bound.def_id())
+                    .own_params
+                    .iter()
+                    .any(|param| {
+                        matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                            && param.name != rustc_span::kw::SelfUpper
+                    })
+                    || bound.trait_ref.args.len() != 1
+                {
+                    continue;
+                }
+                let name = crate::types::type_param_name(body_param.name, body_param.index);
+                let bound_name = crate::types::trait_name(tcx, bound.def_id());
+                self.program.parametric_row_bounds.borrow_mut().push((
+                    self.key,
+                    name,
+                    bound_name,
+                ));
+            }
+        }
+        true
+    }
+
     fn check_ordering(&self, key: Key<'tcx>, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
         let target = key.id;
         let Some(function) = self.program.functions.get(&key) else {
@@ -2776,6 +2898,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 && crate::types::trait_includes(self.tcx, bound.def_id(), tr)
                         }))
                     || self.forwarded_std_vec_deref(tr, arg)
+                    || self.carrying_parametric_witness(tr, arg)
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());
@@ -11782,6 +11905,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         expr: &'tcx Expr<'tcx>,
         item: &str,
     ) -> Result<Option<String>, String> {
+        let mut expr = expr;
+        while let E::Use(inner, _) | E::DropTemps(inner) = expr.kind {
+            expr = inner;
+        }
         if !matches!(expr.kind, E::Path(_)) {
             return Ok(None);
         }
@@ -11915,16 +12042,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         let types = &self.program.types;
         let borrowed = [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t));
         if borrowed {
-            // A higher-ranked callback has already materialized the shared
-            // success payload. Only transfer it directly into a constructor.
-            let ("map", E::Call(fun, _), ty::Ref(_, _, hir::Mutability::Not)) =
-                (name, receiver.kind, ok.kind()) else {
-                return Err("borrowed Result combinator".into());
-            };
-            if !matches!(self.check.expr_ty(fun).kind(), ty::Param(param)
-                if self.program.functions[&self.key].callables.contains_key(&param.index))
-            {
-                return Err("borrowed Result combinator".into());
+            // A constructor callback moves the payload exactly once into the
+            // constructed output: the affine discipline is identical whatever
+            // expression produced the subject, so the receiver shape is not
+            // part of this gate.
+            let constructor_callback = matches!((name, args), ("map", [callback])
+                if matches!(self.check.expr_ty(callback).kind(), ty::FnDef(id, _)
+                    if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..))));
+            if !constructor_callback {
+                // A higher-ranked callback has already materialized the shared
+                // success payload. Only transfer it directly into a constructor.
+                let ("map", E::Call(fun, _), ty::Ref(_, _, hir::Mutability::Not)) =
+                    (name, receiver.kind, ok.kind()) else {
+                    return Err("borrowed Result combinator".into());
+                };
+                if !matches!(self.check.expr_ty(fun).kind(), ty::Param(param)
+                    if self.program.functions[&self.key].callables.contains_key(&param.index))
+                {
+                    return Err("borrowed Result combinator".into());
+                }
             }
         }
         // The subject is consumed exactly once and every payload is moved into

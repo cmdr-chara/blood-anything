@@ -5408,7 +5408,7 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
-    fn implied_trait(tcx: TyCtxt<'tcx>, id: DefId, owner: DefId, param_ty: Ty<'tcx>) -> bool {
+    pub(crate) fn implied_trait(tcx: TyCtxt<'tcx>, id: DefId, owner: DefId, param_ty: Ty<'tcx>) -> bool {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;
@@ -6244,6 +6244,27 @@ pub struct Program<'tcx> {
     // (trait, impl block, self type).
     pub cross_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
+    // Witness operations are named methods of the synthetic Blood trait,
+    // so the name must be identical by construction for identical uses:
+    // keyed by (trait scope, operation name), the value pins the rustc
+    // method DefId and the exact region-erased method type substitutions
+    // of the first use. A second use with the same key but a different
+    // identity would render the same name for a different method or
+    // instantiation - the body requesting it is refused before rendering.
+    pub operation_identities: std::cell::RefCell<
+        HashMap<(String, String), (DefId, Vec<String>, Key<'tcx>, bool)>,
+    >,
+    // Witness requirements where the implementor is a type constructor
+    // carrying the forwarding body's formal parameters: Blood can express
+    // the row parametrically because every variable the row needs appears
+    // in the implementor type itself. Emission renders exactly these rows
+    // and validation accepts exactly what emission can render.
+    pub parametric_rows: std::cell::RefCell<Vec<(DefId, Ty<'tcx>, Key<'tcx>)>>,
+    // Bounds a body must carry in its signature because a parametric row it
+    // uses requires them on the implementor's parameters: (dependent, blood
+    // parameter name, blood bound). Recorded during validation, applied to
+    // the generics before any signature is rendered.
+    pub parametric_row_bounds: std::cell::RefCell<Vec<(Key<'tcx>, String, String)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -6456,6 +6477,334 @@ fn forwarding_equivalent_impls<'tcx>(
 }
 
 impl<'tcx> Program<'tcx> {
+    // Type-level resolution of a parametric witness row, shared verbatim by
+    // validation and emission: the implementor must be the rustc-selected
+    // impl's self type with the forwarding body's parameters in the positions
+    // the impl itself binds. Anything that does not match structurally is not
+    // a carrying witness at all.
+    // Exact structural resolution of a carrying implementor, returning the
+    // impl and the positional mapping from its own parameter indices to the
+    // forwarding body's types. The scan never peels references: `T` and `&T`
+    // are different implementors with potentially different impls, and the
+    // row must bind the type exactly as written. Combined with the rustc
+    // obligation proof at validation time, a unique structural match is the
+    // impl rustc selected, because coherence admits no overlapping
+    // candidate; anything ambiguous or merely approximate refuses.
+    pub(crate) fn resolve_carrying_impl(
+        &self,
+        tr: DefId,
+        arg: Ty<'tcx>,
+    ) -> Option<(DefId, HashMap<u32, Ty<'tcx>>)> {
+        let tcx = self.types.tcx;
+        // The trait reference validated at the use site carries exactly the
+        // self type and nothing else; a trait with further type parameters
+        // would make that construction inexact, so it is refused here as
+        // well as at emission.
+        if tcx
+            .generics_of(tr)
+            .own_params
+            .iter()
+            .any(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+        {
+            return None;
+        }
+        fn match_types<'tcx>(
+            formal: Ty<'tcx>,
+            actual: Ty<'tcx>,
+            mapping: &mut HashMap<u32, Ty<'tcx>>,
+        ) -> bool {
+            match (formal.kind(), actual.kind()) {
+                (ty::Param(param), ty::Param(_)) => match mapping.entry(param.index) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(actual);
+                        true
+                    }
+                    std::collections::hash_map::Entry::Occupied(slot) => *slot.get() == actual,
+                },
+                (ty::Adt(formal_def, formal_args), ty::Adt(actual_def, actual_args))
+                    if formal_def.did() == actual_def.did()
+                        && formal_args.len() == actual_args.len() =>
+                {
+                    formal_args.iter().zip(actual_args.iter()).all(|(f, a)| {
+                        match (f.as_type(), a.as_type()) {
+                            (Some(ft), Some(at)) => match_types(ft, at, mapping),
+                            (None, None) => f == a,
+                            _ => false,
+                        }
+                    })
+                }
+                _ => formal == actual,
+            }
+        }
+        let mut found = None;
+        for imp in tcx.all_impls(tr) {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            // Negative impls and impls whose self type is not even the same
+            // constructor cannot be this row; the structural match decides.
+            let mut mapping = HashMap::new();
+            if !match_types(self_ty, arg, &mut mapping) {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some((imp, mapping));
+        }
+        found
+    }
+
+    pub(crate) fn parametric_row_definition(
+        &self,
+        tr: DefId,
+        arg: Ty<'tcx>,
+        operations: &BTreeMap<String, Operation<'tcx>>,
+    ) -> Option<String> {
+        let tcx = self.types.tcx;
+        let (imp, _) = self.resolve_carrying_impl(tr, arg)?;
+        if tcx
+            .generics_of(tr)
+            .own_params
+            .iter()
+            .any(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+        {
+            return None;
+        }
+        let implementor = self.types.blood(arg).ok()?;
+        // Associated types of the carrying implementor normalize through the
+        // very impl the row renders, even while its parameters are formal:
+        // rustc's selection is deterministic because coherence admits no
+        // overlap. Each value becomes the row's trait argument and the
+        // substitution source for projection names in operation types.
+        let associated = associated_types(tcx, tr);
+        let mut associated_arguments = Vec::new();
+        let mut projection_substitutions: Vec<(String, String)> = Vec::new();
+        for &item in &associated {
+            let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [arg]);
+            let Ok(implemented) = tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(tcx, imp),
+                ty::Unnormalized::new_wip(projection),
+            ) else {
+                return None;
+            };
+            if matches!(implemented.kind(), ty::Alias(..)) {
+                return None;
+            }
+            let rendered = self.types.blood(implemented).ok()?;
+            projection_substitutions.push((
+                projection_name(tcx, "Self", item),
+                rendered.clone(),
+            ));
+            associated_arguments.push(rendered);
+        }
+        // The row binds the implementor's own parameters, so the forwarding
+        // body must be written in exactly those parameters: a body whose
+        // parameters merely coincide in position but differ in name from the
+        // impl's cannot reuse the impl method's bounds verbatim.
+        let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let impl_params: HashMap<u32, String> = tcx
+            .generics_of(imp)
+            .own_params
+            .iter()
+            .filter_map(|param| match param.kind {
+                ty::GenericParamDefKind::Type { .. } if param.name != rustc_span::kw::SelfUpper => {
+                    Some((param.index, type_param_name(param.name, param.index)))
+                }
+                _ => None,
+            })
+            .collect();
+        for (imp_arg, actual) in self_ty
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param),
+                _ => None,
+            })
+            .zip(
+                arg.walk()
+                    .filter_map(|part| part.as_type())
+                    .filter_map(|ty| match ty.kind() {
+                        ty::Param(param) => Some(param),
+                        _ => None,
+                    }),
+            )
+        {
+            let _ = (imp_arg, actual);
+        }
+        // Name agreement: every formal parameter appearing in the implementor
+        // type must render under the same Blood name as the impl parameter it
+        // is bound to, so the method bounds can be reused verbatim.
+        let impl_order: Vec<u32> = self_ty
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect();
+        let actual_order: Vec<u32> = arg
+            .walk()
+            .filter_map(|part| part.as_type())
+            .filter_map(|ty| match ty.kind() {
+                ty::Param(param) => Some(param.index),
+                _ => None,
+            })
+            .collect();
+        if impl_order.len() != actual_order.len() {
+            return None;
+        }
+        // Formal names come from the implementor type itself; the impl's
+        // parameter names are irrelevant as long as every method agrees on
+        // one generic declaration, which is checked below.
+        let mut methods = Vec::new();
+        let mut row_generics: Option<Vec<String>> = None;
+        for operation in operations.values() {
+            if operation.constant
+                || operation.projection.is_some()
+                || !operation.byte_buffer_args.is_empty()
+                || operation.nested_witness.is_some()
+            {
+                return None;
+            }
+            let target = tcx
+                .impl_item_implementor_ids(imp)
+                .get(&operation.method)
+                .copied()
+                .unwrap_or(operation.method);
+            let key = Key::original(target);
+            let function = self.functions.get(&key)?;
+            if !function.supports_operation(operation) {
+                return None;
+            }
+            match &row_generics {
+                None => row_generics = Some(function.generics.clone()),
+                Some(existing) if *existing != function.generics => return None,
+                _ => {}
+            }
+            // Formal names come from rustc parameter identity, never from
+            // splitting the rendered declaration: the impl method inherits
+            // the impl's parameters in the same positions, so positional
+            // naming is exact by construction.
+            let impl_generics = tcx.generics_of(imp);
+            let positional_names: Vec<String> = impl_generics
+                .own_params
+                .iter()
+                .filter_map(|param| match param.kind {
+                    ty::GenericParamDefKind::Type { .. }
+                        if param.name != rustc_span::kw::SelfUpper =>
+                    {
+                        Some(crate::types::type_param_name(param.name, param.index))
+                    }
+                    _ => None,
+                })
+                .collect();
+            if positional_names.len() != function.generics.len() {
+                return None;
+            }
+            let formal_names = positional_names;
+            let instantiation = if function.generics.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", formal_names.join(", "))
+            };
+            let substitutions: Vec<(String, String)> = vec![];
+            let operation_inputs = operation_input_parts(&operation.declaration);
+            let mut params = Vec::new();
+            let mut forward = Vec::new();
+            let mut coherent = true;
+            for (index, (param, ty)) in function.params.iter().enumerate() {
+                let operation_input = operation_inputs
+                    .as_ref()
+                    .and_then(|inputs| inputs.get(index));
+                let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
+                let operation_mut = operation_input.is_some_and(|(mode, _)| *mode == "mut ");
+                let mode = if operation_mut || function.effects.mutable.contains(&index) {
+                    "mut "
+                } else if operation_move
+                    || (operation_input.is_none() && function.owned.contains(&index))
+                {
+                    "move "
+                } else {
+                    ""
+                };
+                let declared = operation_input.map(|(_, declared)| {
+                    let mut tokens = vec![("Self".into(), implementor.clone())];
+                    tokens.extend(projection_substitutions.iter().cloned());
+                    replace_type_tokens(declared, &tokens)
+                });
+                let parameter_ty = declared.clone().unwrap_or_else(|| ty.clone());
+                if parameter_ty != *ty {
+                    coherent = false;
+                    break;
+                }
+                params.push(format!("{mode}{param}: {parameter_ty}"));
+                let forward_mode = if function.effects.mutable.contains(&index) {
+                    "mut "
+                } else if function.owned.contains(&index) {
+                    "move "
+                } else {
+                    ""
+                };
+                forward.push(format!("{forward_mode}{param}"));
+            }
+            if !coherent {
+                return None;
+            }
+            let result = {
+                let mut tokens = vec![("Self".into(), implementor.clone())];
+                tokens.extend(projection_substitutions.iter().cloned());
+                replace_type_tokens(&operation.result, &tokens)
+            };
+            let _ = substitutions;
+            let body = if operation.error_value || operation.fallible {
+                format!(
+                    "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr.value) }}",
+                    function.name,
+                    instantiation,
+                    forward.join(", ")
+                )
+            } else {
+                format!(
+                    "{}{}({})",
+                    function.name,
+                    instantiation,
+                    forward.join(", ")
+                )
+            };
+            methods.push(format!(
+                "fn {}({}) -> {} {{ {} }}",
+                operation.name,
+                params.join(", "),
+                result,
+                body
+            ));
+        }
+        let generics = row_generics?;
+        let declaration = if generics.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", generics.join(", "))
+        };
+        let name = trait_name(tcx, tr);
+        let trait_arguments = if associated_arguments.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", associated_arguments.join(", "))
+        };
+        Some(format!(
+            "impl{declaration} {name}{trait_arguments} for {implementor} {{
+    {}
+}}",
+            methods.join("
+    ")
+        ))
+    }
+
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
@@ -6480,6 +6829,55 @@ impl<'tcx> Program<'tcx> {
             };
             if let Ok(name) = rendered {
                 rows.push((imp, ty, name));
+            }
+        }
+        // A derived Clone impl generic over its implementor's parameters
+        // has no concrete row until rustc selects it for one. Mint the row
+        // for exactly the concrete instantiations the program requires:
+        // the instance rustc resolves carries the substitution, and the
+        // row renders the fields of the concrete type.
+        if tcx.is_lang_item(tr, crate::LangItem::Clone)
+            && let Some(clone_fn) = tcx.lang_items().clone_fn()
+        {
+            let mut required: Vec<Ty<'tcx>> = self
+                .functions
+                .values()
+                .flat_map(|function| function.concrete_witnesses.iter())
+                .filter(|&(owner, _)| *owner == tr)
+                .map(|&(_, actual)| actual)
+                .collect();
+            required.sort_by_key(|ty| format!("{ty:?}"));
+            required.dedup();
+            let env = ty::TypingEnv::fully_monomorphized();
+            for actual in required {
+                if actual.has_non_region_param() || rows.iter().any(|(_, ty, _)| *ty == actual) {
+                    continue;
+                }
+                let Ok(Some(instance)) =
+                    ty::Instance::try_resolve(tcx, env, clone_fn, tcx.mk_args(&[actual.into()]))
+                else {
+                    continue;
+                };
+                let Some(imp) = tcx.impl_of_assoc(instance.def_id()) else {
+                    continue;
+                };
+                if !imp.is_local() || !self.types.derived_clone(imp, clone_fn) {
+                    continue;
+                }
+                let self_ty = tcx
+                    .type_of(imp)
+                    .instantiate(tcx, instance.args)
+                    .skip_normalization();
+                if self_ty != actual
+                    || self_ty.has_non_region_param()
+                    || wide_int(self_ty)
+                    || crate::types::uninhabited_ty(tcx, self_ty, 0)
+                {
+                    continue;
+                }
+                if let Ok(name) = self.types.blood(self_ty) {
+                    rows.push((imp, self_ty, name));
+                }
             }
         }
         // Equal Blood representations are normally ambiguous. Keep one member
@@ -6978,6 +7376,29 @@ impl<'tcx> Program<'tcx> {
             .filter(|operation| operation.owner == owner)
             .map(|operation| (operation.name.clone(), operation.clone()))
             .collect();
+        // A derived Clone row exists exactly when the emission proof can
+        // render it: validation and emission consume the same object, so a
+        // dependent of a row that cannot render is refused here rather than
+        // leaving the port type-invalid.
+        if tcx.is_lang_item(owner, crate::LangItem::Clone)
+            && tcx.lang_items().clone_fn().is_some_and(|clone_fn| {
+                self.types.derived_clone(imp, clone_fn)
+            })
+        {
+            let Ok(implementor) = self.types.blood(implementor_ty) else {
+                return false;
+            };
+            return derived_clone_row(
+                tcx,
+                self,
+                imp,
+                implementor_ty,
+                &implementor,
+                &trait_name(tcx, owner),
+                &operations,
+            )
+            .is_some();
+        }
         for operation in operations.values() {
             if operation.name == "into_iter_next" {
                 if !self.composite_into_iter_next_supported(operation, owner, implementor_ty) {
@@ -8823,6 +9244,280 @@ fn fuse_iterator_implementation<'tcx>(
     ))
 }
 
+// Render one field clone inside a derived Clone row exactly the way the
+// derive expansion dispatches it: clone-inert data uses Blood's structural
+// clone, a type whose rustc-selected Clone implementation is a local impl —
+// handwritten or itself derived — dispatches to that implementor's witness
+// row, and anything else refuses the whole row. Container shapes whose
+// elements need user dispatch are not approximated: the row is refused
+// rather than cloning past a handwritten implementation.
+fn derived_clone_field<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    ty: Ty<'tcx>,
+    value: &str,
+    witness: &str,
+    depth: u32,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    // A reference field clones to a copy of the reference in Rust, but the
+    // row result would borrow the parameter in Blood's ownership encoding.
+    if ty.walk()
+        .any(|part| part.as_type().is_some_and(|part| part.is_ref()))
+        || ty.has_regions()
+    {
+        return None;
+    }
+    let clone_fn = tcx.lang_items().clone_fn()?;
+    if program.types.cloneable_data(ty)
+        && !program
+            .types
+            .handwritten_clone_in_tree(ty, 0, &mut HashSet::new())
+    {
+        return Some(format!("({value}).clone()"));
+    }
+    if ty.has_non_region_param() {
+        return None;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let instance = ty::Instance::try_resolve(tcx, env, clone_fn, tcx.mk_args(&[ty.into()]))
+        .ok()
+        .flatten()?;
+    let imp = tcx.impl_of_assoc(instance.def_id())?;
+    if !imp.is_local() {
+        return None;
+    }
+    let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    if self_ty.has_non_region_param() {
+        return None;
+    }
+    // The row exists only when the implementor is itself representable.
+    program.types.blood(ty).ok()?;
+    // The dispatch is meaningful only when the nested row exists in the
+    // port. A handwritten implementor's row forwards to its translated
+    // method body, which must survive lowering; a derived implementor's
+    // row must render by the same proof applied recursively here.
+    if program.types.derived_clone(imp, clone_fn) {
+        // The nested row exists only when its own body semantics is one
+        // the generator can render, recursively.
+        let method = tcx
+            .impl_item_implementor_ids(imp)
+            .get(&clone_fn)
+            .copied()
+            .unwrap_or(clone_fn);
+        if program.types.derived_clone_semantics(method)
+            == crate::types::DerivedCloneSemantics::Unknown
+        {
+            return None;
+        }
+        derived_clone_row_renderable(tcx, program, ty, depth + 1)?;
+    } else {
+        let target = tcx
+            .impl_item_implementor_ids(imp)
+            .get(&clone_fn)
+            .copied()
+            .unwrap_or(instance.def_id());
+        let key = Key::original(target);
+        let function = program.functions.get(&key)?;
+        if function.todo.is_some() {
+            return None;
+        }
+    }
+    Some(format!("{witness}.clone_op({value})"))
+}
+
+// Recursive renderability proof for a nested derived implementor: every
+// field must dispatch by the same rules the row generator applies, so a
+// row is never emitted for a dispatch whose target row does not exist.
+fn derived_clone_row_renderable<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    implementor_ty: Ty<'tcx>,
+    depth: u32,
+) -> Option<()> {
+    if depth > 8 {
+        return None;
+    }
+    if implementor_ty
+        .walk()
+        .any(|part| part.as_type().is_some_and(|ty| ty.is_ref()))
+        || implementor_ty.has_regions()
+    {
+        return None;
+    }
+    let ty::Adt(def, args) = implementor_ty.kind() else {
+        return None;
+    };
+    if !(def.is_struct() || def.is_enum()) {
+        return None;
+    }
+    for variant in def.variants() {
+        for field in &variant.fields {
+            let field_ty = tcx
+                .type_of(field.did)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            // The proof walks the same decision the renderer makes: inert
+            // data needs no row, anything else must resolve recursively.
+            let clone_fn = tcx.lang_items().clone_fn()?;
+            let inert = program.types.cloneable_data(field_ty)
+                && !program
+                    .types
+                    .handwritten_clone_in_tree(field_ty, 0, &mut HashSet::new());
+            if inert {
+                continue;
+            }
+            derived_clone_field(tcx, program, field_ty, "", "", depth + 1)?;
+        }
+    }
+    Some(())
+}
+
+// A derived Clone row clones every field in declaration order through the
+// dispatch rustc proves for the exactly selected impl. Enum variants clone
+// their own payloads. clone_from is the trait default for every derived
+// impl — a fresh clone assigned wholesale — because derive never overrides
+// it; the effects are the clone effects in order and nothing else.
+fn derived_clone_row<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    imp: DefId,
+    implementor_ty: Ty<'tcx>,
+    implementor: &str,
+    name: &str,
+    operations: &BTreeMap<String, Operation>,
+) -> Option<String> {
+    let ty::Adt(def, args) = implementor_ty.kind() else {
+        return None;
+    };
+    // A type carrying references borrows past the clone boundary in Blood's
+    // ownership encoding: cloning the reference is a copy in Rust, but the
+    // returned value would borrow the parameter without a view the row
+    // signature cannot declare. Refuse rather than approximate.
+    if implementor_ty
+        .walk()
+        .any(|part| part.as_type().is_some_and(|ty| ty.is_ref()))
+        || implementor_ty.has_regions()
+    {
+        return None;
+    }
+    let witness = name;
+    let mut methods = Vec::new();
+    for operation in operations.values() {
+        match operation.name.as_str() {
+            "clone_op" => {
+                // The shape is proven from the actual derive-generated
+                // body, never from predicates on the type: the Copy fast
+                // path copies bitwise, anything else dispatches fieldwise,
+                // and a body matching neither is refused.
+                let clone_fn = tcx.lang_items().clone_fn()?;
+                let method = tcx
+                    .impl_item_implementor_ids(imp)
+                    .get(&clone_fn)
+                    .copied()
+                    .unwrap_or(clone_fn);
+                let semantics = program.types.derived_clone_semantics(method);
+                let body = if semantics == crate::types::DerivedCloneSemantics::CopyWholesale {
+                    format!("(arg0).clone()")
+                } else if semantics == crate::types::DerivedCloneSemantics::Fieldwise && def.is_struct() {
+                    let variant = def.non_enum_variant();
+                    if variant.fields.is_empty() {
+                        format!("{implementor} {{}}")
+                    } else {
+                        let mut fields = Vec::new();
+                        for field in &variant.fields {
+                            let raw = tcx.item_name(field.did);
+                            let field_name = if raw.as_str().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                format!("field{raw}")
+                            } else {
+                                crate::types::ident(raw.as_str())
+                            };
+                            let field_ty = tcx
+                                .type_of(field.did)
+                                .instantiate(tcx, args)
+                                .skip_normalization();
+                            let dispatch = derived_clone_field(
+                                tcx,
+                                program,
+                                field_ty,
+                                &format!("arg0.{field_name}"),
+                                witness,
+                                0,
+                            )?;
+                            fields.push(format!("{field_name}: {dispatch}"));
+                        }
+                        format!("{implementor} {{ {} }}", fields.join(", "))
+                    }
+                } else if semantics == crate::types::DerivedCloneSemantics::Fieldwise && def.is_enum() {
+                    let mut arms = Vec::new();
+                    for variant in def.variants() {
+                        let variant_name = crate::types::ident(tcx.item_name(variant.def_id).as_str());
+                        let mut bindings = Vec::new();
+                        let mut rebuilt = Vec::new();
+                        for (index, field) in variant.fields.iter().enumerate() {
+                            let binding = format!("baCloneV{index}");
+                            let raw = tcx.item_name(field.did);
+                            let field_name = if raw.as_str().chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                                format!("field{raw}")
+                            } else {
+                                crate::types::ident(raw.as_str())
+                            };
+                            let field_ty = tcx
+                                .type_of(field.did)
+                                .instantiate(tcx, args)
+                                .skip_normalization();
+                            let dispatch = derived_clone_field(
+                                tcx,
+                                program,
+                                field_ty,
+                                &binding,
+                                witness,
+                                0,
+                            )?;
+                            bindings.push(format!("{field_name}: {binding}"));
+                            rebuilt.push(format!("{field_name}: {dispatch}"));
+                        }
+                        let variant_path = format!("{implementor}.{variant_name}");
+                        if bindings.is_empty() {
+                            arms.push(format!(".{variant_name} => {variant_path}"));
+                        } else {
+                            arms.push(format!(
+                                ".{variant_name} {{ {} }} => {variant_path} {{ {} }}",
+                                bindings.join(", "),
+                                rebuilt.join(", ")
+                            ));
+                        }
+                    }
+                    format!("match arg0 {{ {} }}", arms.join(", "))
+                } else {
+                    return None;
+                };
+                methods.push(format!(
+                    "fn clone_op(arg0: {implementor}) -> {implementor} {{ {body} }}"
+                ));
+            }
+            "clone_from" => {
+                methods.push(format!(
+                    "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = {witness}.clone_op(arg1) }}"
+                ));
+            }
+            _ => return None,
+        }
+    }
+    if methods.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "impl {name} for {implementor} {{
+    {}
+}}",
+        methods.join("
+    ")
+    ))
+}
+
 // Cloning Fuse clones the live inner iterator when one remains. A fused-out
 // adapter stays fused out.
 fn fuse_clone_implementation(
@@ -9025,11 +9720,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .or_default()
                         .push(id);
                 }
-                // A handwritten Clone implementation is user behavior, not a
-                // structural copy. Register concrete local implementors so a
-                // Clone witness can forward to the actual method body.
+                // A Clone implementation selected by rustc — handwritten or
+                // derived — is the exact body the dispatch means. Register
+                // concrete local implementors so a Clone witness can forward
+                // to the actual method body. Derived bodies are fieldwise
+                // clones generated inside this crate, so they lower through
+                // the same structural machinery as any local body.
                 if tcx.is_lang_item(tr.def_id, crate::LangItem::Clone)
-                    && !tcx.is_automatically_derived(id)
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, _) if adt.did().is_local())
                     && !tr.self_ty().has_non_region_param()
                 {
@@ -9201,6 +9898,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        operation_identities: std::cell::RefCell::new(HashMap::new()),
+        parametric_rows: std::cell::RefCell::new(Vec::new()),
+        parametric_row_bounds: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -9370,6 +10070,86 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         for (target, args) in propagation_key_edges {
             composite_edge_list.push((id, target, args));
+        }
+        // Identity-by-construction enforcement, before any rendering: the
+        // operation name a body computed must denote exactly one rustc
+        // method at exactly one substitution across the whole crate.
+        let mut operation_collision = false;
+        let mut collision_victims = Vec::new();
+        {
+            let tcx = program.types.tcx;
+            let mut registry = program.operation_identities.borrow_mut();
+            for operation in &lower.operations {
+                // Parametric substitutions name per-body generic operations:
+                // blood never monomorphizes them, so two uses are independent
+                // generic witnesses rather than one ambiguous instantiation.
+                // Only concrete collisions are genuinely unexpressible.
+                if operation
+                    .method_types
+                    .iter()
+                    .any(|(_, ty)| ty.has_non_region_param())
+                {
+                    continue;
+                }
+                let scope = operation
+                    .nested_witness
+                    .map_or_else(|| crate::types::trait_name(tcx, operation.owner), |w| {
+                        w.name(tcx)
+                    });
+                // Blood cannot tell apart two instantiations whose type
+                // arguments erase to the same Blood text: usize and u64 are
+                // the same type in every witness the operation can mean.
+                // Genuine collisions are different Blood types sharing one
+                // minted name, so identity compares the rendered text, not
+                // the rustc types. A type that does not render can never
+                // participate in a witness operation either, so it uses the
+                // rustc-erased form as a conservative fallback.
+                let identity = (
+                    operation.method,
+                    operation
+                        .method_types
+                        .iter()
+                        .map(|(_, ty)| {
+                            let erased = tcx.erase_and_anonymize_regions(*ty);
+                            program
+                                .types
+                                .blood(erased)
+                                .unwrap_or_else(|_| format!("{:?}", erased))
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                match registry.entry((scope, operation.name.clone())) {
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert((identity.0, identity.1, id, false));
+                    }
+                    std::collections::hash_map::Entry::Occupied(mut existing) => {
+                        let entry = existing.get();
+                        if (entry.0, &entry.1) != (identity.0, &identity.1) || entry.3 {
+                            // Refusal must never depend on lowering order:
+                            // the first use is poisoned together with this
+                            // one, so both dependents fall regardless of
+                            // which body the walker happened to visit first.
+                            if !entry.3 {
+                                collision_victims.push(entry.2);
+                                existing.get_mut().3 = true;
+                            }
+                            operation_collision = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if operation_collision {
+            for victim in collision_victims {
+                if victim != id && program.functions[&victim].todo.is_none() {
+                    program.functions.get_mut(&victim).unwrap().todo =
+                        Some("ambiguous trait operation instantiation".into());
+                }
+            }
+            program.functions.get_mut(&id).unwrap().todo =
+                Some("ambiguous trait operation instantiation".into());
+            continue;
         }
         let (effects, calls, operations, concrete_witnesses) = (
             lower.effects,
@@ -10407,6 +11187,58 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ensure_generic_bound(&mut f.generics, &item, clone_name);
         }
     }
+    // Signature bounds required by parametric rows are recorded during
+    // validation and applied here, before any signature is rendered.
+    for (key, name, bound) in program.parametric_row_bounds.borrow().iter() {
+        if let Some(f) = program.functions.get_mut(key) {
+            ensure_generic_bound(&mut f.generics, name, bound);
+        }
+    }
+    // Consistency of parametric carrying rows: a body admitted through a
+    // row whose prerequisites never materialize would leave the port
+    // type-invalid. Refuse every dependent of a row that cannot be rendered
+    // and iterate, because the implementor methods can themselves depend on
+    // rows; propagation then reaches the callers as usual.
+    let mut row_operations = HashMap::<DefId, BTreeMap<String, Operation<'_>>>::new();
+    for f in program.functions.values() {
+        for op in &f.operations {
+            row_operations
+                .entry(op.owner)
+                .or_default()
+                .insert(op.name.clone(), op.clone());
+        }
+    }
+    loop {
+        let mut changed = false;
+        let rows: Vec<_> = program.parametric_rows.borrow().clone();
+        for (row_trait, row_ty, dependent) in rows {
+            let Some(dependent_function) = program.functions.get(&dependent) else {
+                continue;
+            };
+            if dependent_function.todo.is_some() {
+                continue;
+            }
+            let emittable = row_operations
+                .get(&row_trait)
+                .is_some_and(|operations| {
+                    program
+                        .parametric_row_definition(row_trait, row_ty, operations)
+                        .is_some()
+                });
+            if !emittable {
+                program
+                    .functions
+                    .get_mut(&dependent)
+                    .unwrap()
+                    .todo = Some("missing parametric witness row".into());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+        program.propagate(&ids);
+    }
     let mut clone_needing = HashSet::new();
     for &id in &ids {
         if bodies
@@ -11237,6 +12069,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         for (imp, implementor_ty, implementor) in local_impls {
+            if tcx.is_lang_item(id, crate::LangItem::Clone)
+                && tcx.lang_items().clone_fn().is_some_and(|clone_fn| {
+                    program.types.derived_clone(imp, clone_fn)
+                })
+            {
+                if let Some(row) = derived_clone_row(
+                    tcx,
+                    &program,
+                    imp,
+                    implementor_ty,
+                    &implementor,
+                    &name,
+                    &operations,
+                ) {
+                    definitions.push(row);
+                }
+                continue;
+            }
             let imp_trait = tcx
                 .impl_trait_ref(imp)
                 .instantiate_identity()
@@ -11794,6 +12644,30 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             );
             if !definitions.contains(&definition) {
                 definitions.push(definition);
+            }
+        }
+        // Parametric carrying rows: implementors whose type constructor
+        // carries the forwarding body's parameters can be witnessed once,
+        // parametrically. Validation (carrying_parametric_witness) admits
+        // exactly the rows this renders, because both consume the same
+        // resolution and the same translation state.
+        let mut seen_rows = std::collections::HashSet::new();
+        let recorded: Vec<_> = program
+            .parametric_rows
+            .borrow()
+            .iter()
+            .copied()
+            .filter(|&(row_trait, _, _)| row_trait == id)
+            .filter(|&(_, row_ty, _)| seen_rows.insert(row_ty))
+            .map(|(row_trait, row_ty, _)| (row_trait, row_ty))
+            .collect();
+        for (row_trait, row_ty) in recorded {
+            let Some(row) = program.parametric_row_definition(row_trait, row_ty, &operations)
+            else {
+                continue;
+            };
+            if !definitions.contains(&row) {
+                definitions.push(row);
             }
         }
     }
