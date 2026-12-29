@@ -198,6 +198,7 @@ pub struct Function<'tcx> {
     // Parameter indexes typed as u64 host tokens backing a borrowed scalar
     // hash map: the body reads the real host collection through the service.
     pub hash_host_params: BTreeSet<u32>,
+    pub hash_host_locals: HashSet<hir::HirId>,
     // Borrowed key parameters of a String map are represented as text.
     pub text_queries: BTreeSet<u32>,
     // The defining workspace crate supplies the standard Into<String> impl.
@@ -1282,6 +1283,10 @@ struct TraitUses {
     // Parameter indexes proven host-backed: borrowed scalar hash maps only
     // ever read through keys/values/iter/get, typed as u64 host tokens.
     hash_host: HashSet<u32>,
+    // Local bindings minting their own host token at the constructor —
+    // locally built scalar hash maps whose whole lifecycle forwards to the
+    // host collection.
+    hash_host_locals: HashSet<hir::HirId>,
 }
 
 // Increment 1 of the host-backed hash provider: a borrowed `&HashMap<K, V>`
@@ -1293,7 +1298,9 @@ struct TraitUses {
 struct HashHostScan<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
-    // param index -> binding HirId for hash-map-reference params
+    // param index -> binding HirId for hash-map-reference params; locals use
+    // u32::MAX as the index sentinel — they mint their own token at the
+    // constructor rather than receiving one across the ABI
     candidates: Vec<(u32, hir::HirId)>,
     // path HirIds approved as the receiver base of a proven read-only call
     approved: HashSet<hir::HirId>,
@@ -1464,8 +1471,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for HashHostScan<'_, 'tcx> {
                     _ => break,
                 }
             }
+            // insert forwards only when its displaced-value result is
+            // unused: the host protocol does not expose it. A statement
+            // position proves the discard.
+            let insert_unused = seg.ident.as_str() == "insert"
+                && matches!(
+                    self.tcx.parent_hir_node(expr.hir_id),
+                    hir::Node::Stmt(_)
+                );
+            let read_only = matches!(seg.ident.as_str(), "keys" | "values" | "iter" | "get" | "len" | "is_empty");
             if genuine
-                && matches!(seg.ident.as_str(), "keys" | "values" | "iter" | "get")
+                && (read_only || insert_unused)
                 && self.binding_of(base).is_some()
             {
                 self.approved.extend(chain);
@@ -1527,16 +1543,65 @@ fn hash_host_params<'a, 'tcx>(
         };
         candidates.push((index as u32, binding));
     }
-    if candidates.is_empty() {
-        return HashHostScan {
-            tcx,
-            check,
-            candidates: Vec::new(),
-            approved: HashSet::new(),
-            bad: HashSet::new(),
-            for_looped: HashSet::new(),
-            forwarded: HashMap::new(),
-        };
+    // locally constructed maps: `let mut m[: HashMap<u64,u64>] = HashMap::new()`
+    // or `HashMap::default()` — the constructor never observes host state, so
+    // minting a fresh token is exact. Only the u64/u64 cell shape for now.
+    struct LocalScan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        types: &'a Types<'tcx>,
+        found: Vec<hir::HirId>,
+    }
+    impl<'v> hir::intravisit::Visitor<'v> for LocalScan<'_, '_> {
+        fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+            hir::intravisit::walk_expr(self, expr);
+        }
+        fn visit_local(&mut self, local: &'v hir::LetStmt<'v>) {
+            if let Some(init) = local.init
+                && let PatKind::Binding(_, binding, _, None) = local.pat.kind
+            {
+                let constructor = match init.kind {
+                    hir::ExprKind::Call(fun, []) => match fun.kind {
+                        hir::ExprKind::Path(ref qpath) => matches!(
+                            self.check.qpath_res(qpath, fun.hir_id),
+                            Res::Def(DefKind::AssocFn, _)
+                        ) && matches!(
+                            self.tcx.item_name(
+                                match self.check.qpath_res(qpath, fun.hir_id) {
+                                    Res::Def(_, id) => id,
+                                    _ => unreachable!(),
+                                }
+                            )
+                            .as_str(),
+                            "new" | "default"
+                        ),
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                if constructor {
+                    let ty = self.check.expr_ty(init);
+                    if self.types.hash_map(ty)
+                        && let ty::Adt(_, args) = ty.kind()
+                        && matches!(args.type_at(0).kind(), ty::Uint(ty::UintTy::U64))
+                        && matches!(args.type_at(1).kind(), ty::Uint(ty::UintTy::U64))
+                    {
+                        self.found.push(binding);
+                    }
+                }
+            }
+            hir::intravisit::walk_local(self, local);
+        }
+    }
+    let mut local_scan = LocalScan {
+        tcx,
+        check,
+        types,
+        found: Vec::new(),
+    };
+    hir::intravisit::Visitor::visit_expr(&mut local_scan, body.value);
+    for binding in local_scan.found {
+        candidates.push((u32::MAX, binding));
     }
     let mut scan = HashHostScan {
         tcx,
@@ -1583,6 +1648,11 @@ fn resolve_hash_host<'tcx>(
                 // receive the u64 where it expects the map. Likewise pure
                 // forwarding qualifies only when every target is backed.
                 let forwarding = uses.is_some_and(|uses| !uses.is_empty()) && forwards_clean;
+                // locals mint their own token, but only when the lifecycle
+                // actually needs the host: a pure insert+get map lowers
+                // natively already, and token typing it would needlessly
+                // require the extern service in every consumer. Iteration or
+                // forwarding are what native cannot do.
                 if (direct || forwarding) && forwards_clean {
                     qualified.entry(*id).or_default().insert(*index);
                     grew = true;
@@ -2641,6 +2711,28 @@ fn needed_trait_uses<'tcx>(
         scans.insert(
             id,
             TraitUses {
+                // the u32::MAX sentinel covers the body's local constructor
+                // candidates: one bad local already disqualifies the sentinel
+                // in the fixpoint, so qualification is sound for every local
+                // — conservative with multiple independent local maps.
+                hash_host_locals: if host_qualified
+                    .get(&id)
+                    .is_some_and(|set| set.contains(&u32::MAX))
+                {
+                    host_scans
+                        .get(&id)
+                        .map(|(candidates, scan)| {
+                            candidates
+                                .iter()
+                                .filter(|(index, _)| *index == u32::MAX)
+                                .filter(|(_, binding)| !scan.bad.contains(binding))
+                                .map(|(_, binding)| *binding)
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                },
                 hash_host,
                 comparisons: scan.comparisons,
                 iterator_cursors: scan.iterator_cursors,
@@ -4817,6 +4909,9 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
+        if key.args.is_none() {
+            self.hash_host_locals = uses.hash_host_locals.clone();
+        }
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             // A proven host-backed borrowed hash map arrives as the u64 token:
             // the collection never leaves the host, and the body reads it
@@ -9028,6 +9123,8 @@ fn hash_host_service() -> String {
     service.push_str("    fn map_value_at(token: u64, at: u64) -> u64 = \"map_value_at\"\n");
     service.push_str("    fn map_has(token: u64, key: u64) -> u64 = \"map_has\"\n");
     service.push_str("    fn map_value_for(token: u64, key: u64) -> u64 = \"map_value_for\"\n");
+    service.push_str("    fn map_new(tag: u64) -> u64 = \"map_new\"\n");
+    service.push_str("    fn map_insert(token: u64, key: u64, value: u64) -> u64 = \"map_insert\"\n");
     service.push('}');
     service
 }

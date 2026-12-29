@@ -21,7 +21,7 @@ pub fn key_fx_x(token: u64) -> u64 needs { BaHashHost } {
 }
 """
 
-FFI = 'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    ffi: Ffi { symbols: ["key_fx_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for"] }\n}\n'
+FFI = 'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n    ffi: Ffi { symbols: ["key_fx_x", "map_len", "map_key_at", "map_value_at", "map_has", "map_value_for", "map_new", "map_insert"] }\n}\n'
 
 
 def translate(root, source, out):

@@ -20000,6 +20000,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("hash container key".into());
         }
 
+        // Host-backed local: insert forwards to the real host collection in
+        // argument order — key and value evaluate before the service call,
+        // matching the Rust receiver-then-arguments sequencing since the
+        // receiver is the inert token.
+        if let (true, "insert", [key, value]) = (map, method, arguments)
+            && let Some(binding) = self.expr_local_through_refs(receiver)
+            && self.host_token_binding(binding)
+        {
+            let token = self.expr(receiver)?;
+            let key_code = self.expr(key)?;
+            let value_code = self.expr(value)?;
+            self.effects.needs.insert("BaHashHost".into());
+            let held_key = self.unique_local("baInsKey".into());
+            let held_value = self.unique_local("baInsValue".into());
+            return Ok(block(&[
+                format!("let {held_key}: u64 = {key_code}"),
+                format!("let {held_value}: u64 = {value_code}"),
+                format!("let ignored = BaHashHost.map_insert({token}, {held_key}, {held_value})"),
+                // Rust insert yields the displaced value; the host protocol
+                // does not expose it yet — the scan only approves lifecycle
+                // shapes whose insert result is unused, so unit is exact.
+                "()".to_string(),
+            ]));
+        }
         // Rust returns the displaced entry. Capture the destination first,
         // then evaluate both operands before changing the collection.
         if let (true, "insert", [key, value]) = (map, method, arguments) {
