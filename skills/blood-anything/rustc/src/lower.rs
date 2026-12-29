@@ -792,15 +792,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     bindings.insert(binding, program.functions[&key].params[i].0.clone());
                 }
-                if ty.is_ref()
-                    || program
-                        .types
-                        .unsafe_outparams
-                        .get(&id)
-                        .is_some_and(|indexes| key.args.is_none() && indexes.contains(&i))
-                {
-                    origins.insert(binding, i);
-                }
+                // Provenance is recorded for every parameter, not only
+                // references: a moved owned argument is exactly the caller's
+                // own value, which witness-requirement propagation needs.
+                // Effect propagation is unaffected because mutable effects
+                // only ever refer to mutable-borrow positions, and those are
+                // references by construction.
+                origins.insert(binding, i);
             }
         }
         let mut byte_cursors = HashMap::new();

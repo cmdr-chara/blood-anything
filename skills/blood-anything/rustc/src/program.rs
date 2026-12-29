@@ -4141,7 +4141,12 @@ impl<'tcx> Function<'tcx> {
             // states. Shared references are already reads; a body storing
             // the parameter into an aggregate moves it out, which a plain
             // read parameter cannot express.
-            let name = if input.is_ref() || types.is_copy(*input) {
+            // A `&mut` parameter is a mutable borrow in Blood as well:
+            // without the mode the body's own mutations through it are
+            // rejected as writes through a read borrow.
+            let name = if matches!(input.kind(), ty::Ref(_, _, rustc_middle::mir::Mutability::Mut)) {
+                format!("mut {name}")
+            } else if input.is_ref() || types.is_copy(*input) {
                 name
             } else {
                 format!("move {name}")
@@ -6223,6 +6228,10 @@ pub struct Program<'tcx> {
     // External implementor methods demanded by admitted parametric rows,
     // drained by the worklist with the same creation path as requests.
     pub demand_queue: std::cell::RefCell<Vec<Key<'tcx>>>,
+    // MIR-derived call edges kept out of `calls`: they record operand
+    // provenance for witness-pin propagation without inventing blood-level
+    // dependencies for bodies the renderer actually inlined.
+    pub provenance_edges: std::cell::RefCell<HashMap<Key<'tcx>, Vec<Call<'tcx>>>>,
     // Bounds a body must carry in its signature because a parametric row it
     // uses requires them on the implementor's parameters: (dependent, blood
     // parameter name, blood bound). Recorded during validation, applied to
@@ -6548,12 +6557,29 @@ impl<'tcx> Program<'tcx> {
         let mut associated_arguments = Vec::new();
         let mut projection_substitutions: Vec<(String, String)> = Vec::new();
         for &item in &associated {
-            let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [arg]);
-            let Ok(implemented) = tcx.try_normalize_erasing_regions(
-                ty::TypingEnv::post_analysis(tcx, imp),
-                ty::Unnormalized::new_wip(projection),
-            ) else {
-                return None;
+            // Post-analysis normalization cannot solve the projection:
+            // rustc treats aliases as rigid there. The impl the row renders
+            // is resolved exactly, so its own associated type item is the
+            // value by construction — coherence admits no other candidate.
+            // Instantiated in the impl's own parameters, which are precisely
+            // the parameters the row binds.
+            let implemented = if let Some(&impl_item) =
+                tcx.impl_item_implementor_ids(imp).get(&item)
+            {
+                tcx.type_of(impl_item).instantiate_identity().skip_normalization()
+            } else {
+                // An associated type default lives on the trait itself.
+                let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [arg]);
+                let Ok(implemented) = tcx.try_normalize_erasing_regions(
+                    ty::TypingEnv::post_analysis(tcx, imp),
+                    ty::Unnormalized::new_wip(projection),
+                ) else {
+                    return None;
+                };
+                if matches!(implemented.kind(), ty::Alias(..)) {
+                    return None;
+                }
+                implemented
             };
             if matches!(implemented.kind(), ty::Alias(..)) {
                 return None;
@@ -6683,6 +6709,14 @@ impl<'tcx> Program<'tcx> {
             let mut forward = Vec::new();
             let mut coherent = true;
             for (index, (param, ty)) in function.params.iter().enumerate() {
+                // Ownership modes live in `mode`/`forward_mode`: the stored
+                // parameter name can already carry one when the signature
+                // renderer prefixed it, and composing both would duplicate.
+                let param = &param
+                    .strip_prefix("move ")
+                    .or_else(|| param.strip_prefix("mut "))
+                    .unwrap_or(param)
+                    .to_string();
                 let operation_input = operation_inputs
                     .as_ref()
                     .and_then(|inputs| inputs.get(index));
@@ -6708,9 +6742,9 @@ impl<'tcx> Program<'tcx> {
                     break;
                 }
                 params.push(format!("{mode}{param}: {parameter_ty}"));
-                let forward_mode = if function.effects.mutable.contains(&index) {
+                let forward_mode = if operation_mut || function.effects.mutable.contains(&index) {
                     "mut "
-                } else if function.owned.contains(&index) {
+                } else if operation_move || function.owned.contains(&index) {
                     "move "
                 } else {
                     ""
@@ -7767,6 +7801,12 @@ impl<'tcx> Program<'tcx> {
         while let Some(target) = queue.pop() {
             for &(id, index) in callers.get(&target).into_iter().flatten() {
                 let callee = &self.functions[&target];
+                let callee_mut_positions: std::collections::HashSet<usize> = callee
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (name, _))| name.starts_with("mut ").then_some(index))
+                    .collect();
                 let effects = callee.effects.clone();
                 let blocked = callee.todo.is_some();
                 let reason = blocked.then(|| format!("blocked by {}", callee.name));
@@ -7787,6 +7827,12 @@ impl<'tcx> Program<'tcx> {
                     effects
                         .mutable
                         .iter()
+                        // Only a mutable borrow in the callee's own signature
+                        // can carry the effect into the caller: mutation of
+                        // an owned parameter dies with the callee's copy.
+                        // Provenance now covers owned arguments too, so the
+                        // filter is what keeps ownership semantics exact.
+                        .filter(|&&i| callee_mut_positions.contains(&i))
                         .filter_map(|&i| origins.get(i).copied().flatten()),
                 );
                 out.needs.extend(effects.needs);
@@ -9858,6 +9904,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         operation_identities: std::cell::RefCell::new(HashMap::new()),
         parametric_rows: std::cell::RefCell::new(Vec::new()),
         demand_queue: std::cell::RefCell::new(Vec::new()),
+        provenance_edges: std::cell::RefCell::new(HashMap::new()),
         parametric_row_bounds: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -10051,6 +10098,51 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let mut queue = program.demand_queue.borrow_mut();
                     if !queue.contains(&key) {
                         queue.push(key);
+                    }
+                }
+            }
+        }
+        // Blood requires the row impl to cover exactly the operations the
+        // trait declares, and the declaration covers what bodies actually
+        // dispatch. Demand the implementor method of each operation
+        // recorded so far while the drain is still open; operations
+        // recorded later re-trigger the scan on the next round.
+        {
+            let rows: Vec<_> = program.parametric_rows.borrow().clone();
+            if !rows.is_empty() {
+                let mut recorded: HashSet<(DefId, DefId)> = HashSet::new();
+                for f in program.functions.values() {
+                    for op in &f.operations {
+                        recorded.insert((op.owner, op.method));
+                    }
+                }
+                for (row_trait, row_ty, _) in &rows {
+                    let Some((imp, _)) = program.resolve_carrying_impl(*row_trait, *row_ty) else {
+                        continue;
+                    };
+                    for (owner, method) in &recorded {
+                        if owner != row_trait {
+                            continue;
+                        }
+                        let target = tcx
+                            .impl_item_implementor_ids(imp)
+                            .get(method)
+                            .copied()
+                            .unwrap_or(*method);
+                        if target.is_local()
+                            || !tcx.is_mir_available(target)
+                            || tcx.intrinsic(target).is_some()
+                        {
+                            continue;
+                        }
+                        let key = Key::original(target);
+                        if program.functions.contains_key(&key) {
+                            continue;
+                        }
+                        let mut queue = program.demand_queue.borrow_mut();
+                        if !queue.contains(&key) {
+                            queue.push(key);
+                        }
                     }
                 }
             }
@@ -11239,6 +11331,134 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ensure_generic_bound(&mut f.generics, name, bound);
         }
     }
+    // Structured MIR edges: some rendering paths (trait forwarders, machine
+    // tails) never pass through the HIR call recorder, leaving `calls`
+    // empty even though the body dispatches directly. Walk the optimized
+    // MIR instead — rustc's own resolution of every call terminator — and
+    // merge any missing edge with its operand provenance: an operand that
+    // is exactly a parameter local without projection is that parameter.
+    {
+        let local_keys: Vec<Key<'_>> = program
+            .functions
+            .keys()
+            .filter(|key| key.id.is_local())
+            .copied()
+            .collect();
+        let mut additions: Vec<(Key<'_>, Call<'_>)> = Vec::new();
+        for key in &local_keys {
+            if !tcx.is_mir_available(key.id) {
+                continue;
+            }
+            let body = tcx.optimized_mir(key.id);
+            let param_count = body.arg_count;
+            // MIR temporaries obscure direct parameter passing: a forwarder
+            // often moves its parameter through plain copies before the
+            // call. A move or copy of a value is that very value, so a chain
+            // of projection-free assignments preserves provenance exactly.
+            let mut copy_of: HashMap<usize, usize> = HashMap::new();
+            for data in body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let rustc_middle::mir::StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    let (dest, rvalue) = &**assign;
+                    if !dest.projection.is_empty() {
+                        continue;
+                    }
+                    let operand = match rvalue {
+                        rustc_middle::mir::Rvalue::Use(operand, _) => Some(operand),
+                        _ => None,
+                    };
+                    let Some(operand) = operand else {
+                        continue;
+                    };
+                    if let Some(place) = operand.place()
+                        && place.projection.is_empty()
+                    {
+                        copy_of.insert(dest.local.as_usize(), place.local.as_usize());
+                    }
+                }
+            }
+            let resolve_local = |start: usize| -> Option<usize> {
+                let mut local = start;
+                for _ in 0..8 {
+                    if local >= 1 && local <= param_count {
+                        return Some(local - 1);
+                    }
+                    local = *copy_of.get(&local)?;
+                }
+                None
+            };
+            for data in body.basic_blocks.iter() {
+                let rustc_middle::mir::TerminatorKind::Call { func, args: operands, .. } = &data.terminator().kind else {
+                    continue;
+                };
+                let rustc_middle::mir::Operand::Constant(constant) = func else {
+                    continue;
+                };
+                let rustc_middle::mir::Const::Val(_, ty) = constant.const_ else {
+                    continue;
+                };
+                let ty::FnDef(callee_id, callee_args) = *ty.kind() else {
+                    continue;
+                };
+                // MIR operand constants are already written in the caller's
+                // own generic environment: the target key needs no further
+                // instantiation. Pre-monomorphization MIR keeps trait method
+                // calls at the trait declaration even when the receiver type
+                // is statically known inside the caller — resolve through
+                // rustc's own instance resolution in the caller's typing
+                // environment, exactly as the renderer does.
+                let instant = callee_args.skip_binder();
+                let (callee_id, instant) = if tcx.trait_of_assoc(callee_id).is_some() {
+                    let env = ty::TypingEnv::post_analysis(tcx, key.id);
+                    match ty::Instance::try_resolve(tcx, env, callee_id, instant) {
+                        Ok(Some(instance)) => (instance.def_id(), instance.args),
+                        _ => (callee_id, instant),
+                    }
+                } else {
+                    (callee_id, instant)
+                };
+                let candidate_keys = [
+                    Some(Key::original(callee_id)),
+                    (!instant.has_non_region_param() && !instant.is_empty())
+                        .then(|| Key {
+                            id: callee_id,
+                            args: Some(instant),
+                            array_views: 0,
+                        }),
+                ];
+                let chosen = candidate_keys
+                    .into_iter()
+                    .flatten()
+                    .find(|candidate| program.functions.contains_key(candidate));
+                let Some(target) = chosen else {
+                    continue;
+                };
+                let origins: Vec<Option<usize>> = operands
+                    .iter()
+                    .map(|operand| {
+                        let place = operand.node.place()?;
+                        if place.projection.is_empty() {
+                            resolve_local(place.local.as_usize())
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                additions.push((*key, Call { target, handles_error: false, origins }));
+            }
+        }
+        // These edges serve witness-pin provenance only. Mixing them into
+        // `calls` would invent blood-level dependencies where the renderer
+        // actually inlined the callee, and the blocked-by propagation would
+        // reject working bodies.
+        let mut provenance_edges: HashMap<Key<'_>, Vec<Call<'_>>> = HashMap::new();
+        for (key, edge) in additions {
+            provenance_edges.entry(key).or_default().push(edge);
+        }
+        program.provenance_edges.replace(provenance_edges);
+    }
     // Method-generic parameters promoted onto a trait must be pinned in
     // every witness requirement on that trait, including in bodies that
     // never instantiate the method themselves: Blood fixes trait arity for
@@ -11290,37 +11510,214 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         params.sort();
     }
     if !promoted_params.is_empty() {
-        // Only bodies that actually carry the witness requirement vote:
-        // the pin must be a type their own dispatch can observe, not an
-        // unrelated error type that merely dominates the crate.
-        let mut pin_votes: HashMap<DefId, HashMap<String, usize>> = HashMap::new();
+        // The pin of a promoted fail-channel parameter is sound only when
+        // rustc itself instantiated it: the method type arguments recorded
+        // on the body's own operations are exactly those substitutions,
+        // projections included. An output type proves nothing — map_err,
+        // From and `?` rewrite it freely — and a vote cannot choose between
+        // two equally valid implementations, so distinct pins block the
+        // bound instead of guessing.
+        let mut rustc_pins: HashMap<(Key<'_>, DefId), HashSet<String>> = HashMap::new();
+        let mut parametric_pins: HashMap<(Key<'_>, DefId), HashSet<String>> = HashMap::new();
         for (key, f) in &program.functions {
-            let output = tcx.fn_sig(key.id).skip_binder().skip_binder().output();
-            if let ty::Adt(def, args) = output.kind()
-                && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
-                && let Ok(rendered) = program.types.signature_type(args.type_at(1))
-            {
-                for owner in promoted_params.keys() {
-                    if !f.traits.iter().any(|(tr, _)| tr == owner) {
+            for op in &f.operations {
+                if !promoted_params.contains_key(&op.owner) {
+                    continue;
+                }
+                // The dispatch's own result type carries the witness error
+                // exactly as rustc instantiated it at that call — before
+                // any conversion the body applies afterwards. This is not
+                // the enclosing function's output type: `?` and map_err
+                // rewrite only what happens after the dispatch returns.
+                // Value-position generics (a SeqAccess implementor) resolve
+                // their projection to the concrete channel here, which is
+                // precisely rustc's substitution for the instance.
+                if op.result.starts_with("std.Result<") && op.result.ends_with('>') {
+                    let inner = &op.result["std.Result<".len()..op.result.len() - 1];
+                    // Top-level comma: payload types can themselves contain
+                    // nested commas, so only depth-zero splits are exact.
+                    let mut depth = 0i32;
+                    let mut split = None;
+                    for (index, ch) in inner.char_indices() {
+                        match ch {
+                            '<' | '(' | '[' => depth += 1,
+                            '>' | ')' | ']' => depth -= 1,
+                            ',' if depth == 0 => {
+                                split = Some(index);
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(index) = split {
+                        let channel = inner[index + 1..].trim();
+                        // A channel naming one of the body's own generic
+                        // parameters is parametric, never a proof.
+                        let parametric = f.generics.iter().any(|entry| {
+                            entry
+                                .split(':')
+                                .next()
+                                .map(str::trim)
+                                .is_some_and(|name| name == channel)
+                        });
+                        if !channel.is_empty() && !parametric {
+                            rustc_pins
+                                .entry((*key, op.owner))
+                                .or_default()
+                                .insert(channel.to_string());
+                        }
+                    }
+                }
+                for (name, ty) in &op.method_types {
+                    // Only the promoted fail-channel positions vote: other
+                    // method type arguments are unrelated instantiation
+                    // detail and must not constrain the witness.
+                    if !promoted_params
+                        .get(&op.owner)
+                        .is_some_and(|names| names.contains(name))
+                    {
                         continue;
                     }
-                    *pin_votes
-                        .entry(*owner)
-                        .or_default()
-                        .entry(rendered.clone())
-                        .or_insert(0) += 1;
+                    // The instantiation often writes the channel as a
+                    // projection of the deserializer: normalizing through
+                    // rustc exposes the concrete type it denotes, which is
+                    // still exactly rustc's own substitution.
+                    let normalized = tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(tcx, key.id),
+                            ty::Unnormalized::new_wip(*ty),
+                        )
+                        .unwrap_or(*ty);
+                    if normalized.has_non_region_param() {
+                        // A pin naming one of the body's own generics is
+                        // still rustc's exact substitution for this very
+                        // function — `impl<E> Deserializer for I128Deserializer<E>`
+                        // dispatches its visitors in the impl's own E. It
+                        // proves the bound of this key alone: the same name
+                        // in another function is an unrelated parameter, so
+                        // these never enter propagation.
+                        if let ty::Param(param) = normalized.kind() {
+                            let name = type_param_name(param.name, param.index);
+                            let own = f.generics.iter().any(|entry| {
+                                entry.split(':').next().map(str::trim) == Some(name.as_str())
+                            });
+                            if own {
+                                parametric_pins
+                                    .entry((*key, op.owner))
+                                    .or_default()
+                                    .insert(name);
+                            }
+                        }
+                        continue;
+                    }
+                    if let Ok(rendered) = program.types.signature_type(normalized) {
+                        rustc_pins
+                            .entry((*key, op.owner))
+                            .or_default()
+                            .insert(rendered);
+                    }
                 }
             }
         }
-        let dominant_pin: HashMap<DefId, String> = pin_votes
-            .into_iter()
-            .filter_map(|(owner, votes)| {
-                votes
-                    .into_iter()
-                    .max_by_key(|(_, count)| *count)
-                    .map(|(pin, _)| (owner, pin))
-            })
+        // Proven pins seed from rustc's own instantiations and then close
+        // backwards over delegation edges: a caller passing its own
+        // witness-typed parameter into the callee's witness-typed parameter
+        // must require everything the callee requires. The edge is the
+        // structured `origins` mapping collected from MIR during emission —
+        // never a reconstruction from rendered text. Ambiguity or absence
+        // of proof leaves the bound unpinned, never a guess.
+        let mut proven_pins: HashMap<(Key<'_>, DefId), String> = rustc_pins
+            .iter()
+            .filter(|(_, set)| set.len() == 1)
+            .map(|(k, set)| (*k, set.iter().next().unwrap().clone()))
             .collect();
+        let witness_positions = |
+            f: &crate::program::Function<'_>,
+            owner: DefId,
+        | -> Option<(String, Vec<usize>)> {
+            let trait_text = crate::types::trait_name(tcx, owner);
+            for entry in &f.generics {
+                let Some(colon) = entry.find(": ") else {
+                    continue;
+                };
+                if !entry[colon + 2..].split(" + ").any(|b| {
+                    b.split('<').next().map(str::trim) == Some(trait_text.as_str())
+                }) {
+                    continue;
+                }
+                let generic = entry[..colon].trim().to_string();
+                let positions: Vec<usize> = f
+                    .params
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, (name, ty))| {
+                        let bare = name
+                            .strip_prefix("move ")
+                            .or_else(|| name.strip_prefix("mut "))
+                            .unwrap_or(name);
+                        let _ = bare;
+                        (ty == &generic).then_some(index)
+                    })
+                    .collect();
+                return Some((generic, positions));
+            }
+            None
+        };
+        loop {
+            let mut changed = false;
+            for (key, f) in &program.functions {
+                for owner in promoted_params.keys() {
+                    if proven_pins.contains_key(&(*key, *owner)) {
+                        continue;
+                    }
+                    if !f.traits.iter().any(|(tr, _)| tr == owner) {
+                        continue;
+                    }
+                    let Some((_, caller_positions)) = witness_positions(f, *owner) else {
+                        continue;
+                    };
+                    if caller_positions.is_empty() {
+                        continue;
+                    }
+                    let mut candidates: HashSet<String> = HashSet::new();
+                    let edge_guard = program.provenance_edges.borrow();
+                    let empty: Vec<Call<'_>> = Vec::new();
+                    let extra = edge_guard.get(key).unwrap_or(&empty);
+                    let all_calls: Vec<&Call<'_>> = f.calls.iter().chain(extra.iter()).collect();
+                    for call in all_calls {
+                        let Some(pin) = proven_pins.get(&(call.target, *owner)) else {
+                            continue;
+                        };
+                        let Some(callee) = program.functions.get(&call.target) else {
+                            continue;
+                        };
+                        let Some((_, callee_positions)) = witness_positions(callee, *owner) else {
+                            continue;
+                        };
+                        let feeds = callee_positions.iter().any(|&pos| {
+                            call.origins
+                                .get(pos)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|origin| caller_positions.contains(&origin))
+                        });
+                        if feeds {
+                            candidates.insert(pin.clone());
+                        }
+                    }
+                    if candidates.len() == 1 {
+                        proven_pins.insert(
+                            (*key, *owner),
+                            candidates.into_iter().next().unwrap(),
+                        );
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
         let mut rewrites: Vec<(Key<'_>, usize, String)> = Vec::new();
         for (key, f) in &program.functions {
             for (owner, params) in &promoted_params {
@@ -11340,45 +11737,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                                 && param.name != rustc_span::kw::SelfUpper
                         })
                         .count();
-                let output = tcx
-                    .fn_sig(key.id)
-                    .skip_binder()
-                    .skip_binder()
-                    .output();
-                let pin = match output.kind() {
-                    ty::Adt(def, args)
-                        if tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) =>
-                    {
-                        let raw = args.type_at(1);
-                        // The signature often writes the error as the
-                        // implementor's own projection: normalizing through
-                        // the impl exposes the parameter it carries, which
-                        // is the pin a generic body must use.
-                        let normalized = tcx
-                            .try_normalize_erasing_regions(
-                                ty::TypingEnv::post_analysis(tcx, key.id),
-                                ty::Unnormalized::new_wip(raw),
-                            )
-                            .unwrap_or(raw);
-                        program.types.signature_type(normalized).ok()
-                    }
-                    _ => None,
-                };
-                let pin = pin.or_else(|| {
-                    // Bodies whose output is not a plain Result (projection
-                    // or compositor shapes) share the crate's error type in
-                    // practice: a witness row exists only for the types some
-                    // implementation actually uses, so the dominant pin is
-                    // the one every row is emitted for. A wrong guess leaves
-                    // the dispatch without a row, which validation refuses.
-                    dominant_pin.get(owner).cloned()
+                let pin = proven_pins.get(&(*key, *owner)).cloned().or_else(|| {
+                    parametric_pins
+                        .get(&(*key, *owner))
+                        .filter(|set| set.len() == 1)
+                        .map(|set| set.iter().next().unwrap().clone())
                 });
                 let Some(pin) = pin else {
                     continue;
                 };
-                if !f.traits.iter().any(|(tr, _)| tr == owner) {
-                    continue;
-                }
+                // The proven pin is a rustc substitution for this very body;
+                // external row-method forwarders do not record HIR trait
+                // bounds, but the generic entry text still names the trait.
                 let trait_text = crate::types::trait_name(tcx, *owner);
                 for (index, entry) in f.generics.iter().enumerate() {
                     let Some(colon) = entry.find(": ") else {

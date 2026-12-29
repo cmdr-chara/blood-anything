@@ -1881,6 +1881,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(resolved) = self.external_coherent_impl_method(tr, id, args) {
                 return resolved;
             }
+            // A standard internal specialization trait (SpecReadByte and
+            // its siblings) is implemented by a single blanket impl whose
+            // methods are `default`: rustc's own specializations of these
+            // hidden traits are semantics-preserving optimizations, so the
+            // blanket body is the exact behavior of every implementor a
+            // Rust program can construct. Parametric resolution cannot
+            // select it; inline the blanket method directly instead of
+            // inventing a witness Blood has no overlap to express.
+            if !tr.is_local() && !self.tcx.is_mir_available(id) {
+                for imp in self.tcx.all_impls(tr) {
+                    let self_ty = self
+                        .tcx
+                        .type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    if !matches!(self_ty.kind(), ty::Param(_)) {
+                        continue;
+                    }
+                    if let Some(impl_method) =
+                        self.tcx.impl_item_implementor_ids(imp).get(&id).copied()
+                        && self.tcx.is_mir_available(impl_method)
+                    {
+                        let impl_generics = self.tcx.generics_of(imp).own_params.len();
+                        let method_own = self.tcx.generics_of(id).own_params.len();
+                        if impl_generics == 1 && method_own == 0 && args.len() >= 1 {
+                            let rebased = self.tcx.mk_args(&[args[0]]);
+                            return (impl_method, rebased);
+                        }
+                    }
+                }
+            }
         }
         (id, args)
     }
