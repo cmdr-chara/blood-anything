@@ -143,6 +143,14 @@ struct MirInline<'a, 'b, 'tcx> {
     // closure trait call. It has no Blood place, so track the borrowed closure local.
     closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
     machine: bool,
+    // Machine mode only: primitive locals mutably borrowed without
+    // projection. Blood has no reborrowable scalar cell, so such a local is
+    // materialized as a one-element array; the borrow becomes a mutable
+    // view of the whole array, exactly the single-cell loan slice::from_mut
+    // reinterprets. Provenance is sound because the cell is created here,
+    // borrowed only through this body's own inlined calls, and never
+    // escapes into an aggregate or return — Blood rejects the port otherwise.
+    cell_locals: std::cell::RefCell<HashMap<mir::Local, String>>,
     has_bounds_check: bool,
     // Follow only a statically determined path to an infallible tail write.
     fmt_tail: bool,
@@ -179,6 +187,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -2135,7 +2144,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let operand = self.eval_operand(operand, env)?;
                 let target = self.instantiate(*target);
                 if Self::shape_has_address(&operand.shape)
-                    && !matches!(kind, mir::CastKind::PtrToPtr | mir::CastKind::Transmute)
+                    && !matches!(
+                        kind,
+                        mir::CastKind::PtrToPtr
+                            | mir::CastKind::Transmute
+                            | mir::CastKind::PointerCoercion(
+                                ty::adjustment::PointerCoercion::Unsize,
+                                _,
+                            )
+                    )
                 {
                     return Err("mir observable address cast".into());
                 }
@@ -2204,6 +2221,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     {
                         let suffix = self.lower.ty(target)?;
                         Ok(self.value(format!("({}).to_{suffix}()", operand.text), target))
+                    }
+                    mir::CastKind::PointerCoercion(
+                        ty::adjustment::PointerCoercion::Unsize,
+                        _,
+                    ) if let MirShape::MutSliceAddress { element, .. } = operand.shape
+                        && (matches!(operand.ty.kind(), ty::RawPtr(pointee, _) if matches!(pointee.kind(), ty::Array(elem, _) if *elem == element))
+                            || matches!(operand.ty.kind(), ty::Ref(_, pointee, hir::Mutability::Mut) if matches!(pointee.kind(), ty::Array(elem, _) if *elem == element)))
+                        && (matches!(target.kind(), ty::RawPtr(pointee, hir::Mutability::Mut) if matches!(pointee.kind(), ty::Slice(elem) if *elem == element))
+                            || matches!(target.kind(), ty::Ref(_, pointee, hir::Mutability::Mut) if matches!(pointee.kind(), ty::Slice(elem) if *elem == element))) =>
+                    {
+                        // Unsizing the verified one-cell array pointer to the
+                        // slice pointer is representation identity: the cell
+                        // loan already carries its exact extent 0..1.
+                        Ok(MirValue { ty: target, ..operand })
                     }
                     mir::CastKind::PointerCoercion(
                         ty::adjustment::PointerCoercion::Unsize,
@@ -2341,6 +2372,58 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // NonZero<T> is erased to T in Blood, so its repr-transparent
                         // scalar transmute is the identity in this representation.
                         Ok(self.value(operand.text, target))
+                    }
+                    mir::CastKind::PtrToPtr
+                        if matches!(operand.ty.kind(), ty::RawPtr(pointee, hir::Mutability::Mut) if pointee.is_primitive())
+                            && matches!(target.kind(), ty::RawPtr(pointee_arr, hir::Mutability::Mut) | ty::RawPtr(pointee_arr, hir::Mutability::Not) if matches!(pointee_arr.kind(), ty::Array(..)))
+                            && self
+                                .cell_locals
+                                .borrow()
+                                .values()
+                                .any(|cell| *cell == operand.text || operand.text == format!("{cell}[0]")) =>
+                    {
+                        // Casting the borrow of a verified single cell to the
+                        // one-element array pointer reinterprets exactly the
+                        // cell's own storage: the cell IS a one-element array
+                        // in this representation, so the array view is the
+                        // whole-cell view by construction. The loan stays
+                        // inside this body's inlined calls; any escape fails
+                        // downstream rendering rather than approximating.
+                        let ty::RawPtr(pointee_arr, _) = *target.kind() else {
+                            return Err("mir cell array cast".into());
+                        };
+                        let ty::Array(element, len) = *pointee_arr.kind() else {
+                            return Err("mir cell array cast shape".into());
+                        };
+                        let ty::RawPtr(pointee, _) = *operand.ty.kind() else {
+                            return Err("mir cell array cast source".into());
+                        };
+                        if element != pointee
+                            || len.try_to_target_usize(self.tcx()) != Some(1)
+                        {
+                            return Err("mir cell array cast length".into());
+                        }
+                        let cell = self
+                            .cell_locals
+                            .borrow()
+                            .values()
+                            .find(|cell| {
+                                **cell == operand.text || operand.text == format!("{cell}[0]")
+                            })
+                            .cloned()
+                            .ok_or("mir cell array cast provenance")?;
+                        Ok(MirValue {
+                            text: format!("{cell}[..]"),
+                            ty: target,
+                            shape: MirShape::MutSliceAddress {
+                                element,
+                                projection: None,
+                                align: None,
+                                start: "0u64".into(),
+                                end: "1u64".into(),
+                                setup: None,
+                            },
+                        })
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute => Err(format!(
                         "mir pointer cast {} from {} to {} kind {:?}",
@@ -2567,7 +2650,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => Err(format!("mir aggregate {kind:?}")),
                 }
             }
-            _ => Err(format!("mir rvalue {value:?}")),
+            _ => {
+                Err(format!("mir rvalue {value:?}"))
+            }
         }
     }
 
@@ -2686,13 +2771,25 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             }
         }
         let infcx = self.tcx().infer_ctxt().build(ty::TypingMode::PostAnalysis);
-        let obligation = Obligation::new(
-            self.tcx(),
-            ObligationCause::dummy(),
-            self.tcx().param_env(self.lower.id),
-            ty::TraitRef::new(self.tcx(), owner, args),
-        );
-        infcx.predicate_must_hold_modulo_regions(&obligation)
+        // Inside an inlined body its own contract holds by construction: an
+        // external generic fn bounding `R: Read` dispatches `read` on exactly
+        // that parameter. The demanding caller's environment cannot know the
+        // callee's parameters, so try the caller first and then the body
+        // being evaluated.
+        let mut envs = vec![self.tcx().param_env(self.lower.id)];
+        let body_env = self.tcx().param_env(self.body.source.def_id());
+        if body_env != envs[0] {
+            envs.push(body_env);
+        }
+        envs.iter().any(|env| {
+            let obligation = Obligation::new(
+                self.tcx(),
+                ObligationCause::dummy(),
+                *env,
+                ty::TraitRef::new(self.tcx(), owner, args.iter().copied().collect::<Vec<_>>()),
+            );
+            infcx.predicate_must_hold_modulo_regions(&obligation)
+        })
     }
 
     // Render a parametric trait dispatch discovered inside dependency MIR.
@@ -2708,23 +2805,16 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         let Some(owner) = self.tcx().trait_of_assoc(method) else {
             return Ok(None);
         };
-        // A blanket `default` specialization body is the exact behavior of
-        // every implementor (see `resolved`); leave it to ordinary inlining
-        // rather than emitting a witness operation for it.
-        if !owner.is_local() && !self.tcx().is_mir_available(method) {
-            let blanket = self.tcx().all_impls(owner).any(|imp| {
-                matches!(
-                    self.tcx()
-                        .type_of(imp)
-                        .instantiate_identity()
-                        .skip_normalization()
-                        .kind(),
-                    ty::Param(_)
-                )
-            });
-            if blanket {
-                return Ok(None);
-            }
+        // The canonical SpecReadByte blanket default (see
+        // canonical_blanket_default) is the exact behavior of every
+        // implementor; leave it to ordinary inlining rather than emitting a
+        // witness operation for it. Any other unresolved trait method
+        // without MIR keeps the explicit todo path below.
+        if !owner.is_local()
+            && !self.tcx().is_mir_available(method)
+            && super::calls::canonical_blanket_default(self.tcx(), method).is_some()
+        {
+            return Ok(None);
         }
         // MIR supplies the method type arguments at the call site. The
         // formatter protocol has a fixed receiver and erases only regions.
@@ -3029,8 +3119,26 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // Machine mode already represents the sole mutable input as a stable
         // caller place, so a trait operation can write through that same
         // place. Structured/value mode has no write-through owner.
-        if mutable_inputs.len() > 1
-            || mutable_inputs.iter().any(|&index| {
+        // Blood passes a mutable slice view as a `mut` parameter whose
+        // writes land in the loaned storage directly (the verified cell
+        // idiom), so view inputs do not consume the single writeback-style
+        // mutable slot. Receiver-style mutables still write back and stay
+        // limited to exactly one.
+        let view_inputs: Vec<usize> = mutable_inputs
+            .iter()
+            .copied()
+            .filter(|&index| {
+                matches!(sig.inputs()[index].kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+                    && matches!(inputs[index].shape, MirShape::MutSliceAddress { .. })
+            })
+            .collect();
+        let writeback_inputs: Vec<usize> = mutable_inputs
+            .iter()
+            .copied()
+            .filter(|index| !view_inputs.contains(index))
+            .collect();
+        if writeback_inputs.len() > 1
+            || writeback_inputs.iter().any(|&index| {
                 !self.machine || !matches!(inputs[index].shape, MirShape::MutablePlace)
             })
         {
@@ -3517,6 +3625,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -4387,6 +4496,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
+                        cell_locals: std::cell::RefCell::new(HashMap::new()),
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: nested_fmt_tail,
@@ -4910,9 +5020,31 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if let MirShape::MutSliceAddress { element, start, end, .. } = &mut base.shape
                 && let ty::RawPtr(pointee, hir::Mutability::Mut) = *base.ty.kind()
             {
-                let layout = super::transparent::transparent_array(self.tcx(), pointee)
-                    .filter(|layout| layout.element == *element)
-                    .ok_or("mir mutable slice wrapper layout")?;
+                // A bare array pointee is its own layout: the single-cell
+                // loan reinterprets the borrow as the one-element array
+                // directly, without a wrapper struct.
+                let bare_width = if let ty::Array(bare_element, len) = pointee.kind()
+                    && *bare_element == *element
+                {
+                    len.try_to_target_usize(self.tcx())
+                } else {
+                    None
+                };
+                let layout_width = match bare_width {
+                    Some(width) => width,
+                    None => {
+                        let layout = super::transparent::transparent_array(self.tcx(), pointee)
+                            .filter(|layout| layout.element == *element)
+                            .ok_or("mir mutable slice wrapper layout")?;
+                        layout.width
+                    }
+                };
+                let layout = super::transparent::TransparentArray {
+                    wrapper: pointee,
+                    element: *element,
+                    field: rustc_span::symbol::Symbol::intern("_"),
+                    width: layout_width,
+                };
                 // A thin pointer addresses the first wrapper, even when the
                 // backing slice is longer. The pointee fixes the loan's extent.
                 *end = format!("({start} + {}u64)", layout.width);
@@ -5092,6 +5224,42 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
         }
+        // Single-cell loans: a primitive local mutably borrowed without
+        // projection is materialized as a one-element array. The loan is
+        // verified structural: the borrow can only flow into this body's
+        // own inlined calls, and any use the machine cannot render exactly
+        // (escape into an aggregate, a return, a foreign borrow) fails the
+        // body rather than approximating it.
+        {
+            let mut cells = HashMap::new();
+            for data in self.body.basic_blocks.iter() {
+                for statement in &data.statements {
+                    let mir::StatementKind::Assign(assign) = &statement.kind else {
+                        continue;
+                    };
+                    let borrow_place = match &assign.1 {
+                        mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) => Some(place),
+                        mir::Rvalue::RawPtr(rustc_middle::mir::RawPtrKind::Mut, place) => Some(place),
+                        _ => None,
+                    };
+                    let Some(place) = borrow_place else {
+                        continue;
+                    };
+                    if !place.projection.is_empty() {
+                        continue;
+                    }
+                    let local = place.local;
+                    let ty = self.instantiate_ty(self.body.local_decls[local].ty);
+                    if !ty.is_primitive() || wide_int(ty) {
+                        continue;
+                    }
+                    cells.entry(local).or_insert_with(|| {
+                        format!("baMa{}x{}", self.depth, local.as_usize())
+                    });
+                }
+            }
+            *self.cell_locals.borrow_mut() = cells;
+        }
         let metadata_sources = self.slice_metadata_sources();
         for local in self.body.local_decls.indices() {
             if env.contains_key(&local) || metadata_sources.contains_key(&local) {
@@ -5128,6 +5296,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             } else {
                 zero
             };
+            if self.cell_locals.borrow().contains_key(&local) {
+                declarations.push(format!("let {name}: [{rendered}; 1] = [{zero}]"));
+                env.insert(
+                    local,
+                    MirValue {
+                        text: format!("{name}[0]"),
+                        ty,
+                        shape: MirShape::Plain,
+                    },
+                );
+                continue;
+            }
             declarations.push(format!("let {name}: {rendered} = {zero}"));
             env.insert(
                 local,
@@ -5284,6 +5464,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 .insert(dest.local, place.local);
                             continue;
                         }
+                        // A raw mutable borrow of a verified single cell is
+                        // the same loan in pre-monomorphization MIR, where
+                        // std's internals are written with raw borrow
+                        // operators: record it exactly like a mutable borrow.
+                        if let mir::Rvalue::RawPtr(_, place) = rvalue
+                            && dest.projection.is_empty()
+                            && place.projection.iter().all(|elem| matches!(elem, mir::PlaceElem::Deref))
+                            && self.cell_locals.borrow().contains_key(&place.local)
+                        {
+                            if self.assignments(dest.local) != 1 {
+                                return Err("machine reassigned raw cell borrow".into());
+                            }
+                            let cell = self.cell_locals.borrow()[&place.local].clone();
+                            self.aliases.borrow_mut().insert(dest.local, cell);
+                            self.alias_shapes
+                                .borrow_mut()
+                                .insert(dest.local, MirShape::MutablePlace);
+                            continue;
+                        }
                         // A mutable borrow is not a value: record the alias so
                         // mutation methods through it write the real place.
                         if let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = rvalue
@@ -5306,6 +5505,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             });
                             if self.assignments(dest.local) != 1 || !fixed_index {
                                 return Err("machine reassigned mutable borrow".into());
+                            }
+                            if place.projection.is_empty()
+                                && let Some(cell) = self.cell_locals.borrow().get(&place.local)
+                            {
+                                // The loan covers the whole one-element array:
+                                // mutation through it writes the cell, and the
+                                // loan ends with the inlined call that consumes
+                                // it. Anything beyond that fails to render.
+                                self.aliases.borrow_mut().insert(dest.local, cell.clone());
+                                self.alias_shapes
+                                    .borrow_mut()
+                                    .insert(dest.local, MirShape::MutablePlace);
+                                continue;
                             }
                             let (target, shape) = self.machine_place_target_shape(*place, &env)?;
                             self.aliases.borrow_mut().insert(dest.local, target);
@@ -5870,12 +6082,93 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             continue;
                         }
                     }
+                    // `slice::from_mut` is a core language primitive: it
+                    // reinterprets a mutable borrow as the one-element slice
+                    // over exactly that referent. Its implementation is raw
+                    // pointer reconstitution no machine body can spell, but
+                    // the single-cell loan already materializes the referent
+                    // as a one-element array — the whole-array view is the
+                    // slice by construction.
+                    let mut from_mut_view = None;
+                    if self.tcx().def_path_str(id).as_str() == "core::slice::from_mut"
+                        && args.len() == 1
+                        && let Some(place) = args[0].node.place()
+                        && place.projection.is_empty()
+                    {
+                        // Chase the provenance of the borrow backwards over
+                        // reborrows, dereferences of a borrow and plain moves:
+                        // every step preserves exactly which cell the loan
+                        // covers. Only a chain ending at a verified single
+                        // cell is the one-element slice; anything else is not
+                        // this primitive and falls through to inlining.
+                        let mut local = place.local;
+                        let mut root = None;
+                        for _ in 0..8 {
+                            if self.cell_locals.borrow().contains_key(&local) {
+                                root = Some(local);
+                                break;
+                            }
+                            let mut next = None;
+                            'scan: for data in self.body.basic_blocks.iter() {
+                                for statement in &data.statements {
+                                    let mir::StatementKind::Assign(assign) = &statement.kind else {
+                                        continue;
+                                    };
+                                    if assign.0.projection.is_empty()
+                                        && assign.0.local == local
+                                    {
+                                        let source = match &assign.1 {
+                                            mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, source)
+                                                if source.projection.iter().all(|elem| matches!(elem, mir::PlaceElem::Deref)) =>
+                                            {
+                                                Some(source.local)
+                                            }
+                                            mir::Rvalue::RawPtr(_, source)
+                                                if source.projection.iter().all(|elem| matches!(elem, mir::PlaceElem::Deref)) =>
+                                            {
+                                                Some(source.local)
+                                            }
+                                            mir::Rvalue::Use(operand, _) => {
+                                                operand.place().and_then(|p| {
+                                                    p.projection.is_empty().then_some(p.local)
+                                                })
+                                            }
+                                            _ => None,
+                                        };
+                                        if let Some(source) = source {
+                                            next = Some(source);
+                                            break 'scan;
+                                        }
+                                    }
+                                }
+                            }
+                            let Some(step) = next else {
+                                break;
+                            };
+                            local = step;
+                        }
+                        if let Some(cell_local) = root {
+                            let cell = self.cell_locals.borrow()[&cell_local].clone();
+                            let slice_ty = self.instantiate_ty(self.body.local_decls[destination.local].ty);
+                            from_mut_view = Some(MirValue {
+                                text: format!("{cell}[..]"),
+                                ty: slice_ty,
+                                shape: MirShape::Plain,
+                            });
+                        }
+                    }
                     let mut call_inputs = Vec::new();
-                    for operand in args.iter() {
-                        call_inputs.push(self.eval_operand(&operand.node, &env)?);
+                    if from_mut_view.is_none() {
+                        for operand in args.iter() {
+                            call_inputs.push(self.eval_operand(&operand.node, &env)?);
+                        }
                     }
                     let dest_ty = self.local_ty(destination.local);
-                    let mut value = self.machine_call(id, nested_args, call_inputs, dest_ty)?;
+                    let mut value = if let Some(view) = from_mut_view {
+                        view
+                    } else {
+                        self.machine_call(id, nested_args, call_inputs, dest_ty)?
+                    };
                     if let MirShape::MutSliceAddress { setup, .. } = &mut value.shape
                         && let Some(setup_text) = setup.take()
                     {
@@ -6207,6 +6500,7 @@ else "
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -7008,6 +7302,19 @@ baMelemVec }}",
                 !Self::shape_has_address(&input.shape)
                     || matches!(input.shape, MirShape::MutSliceAddress { .. })
             });
+        // A witness operation takes the mutable view by value in the Blood
+        // idiom (`mut buf[..]`): the loan stays inside the callee and the
+        // cell is read back after the call. Route trait dispatches before the
+        // address-escape guard; mir_trait_operation declines non-witness
+        // methods itself.
+        if inputs
+            .iter()
+            .any(|input| matches!(input.shape, MirShape::MutSliceAddress { .. }))
+            && self.tcx().trait_of_assoc(id).is_some()
+            && let Some(operation) = self.mir_trait_operation(id, nested_args, &inputs, dest_ty)?
+        {
+            return Ok(operation);
+        }
         if inputs
             .iter()
             .any(|input| Self::shape_has_address(&input.shape))
@@ -7774,6 +8081,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -7804,6 +8112,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -7963,6 +8272,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8130,6 +8440,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
+                cell_locals: std::cell::RefCell::new(HashMap::new()),
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8164,6 +8475,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
+                cell_locals: std::cell::RefCell::new(HashMap::new()),
                 has_bounds_check: false,
                 enum_constraints: Vec::new(),
                 fmt_tail: false,
@@ -8243,6 +8555,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8369,6 +8682,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: RefCell::default(),
             closure_refs: RefCell::default(),
             machine: true,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
@@ -8575,6 +8889,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: enum_allowed
                 .map(|allowed| vec![(text.clone(), receiver_ty.peel_refs(), allowed)])
@@ -8919,6 +9234,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         closures: std::cell::RefCell::new(HashMap::new()),
                         closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
+                        cell_locals: std::cell::RefCell::new(HashMap::new()),
                         has_bounds_check: false,
                         enum_constraints: Vec::new(),
                         fmt_tail: false,
@@ -9148,6 +9464,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             fmt_tail: false,
             mutable_view_declarations: Vec::new(),
