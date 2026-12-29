@@ -96,6 +96,15 @@ priv fn baSipFinish(h: BaSip) -> u64 {
     st.v0 ^ st.v1 ^ st.v2 ^ st.v3
 }
 
+priv fn baSipWriteU16(mut h: BaSip, x: u16) {
+    // Native-endian byte write on this little-endian target, matching the
+    // default Hasher::write_u16 of the pinned Rust core.
+    baSipWrite(mut h, [
+        (x & 0xffu16).to_u8(),
+        ((x >> 8u16) & 0xffu16).to_u8(),
+    ])
+}
+
 priv fn baSipWriteU32(mut h: BaSip, x: u32) {
     // Rust's default write_u32 writes the native-endian bytes; this machine
     // is little-endian so the low byte comes first.

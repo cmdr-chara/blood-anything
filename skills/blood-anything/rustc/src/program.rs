@@ -12319,16 +12319,32 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     // Primitive witnesses for the core Hash trait on the SipHash support
-    // type, emitted exactly for the concrete receivers the lowering
-    // dispatched. The semantics are the pinned core impls: integers write
-    // their native-endian bytes — signed and unsigned of one width share the
-    // byte pattern through the bitwise conversion — and bool writes one byte.
-    for scalar in program.types.hash_scalar_impls.borrow().iter() {
+    // type. The integer surface is total and pinned by core, so once the
+    // trait is part of the port these exact witnesses are emitted together;
+    // bool remains use-driven like the other non-integer payloads. Integers
+    // write their native-endian bytes — signed and unsigned of one width
+    // share the byte pattern through the bitwise conversion — and bool writes
+    // one byte.
+    let hash_trait_used = used_external
+        .contains("BaTrait_std_hash_Hash.hash_std__hash__DefaultHasher(");
+    let mut hash_scalars = program.types.hash_scalar_impls.borrow().clone();
+    if hash_trait_used {
+        if !used_external.contains("pub trait BaTrait_std_hash_Hash {") {
+            definitions.push(
+                "pub trait BaTrait_std_hash_Hash {\n    fn hash_std__hash__DefaultHasher(arg0: Self, mut arg1: BaSip) -> ()\n}"
+                    .to_string(),
+            );
+        }
+        hash_scalars.extend(["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64"].map(str::to_string));
+    }
+    for scalar in hash_scalars.iter() {
         let write = match scalar.as_str() {
             "u8" => "baSipWriteU8(mut arg1, arg0)".to_string(),
+            "u16" => "baSipWriteU16(mut arg1, arg0)".to_string(),
             "u32" => "baSipWriteU32(mut arg1, arg0)".to_string(),
             "u64" => "baSipWriteU64(mut arg1, arg0)".to_string(),
             "i8" => "baSipWriteU8(mut arg1, arg0.to_u8())".to_string(),
+            "i16" => "baSipWriteU16(mut arg1, arg0.to_u16())".to_string(),
             "i32" => "baSipWriteU32(mut arg1, arg0.to_u32())".to_string(),
             "i64" => "baSipWriteU64(mut arg1, arg0.to_u64())".to_string(),
             "bool" => "baSipWriteU8(mut arg1, if arg0 { 1u8 } else { 0u8 })".to_string(),
@@ -12421,6 +12437,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             for (needle, signature, helper) in [
                 ("BaTrait_std_hash_Hasher.write(", "fn write(mut arg0: Self, arg1: [u8]) -> ()", "baSipWrite(mut arg0, arg1)"),
                 ("BaTrait_std_hash_Hasher.write_u8(", "fn write_u8(mut arg0: Self, move arg1: u8) -> ()", "baSipWriteU8(mut arg0, arg1)"),
+                ("BaTrait_std_hash_Hasher.write_u16(", "fn write_u16(mut arg0: Self, move arg1: u16) -> ()", "baSipWriteU16(mut arg0, arg1)"),
                 ("BaTrait_std_hash_Hasher.write_u32(", "fn write_u32(mut arg0: Self, move arg1: u32) -> ()", "baSipWriteU32(mut arg0, arg1)"),
                 ("BaTrait_std_hash_Hasher.write_u64(", "fn write_u64(mut arg0: Self, move arg1: u64) -> ()", "baSipWriteU64(mut arg0, arg1)"),
             ] {

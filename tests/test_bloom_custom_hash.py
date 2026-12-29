@@ -29,6 +29,7 @@ pub struct Pair {
 impl Hash for Pair {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u8(self.b);
+        state.write_u16((self.a & 0xffff) as u16);
         state.write_u32(self.a);
         state.write(&[0xAA, 0xBB]);
     }
@@ -58,6 +59,7 @@ pub struct Pair {
 impl Hash for Pair {
     fn hash<H: Hasher>(&self, state: &mut H) {
         state.write_u8(self.b);
+        state.write_u16((self.a & 0xffff) as u16);
         state.write_u32(self.a);
         state.write(&[0xAA, 0xBB]);
     }

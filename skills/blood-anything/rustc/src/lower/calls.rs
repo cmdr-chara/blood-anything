@@ -19776,8 +19776,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.program.types.sip_hasher(self.check.expr_ty_adjusted(&args[0]).peel_refs())
             && matches!(
                 self.check.expr_ty_adjusted(receiver).peel_refs().kind(),
-                ty::Uint(ty::UintTy::U8 | ty::UintTy::U32 | ty::UintTy::U64)
-                    | ty::Int(ty::IntTy::I8 | ty::IntTy::I32 | ty::IntTy::I64)
+                ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32 | ty::UintTy::U64)
+                    | ty::Int(ty::IntTy::I8 | ty::IntTy::I16 | ty::IntTy::I32 | ty::IntTy::I64)
                     | ty::Bool
             )
         {
@@ -19785,6 +19785,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let scalar = match receiver_ty.kind() {
                 ty::Uint(ty::UintTy::U8) => "u8",
                 ty::Int(ty::IntTy::I8) => "i8",
+                ty::Uint(ty::UintTy::U16) => "u16",
+                ty::Int(ty::IntTy::I16) => "i16",
                 ty::Uint(ty::UintTy::U32) => "u32",
                 ty::Int(ty::IntTy::I32) => "i32",
                 ty::Uint(ty::UintTy::U64) => "u64",
@@ -20578,7 +20580,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.tcx.item_name(tr).as_str() == "Hasher"
             && matches!(
                 name,
-                "finish" | "write" | "write_u8" | "write_u32" | "write_u64" | "write_str"
+                "finish" | "write" | "write_u8" | "write_u16" | "write_u32" | "write_u64" | "write_str"
             )
     }
 
@@ -20600,6 +20602,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let helper = match name {
             "write" => "baSipWrite",
             "write_u8" => "baSipWriteU8",
+            "write_u16" => "baSipWriteU16",
             "write_u32" => "baSipWriteU32",
             "write_u64" => "baSipWriteU64",
             _ => return Err("sip operation".into()),

@@ -16,18 +16,18 @@ def blood_env():
     return env
 
 
-IMPL_U16 = """
+IMPL_I16 = """
 pub struct Trio {
     pub a: u32,
-    pub b: u16,
+    pub b: i16,
 }
 impl Hash for Trio {
     fn hash<H: Hasher>(&self, state: &mut H) {
-        state.write_u16(self.b);
+        state.write_i16(self.b);
         state.write_u32(self.a);
     }
 }
-pub fn insert_trio(f: &mut BasicBloomFilter<16>, a: u32, b: u16) {
+pub fn insert_trio(f: &mut BasicBloomFilter<16>, a: u32, b: i16) {
     BloomFilter::insert(f, Trio { a, b });
 }
 """
@@ -68,10 +68,10 @@ class HashNegative(unittest.TestCase):
         )
 
     @unittest.skipUnless(shutil.which("blood") and REAL.exists(), "blood and TheAlgorithms checkout required")
-    def test_write_u16_refused(self):
-        # write_u16 has no bit-exact helper in the pinned set: the witness
-        # impl cannot carry the method, so the checker must refuse it
-        self.check_refusal(IMPL_U16, "missing required method")
+    def test_write_i16_refused(self):
+        # write_i16 is outside the pinned witness surface: the impl cannot
+        # carry the method, so the checker must refuse it
+        self.check_refusal(IMPL_I16, "missing required method")
 
 
 if __name__ == "__main__":
