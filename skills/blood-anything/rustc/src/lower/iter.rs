@@ -5877,13 +5877,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps: &mut Vec<String>,
         item: &mut String,
     ) -> Result<Option<String>, String> {
-        let E::MethodCall(_, into_expr, [mapper], _) = recv.kind else {
+        let E::MethodCall(_, into_expr, mapper_args, _) = recv.kind else {
             return Ok(None);
         };
         let is_map = self.iterator_method(recv, "map");
         let is_filter = self.iterator_method(recv, "filter");
         let is_skip = self.iterator_method(recv, "skip");
-        if !is_map && !is_filter && !is_skip {
+        let is_enumerate = self.iterator_method(recv, "enumerate");
+        if !is_map && !is_filter && !is_skip && !is_enumerate {
             return Ok(None);
         }
         // The chain recurses inward: a map/filter receiver is either the
@@ -5917,6 +5918,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let suffix = into_expr.hir_id.local_id.as_u32();
         let input = item.clone();
+        // enumerate pairs every forwarded item with its running index.
+        // The counter starts at zero and increments exactly once per item
+        // passing through this position of the chain — the same sequence
+        // the Rust adapter produces.
+        if is_enumerate {
+            if !mapper_args.is_empty() {
+                return Ok(None);
+            }
+            let counter = self.unique_local(format!("baEnumerate{suffix}"));
+            setup.push(format!("let {counter}: u64 = 0"));
+            let pair = self.unique_local(format!("baEnumPair{suffix}"));
+            let input = item.clone();
+            steps.push(format!(
+                "let {pair} = ({counter}, {input})\n{counter} += 1"
+            ));
+            *item = pair;
+            return Ok(Some(next_call));
+        }
+        let [mapper] = mapper_args else {
+            return Ok(None);
+        };
         // A filter forwards the item unchanged but discards it when the
         // predicate fails: the continue skips every later step of the loop
         // body, including the terminal's own consumption. Poll order and

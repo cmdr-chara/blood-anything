@@ -17,6 +17,9 @@ Pins:
 - skip discards the first n items through a post-poll counter: poll order
   is unchanged, so the discard is exact including the skip-everything
   case. take needs pre-poll control and stays an honest refusal.
+- enumerate pairs items with their running index through a counter
+  incrementing exactly once per item at its chain position — exact in
+  either composition order.
 """
 
 import os
@@ -266,6 +269,33 @@ pub fn drive_maxby() -> u64 {
     maxby_rev(CountIt::new(vec![3, 1, 4, 5]))
 }
 
+// enumerate pairs every forwarded item with its running index; the
+// counter increments exactly once per item passing through its chain
+// position.
+pub fn enum_map_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().enumerate().map(|x| (x.0 as u64) * 10 + x.1).sum::<u64>()
+}
+
+pub fn filter_enum_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().filter(|x| x % 2 == 0).enumerate().map(|x| (x.0 as u64) * 100 + x.1).sum::<u64>()
+}
+
+pub fn enum_skip_fold<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
+    a.into_iter().enumerate().skip(1).fold(0u64, |acc, x| acc + (x.0 as u64) + x.1)
+}
+
+pub fn drive_enum_map() -> u64 {
+    enum_map_sum(CountIt::new(vec![3, 4]))
+}
+
+pub fn drive_filter_enum() -> u64 {
+    filter_enum_sum(CountIt::new(vec![1, 2, 4, 5]))
+}
+
+pub fn drive_enum_skip() -> u64 {
+    enum_skip_fold(CountIt::new(vec![7, 8, 9]))
+}
+
 // Frontier pin: unsupported adapters in the chain stay refused — take
 // needs pre-poll control the loop shape has no representation for.
 pub fn take_sum<I>(a: I) -> u64 where I: IntoIterator<Item = u64> {
@@ -307,6 +337,9 @@ fn main() {
     println!("drive_skip_filter value {}", drive_skip_filter());
     println!("drive_minby value {}", drive_minby());
     println!("drive_maxby value {}", drive_maxby());
+    println!("drive_enum_map value {}", drive_enum_map());
+    println!("drive_filter_enum value {}", drive_filter_enum());
+    println!("drive_enum_skip value {}", drive_enum_skip());
 }
 """
 
@@ -379,6 +412,9 @@ class OpaqueMapTerminalsTest(unittest.TestCase):
         self.assertEqual(oracle.get("drive_skip_filter"), 8, oracle)
         self.assertEqual(oracle.get("drive_minby"), 5, oracle)
         self.assertEqual(oracle.get("drive_maxby"), 1, oracle)
+        self.assertEqual(oracle.get("drive_enum_map"), 17, oracle)
+        self.assertEqual(oracle.get("drive_filter_enum"), 106, oracle)
+        self.assertEqual(oracle.get("drive_enum_skip"), 20, oracle)
 
         target = work / "out"
         result = subprocess.run(
