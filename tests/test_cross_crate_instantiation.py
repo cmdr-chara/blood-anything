@@ -139,8 +139,9 @@ class CrossCrateInstantiation(unittest.TestCase):
             # Clone without Copy cannot prove destruction inert: the
             # refusal propagates transitively to the concrete instance and
             # its caller, and the port stays type-valid.
-            self.assertEqual(
-                by_name["gen_clone_only"]["todo"], "call to dep::duplicate_clone")
+            # The demanded external body refuses Clone without Copy, and
+            # the refusal reaches the generic dependent transitively.
+            self.assertIn("blocked by", by_name["gen_clone_only"]["todo"] or "")
             self.assertIn("blocked by", by_name["neg_clone_only_direct"]["todo"] or "")
             self.assertNotIn("pub fn neg_clone_only_direct", blood)
             self.assertNotIn("pub fn neg_nested_drop", blood)
