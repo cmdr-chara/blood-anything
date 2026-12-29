@@ -2146,6 +2146,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Specialize projected operations on a borrowed buffer. A local iterator
+    // may take the same buffer parameter through its mutable cursor receiver.
+    fn borrowed_buffer_input(
+        &self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        buffer: Ty<'tcx>,
+        local: bool,
+    ) -> bool {
+        let tcx = self.tcx;
+        let Ok(sig) = normalized_signature(tcx, Key::original(target)) else {
+            return false;
+        };
+        let is_buffer = |ty: Ty<'tcx>| {
+            matches!(ty.kind(), ty::Param(param)
+                if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(buffer))
+        };
+        if sig.inputs().iter().any(|input| {
+            matches!(*input.kind(), ty::Ref(_, inner, mode)
+                if (local || !mode.is_mut()) && is_buffer(inner))
+        }) {
+            return true;
+        }
+        if local
+            && let Some(imp) = tcx.trait_impl_of_assoc(target)
+            && let tr = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization()
+            && Some(tr.def_id) == tcx.lang_items().iterator_trait()
+            && let Some(receiver) = sig.inputs().first()
+            && let ty::Ref(_, inner, hir::Mutability::Mut) = *receiver.kind()
+            && let ty::Adt(cursor, params) = inner.kind()
+            && cursor.did().is_local()
+        {
+            return params.types().any(is_buffer);
+        }
+        false
+    }
+
     pub(super) fn specialization_key(
         &self,
         target: DefId,
@@ -2241,14 +2278,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
             }
-            // A dependency implementation of a projected bound may
-            // itself be generic. Resolve that instance in rustc when its
-            // arguments are all scalars rather than asking Blood for an
-            // unavailable external blanket implementation.
-            ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
-                // Finite concrete buffer arguments allow rustc to dispatch
-                // dependency blanket impls on borrowed owners.
-                if let [wrapper, storage] = params.as_slice()
+            ty::Adt(def, params)
+                if def.is_struct()
+                    && let [wrapper, storage] = params.as_slice()
                     && let Some(layout) = wrapper.as_type()
                         .and_then(|w| super::transparent::transparent_array(self.tcx, w))
                     && scalar(layout.element)
@@ -2258,16 +2290,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.program.types.global_allocator(items)
                     && items.type_at(0) == layout.element
                     && self.program.types.snapshot_cloneable_data(t)
-                    && normalized_signature(self.tcx, Key::original(target)).is_ok_and(|sig| {
-                        sig.inputs().iter().any(|input| {
-                            matches!(input.kind(), ty::Ref(_, inner, hir::Mutability::Not)
-                                if matches!(inner.kind(), ty::Param(param)
-                                    if args.get(param.index as usize).and_then(|a| a.as_type()) == Some(t)))
-                        })
-                    })
-                {
-                    return true;
-                }
+                    && self.borrowed_buffer_input(target, args, t, def.did().is_local()) =>
+            {
+                true
+            }
+            // A dependency implementation of a projected bound may
+            // itself be generic. Resolve that instance in rustc when its
+            // arguments are all scalars rather than asking Blood for an
+            // unavailable external blanket implementation.
+            ty::Adt(def, params) if !def.did().is_local() && def.is_struct() => {
                 let projects_from_actual = |part: Ty<'tcx>| {
                     let ty::Alias(_, alias) = part.kind() else { return false };
                     let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };

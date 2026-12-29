@@ -18,6 +18,41 @@ impl Clone for Item {
     }
 }
 pub enum Either { Left(Item), Right(Item) }
+fn advance(item: &mut Item) { item.0 += 1; }
+pub fn advance_left(dst: &mut Either) {
+    match dst { Either::Left(item) => advance(item), _ => () }
+}
+fn advance_then_fail(dst: &mut Either) -> Result<(), u8> {
+    advance_left(dst);
+    Err(7)
+}
+pub fn propagate(dst: &mut Either) -> Result<(), u8> {
+    advance_then_fail(dst)?;
+    advance_left(dst);
+    Ok(())
+}
+pub fn return_advance(dst: &mut Either) {
+    return match dst { Either::Left(item) => advance(item), _ => () };
+}
+pub fn alias(dst: &mut Either) {
+    match dst {
+        Either::Left(item) => { let other = &mut *item; advance(other); }
+        _ => ()
+    }
+}
+fn keep(item: &mut Item) -> &mut Item { item }
+pub fn forward_loan(dst: &mut Either) -> &mut Item {
+    match dst {
+        Either::Left(item) => keep(item),
+        Either::Right(item) => keep(item),
+    }
+}
+fn store<'a>(item: &'a mut Item, slot: &mut Option<&'a mut Item>) {
+    *slot = Some(item);
+}
+pub fn stash<'a>(dst: &'a mut Either, slot: &mut Option<&'a mut Item>) {
+    match dst { Either::Left(item) => store(item, slot), _ => () }
+}
 impl Either {
     pub fn duplicate(&self) -> Either {
         match self {
@@ -74,6 +109,12 @@ ORACLE = """
 fn main() {
     assert_eq!(run(3, 4), 11);
     let mut dst = Either::Left(Item(3));
+    advance_left(&mut dst);
+    assert!(matches!(dst, Either::Left(Item(4))));
+    assert_eq!(propagate(&mut dst), Err(7));
+    assert!(matches!(dst, Either::Left(Item(5))));
+    return_advance(&mut dst);
+    assert!(matches!(dst, Either::Left(Item(6))));
     let src = Either::Right(Item(4));
     dst.update(&src);
     assert!(matches!(dst, Either::Right(Item(5))));
@@ -104,6 +145,13 @@ BLOOD = """namespace baport
 test "forward into old payload or replace whole destination" {
     assert run(3, 4) == 11
     let dst = Either.Left { field0: Item { field0: 3 } }
+    advance_left(mut dst)
+    assert match dst { .Left { field0: i } => i.field0 == 4, _ => false }
+    let result = try propagate(mut dst)
+    assert match result { .Err(error) => error.value == 7, .Ok(_) => false }
+    assert match dst { .Left { field0: i } => i.field0 == 5, _ => false }
+    return_advance(mut dst)
+    assert match dst { .Left { field0: i } => i.field0 == 6, _ => false }
     let src = Either.Right { field0: Item { field0: 4 } }
     Either_update(mut dst, src)
     assert match dst { .Right { field0: i } => i.field0 == 5, _ => false }
@@ -152,10 +200,13 @@ class PairedEnumWriteback(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
             for name in (
-                "Either_update", "run", "relay", "relay__std__vec__Vec_u8_", "call_relay", "update_vec",
+                "advance_left", "propagate", "return_advance", "Either_update", "run",
+                "relay", "relay__std__vec__Vec_u8_", "call_relay", "update_vec",
             ):
                 self.assertIsNone(todos[name], name)
-            for name in ("guarded", "escape", "custom", "read_alias", "drop_pair"):
+            self.assertEqual(todos["store"], "mutable loan slot")
+            self.assertEqual(todos["alias"], "mutable pattern alias")
+            for name in ("forward_loan", "stash", "guarded", "escape", "custom", "read_alias", "drop_pair"):
                 self.assertIsNotNone(todos[name], name)
             (port / "pair_test.blood").write_text(BLOOD)
             (port / "panic_test.blood").write_text("""namespace baport

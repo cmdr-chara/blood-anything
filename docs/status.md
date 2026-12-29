@@ -325,7 +325,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 86.37% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 912 bodies (13.63%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 86.55% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 900 bodies (13.45%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,11 +339,11 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | regex | 311 | 259 | 52 | 83.28% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 934 | 75 | 92.57% | 621 |
-| image | 1,441 | 980 | 461 | 68.01% | 229 |
+| image | 1,441 | 992 | 449 | 68.84% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,780** | **912** | **86.37%** | **2,603** |
+| **Total** | **6,692** | **5,792** | **900** | **86.55%** | **2,603** |
 
-Compared with `339c8abd`, the driver generates 296 more bodies and preserves all 7,119 previous function signatures and 1,142 implementation declarations. The two graph implementations gain methods for inserting nodes and restoring borrowed maps. The 11 revised bodies cover six binary search tree methods, four BMP decoders and `draw_cross`. Four `Enumerate` implementations, nine scalar `BaCrossPartialEq` implementations and one `Canvas` implementation bring the total to 1,156. Sequential translation took 51.64 seconds. Rust oracle generation and native testing took 40.69 seconds.
+Compared with `339c8abd`, the driver generates 308 more bodies and preserves all 7,119 previous function signatures and 1,142 implementation declarations. The two graph implementations gain methods for inserting nodes and restoring borrowed maps. The 11 revised bodies cover six binary search tree methods, four BMP decoders and `draw_cross`. Four `Enumerate` implementations, nine scalar `BaCrossPartialEq` implementations and one `Canvas` implementation bring the total to 1,156. Sequential translation took 60.09 seconds. Rust oracle generation and native testing took 55.06 seconds.
 
 The [tree update tests](../tests/test_tree_write.py) compare the root, links and colors after rotations, replacement and rebalancing. The caller supplies a mutable table with stable indices. The translated operations modify links and colors in place. [Insertion](../tests/test_tree_insert.py) appends a row for a new allocation. [Deletion](../tests/test_tree_delete.py) takes a separate vector of live flags. It checks the root and every link before searching and after a removal. It clears the released row's links and marks the row inactive. Both operations require exclusive ownership and copyable keys and values.
 
@@ -354,6 +354,8 @@ The [tree update tests](../tests/test_tree_write.py) compare the root, links and
 [Byte ranges](../tests/test_input_span.py) preserve the borrow from a direct `&str` parameter when dependency MIR converts it to a slice. [Vector forwarding](../tests/test_paired_enum_writeback.py) specializes `Clone` calls on primitive vectors with the global allocator. A vector of elements with custom clone behavior remains blocked. [Mutable dereference tests](../tests/test_typed_nested_projections.py) verify that two writes reach the same owner. [Slice dispatch](../tests/test_overloaded_compound_place.py) distinguishes two methods by their returned lengths.
 
 [Grouped reductions](../tests/test_group_fold.py) accept a vector cursor, primitive keys and the standard builder. The projection runs on the saved value before the new one. On ties the minimum keeps the first value and the maximum keeps the last. `GroupingMap::minmax_by` still needs a separate proof for the conditional second comparison. [Projected bounds](../tests/test_projected_moves.py) keep composite arguments such as `Option<I::Item>` blocked when the signature cannot represent them.
+
+[DynamicImage tests](../tests/test_image_dynamic_transforms.py) compare the variant, dimensions and every channel with Rust in 228 cases across 12 pixel formats. They cover grayscale, inversion, 3×3 filtering, flips, rotations and all eight orientations. The driver specializes operations on concrete borrowed buffers. The five generic functions for producing flipped or rotated images still have TODOs. In-place operations copy the payload and write it back on exit, which requires extra space proportional to the buffer size. [Enum tests](../tests/test_paired_enum_writeback.py) check writes before an error and inside a return expression. Returning or storing a mutable loan from the matched payload stays blocked.
 
 [Hough tests](../tests/test_imageproc_hough.py) compare line order, maxima and trigonometric values for all 180 angles. The [image tests](../tests/test_image_projected_pixels.py) cover channel permutations and alpha writes. Generic `ImageBuffer` debug formatting requires a caller implementation of `BaRustTypeName` that returns the fully qualified Rust pixel type.
 
@@ -661,7 +663,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 1,284 local instances under `instances`. The driver emitted 952 of them, including five private array variants, and recorded a TODO for 332. The driver emitted 465 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 1,936 local instances under `instances`. The driver emitted 1,368 of them, including five private array variants, and recorded a TODO for 568. The driver emitted 465 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 

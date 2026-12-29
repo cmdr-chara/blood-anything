@@ -6099,6 +6099,15 @@ impl<'tcx> Function<'tcx> {
                     Err(reason) => return Err(reason),
                 },
             };
+            // Replacing an optional loan in caller storage changes its owner.
+            // A snapshot of the old referent cannot represent that writeback.
+            if let ty::Ref(_, slot, hir::Mutability::Mut) = *ty.kind()
+                && let ty::Adt(option, args) = slot.kind()
+                && tcx.is_lang_item(option.did(), crate::LangItem::Option)
+                && matches!(args.type_at(0).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            {
+                return Err("mutable loan slot".into());
+            }
             let callable_mut_ref = matches!(
                 ty.kind(),
                 ty::Ref(_, inner, hir::Mutability::Mut)

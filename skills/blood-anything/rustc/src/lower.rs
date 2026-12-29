@@ -7858,6 +7858,25 @@ let {pair} = {value}[{at}].clone()
             allowed: HashSet::new(),
             violation: false,
         };
+        // A unary local function can reborrow the entire payload for this
+        // arm. A unit return and no other argument leave no caller storage
+        // for the loan. Keep scanning the callee for uses of the owner.
+        if let E::Call(fun, [arg]) = arm.body.kind
+            && let E::Path(ref path) = arg.kind
+            && self.check.qpath_res(path, arg.hir_id) == Res::Local(writeback.key)
+            && Self::builtin_read(&self.check, arg)
+            && let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind()
+            && id.is_local()
+            && self.check.expr_ty(arm.body).is_unit()
+            && let sig = self.tcx.fn_sig(id)
+                .instantiate(self.tcx, args.skip_binder())
+                .skip_normalization()
+            && let [input] = self.tcx.instantiate_bound_regions_with_erased(sig).inputs()
+            && self.tcx.erase_and_anonymize_regions(*input)
+                == self.tcx.erase_and_anonymize_regions(self.check.expr_ty(arg))
+        {
+            scan.allowed.insert(arg.hir_id);
+        }
         <WritebackScan as intravisit::Visitor>::visit_expr(&mut scan, arm.body);
         (!scan.violation).then_some(writeback)
     }
