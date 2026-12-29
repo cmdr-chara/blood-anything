@@ -5667,7 +5667,43 @@ impl<'tcx> Function<'tcx> {
             push_generic_declaration(&mut self.generics, declaration);
         }
         self.projections.extend(symbolic_names);
-        let mut text = if arguments.is_empty() {
+        let mut text = if tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner) {
+            let mut flat = false;
+            let mut slice_targets = Vec::<(ty::Ty<'tcx>, String)>::new();
+            for clause in tcx.param_env(id).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause().map(|c| c.skip_binder()) else {
+                    continue;
+                };
+                if bound.def_id() != owner
+                    || !matches!(bound.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                {
+                    continue;
+                }
+                if let Some(target) = crate::types::asref_slice_target(tcx, owner, bound.trait_ref.args)
+                    && target.has_non_region_param()
+                {
+                    if let Ok(rendered) = self.blood_with_current_projections(types, target)
+                        && !slice_targets.iter().any(|(existing, _)| *existing == target)
+                    {
+                        slice_targets.push((target, rendered));
+                    }
+                } else {
+                    flat = true;
+                }
+            }
+            let mut text = String::new();
+            if flat || slice_targets.is_empty() {
+                text.push_str(&format!(" + {}", trait_name(tcx, owner)));
+            }
+            for (_, rendered) in slice_targets {
+                text.push_str(&format!(
+                    " + {}<{}>",
+                    crate::types::ASREF_SLICE_WITNESS,
+                    rendered
+                ));
+            }
+            text
+        } else if arguments.is_empty() {
             format!(" + {}", trait_name(tcx, owner))
         } else {
             format!(" + {}<{}>", trait_name(tcx, owner), arguments.join(", "))
@@ -6257,6 +6293,14 @@ impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
+        self.witness_impls_filtered(tr, |_| true)
+    }
+
+    fn witness_impls_filtered(
+        &self,
+        tr: DefId,
+        include: impl Fn(DefId) -> bool,
+    ) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
         for &imp in self
@@ -6266,6 +6310,9 @@ impl<'tcx> Program<'tcx> {
             .into_iter()
             .flatten()
         {
+            if !include(imp) {
+                continue;
+            }
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
             {
@@ -6435,6 +6482,7 @@ impl<'tcx> Program<'tcx> {
             method_types: Vec::new(),
             concrete_witness: false,
             nested_witness: None,
+            witness: None,
             byte_buffer_args: Vec::new(),
         };
         Some((operation, call))
@@ -10366,8 +10414,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for op in &f.operations {
             let (_, operations) = traits
                 .entry(
-                    op.nested_witness
-                        .map_or_else(|| trait_name(tcx, op.owner), |w| w.name(tcx)),
+                    op.witness.clone().unwrap_or_else(|| {
+                        op.nested_witness.map_or_else(|| trait_name(tcx, op.owner), |w| w.name(tcx))
+                    }),
                 )
                 .or_insert_with(|| (op.owner, BTreeMap::new()));
             operations.insert(op.name.clone(), op.clone());
@@ -10421,12 +10470,14 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         .map(|id| program.types.external_name(id));
     for (name, (id, operations)) in traits {
         let associated = associated_types(tcx, id);
+        let encode_witness_parameters = program.types.encodes_trait_type_parameters(id)
+            || name == crate::types::ASREF_SLICE_WITNESS;
         let mut params: Vec<_> = tcx
             .generics_of(id)
             .own_params
             .iter()
             .filter(|param| {
-                program.types.encodes_trait_type_parameters(id)
+                encode_witness_parameters
                     && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
                     && param.name != rustc_span::kw::SelfUpper
             })
@@ -10510,8 +10561,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
             }
         }
-        let local_impls = if partial_eq && operations.is_empty() {
+        let local_impls = if partial_eq && operations.is_empty()
+            || (tcx.is_diagnostic_item(rustc_span::sym::AsRef, id)
+                && name != crate::types::ASREF_SLICE_WITNESS)
+        {
+            // The historical flattened AsRef witness is supplied by existing
+            // providers. Automatic rows cannot prove that one implementor
+            // covers every concrete target gathered in that shared trait;
+            // slice targets use the separate parameterized witness instead.
             Vec::new()
+        } else if name == crate::types::ASREF_SLICE_WITNESS {
+            program.witness_impls_filtered(id, |imp| {
+                let tr = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+                crate::types::asref_slice_target(tcx, id, tr.args).is_some()
+            })
         } else {
             program.witness_impls(id)
         };
@@ -11013,7 +11076,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut trait_substitutions = Vec::new();
             let mut trait_arguments_supported = true;
             for formal in &tcx.generics_of(id).own_params {
-                if !program.types.encodes_trait_type_parameters(id)
+                if !encode_witness_parameters
                     || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
                     || formal.name == rustc_span::kw::SelfUpper
                 {
