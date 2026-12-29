@@ -545,6 +545,48 @@ test "consume once" {
 }
 """
 
+SLICE_SOURCE = r"""
+pub fn repeat<F: FnMut(&mut [u8]) -> Result<(), u8>>(
+    buf: &mut [u8], mut apply: F,
+) -> Result<(), u8> {
+    apply(buf)?;
+    apply(buf)?;
+    buf[1] = 99;
+    Ok(())
+}
+pub fn computed<F: FnMut(&mut [u8]) -> Result<(), u8>>(
+    buf: &mut [u8], mut apply: F,
+) -> Result<(), u8> {
+    apply(&mut buf[1..])
+}
+"""
+
+SLICE_ORACLE = r"""
+fn main() {
+    for stop in 0..=2 {
+        let mut buf = [7, 8];
+        let mut count = 0;
+        let result = repeat(&mut buf, |row| {
+            count += 1;
+            row[0] += count;
+            if count == stop { Err(count) } else { Ok(()) }
+        });
+        println!("{} {} {}", result.err().unwrap_or(0), buf[0], buf[1]);
+    }
+}
+"""
+
+SLICE_NATIVE = r"""
+priv struct Action { count: u8, stop: u8 }
+impl BaFnMutM<[u8], std.Result<(), u8>> for Action {
+    fn invoke(mut this: Self, mut row: [u8]) -> std.Result<(), u8> {
+        this.count += 1
+        row[0] += this.count
+        if this.count == this.stop { .Err(this.count) } else { .Ok(()) }
+    }
+}
+"""
+
 FALLIBLE_SOURCE = r"""
 pub trait Predicate<Item, T> {
     fn combine(&mut self, x: T, y: Item) -> Result<T, (T, T)>;
@@ -1258,6 +1300,24 @@ class FieldCallbacks(unittest.TestCase):
             FALLIBLE_SOURCE, FALLIBLE_ORACLE, FALLIBLE_NATIVE, {"bad"}, ("via",), 5,
         )
 
+    def test_fallible_callback_reborrows_the_same_slice(self):
+        def native(oracle):
+            code = SLICE_NATIVE
+            for stop, line in enumerate(oracle.splitlines()):
+                error, first, second = map(int, line.split())
+                code += f"""
+test "slice callback stop {stop}" {{
+    let data: [u8; 2] = [7, 8]
+    let action = Action {{ count: 0, stop: {stop} }}
+    let result = try repeat<Action>(mut data, move action)
+    assert match result {{ .Ok(_) => 0u8, .Err(e) => e.value }} == {error}u8
+    assert data[0] == {first}u8 && data[1] == {second}u8
+}}
+"""
+            return code
+
+        self.compare(SLICE_SOURCE, SLICE_ORACLE, native, {"computed"}, (), 3)
+
     def test_whole_loan_and_nested_mutable_zip(self):
         self.compare(
             LOAN_SOURCE, LOAN_ORACLE, LOAN_NATIVE, {"computed", "different"}, ("apply_delta",), 2,
@@ -1292,7 +1352,9 @@ class FieldCallbacks(unittest.TestCase):
                 ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-o", root / "oracle"],
                 check=True,
             )
-            subprocess.run([root / "oracle"], check=True)
+            expected = subprocess.check_output([root / "oracle"], text=True)
+            if callable(native):
+                native = native(expected)
             port = root / "port"
             subprocess.run(
                 [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc", source, port],

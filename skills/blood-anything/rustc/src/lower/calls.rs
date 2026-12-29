@@ -5909,6 +5909,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut values = vec![format!("{mode}{receiver}")];
         for (arg, input) in args.iter().zip(inputs) {
             if let ty::Ref(_, inner, hir::Mutability::Mut) = input.kind() {
+                // A fixed mutable slice binding can be reborrowed for this
+                // invocation. Preserve its backing storage on both Result arms.
+                if inner.is_slice()
+                    && self.fixed_local(arg)
+                    && self.check.expr_ty(arg) == input
+                    && self.check.expr_ty_adjusted(arg) == input
+                    && self.mutable_range_alias(arg).is_none()
+                    && self.mutable_slice_chunk(arg).is_none()
+                {
+                    values.push(format!("mut {}", self.expr(arg)?));
+                    continue;
+                }
                 let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
                     return Err("callback reborrow".into());
                 };
@@ -6633,9 +6645,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // A constructor can invoke a callback before moving it into its
         // result. This parameter still has the owner's generic type F.
-        // Inlined iterator closures also have a verified capture slot for
-        // FnMut. Outside that scope use the ordinary callback checks,
-        // including the constraints on projected return types.
+        // Inlined iterator closures have a verified capture slot for FnMut.
+        // Fallible FnMut parameters are passed as stateful witnesses, so
+        // successive invocations must borrow the same parameter slot.
         if matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
             && matches!(fun.kind, E::Path(_))
             && let Some(kind) = self.check
@@ -6643,7 +6655,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .and_then(|method| self.tcx.trait_of_assoc(method))
                 .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
             && (kind == ty::ClosureKind::Fn
-                || (kind == ty::ClosureKind::FnMut && self.in_closure && self.closure_output.is_none()))
+                || (kind == ty::ClosureKind::FnMut && self.in_closure && self.closure_output.is_none())
+                || (kind == ty::ClosureKind::FnMut
+                    && result_parts(self.tcx, self.check.expr_ty(e)).is_some()
+                    && self.expr_local(fun).is_some_and(|key| {
+                        matches!(self.tcx.parent_hir_node(key), hir::Node::Param(_))
+                    })))
         {
             return self.stored_callback(e, fun, args);
         }
