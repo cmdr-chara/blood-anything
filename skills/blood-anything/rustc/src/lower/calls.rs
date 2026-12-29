@@ -19201,10 +19201,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let key = self.expr(key_expr)?;
                 self.effects.needs.insert("BaHashHost".into());
                 let present = self.unique_local(format!("baHas{}", e.hir_id.local_id.as_u32()));
+                // the key expression may carry effects (a counter increment,
+                // a panicking second access): Rust evaluates it exactly once
+                // for the lookup, so it must materialize ahead of the
+                // protocol pair rather than inside both service calls.
+                let held = self.unique_local(format!("baKey{}", e.hir_id.local_id.as_u32()));
                 return Ok(block(&[
-                    format!("let {present} = BaHashHost.map_has({token}, {key})"),
+                    format!("let {held}: u64 = {key}"),
+                    format!("let {present} = BaHashHost.map_has({token}, {held})"),
                     format!(
-                        "if {present} == 1u64 {{ Option<u64>.Some(BaHashHost.map_value_for({token}, {key})) }} else {{ Option<u64>.None }}"
+                        "if {present} == 1u64 {{ Option<u64>.Some(BaHashHost.map_value_for({token}, {held})) }} else {{ Option<u64>.None }}"
                     ),
                 ]));
             }
