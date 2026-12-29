@@ -203,7 +203,7 @@ impl<'tcx> Registration<'tcx> {
         let body = tcx.hir_maybe_body_owned_by(self.target.as_local()?)?;
         let check = Checked {
             tcx,
-            raw: tcx.typeck_body(body.id()),
+            raw: Some(tcx.typeck_body(body.id())),
             args: Some(self.args),
         };
         let E::Block(block, None) = body.value.kind else {
@@ -553,7 +553,7 @@ impl<'tcx> Registrar<'tcx> {
         let call = iteration.as_ref().map_or(call, |it| it.call);
         let site = Checked {
             tcx,
-            raw: check,
+            raw: Some(check),
             args: None,
         };
         let (base, destination) = match call.kind {

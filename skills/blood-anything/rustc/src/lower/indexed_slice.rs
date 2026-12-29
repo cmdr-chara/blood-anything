@@ -72,7 +72,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let check = Checked {
                 tcx,
-                raw: tcx.typeck(local),
+                raw: Some(tcx.typeck(local)),
                 args: key.args,
             };
             let tail = direct_tail(body.value)?;

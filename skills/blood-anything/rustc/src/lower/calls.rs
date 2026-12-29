@@ -3868,10 +3868,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let body = tcx.hir_maybe_body_owned_by(local)?;
         let (binding, tail) = crate::types::views::getter_tail(body)?;
         let check = Checked {
-            raw: tcx.typeck(local),
+            raw: Some(tcx.typeck(local)),
             tcx,
             args: Some(instance.args),
-        mir_only: false,
         };
         if !matches!(check.pat_ty(body.params[0].pat).kind(), ty::Ref(_, _, hir::Mutability::Not))
             || tcx.fn_sig(id).skip_binder().safety().is_unsafe()
@@ -5052,7 +5051,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
                     self.tcx,
-                    self.check.raw,
+                    self.check.hir(),
                     arg,
                 ) else {
                     return Err("unproven raw out-parameter argument".into());
@@ -5114,7 +5113,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let (_, _, binding) = self
                     .program
                     .types
-                    .rc_identity_forward(self.check.raw, arg)
+                    .rc_identity_forward(self.check.hir(), arg)
                     .filter(|&(id, position, _)| id == key.id && position == index)
                     .ok_or("call requires an Rc allocation identity")?;
                 values.push(self.rc_identity_token(binding)?.to_owned());
@@ -7049,7 +7048,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         let explicit_deref_path = self.deref_callback(fun);
-        if let ty::Param(param) = self.check.raw.expr_ty(fun).peel_refs().kind()
+        if let ty::Param(param) = self.check.hir().expr_ty(fun).peel_refs().kind()
             && (matches!(fun.kind, E::Path(_)) || explicit_deref_path.is_some())
             && self.program.functions[&self.key]
                 .callables
@@ -7166,7 +7165,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.ordered_map_consume(e, None, &args[0]);
             }
             if let Some(iterator) = crate::program::vec_from_iterator(
-                tcx, self.id, self.check.raw.expr_ty(&args[0]), self.check.raw.expr_ty(e),
+                tcx, self.id, self.check.hir().expr_ty(&args[0]), self.check.hir().expr_ty(e),
             ) {
                 // The blanket IntoIterator impl returns I itself. Vec may query
                 // size_hint repeatedly while growing, so require its inert default.
@@ -7225,7 +7224,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("BaFfi.{symbol}({})", operands.join(", ")));
             }
         }
-        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
+        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.hir(), e) {
             return Ok(format!(
                 "({}.token == {}.token)",
                 self.rc_identity_token(left)?,
@@ -8494,7 +8493,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&lines));
             }
             if let Some(uninit) =
-                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.raw, bytes)
+                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.hir(), bytes)
             {
                 let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
                 let at = self.unique_local(format!("baUtf8At{suffix}"));
@@ -14143,7 +14142,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("{}[..]", self.expr(receiver)?));
         }
-        if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
+        if let Some(read) = self.program.types.optional_rc_member(self.check.hir(), e) {
             let slot = format!("{}.{}", self.expr(read.base)?, read.name);
             return Ok(if read.predicate {
                 format!("(match {slot} {{ .Some(flag) => flag, .None => false }})")
@@ -14780,7 +14779,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut scan = Scan {
             tcx: self.tcx,
-            check: self.check.raw,
+            check: self.check.hir(),
             seen: HashSet::new(),
             found: false,
         };
@@ -17712,7 +17711,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(child) = self.open_child_argument(e)? {
                 return Ok(child);
             }
-            if let Some(field) = self.program.types.optional_projection(self.check.raw, e) {
+            if let Some(field) = self.program.types.optional_projection(self.check.hir(), e) {
                 return Ok(Self::unwrap_read(&self.expr(field)?));
             }
             if let Some(place) = self.mutable_slice_place(e)? {

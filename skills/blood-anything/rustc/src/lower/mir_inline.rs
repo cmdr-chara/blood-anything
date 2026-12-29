@@ -9518,6 +9518,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             alias_shapes: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             closure_refs: std::cell::RefCell::new(HashMap::new()),
+            frame: MirInline::next_frame(),
             machine: true,
             has_bounds_check: false,
             fmt_tail: false,

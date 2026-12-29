@@ -144,7 +144,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
     ) -> Result<usize, String> {
         let mut scan = UseScan {
             tcx: self.tcx,
-            check: self.check.raw,
+            check: self.check.hir(),
             key,
             owner: self.place_root(receiver).ok_or("branch loan owner")?,
             used: false,

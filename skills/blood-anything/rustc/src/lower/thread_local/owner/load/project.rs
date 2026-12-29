@@ -40,7 +40,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || tcx.generics_of(method).count() != 0
             || tcx.type_of(imp).skip_binder() != inner
             || track_caller(tcx, method)
-            || !resolves(tcx, self.check.raw, call.hir_id, method)
+            || !resolves(tcx, self.check.hir(), call.hir_id, method)
             || (!fields.is_empty()
                 && (self.check.expr_ty(receiver) != inner
                     || !builtin_reborrow(self.check.expr_adjustments(receiver))))
@@ -102,10 +102,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value = self.check.expr_ty(read);
         let body = tcx.hir_body_owned_by(self.id.expect_local());
         let source = direct_tail(body.value).and_then(|e| {
-            crate::types::views::scalar_source(tcx, self.check.raw, e, |e| e.hir_id == read.hir_id)
+            crate::types::views::scalar_source(tcx, self.check.hir(), e, |e| e.hir_id == read.hir_id)
         });
         let payload =
-            types.rc_guard_payload(self.check.raw, guard, self.check.expr_ty(handle), "borrow");
+            types.rc_guard_payload(self.check.hir(), guard, self.check.expr_ty(handle), "borrow");
         let direct = operation
             .as_ref()
             .is_some_and(|(_, fields)| fields.is_empty());
@@ -123,7 +123,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || !function.params.is_empty()
             || tcx.generics_of(id).count() != 0
             || track_caller(tcx, id)
-            || !resolves(tcx, self.check.raw, callee.hir_id, id)
+            || !resolves(tcx, self.check.hir(), callee.hir_id, id)
         {
             return Err("unproved temporary thread-local owner projection".into());
         }
@@ -132,7 +132,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .check
                 .type_dependent_def_id(guard.hir_id)
                 .ok_or("unresolved guard")?;
-            if !resolves(tcx, self.check.raw, guard.hir_id, borrow)
+            if !resolves(tcx, self.check.hir(), guard.hir_id, borrow)
                 || !releases_in_order(tcx, self.id, Some(id), borrow, method)
             {
                 return Err("unproven temporary guard cleanup".into());

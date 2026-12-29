@@ -234,23 +234,32 @@ pub struct FmtSpec {
 // Typeck results describe the generic HIR. Rebind type-bearing queries
 // using the same rustc arguments that instantiated the signature.
 struct Checked<'tcx> {
-    raw: &'tcx TypeckResults<'tcx>,
+    // External MIR-only bodies have no HIR at all: the absence is explicit
+    // in the type, every query through Deref or the named accessors fails
+    // loudly, and type instantiation through identity args never consults
+    // the results.
+    raw: Option<&'tcx TypeckResults<'tcx>>,
     tcx: TyCtxt<'tcx>,
     args: Option<ty::GenericArgsRef<'tcx>>,
-    // External MIR-only bodies carry a typeck reference they never read:
-    // every HIR query is a hard error, while type instantiation through
-    // identity args never consults the results at all.
-    mir_only: bool,
 }
 
 impl<'tcx> std::ops::Deref for Checked<'tcx> {
     type Target = TypeckResults<'tcx>;
     fn deref(&self) -> &Self::Target {
         self.raw
+            .expect("HIR typeck query on an external MIR-only body")
     }
 }
 
 impl<'tcx> Checked<'tcx> {
+    // HIR-gated results access outside the four named queries: every caller
+    // is a HIR lowering path, and an external MIR-only body fails loudly
+    // here rather than reading a borrowed typeck of an unrelated owner.
+    pub(super) fn hir(&self) -> &'tcx TypeckResults<'tcx> {
+        self.raw
+            .expect("HIR typeck query on an external MIR-only body")
+    }
+
     fn instantiate<T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy>(&self, value: T) -> T {
         let Some(args) = self.args else {
             return value;
@@ -258,7 +267,12 @@ impl<'tcx> Checked<'tcx> {
         let raw = ty::EarlyBinder::bind(self.tcx, value).instantiate(self.tcx, args);
         let ty = raw.skip_normalization();
         if ty.has_aliases() && args.has_non_region_param() && !ty.has_escaping_bound_vars() {
-            let env = ty::TypingEnv::post_analysis(self.tcx, self.raw.hir_owner.def_id);
+            let owner = self
+                .raw
+                .expect("normalization owner on an external MIR-only body")
+                .hir_owner
+                .def_id;
+            let env = ty::TypingEnv::post_analysis(self.tcx, owner);
             return self.tcx.try_normalize_erasing_regions(env, raw).unwrap_or(ty);
         }
         if ty.has_aliases() && !ty.has_non_region_param() && !ty.has_escaping_bound_vars() {
@@ -270,20 +284,32 @@ impl<'tcx> Checked<'tcx> {
         ty
     }
     fn expr_ty(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        assert!(!self.mir_only, "HIR query on an external MIR-only body");
-        self.instantiate(self.raw.expr_ty(expr))
+        self.instantiate(
+            self.raw
+                .expect("HIR query on an external MIR-only body")
+                .expr_ty(expr),
+        )
     }
     fn expr_ty_adjusted(&self, expr: &Expr<'_>) -> Ty<'tcx> {
-        assert!(!self.mir_only, "HIR query on an external MIR-only body");
-        self.instantiate(self.raw.expr_ty_adjusted(expr))
+        self.instantiate(
+            self.raw
+                .expect("HIR query on an external MIR-only body")
+                .expr_ty_adjusted(expr),
+        )
     }
     fn pat_ty(&self, pat: &Pat<'_>) -> Ty<'tcx> {
-        assert!(!self.mir_only, "HIR query on an external MIR-only body");
-        self.instantiate(self.raw.pat_ty(pat))
+        self.instantiate(
+            self.raw
+                .expect("HIR query on an external MIR-only body")
+                .pat_ty(pat),
+        )
     }
     fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
-        assert!(!self.mir_only, "HIR query on an external MIR-only body");
-        self.instantiate(self.raw.node_args(site))
+        self.instantiate(
+            self.raw
+                .expect("HIR query on an external MIR-only body")
+                .node_args(site),
+        )
     }
 }
 
@@ -870,27 +896,49 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             byte_cursors.insert(binding, ByteCursor { buffer, cursor });
             bindings.remove(&binding);
         }
+        let mut lower = Self::blank(
+            program,
+            key,
+            Checked {
+                raw: Some(tcx.typeck(id.expect_local())),
+                tcx,
+                args: key.args.or_else(|| {
+                    program.functions[&key].field_slice.as_ref().map(|view| view.args)
+                }),
+            },
+        );
+        lower.bindings = bindings;
+        lower.origins = origins;
+        lower.owned_arrays = owned_arrays;
+        lower.byte_cursors = byte_cursors;
+        lower.prologues = prologues;
+        lower.local_names = RefCell::new(local_names);
+        lower.result_exits = result_exits(tcx.hir_body_owned_by(id.expect_local()).value);
+        lower
+    }
+
+    // Shared positional spine: every table starts empty and the two
+    // constructors seed exactly what their inputs prove — `new` from the
+    // local HIR, `external_mir` nothing at all.
+    fn blank(program: &'a Program<'tcx>, key: Key<'tcx>, check: Checked<'tcx>) -> Self {
+        let id = key.id;
+        let tcx = program.types.tcx;
         Self {
             program,
             tcx,
             id,
             key,
-            check: Checked {
-                raw: tcx.typeck(id.expect_local()),
-                tcx,
-                args: key.args.or_else(|| {
-                    program.functions[&key].field_slice.as_ref().map(|view| view.args)
-                }),
-                mir_only: false,
-            },
+            check,
             effects: program.functions[&key].effects.clone(),
-            bindings,
+            bindings: HashMap::new(),
             expr_substitutions: HashMap::new(),
             chain_uses: HashSet::new(),
             decimal_buffers: HashSet::new(),
-            local_names: RefCell::new(local_names),
-            origins,
-            owned_arrays,
+            local_names: RefCell::new(LocalNames::default()),
+            origins: HashMap::new(),
+            owned_arrays: HashMap::new(),
+            erased_boxes: HashSet::new(),
+            indexed_reborrows: HashMap::new(),
             slice_owners: HashSet::new(),
             aliases: HashMap::new(),
             transparent_reference_places: HashSet::new(),
@@ -899,138 +947,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             default_reductions: HashSet::new(),
             byte_buffer_casts: HashMap::new(),
             snapshot_slice_conversions: HashSet::new(),
-            byte_cursors,
-            byte_const_sources: HashMap::new(),
-            raw_byte_slices: HashMap::new(),
-            chunk_starts: HashMap::new(),
-            chunk_origins: HashMap::new(),
-            lazy_iterators: HashMap::new(),
-            chars_snapshots: HashSet::new(),
-            char_cursors: HashMap::new(),
-            text_splits: HashSet::new(),
-            pipeline_positions: HashMap::new(),
-            owned_move_items: HashSet::new(),
-            hash_reduce: 0,
-            sealed_positions: HashMap::new(),
-            array_chunks: HashMap::new(),
-            mutable_array_chunks: HashMap::new(),
-            mutable_slice_chunks: HashMap::new(),
-            mutable_array_views: HashMap::new(),
-            mutable_tail_views: HashMap::new(),
-            mutable_range_aliases: HashMap::new(),
-            byte_order_calls: HashMap::new(),
-            indexed_reborrows: HashMap::new(),
-            unit_view_locals: HashSet::new(),
-            suppress_deref_adjust_error: false,
-            text_views: HashSet::new(),
-            own_text_views: false,
-            writebacks: Vec::new(),
-            payload_stores: HashMap::new(),
-            loan_receivers: HashMap::new(),
-            tree_call_fields: HashMap::new(),
-            tree_cursors: HashSet::new(),
-            erased_boxes: HashSet::new(),
-            temporary_loan_roots: HashMap::new(),
-            return_arms: HashSet::new(),
-            wrapper_aliases: HashMap::new(),
-            loan_claimed: false,
-            suppress_box_copy: false,
-            calls: Vec::new(),
-            operations: Vec::new(),
-            visitor_operations: Vec::new(),
-            loan_forward: None,
-            concrete_witnesses: Vec::new(),
-            request: None,
-            fatal: false,
-            storable: Default::default(),
-            component_ops: None,
-            component_calls: Default::default(),
-            owned_slice_bounds: Default::default(),
-            fused_iterator_params: RefCell::new(BTreeSet::new()),
-            iterator_methods: Vec::new(),
-            method_witnesses: Vec::new(),
-            propagated_refs: RefCell::new(Vec::new()),
-            hidden_format_traits: HashSet::new(),
-            propagation_edges: RefCell::new(Vec::new()),
-            propagation_key_edges: RefCell::new(Vec::new()),
-            state_methods: Default::default(),
-            loan_operations: Default::default(),
-            blocked: None,
-            prologues,
-            pattern_guards: RefCell::new(Vec::new()),
-            or_pattern_depth: std::cell::Cell::new(0),
-            in_closure: false,
-            closure_output: None,
-            guard_effects: 0,
-            option_snapshot: false,
-            tail_option_closure: false,
-            closure_result_value: false,
-            loop_depth: 0,
-            loop_labels: HashMap::new(),
-            while_exit: None,
-            fmt_target: None,
-            fmt_lets: Default::default(),
-            fmt_debug_builders: Default::default(),
-            fmt_enum_constraints: Default::default(),
-            forwarded_format_args: HashSet::new(),
-            terminated_blocks: HashSet::new(),
-            result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
-            raw_results: HashSet::new(),
-            std_results: HashSet::new(),
-            at_subject: RefCell::new(None),
-            at_prologues: RefCell::new(Vec::new()),
-        }
-    }
-
-    // External MIR-only bodies have no HIR: positional state only, every
-    // HIR-keyed table empty, and a Checked that rejects HIR queries
-    // explicitly. The typeck reference is a never-read placeholder — type
-    // instantiation with identity args returns its input untouched, and the
-    // machine evaluator types everything through the method's own typing
-    // environment (lower.id), never through the results.
-    pub fn external_mir(program: &'a Program<'tcx>, key: Key<'tcx>) -> Option<Self> {
-        let id = key.id;
-        if id.is_local() {
-            return None;
-        }
-        let tcx = program.types.tcx;
-        let mut local_names = LocalNames::default();
-        for (param, _) in &program.functions[&key].params {
-            local_names
-                .used
-                .insert(param.trim_start_matches("r#").into());
-        }
-        let placeholder_owner = program
-            .functions
-            .keys()
-            .filter_map(|candidate| candidate.id.as_local())
-            .next()?;
-        Some(Self {
-            program,
-            tcx,
-            id,
-            key,
-            check: Checked {
-                raw: tcx.typeck(placeholder_owner),
-                tcx,
-                args: key.args,
-                mir_only: true,
-            },
-            effects: program.functions[&key].effects.clone(),
-            bindings: HashMap::new(),
-            expr_substitutions: HashMap::new(),
-            chain_uses: HashSet::new(),
-            decimal_buffers: HashSet::new(),
-            local_names: RefCell::new(local_names),
-            origins: HashMap::new(),
-            owned_arrays: HashMap::new(),
-            slice_owners: HashSet::new(),
-            aliases: HashMap::new(),
-            transparent_reference_places: HashSet::new(),
-            local_closures: HashMap::new(),
-            local_fn_closures: HashSet::new(),
-            default_reductions: HashSet::new(),
-            byte_buffer_casts: HashMap::new(),
             byte_cursors: HashMap::new(),
             byte_const_sources: HashMap::new(),
             raw_byte_slices: HashMap::new(),
@@ -1050,6 +966,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             mutable_array_views: HashMap::new(),
             mutable_tail_views: HashMap::new(),
             mutable_range_aliases: HashMap::new(),
+            byte_order_calls: HashMap::new(),
             unit_view_locals: HashSet::new(),
             suppress_deref_adjust_error: false,
             text_views: HashSet::new(),
@@ -1060,7 +977,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
-            indexed_loan_arms: HashSet::new(),
+            return_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
             loan_claimed: false,
             suppress_box_copy: false,
@@ -1108,7 +1025,33 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             std_results: HashSet::new(),
             at_subject: RefCell::new(None),
             at_prologues: RefCell::new(Vec::new()),
-        })
+        }
+    }
+
+    // External MIR-only bodies have no HIR: positional state only, every
+    // HIR-keyed table empty, and a Checked whose missing typeck fails any
+    // HIR query loudly. Type instantiation with identity args returns its
+    // input untouched, and the machine evaluator types everything through
+    // the method's own typing environment, never through HIR results.
+    pub fn external_mir(program: &'a Program<'tcx>, key: Key<'tcx>) -> Self {
+        assert!(!key.id.is_local(), "external MIR body on a local method");
+        let mut lower = Self::blank(
+            program,
+            key,
+            Checked {
+                raw: None,
+                tcx: program.types.tcx,
+                args: key.args,
+            },
+        );
+        let mut local_names = LocalNames::default();
+        for (param, _) in &program.functions[&key].params {
+            local_names
+                .used
+                .insert(param.trim_start_matches("r#").into());
+        }
+        lower.local_names = RefCell::new(local_names);
+        lower
     }
 
     fn ty(&self, ty: Ty<'tcx>) -> Code {
@@ -6922,9 +6865,9 @@ let {pair} = {value}[{at}].clone()
                 return Ok(false);
             }
             (owner, None)
-        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.raw.expr_ty(init))
+        } else if let Some(payload) = self.program.types.mutable_loan_payload(self.check.hir().expr_ty(init))
             && let Some((base, field)) = crate::program::optional_loan_field(
-                &self.program.types, self.check.raw, init, payload,
+                &self.program.types, self.check.hir(), init, payload,
             )
         {
             (base, Some(field))
@@ -10763,7 +10706,7 @@ let {pair} = {value}[{at}].clone()
                         .is_some_and(|view| view.consumed())
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
-                        self.check.raw.pat_ty(param.pat).kind(),
+                        self.check.hir().pat_ty(param.pat).kind(),
                         ty::Param(param_ty)
                             if self.program.functions[&self.key]
                                 .callables
@@ -11860,7 +11803,7 @@ let {pair} = {value}[{at}].clone()
                         if self
                             .program
                             .types
-                            .optional_projection(self.check.raw, init)
+                            .optional_projection(self.check.hir(), init)
                             .is_some()
                         {
                             lines.push(format!("let {} = {value}", self.local_name(key)));
@@ -11869,7 +11812,7 @@ let {pair} = {value}[{at}].clone()
                         let place = self
                             .program
                             .types
-                            .rc_projection(self.check.raw, place)
+                            .rc_projection(self.check.hir(), place)
                             .unwrap_or(place);
                         if !matches!(place.kind, E::Path(_)) {
                             let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
@@ -14044,7 +13987,7 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
-        if let Some(binding) = self.program.types.rc_projection(self.check.raw, e) {
+        if let Some(binding) = self.program.types.rc_projection(self.check.hir(), e) {
             return self.expr(binding);
         }
         let ty = self.check.expr_ty(e);
@@ -14126,7 +14069,7 @@ let {pair} = {value}[{at}].clone()
             return Err("overloaded slice dereference".into());
         }
         if let Some((table, index)) =
-            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.raw, e)
+            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.hir(), e)
         {
             let source = self.expr(table)?;
             return self.slice_range_expr(table, index, source);
@@ -15408,7 +15351,7 @@ let {pair} = {value}[{at}].clone()
                 }
                 Ok(element)
             }
-            E::Cast(..) if let Some(binding) = self.program.types.rc_address(self.check.raw, e) => {
+            E::Cast(..) if let Some(binding) = self.program.types.rc_address(self.check.hir(), e) => {
                 self.rc_address(binding)
             }
             E::Cast(x, _)
