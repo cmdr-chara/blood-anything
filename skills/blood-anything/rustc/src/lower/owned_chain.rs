@@ -20,7 +20,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.check.expr_ty(base).peel_refs().ty_adt_def() != Some(owner) {
             return None;
         }
-        let root = types.chain_field(self.check.raw, field, chain.head)?;
+        let root = types.chain_field(self.check.hir(), field, chain.head)?;
         let place = format!("{}.{}", self.bindings.get(&root)?, ident(name.name));
         Some((chain, root, place))
     }
@@ -56,7 +56,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return None;
                 };
                 if local.els.is_some()
-                    || local_path_binding(self.check.raw, value)? != binding(local.pat)?
+                    || local_path_binding(self.check.hir(), value)? != binding(local.pat)?
                 {
                     return None;
                 }
@@ -86,10 +86,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             (right, left)
         };
         if field(link) != chain.next || field(data) != chain.payload
-            || self.program.types.taken_field(self.check.raw, link.expr, chain.head)? != root
+            || self.program.types.taken_field(self.check.hir(), link.expr, chain.head)? != root
             // No code may observe the interval where the old head is detached.
             || !matches!(data.expr.kind, E::Path(_))
-            || local_path_binding(self.check.raw, data.expr).is_none()
+            || local_path_binding(self.check.hir(), data.expr).is_none()
             || !self.check.expr_adjustments(data.expr).is_empty()
         {
             return None;
@@ -114,7 +114,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let (chain, root, place) = self.chain_place(source)?;
         let types = &self.program.types;
-        if types.taken_field(self.check.raw, subject, chain.head)? != root {
+        if types.taken_field(self.check.hir(), subject, chain.head)? != root {
             return None;
         }
         let [a, b] = arms else { return None };
@@ -139,8 +139,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Assign(dest, next, _) = assignment.kind else {
             return None;
         };
-        if types.chain_field(self.check.raw, dest, chain.head)? != root
-            || types.chain_field(self.check.raw, next, chain.next)? != node
+        if types.chain_field(self.check.hir(), dest, chain.head)? != root
+            || types.chain_field(self.check.hir(), next, chain.next)? != node
         {
             return None;
         }
@@ -157,7 +157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => tail,
         };
-        if types.chain_field(self.check.raw, payload, chain.payload)? != node
+        if types.chain_field(self.check.hir(), payload, chain.payload)? != node
             || !self.check.expr_adjustments(payload).is_empty()
         {
             return None;
@@ -273,7 +273,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if some.guard.is_some()
             || none.guard.is_some()
             || !self.none_pattern(none.pat)
-            || !crate::program::loan_option_none(self.tcx, self.check.raw, none.body)
+            || !crate::program::loan_option_none(self.tcx, self.check.hir(), none.body)
         {
             return None;
         }
@@ -297,7 +297,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             || self
                 .program
                 .types
-                .chain_field(self.check.raw, field, chain.payload)?
+                .chain_field(self.check.hir(), field, chain.payload)?
                 != node
         {
             return None;
@@ -334,7 +334,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if types
                     .owned_chains
                     .contains_key(&self.check.expr_ty(e).ty_adt_def()?.did())
-                    && crate::program::loan_option_none(self.tcx, self.check.raw, field.expr) =>
+                    && crate::program::loan_option_none(self.tcx, self.check.hir(), field.expr) =>
             {
                 self.chain_uses.insert(e.hir_id);
                 Some(

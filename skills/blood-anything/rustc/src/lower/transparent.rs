@@ -71,9 +71,8 @@ fn array_regroup<'tcx>(
     let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
     let check = super::Checked {
         tcx,
-        raw: tcx.typeck_body(body.id()),
+        raw: Some(tcx.typeck_body(body.id())),
         args: key.args,
-    mir_only: false,
     };
     let E::Block(block, _) = body.value.kind else {
         return None;
@@ -185,9 +184,8 @@ pub(crate) fn returns_regrouped_slice<'tcx>(tcx: TyCtxt<'tcx>, key: Key<'tcx>) -
         };
         let check = super::Checked {
             tcx,
-            raw: tcx.typeck_body(body.id()),
+            raw: Some(tcx.typeck_body(body.id())),
             args: current.args,
-        mir_only: false,
         };
         let E::Block(block, _) = body.value.kind else {
             break;
@@ -475,7 +473,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return None;
         }
-        let ty::RawPtr(pointee, Mutability::Mut) = self.check.raw.expr_ty(expr).kind() else {
+        let ty::RawPtr(pointee, Mutability::Mut) = self.check.hir().expr_ty(expr).kind() else {
             return None;
         };
         let ty::Alias(_, alias) = pointee.kind() else {
@@ -549,7 +547,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !self.tcx.is_diagnostic_item(cast_item, cast) {
             return None;
         }
-        let ty::RawPtr(pointee, mutability_of_pointer) = *self.check.raw.expr_ty(expr).kind()
+        let ty::RawPtr(pointee, mutability_of_pointer) = *self.check.hir().expr_ty(expr).kind()
         else {
             return None;
         };
