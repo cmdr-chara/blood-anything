@@ -716,29 +716,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         (scan.uses, scan.closure_escape, scan.early_exit)
     }
 
-    pub(super) fn is_alias_of(&self, init: &Expr<'tcx>, key: hir::HirId) -> bool {
-        match init.kind {
-            E::Path(ref path) => {
-                self.check.qpath_res(path, init.hir_id) == Res::Local(key)
-            }
-            E::AddrOf(_, _, inner) | E::Unary(UnOp::Deref, inner) => self.is_alias_of(inner, key),
-            _ => false,
-        }
-    }
-
-    pub(super) fn scan_local_uses(&self, key: hir::HirId, expr: &Expr<'tcx>) -> (usize, bool, bool) {
-        let mut scan = RowsUseScan {
-            check: self.check.raw,
-            key,
-            uses: 0,
-            closure_escape: false,
-            early_exit: false,
-            depth: 0,
-        };
-        scan.visit_expr(expr);
-        (scan.uses, scan.closure_escape, scan.early_exit)
-    }
-
     pub(super) fn branch_rows_if_let(&mut self, e: &'tcx Expr<'tcx>) -> Option<Code> {
         let E::If(cond, then, Some(otherwise)) = e.kind else {
             return None;
@@ -1073,8 +1050,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if !matches!(node_ty.kind(), ty::Adt(def, _) if def.is_box()) {
             return None;
         }
-        Some((|this: &mut Self| {
-            Ok(format!("std.Box.new({node_name})"))
-        })(self))
+        Some(Ok(format!("std.Box.new({node_name})")))
     }
 }

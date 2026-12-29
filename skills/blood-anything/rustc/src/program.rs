@@ -1523,14 +1523,6 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for HashHostScan<'_, 'tcx> {
     }
 }
 
-// Scalar types encodable in the u64 cell protocol of increment 1.
-fn hash_host_scalar(ty: Ty<'_>) -> bool {
-    matches!(
-        ty.kind(),
-        ty::Uint(_) | ty::Int(_) | ty::Bool | ty::Char
-    )
-}
-
 // The parameter indexes of a function body that qualify for host backing.
 fn hash_host_params<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,

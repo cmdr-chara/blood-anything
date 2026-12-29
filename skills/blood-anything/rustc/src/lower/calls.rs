@@ -5404,7 +5404,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("branch rows boundary item mismatch".into());
                 }
                 let item_text = self.ty(place_item)?;
-                let opt_text = self.ty(opt_ty)?;
+                let _opt_text = self.ty(opt_ty)?;
                 let pack = tree.pack.clone();
                 let open = tree.open.clone();
                 setup.push(format!(
