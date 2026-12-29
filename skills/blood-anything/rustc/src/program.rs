@@ -7033,9 +7033,15 @@ impl<'tcx> Program<'tcx> {
                     break;
                 }
                 params.push(format!("{mode}{param}: {parameter_ty}"));
+                // The row's own ABI follows the trait operation, but the
+                // forwarding call must use the callee's ABI. In particular a
+                // trait operation may pass ownership while the implementor's
+                // body only reads a Copy scalar; moving into that callee is
+                // a convention mismatch, while reading an owned row input is
+                // always permitted.
                 let forward_mode = if operation_mut || function.effects.mutable.contains(&index) {
                     "mut "
-                } else if operation_move || function.owned.contains(&index) {
+                } else if function.owned.contains(&index) {
                     "move "
                 } else {
                     ""
