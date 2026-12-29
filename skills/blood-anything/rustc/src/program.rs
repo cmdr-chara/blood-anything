@@ -6938,6 +6938,9 @@ impl<'tcx> Program<'tcx> {
         {
             return Some(sig_tys.skip_binder().output());
         }
+        if crate::types::is_std_iter_fuse(self.types.tcx, actual) {
+            return self.concrete_iterator_item(args.type_at(0));
+        }
         None
     }
 
