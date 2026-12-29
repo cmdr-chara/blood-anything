@@ -72,6 +72,46 @@ extern "C" fn save_hook(token: u64, op: i32) -> bool {
     .is_ok()
 }
 
+// Rust drops struct fields in declaration order, including the remaining
+// fields when a destructor panics. Source locals drop in reverse order.
+struct Frame {
+    newer: Option<Owner>,
+    older: Option<Owner>,
+    context: *mut Context,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn step_frame(id: u64, op: i32) -> u64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut frame = if matches!(op, 0 | 4) {
+            Box::new(Frame {
+                newer: None,
+                older: None,
+                context: id as *mut Context,
+            })
+        } else {
+            unsafe { Box::from_raw(id as *mut Frame) }
+        };
+        match op {
+            0 | 5 => frame.older = Some(open(unsafe { &mut *frame.context }, "c", None)),
+            1 => frame.newer = Some(open(unsafe { &mut *frame.context }, "d", None)),
+            2 => frame.newer.as_ref().unwrap().seed(change),
+            3 => frame.older.as_ref().unwrap().seed(lower),
+            4 => save(unsafe { &mut *frame.context }, "first", flip),
+            6 => frame.older.as_ref().unwrap().seed(change),
+            7 => save(unsafe { &mut *frame.context }, "last", lower),
+            8 => frame.newer.as_ref().unwrap().seed(flip),
+            -1 => {
+                drop(frame);
+                return 1;
+            }
+            _ => unreachable!(),
+        }
+        Box::into_raw(frame) as u64
+    }))
+    .unwrap_or(0)
+}
+
 fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, Vec<Vec<u8>>) {
     let hooks = Rc::new(RefCell::new(Vec::<Hook>::new()));
     let events = Rc::new(RefCell::new(vec![]));
@@ -105,6 +145,10 @@ fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, V
                 17 => direct_outer(&mut ctx),
                 18 => direct_loop(&mut ctx),
                 19 => direct_slice(&mut ctx),
+                20 => two(&mut ctx),
+                21 | 22 => mixed(&mut ctx, 1u8),
+                23 => mixed_inner(&mut ctx),
+                24 => mixed_outer(&mut ctx),
                 _ => unreachable!(),
             }
             assert!(!panic_after);
@@ -135,8 +179,8 @@ fn main() {
     unsafe {
         assert_eq!(blood_thread_enter(), 0);
     }
-    for mode in 0..20 {
-        for fail in 0..6 {
+    for mode in 0..25 {
+        for fail in 0..8 {
             for panic_after in [true, false] {
                 let expected = run(false, mode, fail, panic_after);
                 let actual = run(true, mode, fail, panic_after);

@@ -11,9 +11,8 @@ use crate::types::{Types, shared_str};
 pub(crate) struct CallbackBuilder<'tcx> {
     receiver: DefId,
     owner: DefId,
-    factory: Option<DefId>,
-    labels: &'tcx [Expr<'tcx>],
-    calls: Vec<Install<'tcx>>,
+    builders: usize,
+    calls: Vec<Operation<'tcx>>,
     forward: Option<(DefId, hir::HirId)>,
 }
 
@@ -23,8 +22,20 @@ enum Destination {
     Builder,
 }
 
+// A single linear ticket retains the original context and every builder
+// in declaration order. Shadowing a binding never releases an earlier one.
+enum Operation<'tcx> {
+    Create {
+        factory: DefId,
+        labels: &'tcx [Expr<'tcx>],
+        slot: usize,
+    },
+    Install(Install<'tcx>),
+}
+
 #[derive(Clone)]
 struct Install<'tcx> {
+    slot: Option<usize>,
     method: DefId,
     labels: &'tcx [Expr<'tcx>],
     callback: DefId,
@@ -350,82 +361,153 @@ struct Registrar<'tcx> {
     owner: DefId,
     binding: hir::HirId,
     object: Ty<'tcx>,
-    destination: Destination,
+    builders: HashMap<hir::HirId, (Ty<'tcx>, usize)>,
+    slices: LabelSlices<'tcx>,
+    calls: Vec<Operation<'tcx>>,
 }
 
 impl<'tcx> Registrar<'tcx> {
     fn sequence(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        steps: impl Iterator<Item = &'tcx hir::Stmt<'tcx>>,
-        tail: Option<&'tcx Expr<'tcx>>,
-    ) -> Option<Vec<Install<'tcx>>> {
-        let mut calls = Vec::new();
-        let mut slices = LabelSlices::new();
-        for step in steps {
+        &mut self,
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        block: &'tcx hir::Block<'tcx>,
+    ) -> Option<()> {
+        for step in block.stmts {
             match step.kind {
+                StmtKind::Item(_) => {}
                 StmtKind::Let(local) => {
-                    let (id, values) = label_slice(self.check, local)?;
-                    slices.insert(id, values);
+                    if let Some((id, values)) = label_slice(self.check, local) {
+                        self.slices.insert(id, values);
+                    } else {
+                        self.create(types, body, local)?;
+                    }
                 }
-                StmtKind::Semi(call) | StmtKind::Expr(call) => {
-                    self.prove(tcx, call, &slices, &mut calls)?
-                }
-                _ => return None,
+                StmtKind::Semi(call) | StmtKind::Expr(call) => self.install(types.tcx, call)?,
             }
         }
-        if let Some(call) = tail {
-            self.prove(tcx, call, &slices, &mut calls)?;
+        if let Some(call) = block.expr {
+            self.install(types.tcx, call)?;
         }
-        (!calls.is_empty()).then_some(calls)
+        self.calls
+            .iter()
+            .any(|op| matches!(op, Operation::Install(_)))
+            .then_some(())
     }
 
-    fn prove(
-        &self,
-        tcx: TyCtxt<'tcx>,
-        call: &'tcx Expr<'tcx>,
-        slices: &LabelSlices<'tcx>,
-        calls: &mut Vec<Install<'tcx>>,
+    fn create(
+        &mut self,
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        local: &'tcx hir::LetStmt<'tcx>,
     ) -> Option<()> {
-        let Self {
-            check,
-            owner,
-            binding,
-            object: builder,
-            destination,
-        } = *self;
+        let tcx = types.tcx;
+        let check = self.check;
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = local.pat.kind else {
+            return None;
+        };
+        let init = local.init?;
+        let E::Call(fun, [base, labels @ ..]) = init.kind else {
+            return None;
+        };
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Fn, factory) = check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        let builder = check.expr_ty(init);
+        let ty::Adt(def, params) = *builder.kind() else {
+            return None;
+        };
+        if local.els.is_some()
+            || !def.is_struct()
+            || !params.is_empty()
+            || !tcx.visibility(factory).is_public()
+            || track_caller(tcx, factory)
+            || tcx.generics_of(factory).count() != 0
+            || !check.expr_adjustments(fun).is_empty()
+            || !check.expr_adjustments(init).is_empty()
+            || parameter(body, base) != Some(0)
+            || check.expr_ty_adjusted(base) != check.pat_ty(body.params.first()?.pat)
+            || !builtin_reborrow(check.expr_adjustments(base))
+            || !labels.iter().all(|arg| label(types, check, arg))
+        {
+            return None;
+        }
+        // Inspect the lifetime binder before normalizing away regions.
+        let sig = tcx.fn_sig(factory).instantiate_identity().skip_binder();
+        if sig.c_variadic()
+            || sig.safety().is_unsafe()
+            || sig.output() != builder
+            || !matches!(*sig.inputs().first()?.kind(), ty::Ref(region, target, hir::Mutability::Mut)
+                    if region.is_bound() && target == self.object)
+        {
+            return None;
+        }
+
+        let instance = ty::Instance::try_resolve(
+            tcx,
+            ty::TypingEnv::post_analysis(tcx, self.owner),
+            factory,
+            check.node_args(fun.hir_id),
+        )
+        .ok()??;
+        if !matches!(instance.def, ty::InstanceKind::Item(id) if id == factory) {
+            return None;
+        }
+        let slot = self.builders.len();
+        self.builders.insert(binding, (builder, slot));
+        self.calls.push(Operation::Create {
+            factory,
+            labels,
+            slot,
+        });
+        Some(())
+    }
+
+    fn install(&mut self, tcx: TyCtxt<'tcx>, call: &'tcx Expr<'tcx>) -> Option<()> {
+        let check = self.check;
+        let owner = self.owner;
         let mut call = call;
         while let E::DropTemps(inner) = call.kind {
             call = inner;
         }
-        let iteration = LabelLoop::prove(tcx, check, call, slices);
+        let iteration = LabelLoop::prove(tcx, check, call, &self.slices);
         let call = iteration.as_ref().map_or(call, |it| it.call);
         let site = Checked {
             tcx,
             raw: check,
             args: None,
         };
-        let mut step = Registration::resolve(&site, owner, builder, destination, call)?;
-        let base =
-            if destination == Destination::Builder && tcx.def_kind(step.target) == DefKind::Fn {
-                let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local) = step.base.kind
-                else {
-                    return None;
-                };
-                if !check.expr_adjustments(local).is_empty() {
-                    return None;
+        let (base, destination) = match call.kind {
+            E::MethodCall(_, recv, ..) => (recv, Destination::Builder),
+            E::Call(_, [recv, ..]) => match recv.kind {
+                E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, local)
+                    if check.expr_adjustments(local).is_empty() =>
+                {
+                    (local, Destination::Builder)
                 }
-                local
-            } else {
-                step.base
-            };
+                _ => (recv, Destination::Context),
+            },
+            _ => return None,
+        };
         let E::Path(ref path) = base.kind else {
             return None;
         };
-        let labels = step.labels;
-        if check.qpath_res(path, base.hir_id) != Res::Local(binding) {
+        let Res::Local(binding) = check.qpath_res(path, base.hir_id) else {
             return None;
-        }
+        };
+        let (builder, slot) = match destination {
+            Destination::Context if binding == self.binding => (self.object, None),
+            Destination::Context => return None,
+            Destination::Builder => {
+                let &(ty, slot) = self.builders.get(&binding)?;
+                (ty, Some(slot))
+            }
+        };
+        let mut step = Registration::resolve(&site, owner, builder, destination, call)?;
+        let labels = step.labels;
         if let Some(it) = &iteration {
             let [label] = labels else { return None };
             if !matches!(label.kind, E::Path(ref path) if check.qpath_res(path, label.hir_id) == Res::Local(it.key))
@@ -482,6 +564,7 @@ impl<'tcx> Registrar<'tcx> {
             step = next;
         }
         let install = Install {
+            slot,
             method: step.target,
             labels,
             callback: target,
@@ -490,13 +573,13 @@ impl<'tcx> Registrar<'tcx> {
         };
         if let Some(it) = iteration {
             for value in it.values {
-                calls.push(Install {
+                self.calls.push(Operation::Install(Install {
                     labels: std::slice::from_ref(value),
                     ..install.clone()
-                });
+                }));
             }
         } else {
-            calls.push(install);
+            self.calls.push(Operation::Install(install));
         }
         Some(())
     }
@@ -541,27 +624,24 @@ impl<'tcx> CallbackBuilder<'tcx> {
             let E::Block(block, None) = body.value.kind else {
                 return None;
             };
-            // Local items have no runtime evaluation or destructor.
-            let mut steps = block
-                .stmts
-                .iter()
-                .filter(|stmt| !matches!(stmt.kind, StmtKind::Item(_)));
-            if let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind
-                && let Some(calls) = (Registrar {
-                    check,
-                    owner,
-                    binding,
-                    object,
-                    destination: Destination::Context,
-                })
-                .sequence(tcx, steps.clone(), block.expr)
-            {
+            let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = first.pat.kind else {
+                return None;
+            };
+            let mut registrar = Registrar {
+                check,
+                owner,
+                binding,
+                object,
+                builders: HashMap::new(),
+                slices: LabelSlices::new(),
+                calls: Vec::new(),
+            };
+            if registrar.sequence(types, body, block).is_some() {
                 return Some(Self {
                     receiver: record.did(),
                     owner,
-                    factory: None,
-                    labels: &[],
-                    calls,
+                    builders: registrar.builders.len(),
+                    calls: registrar.calls,
                     forward,
                 });
             }
@@ -591,67 +671,7 @@ impl<'tcx> CallbackBuilder<'tcx> {
                 body = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
                 continue;
             }
-            let head = steps.next()?;
-            let StmtKind::Let(local) = head.kind else {
-                return None;
-            };
-            let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = local.pat.kind else {
-                return None;
-            };
-            let init = local.init?;
-            let E::Call(fun, [base, labels @ ..]) = init.kind else {
-                return None;
-            };
-            let E::Path(ref path) = fun.kind else {
-                return None;
-            };
-            let Res::Def(DefKind::Fn, factory) = check.qpath_res(path, fun.hir_id) else {
-                return None;
-            };
-            let builder = check.expr_ty(init);
-            let ty::Adt(def, params) = *builder.kind() else {
-                return None;
-            };
-            if local.els.is_some()
-                || !def.is_struct()
-                || !params.is_empty()
-                || !tcx.visibility(factory).is_public()
-                || track_caller(tcx, factory)
-                || tcx.generics_of(factory).count() != 0
-                || !check.expr_adjustments(fun).is_empty()
-                || !check.expr_adjustments(init).is_empty()
-                || parameter(body, base) != Some(0)
-                || check.expr_ty_adjusted(base) != receiver
-                || !builtin_reborrow(check.expr_adjustments(base))
-                || !labels.iter().all(|arg| label(types, check, arg))
-            {
-                return None;
-            }
-            let sig = normalized_signature(tcx, Key::original(factory)).ok()?;
-            if sig.c_variadic()
-                || sig.safety().is_unsafe()
-                || sig.output() != builder
-                || !matches!(*sig.inputs().first()?.kind(), ty::Ref(region, target, hir::Mutability::Mut)
-                    if !region.is_static() && target == object)
-            {
-                return None;
-            }
-            let calls = Registrar {
-                check,
-                owner,
-                binding,
-                object: builder,
-                destination: Destination::Builder,
-            }
-            .sequence(tcx, steps, block.expr)?;
-            return Some(Self {
-                receiver: record.did(),
-                owner,
-                factory: Some(factory),
-                labels,
-                calls,
-                forward,
-            });
+            return None;
         }
         None
     }
@@ -684,15 +704,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         if proof.forward.is_some() {
             return self.expr(body.value);
         }
-        let prefix = if proof.factory.is_some() {
-            "BaCallbacks"
-        } else {
+        let direct = proof.builders == 0;
+        let mixed = !direct
+            && (proof.builders > 1
+                || proof
+                    .calls
+                    .iter()
+                    .any(|op| matches!(op, Operation::Install(step) if step.slot.is_none())));
+        let prefix = if mixed {
+            "BaRegistrations"
+        } else if direct {
             "BaContextCalls"
+        } else {
+            "BaCallbacks"
         };
         let service = format!("{prefix}{}", identity(proof.owner));
         let ticket = format!("BaBuilder{}", identity(proof.owner));
         let receiver = &self.program.functions[&self.key].params[0].0;
-        let failure = if proof.factory.is_some() {
+        let failure = if mixed {
+            "Retain context and builders. Drop live builders in reverse order on release or during unwind before returning None."
+        } else if !direct {
             "None means unwind after releasing the builder."
         } else {
             "Reborrow the context for each call. False means unwind."
@@ -703,37 +734,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         );
         let mut code = String::from("{\n");
         let mut current = format!("{receiver}.token");
-        for i in 0..=proof.calls.len() {
-            let (operation, origin, labels) = if i == 0 {
-                let Some(factory) = proof.factory else {
-                    continue;
-                };
-                (
-                    "create".to_owned(),
-                    self.tcx.def_path_str(factory),
-                    proof.labels,
-                )
-            } else {
-                let step = &proof.calls[i - 1];
-                if step.captures_label {
-                    decl.push_str("    // Capture the original static label0 by value.\n");
+        for (i, op) in proof.calls.iter().enumerate() {
+            let (operation, origin, labels) = match op {
+                Operation::Create {
+                    factory,
+                    labels,
+                    slot,
+                } => {
+                    let name = if mixed {
+                        decl.push_str(&format!("    // Keep builder {slot}.\n"));
+                        format!("create{slot}")
+                    } else {
+                        "create".to_owned()
+                    };
+                    (name, self.tcx.def_path_str(*factory), *labels)
                 }
-                for &(adapter, wrapper) in &step.adapters {
-                    decl.push_str(&format!(
-                        "    // via {} wrapping {}\n",
-                        self.tcx.def_path_str(adapter),
-                        self.tcx.def_path_str(wrapper)
-                    ));
+                Operation::Install(step) => {
+                    let operation = if mixed {
+                        match step.slot {
+                            Some(slot) => format!("install{i}On{slot}"),
+                            None => format!("install{i}OnContext"),
+                        }
+                    } else {
+                        format!("install{}", if direct { i + 1 } else { i })
+                    };
+                    if step.captures_label {
+                        decl.push_str("    // Capture the original static label0 by value.\n");
+                    }
+                    for &(adapter, wrapper) in &step.adapters {
+                        decl.push_str(&format!(
+                            "    // via {} wrapping {}\n",
+                            self.tcx.def_path_str(adapter),
+                            self.tcx.def_path_str(wrapper)
+                        ));
+                    }
+                    let method = self.tcx.def_path_str(step.method);
+                    let callback = self.tcx.def_path_str(step.callback);
+                    (operation, format!("{method} with {callback}"), step.labels)
                 }
-                let method = self.tcx.def_path_str(step.method);
-                let callback = self.tcx.def_path_str(step.callback);
-                (
-                    format!("install{i}"),
-                    format!("{method} with {callback}"),
-                    step.labels,
-                )
             };
-            let input = if i == 0 || proof.factory.is_none() {
+            let input = if i == 0 || direct {
                 "token: u64".to_owned()
             } else {
                 format!("move value: {ticket}")
@@ -753,7 +793,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 params.join(", ")
             ));
             let args = values.join(", ");
-            if proof.factory.is_none() {
+            if direct {
                 decl.push_str("bool;\n");
                 code.push_str(&format!("    assert {service}.{operation}({args})\n"));
                 continue;
@@ -766,7 +806,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             current = format!("move {next}");
         }
         let mut declarations = Vec::new();
-        if proof.factory.is_some() {
+        if !direct {
             decl.push_str(&format!("    fn release(move value: {ticket}) -> bool;\n"));
             code.push_str(&format!("    assert {service}.release({current})\n"));
             declarations.push((

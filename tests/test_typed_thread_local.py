@@ -3033,6 +3033,7 @@ pub struct Context {
 pub struct Owner {
     hooks: Rc<RefCell<Vec<Hook>>>,
     events: Rc<RefCell<Vec<u8>>>,
+    key: &'static str,
     fail: i32,
 }
 const CLASS: &str = "α\0Z";
@@ -3042,7 +3043,9 @@ pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
         ctx.events.borrow_mut().extend_from_slice(parent.as_bytes());
     }
     assert!(ctx.fail != 1);
+    assert!(ctx.fail != 6 || key != "d");
     Owner {
+        key,
         hooks: ctx.hooks.clone(),
         events: ctx.events.clone(),
         fail: ctx.fail,
@@ -3050,6 +3053,7 @@ pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
 }
 impl Owner {
     pub fn add(&self, key: &str, f: impl Fn(u8) -> u8 + 'static) -> &Self {
+        self.events.borrow_mut().push(self.key.as_bytes()[0]);
         self.events.borrow_mut().extend_from_slice(key.as_bytes());
         let mut values = self.hooks.borrow_mut();
         values.push(Rc::new(f));
@@ -3068,8 +3072,8 @@ impl Drop for Owner {
     fn drop(&mut self) {
         self.events
             .borrow_mut()
-            .extend([255, u8::from(std::thread::panicking())]);
-        assert!(self.fail != 4);
+            .extend([255, self.key.as_bytes()[0], u8::from(std::thread::panicking())]);
+        assert!(self.fail != 7 || self.key == "c");
     }
 }
 fn change(b: u8) -> u8 {
@@ -3288,6 +3292,38 @@ pub fn two(ctx: &mut Context) {
     y.seed(change);
     x.seed(lower);
 }
+pub fn mixed<T: Copy>(ctx: &mut Context, _tag: T) {
+    save(ctx, "first", flip);
+    let b = open(ctx, "c", None);
+    b.seed(change);
+    let b = open(ctx, "d", None);
+    save(ctx, "last", lower);
+    b.seed(flip);
+}
+pub fn mixed_inner(ctx: &mut Context) {
+    mixed(ctx, 1u8)
+}
+pub fn mixed_outer(ctx: &mut Context) {
+    mixed_inner(ctx)
+}
+pub fn early_drop(ctx: &mut Context) {
+    let a = open(ctx, "c", None);
+    a.seed(lower);
+    drop(a);
+    let b = open(ctx, "d", None);
+    b.seed(change);
+}
+pub fn captured_owner(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    let y = open(ctx, "d", None);
+    y.seed(move |v| { x.seed(change); v });
+}
+pub fn replaced_owner(ctx: &mut Context) {
+    let mut x = open(ctx, "c", None);
+    x.seed(change);
+    x = open(ctx, "d", None);
+    x.seed(lower);
+}
 pub fn effect(ctx: &mut Context) {
     let x = open(ctx, "c", None);
     x.add(
@@ -3335,9 +3371,11 @@ pub fn trait_call(ctx: &mut Context) {
         functions = {f["rust"]: f for f in report["functions"]}
         for name in ("attach", "inner", "outer", "local", "adapted", "via", "via_outer",
                      "repeated", "repeated_generic", "repeat_inner", "repeat_outer",
-                     "direct_hooks", "direct_inner", "direct_outer", "direct_loop", "direct_slice"):
+                     "direct_hooks", "direct_inner", "direct_outer", "direct_loop", "direct_slice",
+                     "two", "mixed", "mixed_inner", "mixed_outer"):
             self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
-        for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
+        for name in ("captured", "tracked", "traced", "dependent", "effect",
+                     "early_drop", "captured_owner", "replaced_owner",
                      "wrong", "shifted", "alias", "trait_call", "ignored", "changed_label",
                      "changed_callback", "changed_receiver", "tracked_adapter",
                      "replaced_key", "extra_capture", "computed_key", "early",
@@ -3348,6 +3386,7 @@ pub fn trait_call(ctx: &mut Context) {
         indirect, = (f for f in report["instances"] if f["rust"] == "adapted" and not f["todo"])
         repeat, = (f for f in report["instances"] if f["rust"] == "repeated_generic" and not f["todo"])
         hooks, = (f for f in report["instances"] if f["rust"] == "direct_hooks" and not f["todo"])
+        mixed, = (f for f in report["instances"] if f["rust"] == "mixed" and not f["todo"])
         code = (self.port / "port.blood").read_text()
         context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
         self.assertIn("Owner::add with change", code)
@@ -3364,6 +3403,7 @@ extern service Host {
     fn start(token: u64, flag: bool) -> u64 = "start_builder"
     fn run(ticket: u64, op: i32) -> bool = "run_builder"
     fn save(token: u64, op: i32) -> bool = "save_hook"
+    fn step(id: u64, op: i32) -> u64 = "step_frame"
 }
 """]
         registrations = [
@@ -3424,6 +3464,40 @@ layer Direct{i}: {service} needs {{ Host }} {{
         Host.save(token, {2*i+1})
     }}
 }}""")
+        for name, layer, plan in [
+            ("two", "Two", [("create0", "c", 0), ("create1", "d", 1),
+                            ("install2On1", None, 2), ("install3On0", None, 3)]),
+            ("mixed", "Mixed", [("install0OnContext", "first", 4), ("create0", "c", 5),
+                                ("install2On0", None, 6), ("create1", "d", 1),
+                                ("install4OnContext", "last", 7), ("install5On1", None, 8)]),
+        ]:
+            service, = functions[name]["needs"]
+            ticket = service.replace("BaRegistrations", "BaBuilder")
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{")
+            unpack = f"let {ticket} {{ ticket: id }} = move value"
+            for index, (method, key, op) in enumerate(plan):
+                params = f"move value: {ticket}" if index else "token: u64"
+                checks = []
+                if key:
+                    params += ", label0: str"
+                    checks.append(f'assert label0 == "{key}"')
+                if method.startswith("create"):
+                    params += ", label1: Option<str>"
+                    checks.append("assert label1.is_none()")
+                bridge.append(f"""
+    fn {method}({params}) -> Option<{ticket}> {{
+        {"; ".join(checks)}
+        {unpack if index else "let id = token"}
+        let next = Host.step(id, {op})
+        if next == 0u64 {{ return .None }}
+        .Some(move {ticket} {{ ticket: next }})
+    }}""")
+            bridge.append(f"""
+    fn release(move value: {ticket}) -> bool {{
+        {unpack}
+        Host.step(id, -1) == 1u64
+    }}
+}}""")
         sliced, = functions["direct_slice"]["needs"]
         bridge.append(f"""
 layer Sliced: {sliced} needs {{ Host }} {{
@@ -3444,7 +3518,7 @@ layer Sliced: {sliced} needs {{ Host }} {{
 pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
     let ctx = {context} {{ token: token }}
     provide {{ Host }} {{
-        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced }} {{
+        provide {{ Build0, Build1, Build2, Build3, Build4, Direct0, Direct1, Sliced, Two, Mixed }} {{
             if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
             else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
             else if mode == 2 {{ inner(mut ctx) }}
@@ -3464,7 +3538,12 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
             else if mode == 16 {{ direct_inner(mut ctx) }}
             else if mode == 17 {{ direct_outer(mut ctx) }}
             else if mode == 18 {{ direct_loop(mut ctx) }}
-            else {{ direct_slice(mut ctx) }}
+            else if mode == 19 {{ direct_slice(mut ctx) }}
+            else if mode == 20 {{ two(mut ctx) }}
+            else if mode == 21 {{ mixed<u8>(mut ctx, move 1u8) }}
+            else if mode == 22 {{ {mixed["name"]}(mut ctx, 1u8) }}
+            else if mode == 23 {{ mixed_inner(mut ctx) }}
+            else {{ mixed_outer(mut ctx) }}
             assert fail == 0
             1
         }}
@@ -3472,7 +3551,7 @@ pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
 }}
 """)
         self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
-                            ["build_callbacks", "start_builder", "run_builder", "save_hook"])
+                            ["build_callbacks", "start_builder", "run_builder", "save_hook", "step_frame"])
 
     def test_weak_field_upgrade(self):
         source = r"""
