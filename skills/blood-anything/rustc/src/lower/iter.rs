@@ -1450,7 +1450,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.inline_iterator_closure(closure, bindings, setup)
     }
 
-    fn inline_iterator_closure<'a>(
+    pub(crate) fn inline_iterator_closure<'a>(
         &mut self,
         closure: &'tcx hir::Closure<'tcx>,
         bindings: impl IntoIterator<Item = (&'tcx Pat<'tcx>, &'a str)>,
@@ -7086,9 +7086,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let ("for_each", [callback]) = (name, args)
             && self.iterator_method(e, "for_each")
-            && let Some(value) = self.mutable_slice_for_each(recv, callback)?
         {
-            return Ok(value);
+            let default_terminal = self.check.type_dependent_def_id(e.hir_id).is_some_and(|method| {
+                let Some(owner) = self.tcx.trait_of_assoc(method) else { return false };
+                let receiver_ty = self.check.expr_ty(recv);
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                ["for_each", "fold", "try_fold"].iter().all(|needed| {
+                    self.tcx
+                        .associated_items(owner)
+                        .in_definition_order()
+                        .find(|item| item.name().as_str() == *needed)
+                        .is_some_and(|item| {
+                            !traits::iterator_method_overridden(self.tcx, env, item.def_id, receiver_ty)
+                        })
+                })
+            });
+            if default_terminal {
+                match self.mutable_projected_for_each(recv, callback) {
+                    Ok(Some(value)) => return Ok(value),
+                    Ok(None) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(value) = self.mutable_slice_for_each(recv, callback)? {
+                return Ok(value);
+            }
         }
         if let Some(value) = self.integer_range_terminal(recv, name, args)? {
             return Ok(value);
