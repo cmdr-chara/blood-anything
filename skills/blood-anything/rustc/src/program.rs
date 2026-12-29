@@ -181,6 +181,7 @@ pub struct Function<'tcx> {
     pub rc_dispatch: Option<crate::lower::RcDispatch>,
     pub box_dispatch: Option<crate::lower::BoxDispatch<'tcx>>,
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
+    pub callback_builder: Option<crate::lower::CallbackBuilder<'tcx>>,
     pub field_dispatch: Option<crate::lower::FieldDispatch>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
@@ -4875,6 +4876,14 @@ impl<'tcx> Function<'tcx> {
                         self.params.push((name, signature));
                         continue;
                     }
+                    Err(_) if index == 0 && sig.output().is_unit()
+                        && let Some(builder) = crate::lower::CallbackBuilder::prove(types, body, ty) =>
+                    {
+                        self.erased_borrows = true;
+                        let input = builder.input(types);
+                        self.callback_builder = Some(builder);
+                        input
+                    }
                     // A forwarder can still map its input to a partial view
                     // even when the actual take requires a live host place.
                     ref mapped if index == 0
@@ -7175,6 +7184,8 @@ impl<'tcx> Program<'tcx> {
             lower.rc_loan_body(body, loan)
         } else if let Some(write) = &self.functions[&key].shared_write {
             lower.shared_write_body(body, write)
+        } else if let Some(builder) = &self.functions[&key].callback_builder {
+            lower.callback_builder_body(body, builder)
         } else if let Some(dispatch) = &self.functions[&key].field_dispatch {
             lower.field_dispatch_body(body, dispatch)
         } else if let Some(take) = &self.functions[&key].field_take {

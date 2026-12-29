@@ -12,6 +12,8 @@ mod clock;
 mod constants;
 mod global_objects;
 mod hook_dispatch;
+mod callback_builder;
+pub(crate) use callback_builder::CallbackBuilder;
 mod field_dispatch;
 pub(crate) use field_dispatch::FieldDispatch;
 mod field_take;

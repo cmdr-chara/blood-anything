@@ -4247,6 +4247,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved shared cell assignment".into());
             }
+        } else if let Some(builder) = &function.callback_builder {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].callback_builder.as_ref()
+                    .is_some_and(|caller| caller.forwards(builder, key.id, args))
+            {
+                return Err("unproved callback builder reborrow".into());
+            }
         } else if let Some(dispatch) = &function.field_dispatch {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].field_dispatch.as_ref()

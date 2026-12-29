@@ -3019,6 +3019,225 @@ pub fn tls_read(mode: i32, fail: i32) -> i32 {{
         self.run_owner_host(source, "\n".join(bridge), "weak_tls_host.rs",
                             ["tls_read", "tls_acquire", "tls_drop"])
 
+    def test_callback_builder(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::RefCell;
+use std::rc::Rc;
+type Hook = Rc<dyn Fn(u8) -> u8>;
+pub struct Context {
+    hooks: Rc<RefCell<Vec<Hook>>>,
+    events: Rc<RefCell<Vec<u8>>>,
+    fail: i32,
+}
+pub struct Owner {
+    hooks: Rc<RefCell<Vec<Hook>>>,
+    events: Rc<RefCell<Vec<u8>>>,
+    fail: i32,
+}
+const CLASS: &str = "α\0Z";
+pub fn open(ctx: &mut Context, key: &'static str, base: Option<&str>) -> Owner {
+    ctx.events.borrow_mut().extend_from_slice(key.as_bytes());
+    if let Some(parent) = base {
+        ctx.events.borrow_mut().extend_from_slice(parent.as_bytes());
+    }
+    assert!(ctx.fail != 1);
+    Owner {
+        hooks: ctx.hooks.clone(),
+        events: ctx.events.clone(),
+        fail: ctx.fail,
+    }
+}
+impl Owner {
+    pub fn add(&self, key: &str, f: impl Fn(u8) -> u8 + 'static) -> &Self {
+        self.events.borrow_mut().extend_from_slice(key.as_bytes());
+        let mut values = self.hooks.borrow_mut();
+        values.push(Rc::new(f));
+        assert!(self.fail != values.len() as i32 + 1);
+        self
+    }
+    pub fn seed(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.add("", f);
+    }
+    #[track_caller]
+    pub fn traced(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.seed(f);
+    }
+}
+impl Drop for Owner {
+    fn drop(&mut self) {
+        self.events
+            .borrow_mut()
+            .extend([255, u8::from(std::thread::panicking())]);
+        assert!(self.fail != 4);
+    }
+}
+fn change(b: u8) -> u8 {
+    b ^ 0x80
+}
+fn lower(b: u8) -> u8 {
+    b.wrapping_sub(1)
+}
+pub fn attach<T: Copy>(ctx: &mut Context, _x: T) {
+    let b = open(ctx, CLASS, Some("root"));
+    b.add("ø\0", change);
+    b.seed(lower)
+}
+pub fn inner(ctx: &mut Context) {
+    attach(ctx, 1u8)
+}
+pub fn outer(ctx: &mut Context) {
+    inner(ctx);
+}
+pub fn local(ctx: &mut Context) {
+    let x = open(ctx, "B", None);
+    x.add("dup", |v| v ^ 1);
+    x.add("dup", |v| v ^ 2);
+}
+impl Owner {
+    pub fn discard<T>(&self, _: T) {}
+}
+pub fn ignored(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.discard(change);
+}
+pub fn captured(ctx: &mut Context, n: u8) {
+    let x = open(ctx, "c", None);
+    x.seed(move |b| b ^ n);
+}
+pub fn traced(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.traced(lower);
+}
+#[track_caller]
+pub fn tracked(ctx: &mut Context) {
+    inner(ctx)
+}
+pub fn two(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    let y = open(ctx, "d", None);
+    y.seed(change);
+    x.seed(lower);
+}
+pub fn effect(ctx: &mut Context) {
+    let x = open(ctx, "c", None);
+    x.add(
+        {
+            drop(ctx.hooks.borrow_mut());
+            "a"
+        },
+        lower,
+    );
+}
+pub fn dependent<T: Copy>(ctx: &mut Context, _x: T) {
+    let x = open(ctx, "c", None);
+    x.seed(|b| b ^ (std::mem::size_of::<T>() as u8));
+}
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push(254);
+    }
+}
+pub fn wrong(_ctx: &mut Context, other: &mut Context) {
+    attach(other, 0u8)
+}
+pub fn shifted(ctx: &mut Context, n: u8) {
+    attach(ctx, n + 1)
+}
+pub fn alias(ctx: &mut Context) {
+    let a = open(ctx, "A", None);
+    let other = &a;
+    other.seed(change);
+}
+trait Extra {
+    fn set(&self, f: impl Fn(u8) -> u8 + 'static);
+}
+impl Extra for Owner {
+    fn set(&self, f: impl Fn(u8) -> u8 + 'static) {
+        self.seed(f);
+    }
+}
+pub fn trait_call(ctx: &mut Context) {
+    let a = open(ctx, "A", None);
+    a.set(change);
+}
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("attach", "inner", "outer", "local"):
+            self.assertIsNone(functions[name]["todo"], (name, functions[name]["todo"]))
+        for name in ("captured", "tracked", "traced", "two", "dependent", "effect",
+                     "wrong", "shifted", "alias", "trait_call", "ignored"):
+            self.assertTrue(functions[name]["todo"], name)
+        direct, = (f for f in report["instances"] if f["rust"] == "attach" and not f["todo"])
+        code = (self.port / "port.blood").read_text()
+        context = re.search(r"pub struct (BaCallbackContext\w+)", code)[1]
+        self.assertIn("Owner::add with change", code)
+        self.assertIn("Owner::seed with lower", code)
+        self.assertIn("Owner::add with local::{closure#1}", code)
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn start(token: u64, flag: bool) -> u64 = "start_builder"
+    fn run(ticket: u64, op: i32) -> bool = "run_builder"
+}
+"""]
+        for i, name in enumerate(("attach", "local")):
+            service, = functions[name]["needs"]
+            ticket = service.replace("BaCallbacks", "BaBuilder")
+            label = "" if i == 0 else ", label0: str"
+            check = "" if i == 0 else 'assert label0 == "dup"'
+            parent = 'match label1 { .Some(s) => { assert s == "root" }, .None => { assert false } }'
+            if i:
+                parent = "assert label1.is_none()"
+            first = '"dup"' if i else r'"ø\u{0}"'
+            key = '"B"' if i else r'"α\u{0}Z"'
+            bridge.append(f"""
+layer Build{i}: {service} needs {{ Host }} {{
+    fn create(token: u64, label0: str, label1: Option<str>) -> Option<{ticket}> {{
+        assert label0 == {key}
+        {parent}
+        let id = Host.start(token, {str(bool(i)).lower()})
+        if id == 0u64 {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn install1(move value: {ticket}, label0: str) -> Option<{ticket}> {{
+        assert label0 == {first}
+        let {ticket} {{ ticket: id }} = move value
+        if !Host.run(id, {2*i}) {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn install2(move value: {ticket}{label}) -> Option<{ticket}> {{
+        {check}
+        let {ticket} {{ ticket: id }} = move value
+        if !Host.run(id, {2*i+1}) {{ return .None }}
+        .Some(move {ticket} {{ ticket: id }})
+    }}
+    fn release(move value: {ticket}) -> bool {{
+        let {ticket} {{ ticket: id }} = move value
+        Host.run(id, 4)
+    }}
+}}""")
+        bridge.append(f"""
+@export("build_callbacks")
+pub fn build_callbacks(token: u64, mode: i32, fail: i32) -> i32 {{
+    let ctx = {context} {{ token: token }}
+    provide {{ Host }} {{
+        provide {{ Build0, Build1 }} {{
+            if mode == 0 {{ attach<u8>(mut ctx, move 1u8) }}
+            else if mode == 1 {{ {direct["name"]}(mut ctx, 1u8) }}
+            else if mode == 2 {{ inner(mut ctx) }}
+            else if mode == 3 {{ outer(mut ctx) }}
+            else {{ local(mut ctx) }}
+            assert fail == 0
+            1
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "callback_builder_host.rs",
+                            ["build_callbacks", "start_builder", "run_builder"])
+
     def test_weak_field_upgrade(self):
         source = r"""
 #![allow(dead_code)]
