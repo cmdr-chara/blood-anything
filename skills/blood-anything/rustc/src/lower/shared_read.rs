@@ -8,10 +8,12 @@ use super::*;
 use crate::program::{builtin_reborrow, direct_tail};
 use crate::types::Types;
 mod projection;
+mod scope;
 mod transfer;
 
 #[derive(PartialEq)]
 enum Access {
+    Scope(scope::Scope),
     Transfer(transfer::Guard),
     Field(DefId),
     Method(DefId),
@@ -83,6 +85,15 @@ impl<'tcx> SharedRead<'tcx> {
                 })
             {
                 return None;
+            }
+            if let Some((path, scope)) = scope::Scope::prove(types, body, result) {
+                return Some(Self {
+                    path,
+                    access: Access::Scope(scope),
+                    args: Vec::new(),
+                    result,
+                    forward,
+                });
             }
             let tail = direct_tail(body.value)?;
             tied &= transfer::tied(tcx, body);
@@ -240,6 +251,7 @@ impl<'tcx> SharedRead<'tcx> {
     pub(crate) fn output(&self, types: &Types<'tcx>) -> Code {
         let optional = types.option_payload(self.result);
         let name = match self.access {
+            Access::Scope(_) => return types.blood(self.result),
             Access::Transfer(ref guard) => return guard.output(types, &self.path),
             Access::Projection {
                 field,
@@ -275,7 +287,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let path_id = proof.path.name();
         let (name, description) = match proof.access {
-            Access::Transfer(ref guard) => return guard.lower(self, &proof.path),
+            Access::Scope(ref scope) => return scope.lower(self, body, &proof.path),
+            Access::Transfer(ref guard) => return Ok(guard.acquire(self, &proof.path)?.1),
             Access::Projection { field, method, .. } => (
                 format!(
                     "BaGuardField{path_id}At{}Via{}",

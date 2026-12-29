@@ -30,6 +30,13 @@ pub(super) fn tied(tcx: TyCtxt<'_>, body: &hir::Body<'_>) -> bool {
 }
 
 impl Guard {
+    pub(super) fn local(exclusive: bool) -> Self {
+        Self {
+            exclusive,
+            error: None,
+        }
+    }
+
     pub(super) fn prove<'tcx>(
         types: &Types<'tcx>,
         body: &'tcx hir::Body<'tcx>,
@@ -84,10 +91,9 @@ impl Guard {
         Ok(lease)
     }
 
-    pub(super) fn lower(&self, lower: &mut Lower<'_, '_>, path: &CellPath) -> Code {
+    fn service(&self, lower: &mut Lower<'_, '_>, path: &CellPath) -> Code {
         let suffix = self.suffix(path);
         let lease = format!("Ba{suffix}");
-        let token = &lower.program.functions[&lower.key].params[0].0;
         let (prefix, result) = if self.error.is_some() {
             ("Try", self.output(&lower.program.types, path)?)
         } else {
@@ -117,16 +123,27 @@ impl Guard {
             return Err("conflicting cell guard provider".into());
         }
         lower.effects.needs.insert(service.clone());
+        Ok(service)
+    }
+
+    pub(super) fn acquire(
+        &self,
+        lower: &mut Lower<'_, '_>,
+        path: &CellPath,
+    ) -> Result<(String, String), String> {
+        let service = self.service(lower, path)?;
+        let token = &lower.program.functions[&lower.key].params[0].0;
         let acquire = format!("{service}.acquire({token}.token)");
         if self.error.is_some() {
-            return Ok(format!("{{ move {acquire} }}"));
+            return Ok((service, format!("{{ move {acquire} }}")));
         }
         let guard = lower.unique_local("baGuard".into());
-        Ok(format!(
+        let code = format!(
             "{{ match move {acquire} {{
     .None => {{ assert false }},
     .Some({guard}) => move {guard}
 }} }}"
-        ))
+        );
+        Ok((service, code))
     }
 }

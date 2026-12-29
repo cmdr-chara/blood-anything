@@ -1833,6 +1833,137 @@ pub fn relay(token: u64, mode: i32, x: i32, y: i32) -> i64 {{
         self.run_owner_host(source, "\n".join(bridge), "field_dispatch_host.rs",
                             ["relay", "select_field", "run_field"])
 
+    def test_guard_scope(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{RefCell, Ref, RefMut};
+use std::rc::Rc;
+pub struct Frame { x: f32, y: f64, update: bool, bytes: Vec<u8>, count: i32 }
+pub struct Panel { inner: Rc<RefCell<Frame>>, other: Rc<RefCell<Frame>> }
+impl Panel {
+    pub fn view(&self) -> Ref<'_, Frame> { self.inner.borrow() }
+    pub fn edit(&self) -> RefMut<'_, Frame> { self.inner.borrow_mut() }
+    #[track_caller]
+    pub fn tracked(&self) -> RefMut<'_, Frame> { self.inner.borrow_mut() }
+    pub fn noisy(&self) -> RefMut<'_, Frame> {
+        self.inner.borrow_mut().bytes.push(5);
+        self.inner.borrow_mut()
+    }
+}
+pub fn dims(s: &Panel) -> (f32, f64) { let f = s.view(); (f.x, f.y) }
+pub fn over(s: &Panel, x: f64, y: f64) -> bool {
+    let f = s.view();
+    x >= f.x as f64 && y < f.y
+}
+pub fn resize<T: Copy>(s: &Panel, w: f64, _tag: T) {
+    let mut f = s.edit();
+    if f.x as f64 != w { f.update = true; }
+    f.y = f.x as f64;
+    f.x = w as f32;
+}
+pub fn inner(s: &Panel, w: f64) { resize(s, w, 7u8) }
+pub fn outer(s: &Panel, w: f64) { inner(s, w) }
+pub fn partial(s: &Panel, w: f64, n: i32) -> i32 {
+    let mut f = s.edit();
+    f.y = w;
+    if n < 0 { return f.count; }
+    f.count = 42 / n;
+    f.count
+}
+pub fn other(s: &Panel) -> bool { let f = s.other.borrow(); f.update }
+pub fn nested(s: &Panel) { let mut f = s.edit(); f.x = s.view().x; }
+pub fn effect(s: &Panel) { let mut f = s.noisy(); f.x = 1.0; }
+pub fn trace(s: &Panel) { let mut f = s.tracked(); f.x = 1.0; }
+pub fn escape(s: &Panel) -> *const f32 { let f = s.view(); &f.x }
+pub fn bytes(s: &Panel) -> Vec<u8> { let f = s.view(); f.bytes.clone() }
+pub fn moved(s: &Panel) { let f = s.edit(); drop(f); s.edit().x = 1.0; }
+pub fn shadow(s: &Panel) -> f64 { let _f = s.view(); let _f = s.other.borrow(); _f.y }
+pub fn wrong(_s: &Panel, t: &Panel, w: f64) { outer(t, w) }
+pub struct Indirect(Frame);
+impl std::ops::Deref for Indirect {
+    type Target = Frame;
+    fn deref(&self) -> &Frame { assert!(self.0.update); &self.0 }
+}
+pub struct Custom(RefCell<Indirect>);
+pub fn indirect(s: &Custom) -> f32 { let f = s.0.borrow(); f.x }
+"""
+        report = self.translate(source)
+        functions = {f["rust"]: f for f in report["functions"]}
+        for name in ("dims", "over", "resize", "inner", "outer", "partial", "other"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("nested", "effect", "trace", "escape", "bytes", "moved", "shadow", "wrong",
+                     "indirect"):
+            self.assertTrue(functions[name]["todo"], name)
+        instance, = [f for f in report["instances"] if f["rust"] == "resize"]
+        self.assertIsNone(instance["todo"])
+        code = (self.port / "port.blood").read_text()
+        panel = re.search(r"fn dims\(s: (\w+)", code)[1]
+        layers = []
+        fields = {"x": (0, "f32"), "y": (1, "f64"), "update": (2, "bool"), "count": (3, "i32")}
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn acquire(token: u64, mode: i32) -> bool = "lock_frame"
+    fn read(ticket: u64, field: i32) -> f64 = "read_frame"
+    fn put(ticket: u64, field: i32, value: f64) = "write_frame"
+    fn release(ticket: u64) = "unlock_frame"
+}
+"""]
+        for service, decl in re.findall(r"pub service (Ba\w+) \{([^}]*)\}", code):
+            layer = f"Bind{service}"
+            layers.append(layer)
+            if service.startswith("BaGetCellGuard"):
+                lease = re.search(r"Option<(\w+)>", decl)[1]
+                op = 2 if "Panel::other" in decl else int("Mut" in lease)
+                body = f"""
+    fn acquire(token: u64) -> Option<{lease}> {{
+        if Host.acquire(token, {op}) {{ .Some(move {lease} {{ ticket: token }}) }} else {{ .None }}
+    }}
+    fn release(move guard: {lease}) {{
+        let {lease} {{ ticket: ticket }} = move guard
+        Host.release(ticket)
+    }}"""
+            else:
+                field = re.search(r"Frame::(\w+)", decl)[1]
+                op, ty = fields[field]
+                if "fn read" in decl:
+                    result = {"f32": "v.to_f32()", "f64": "v", "bool": "v != 0.0f64",
+                              "i32": "v.to_i32()"}[ty]
+                    body = f"""
+    fn read(ticket: u64) -> {ty} {{
+        let v = Host.read(ticket, {op})
+        {result}
+    }}"""
+                else:
+                    value = {"f32": "v.to_f64()", "f64": "v", "bool": "if v { 1.0f64 } else { 0.0f64 }",
+                             "i32": "v.to_f64()"}[ty]
+                    body = f"""
+    fn put(ticket: u64, v: {ty}) {{ Host.put(ticket, {op}, {value}) }}"""
+            bridge.append(f"layer {layer}: {service} needs {{ Host }} {{{body}\n}}")
+        bridge.append(f"""
+@export("scoped")
+pub fn scoped(token: u64, mode: i32, w: f64, n: i32) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ {", ".join(layers)} }} {{
+            let s = {panel} {{ token: token }}
+            if mode == 0 {{ resize<u8>(s, w, move 3u8); 0 }}
+            else if mode == 1 {{ {instance["name"]}(s, w, 7u8); 0 }}
+            else if mode == 2 {{ inner(s, w); 0 }}
+            else if mode == 3 {{ outer(s, w); 0 }}
+            else if mode == 4 {{ partial(s, w, n) }}
+            else if mode == 5 {{ if over(s, w, n.to_f64()) {{ 1 }} else {{ 0 }} }}
+            else if mode == 6 {{ if other(s) {{ 1 }} else {{ 0 }} }}
+            else {{
+                let (a, b) = dims(s)
+                if a == 1.5f32 && b == 7.5f64 {{ 1 }} else {{ 0 }}
+            }}
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "\n".join(bridge), "guard_scope_host.rs",
+                            ["scoped", "lock_frame", "read_frame", "write_frame", "unlock_frame"])
+
     def test_transfer_guard(self):
         source = r"""
 #![allow(dead_code)]

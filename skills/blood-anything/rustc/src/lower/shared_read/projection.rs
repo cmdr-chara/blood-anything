@@ -2,41 +2,6 @@
 //! operation. An accessor may transfer that same Ref to its caller.
 use super::*;
 
-fn borrow<'tcx>(
-    types: &Types<'tcx>,
-    body: &'tcx hir::Body<'tcx>,
-    guard: &'tcx Expr<'tcx>,
-) -> Option<(CellPath, Ty<'tcx>)> {
-    if let Some(proof) = CellPath::prove(types, body, guard, "borrow") {
-        return Some(proof);
-    }
-    let tcx = types.tcx;
-    let check = tcx.typeck_body(body.id());
-    let E::MethodCall(_, base, [], _) = guard.kind else {
-        return None;
-    };
-    let id = check.type_dependent_def_id(guard.hir_id)?;
-    if tcx.trait_of_assoc(id).is_some()
-        || track_caller(tcx, id)
-        || parameter(body, base) != Some(0)
-        || !builtin_reborrow(check.expr_adjustments(base))
-        || tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(base))
-            != tcx.erase_and_anonymize_regions(check.expr_ty(base))
-    {
-        return None;
-    }
-    let getter = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
-    let tail = direct_tail(getter.value)?;
-    let inner = tcx.typeck_body(getter.id());
-    if !inner.expr_adjustments(tail).is_empty()
-        || tcx.erase_and_anonymize_regions(inner.expr_ty(tail))
-            != tcx.erase_and_anonymize_regions(check.expr_ty(guard))
-    {
-        return None;
-    }
-    CellPath::prove(types, getter, tail, "borrow")
-}
-
 // A newtype with a derived Clone of its sole Rc is also an owner. A
 // handwritten Clone can mutate the payload or create a fresh allocation.
 fn owner<'tcx>(types: &Types<'tcx>, item: Ty<'tcx>) -> bool {
@@ -77,7 +42,7 @@ pub(super) fn prove<'tcx>(
 ) -> Option<(CellPath, Access)> {
     let tcx = types.tcx;
     let check = tcx.typeck_body(body.id());
-    let (path, payload) = borrow(types, body, guard)?;
+    let (path, payload) = CellPath::via(types, body, guard, "borrow")?;
     let record = payload.ty_adt_def()?;
     let value = check.expr_ty(field);
     if !record.is_struct()
