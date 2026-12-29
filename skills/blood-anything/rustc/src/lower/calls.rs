@@ -4166,6 +4166,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        if function.thread_once.is_some() {
+            return Err("thread-local FnOnce needs a proved callback transfer".into());
+        }
         if let Some(load) = &function.thread_load
             && (payload.is_some()
                 || bound_args.is_some()

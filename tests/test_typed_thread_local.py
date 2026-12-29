@@ -6287,6 +6287,120 @@ pub fn adapt(mode: i32, n: i32) -> i32 {
         bridge = bridge.replace("LAYERS", ", ".join(layers)).replace("SPECIAL", instance["name"])
         self.run_owner_host(source, bridge, "thread_access_host.rs", ["adapt", "access_op"])
 
+    def test_generic_thread_once(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::RefCell;
+struct Data { bytes: Vec<u8> }
+thread_local! {
+    static STATE: RefCell<Data> = RefCell::new(Data { bytes: vec![17, 0] });
+    static BROKEN: RefCell<Data> = RefCell::new(unavailable());
+}
+fn unavailable() -> Data { panic!("initializer") }
+fn direct<R>(f: impl FnOnce(&mut Data) -> R) -> R { STATE.with(|s| f(&mut s.borrow_mut())) }
+fn first<R, F: FnOnce(&mut Data) -> R>(f: F) -> R { direct(f) }
+fn second<R>(f: impl FnOnce(&mut Data) -> R) -> R { first(f) }
+fn broken<R>(f: impl FnOnce(&mut Data) -> R) -> R { BROKEN.with(|s| f(&mut s.borrow_mut())) }
+fn shared<R>(f: impl FnOnce(&Data) -> R) -> R { STATE.with(|s| f(&s.borrow())) }
+fn inner<R>(f: impl FnOnce(&mut Vec<u8>) -> R) -> R { direct(|d| f(&mut d.bytes)) }
+fn before<R>(f: impl FnOnce(&mut Data) -> R) -> R {
+    STATE.with(|s| s.borrow_mut().bytes.clear());
+    direct(f)
+}
+fn after<R>(f: impl FnOnce(&mut Data) -> R) -> R {
+    let r = direct(f);
+    STATE.with(|s| s.borrow_mut().bytes.clear());
+    r
+}
+fn other_cell<R>(f: impl FnOnce(&mut Data) -> R) -> R {
+    STATE.with(|_| BROKEN.with(|b| f(&mut b.borrow_mut())))
+}
+fn twice<R>(mut f: impl FnMut(&mut Data) -> R) -> R {
+    STATE.with(|s| { f(&mut s.borrow_mut()); f(&mut s.borrow_mut()) })
+}
+struct Indirect;
+impl std::ops::Deref for Indirect {
+    type Target = Data;
+    fn deref(&self) -> &Data { panic!("not the stored object") }
+}
+thread_local! { static INDIRECT: RefCell<Indirect> = RefCell::new(Indirect); }
+fn indirect<R>(f: impl FnOnce(&Data) -> R) -> R { INDIRECT.with(|s| f(&s.borrow())) }
+fn custom_deref<R>(f: impl FnOnce(&Data) -> R) -> R { INDIRECT.with(|s| f(&**s.borrow())) }
+trait Counter { fn add(&mut self); }
+impl Counter for Data { fn add(&mut self) { self.bytes.push(1); } }
+thread_local! {
+    static BOXED: RefCell<Box<dyn Counter>> = RefCell::new(Box::new(Data { bytes: vec![] }));
+}
+fn boxed<R>(f: impl FnOnce(&mut dyn Counter) -> R) -> R { BOXED.with(|s| f(&mut **s.borrow_mut())) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("direct", "first", "second", "broken", "shared", "inner", "boxed"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("before", "after", "other_cell", "twice", "indirect", "custom_deref"):
+            self.assertTrue(functions[name]["todo"], name)
+        service, = functions["direct"]["needs"]
+        failed, = functions["broken"]["needs"]
+        self.assertEqual(functions["first"]["needs"], [service])
+        self.assertEqual(functions["second"]["needs"], [service])
+        self.assertEqual(functions["inner"]["needs"], [service + "At0"])
+        self.assertRegex(functions["boxed"]["needs"][0], r"^BaThreadOnceExclusive\d+Box$")
+        self.assertNotEqual(functions["shared"]["needs"], [service])
+        self.assertNotEqual(service, failed)
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn action(op: i32, token: u64) -> u64 = "once_action"
+}
+linear struct Callback { ticket: u64 }
+linear struct Reply { ticket: u64 }
+"""
+        for index, key in enumerate([service, failed]):
+            bridge += f"""
+impl {key}Callback<Reply> for Callback {{
+    fn wrap(move this: Self) -> {key}Pending {{
+        let Callback {{ ticket: t }} = move this
+        {key}Pending {{ ticket: t }}
+    }}
+    fn unpack(move result: {key}Output) -> Reply {{
+        let {key}Output {{ ticket: t }} = move result
+        Reply {{ ticket: t }}
+    }}
+}}
+layer Slot{index}: {key} needs {{ Host }} {{
+    fn enter(move callback: {key}Pending) -> Option<{key}Guard> {{
+        let {key}Pending {{ ticket: t }} = move callback
+        let id = Host.action({index}, t)
+        if id == 0u64 {{ .None }} else {{ .Some(move {key}Guard {{ ticket: id }}) }}
+    }}
+    fn invoke(guard: {key}Guard) -> Option<{key}Output> {{
+        let id = Host.action(2, guard.ticket)
+        if id == 0u64 {{ .None }} else {{ .Some(move {key}Output {{ ticket: id }}) }}
+    }}
+    fn leave(move guard: {key}Guard) {{
+        let {key}Guard {{ ticket: t }} = move guard
+        assert Host.action(3, t) == 1u64
+    }}
+}}
+"""
+        bridge += r"""
+@export("run_once")
+pub fn run_once(mode: i32, ticket: u64) -> u64 {
+    provide { Host } {
+        provide { Slot0, Slot1 } {
+            let f = Callback { ticket: ticket }
+            let reply = if mode == 0 { direct<Reply, Callback>(move f) }
+                else if mode == 1 { first<Reply, Callback>(move f) }
+                else if mode == 2 { second<Reply, Callback>(move f) }
+                else { broken<Reply, Callback>(move f) }
+            let Reply { ticket: t } = move reply
+            t
+        }
+    }
+}
+"""
+        self.run_owner_host(source, bridge, "thread_once_host.rs", ["run_once", "once_action"])
+
     def test_thread_local_vector_transfer(self):
         source = r"""
 use std::cell::RefCell;

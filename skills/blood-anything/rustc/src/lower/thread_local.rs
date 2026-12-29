@@ -2,6 +2,7 @@ mod access;
 mod deferred;
 mod owner;
 mod record;
+pub(crate) use access::ThreadOnce;
 pub(crate) use owner::{ThreadLoad, ThreadOwner};
 
 use super::*;

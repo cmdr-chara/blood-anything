@@ -192,6 +192,7 @@ pub struct Function<'tcx> {
     pub field_take: Option<crate::lower::FieldTake>,
     pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
+    pub thread_once: Option<crate::lower::ThreadOnce>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
@@ -4084,6 +4085,11 @@ impl<'tcx> Function<'tcx> {
             self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
+        if let Some(adapter) = crate::lower::ThreadOnce::prove(tcx, key, sig) {
+            adapter.signature(self);
+            self.thread_once = Some(adapter);
+            return Ok(());
+        }
         if let [_, object] = sig.inputs()
             && crate::types::dynamic(*object).is_some()
             && let Some(operation) = virtual_input::shared_operation(types, id, body)
@@ -7171,6 +7177,8 @@ impl<'tcx> Program<'tcx> {
             result
         } else if self.functions[&key].state_input || self.functions[&key].state_output {
             lower.state_loan_body(body)
+        } else if let Some(adapter) = &self.functions[&key].thread_once {
+            lower.thread_once_body(adapter)
         } else if let Some(fold) = &self.functions[&key].entry_fold {
             Ok(fold.render())
         } else if let Some(fold) = &self.functions[&key].group_fold {
