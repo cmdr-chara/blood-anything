@@ -4970,6 +4970,185 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(body))
     }
 
+    // Structural lexicographic machine for lt/le/gt/ge on opaque inputs.
+    // std implements each terminal as partial_cmp == <outcome>, partial_cmp
+    // delegates to partial_cmp_by, and the iter_compare engine consumes the
+    // left cursor through try_for_each (rerouting to try_fold) while the
+    // right cursor is polled through next alone. First step: both item
+    // types must normalize to the same concrete primitive scalar, where
+    // comparisons are total and blood primitive operators are exact.
+    // Parametric or user-typed items keep the honest TODO.
+    pub(super) fn opaque_ordering_machine(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        other: &'tcx Expr<'tcx>,
+        method: DefId,
+    ) -> Result<Option<String>, String> {
+        let peel = |expr: &'tcx Expr<'tcx>| -> Option<(&'tcx Expr<'tcx>, ty::ParamTy)> {
+            if matches!(expr.kind, E::Path(_))
+                && let ty::Param(param) = self.check.expr_ty(expr).kind()
+            {
+                return Some((expr, *param));
+            }
+            if let E::MethodCall(_, inner, [], _) = expr.kind
+                && self.check.expr_adjustments(inner).is_empty()
+                && let Some(conversion) = self.check.type_dependent_def_id(expr.hir_id)
+                && self.tcx.item_name(conversion).as_str() == "into_iter"
+                && self
+                    .tcx
+                    .trait_of_assoc(conversion)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr))
+                && matches!(inner.kind, E::Path(_))
+                && let ty::Param(param) = self.check.expr_ty(inner).kind()
+            {
+                return Some((inner, *param));
+            }
+            None
+        };
+        let Some((left, left_param)) = peel(receiver) else {
+            return Ok(None);
+        };
+        let Some((right, right_param)) = peel(other) else {
+            return Ok(None);
+        };
+        if !self.check.expr_adjustments(other).is_empty() {
+            return Ok(None);
+        }
+        let iterator = self.tcx.lang_items().iterator_trait().ok_or("iterator")?;
+        // lt/le/gt/ge delegate to partial_cmp, which delegates to
+        // partial_cmp_by; the iter_compare engine consumes the left cursor
+        // through try_for_each, which reroutes to try_fold. Every link is
+        // observable on the left type.
+        for name in ["try_fold", "try_for_each", "partial_cmp_by", "partial_cmp"] {
+            let Some(reduction) = self
+                .tcx
+                .associated_items(iterator)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == name)
+            else {
+                return Ok(None);
+            };
+            self.default_reductions.insert((reduction.def_id, left_param.index));
+        }
+        self.default_reductions.insert((method, left_param.index));
+        // Right-side marker mirroring the eq machine: conservative and
+        // sound, since right-side overrides are never observable through
+        // the next-only consumption.
+        if let Some(marker) = self
+            .tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "partial_cmp")
+        {
+            self.default_reductions.insert((marker.def_id, right_param.index));
+        }
+        // The cross comparison requires the exact caller bound.
+        let partial_ord = self.tcx.lang_items().get(crate::LangItem::PartialOrd).ok_or("PartialOrd")?;
+        let owner = self.tcx.get_diagnostic_item(sym::IntoIterator).ok_or("IntoIterator")?;
+        let into_iter_assoc = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "IntoIter")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::IntoIter")?;
+        let left_ty = self.check.expr_ty(left);
+        let right_ty = self.check.expr_ty(right);
+        let left_args = self.tcx.mk_args(&[left_ty.into()]);
+        let right_args = self.tcx.mk_args(&[right_ty.into()]);
+        let left_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, left_args);
+        let right_iterator_ty = Ty::new_projection(self.tcx, ty::IsRigid::No, into_iter_assoc, right_args);
+        let item_assoc = self
+            .tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::Item")?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let left_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, left_args);
+        let right_item = Ty::new_projection(self.tcx, ty::IsRigid::Yes, item_assoc, right_args);
+        let left_raw = ty::EarlyBinder::bind(self.tcx, left_item).instantiate_identity();
+        let left_normal = self
+            .tcx
+            .try_normalize_erasing_regions(env, left_raw)
+            .unwrap_or(left_item);
+        let right_raw = ty::EarlyBinder::bind(self.tcx, right_item).instantiate_identity();
+        let right_normal = self
+            .tcx
+            .try_normalize_erasing_regions(env, right_raw)
+            .unwrap_or(right_item);
+        let verify_args = self.tcx.mk_args(&[left_normal.into(), right_normal.into()]);
+        let verified = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+            clause.as_trait_clause().is_some_and(|bound| {
+                let bound = bound.skip_binder();
+                bound.def_id() == partial_ord && bound.trait_ref.args == verify_args
+            })
+        });
+        if !verified {
+            return Err("cross ordering bound".into());
+        }
+        // Primitive scalars only: comparisons are total, so the blood
+        // primitive operators decide every pair and no incomparable outcome
+        // exists. Parametric or user-typed items keep the honest TODO.
+        let primitive_items = left_normal == right_normal
+            && (left_normal.is_integral() && !crate::types::wide_int(left_normal)
+                || left_normal.is_bool()
+                || left_normal.is_char());
+        if !primitive_items {
+            return Err("ordering item types".into());
+        }
+        // Same witness demand as the eq machine: without propagation the
+        // signature emitter never declares the symbolic IntoIter generics.
+        self.register_into_iter_witness_operation();
+        for param in [left_param, right_param] {
+            let name = crate::types::projection_name(
+                self.tcx,
+                crate::types::projection_owner_name(param.name, param.index),
+                into_iter_assoc,
+            );
+            self.program.types.projections.borrow_mut().insert(name);
+        }
+        let n = left.hir_id.local_id.as_u32();
+        let left_input = self.expr(left)?;
+        let right_input = self.expr(right)?;
+        let left_impl = type_param_name(left_param.name, left_param.index);
+        let right_impl = type_param_name(right_param.name, right_param.index);
+        let owner_name = crate::types::trait_name(self.tcx, owner);
+        let mut setup = Vec::new();
+        let left_initial = format!("{owner_name}.into_iter<{left_impl}>(move {left_input})");
+        let Some(left_poll) = self.opaque_iterator_state(left_ty, left_iterator_ty, left_initial, left.hir_id, &mut setup)? else {
+            return Err("ordering left cursor".into());
+        };
+        let right_initial = format!("{owner_name}.into_iter<{right_impl}>(move {right_input})");
+        let Some(right_poll) = self.opaque_iterator_state(right_ty, right_iterator_ty, right_initial, right.hir_id, &mut setup)? else {
+            return Err("ordering right cursor".into());
+        };
+        let x = self.unique_local(format!("baOrdLeft{n}"));
+        let y = self.unique_local(format!("baOrdRight{n}"));
+        let extra = self.unique_local(format!("baOrdExtra{n}"));
+        let ord = self.unique_local(format!("baOrdOutcome{n}"));
+        // Outcome encoding: 0 equal, 1 less, 2 greater. A right exhaustion
+        // while the left still yields means the left is longer, hence
+        // greater; the mirror is less. Integer scalars are totally ordered,
+        // so every pair is decided by the two primitive comparisons.
+        let terminal = self.tcx.item_name(method).as_str().to_owned();
+        let result = match terminal.as_str() {
+            "lt" => format!("({ord}) == 1"),
+            "le" => format!("({ord}) != 2"),
+            "gt" => format!("({ord}) == 2"),
+            "ge" => format!("({ord}) != 1"),
+            _ => return Err("ordering terminal".into()),
+        };
+        let body = format!(
+            "{{ {setup} let {ord}: u64 = 0\nwhile true {{\n    match {left_poll} {{\n        .Some({x}) => {{\n            match {right_poll} {{\n                .Some({y}) => {{\n                    if {x} < {y} {{ {ord} = 1; break }}\n                    if {x} > {y} {{ {ord} = 2; break }}\n                }},\n                .None => {{ {ord} = 2; break }}\n            }}\n        }},\n        .None => {{\n            match {right_poll} {{\n                .Some({extra}) => {{ {ord} = 1 }},\n                .None => {{ {ord} = 0 }}\n            }}\n            break\n        }}\n    }}\n}}\n{result} }}",
+            setup = setup.join("\n    ") + "\n    ",
+            left_poll = left_poll,
+            right_poll = right_poll,
+        );
+        Ok(Some(body))
+    }
+
     // Resolve the static eq dispatch for concrete user-typed items: rustc
     // proves a unique impl for the cross equality, and only a local impl
     // method whose lowered body is a pure two-argument value function is

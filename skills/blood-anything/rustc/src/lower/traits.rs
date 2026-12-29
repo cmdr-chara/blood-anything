@@ -2570,6 +2570,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                && matches!(self.tcx.item_name(method).as_str(), "lt" | "le" | "gt" | "ge")
+                && args.len() == 1
+            {
+                match self.opaque_ordering_machine(receiver, &args[0], method) {
+                    Ok(Some(code)) => return Some(Ok(code)),
+                    Ok(None) => {}
+                    Err(error) => return Some(Err(format!("ordering opaque: {error}")))
+                }
+            }
+            if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                 && matches!(
                     self.tcx.item_name(method).as_str(),
                     "chain" | "cycle" | "fuse" | "enumerate" | "skip" | "take" | "peekable" | "cloned" | "zip"

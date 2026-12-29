@@ -1693,12 +1693,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         self.record_nested_projection(element, owner);
                     }
                     let ty = self.check.expr_ty(receiver);
-                    // Iterator::eq/eq_by consume the other iterator through
-                    // IntoIterator inside the standard default body. That use
-                    // is invisible in method syntax: the argument is a plain
-                    // value. Record it exactly like an explicit conversion.
+                    // Iterator::eq/eq_by and the lexicographic family consume
+                    // the other iterator through IntoIterator inside the
+                    // standard default body. That use is invisible in method
+                    // syntax: the argument is a plain value. Record it exactly
+                    // like an explicit conversion.
                     if Some(tr) == self.tcx.lang_items().iterator_trait()
-                        && matches!(self.tcx.item_name(method).as_str(), "eq" | "eq_by" | "ne")
+                        && matches!(
+                            self.tcx.item_name(method).as_str(),
+                            "eq" | "eq_by" | "ne" | "lt" | "le" | "gt" | "ge" | "partial_cmp" | "partial_cmp_by" | "cmp" | "cmp_by"
+                        )
                         && let [other] = args
                         && let ty::Param(param) = self.check.expr_ty(other).peel_refs().kind()
                         && let Some(into_iterator) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
