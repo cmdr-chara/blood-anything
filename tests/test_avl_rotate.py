@@ -262,6 +262,25 @@ class AvlRotate(unittest.TestCase):
             "wildcard arm must refuse recognition",
         )
 
+    def test_non_erased_box_assignment_refuses(self):
+        # `*self.child_mut(side) = Some(Box::new(...))` stores a real box,
+        # not the erased materialized local: reboxing it again would double
+        # the layer, so the translation must refuse rather than miscompile.
+        source = REAL_SOURCE.read_text()
+        broken = source.replace(
+            "*self.child_mut(side) = Some(subtree);",
+            "let reboxed = Box::new(*subtree);\n        *self.child_mut(side) = Some(reboxed);",
+        )
+        self.assertNotEqual(broken, source)
+        (self.crate / "src/avl_tree.rs").write_text(broken)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(
+            items["avl_tree::AVLNode::<T>::rotate"]["todo"],
+            "non-erased box assignment must refuse",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

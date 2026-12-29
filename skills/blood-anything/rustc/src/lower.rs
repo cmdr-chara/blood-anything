@@ -449,6 +449,10 @@ pub struct Lower<'a, 'tcx> {
     loan_receivers: HashMap<hir::HirId, String>,
     tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     tree_cursors: HashSet<hir::HirId>,
+    // Locals bound to the materialized content of a branch-projection
+    // take+unwrap: their Rust type is a Box but the blood value is the bare
+    // struct, so reboxing and as_mut erasure are exact only for these.
+    erased_boxes: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -819,6 +823,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loan_receivers: HashMap::new(),
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
+            erased_boxes: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -1443,14 +1448,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // Box::as_mut on a content-erased box local: blood cannot borrow
             // inside a Box, so tree nodes materialized by branch extraction
             // are plain struct values and the borrow is the place itself.
-            // Real box values never reach here: mutable projection inside a
-            // box is rejected on every other path.
+            // Only the standard AsMut proof on a proven erased local: a
+            // custom implementation could run effects, and a real box value
+            // has no mutable projection here.
             E::MethodCall(_, inner, [], _)
                 if self
                     .check
                     .type_dependent_def_id(expr.hir_id)
-                    .is_some_and(|id| self.tcx.item_name(id).as_str() == "as_mut")
-                    && self.check.expr_ty(inner).peel_refs().is_box() =>
+                    .is_some_and(|id| {
+                        self.tcx.item_name(id).as_str() == "as_mut"
+                            && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                self.tcx.is_diagnostic_item(rustc_span::sym::AsMut, tr)
+                            })
+                    })
+                    && self.check.expr_ty(inner).peel_refs().is_box()
+                    && let E::Path(ref path) = inner.kind
+                    && matches!(
+                        self.check.qpath_res(path, inner.hir_id),
+                        Res::Local(key) if self.erased_boxes.contains(&key)
+                    ) =>
             {
                 self.exclusive_place(inner, lines)
             }
@@ -11319,14 +11335,13 @@ let {pair} = {value}[{at}].clone()
                             view.output_type(&self.program.types, ty)?
                         } else if self.program.types.is_partial_view(ty) {
                             self.program.types.partial_view_type(ty)?
-                        } else if local.init.is_some_and(|init| self.branch_take_unwrap_shape(init)) {
-                            // The materialized branch content is the bare
-                            // struct; the Rust box type would misannotate.
-                            String::new()
                         } else {
                             self.program.types.signature_type(ty)?
                         };
                         if local.init.is_some_and(|init| self.branch_take_unwrap_shape(init)) {
+                            if let PatKind::Binding(_, key, _, None) = local.pat.kind {
+                                self.erased_boxes.insert(key);
+                            }
                             format!("let {pat} = {value}")
                         } else {
                             format!("let {pat}: {local_ty} = {value}")

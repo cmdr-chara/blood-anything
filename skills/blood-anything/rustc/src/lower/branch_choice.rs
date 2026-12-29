@@ -39,7 +39,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let Some(unwrap_id) = self.check.type_dependent_def_id(e.hir_id) else {
             return false;
         };
-        if self.tcx.item_name(unwrap_id).as_str() != "unwrap" {
+        if !self.real_option_method(unwrap_id, "unwrap") {
             return false;
         }
         let E::MethodCall(_, inner, [], _) = take_call.kind else {
@@ -48,16 +48,42 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let Some(take_id) = self.check.type_dependent_def_id(take_call.hir_id) else {
             return false;
         };
-        if self.tcx.item_name(take_id).as_str() != "take" {
+        if !self.real_option_method(take_id, "take") {
             return false;
         }
         self.branch_choice_projection(inner).is_some()
+    }
+
+    // The method must be the real core Option one: a user method named
+    // take or unwrap on another type can carry arbitrary effects.
+    fn real_option_method(&self, id: DefId, name: &str) -> bool {
+        self.tcx.item_name(id).as_str() == name && self.program.types.is_option_method(id)
+    }
+
+    // Rust evaluates the receiver before the selector, but the conditional
+    // emission matches on the selector first. The reordering is exact only
+    // when the receiver is an inert place: a plain local or its builtin
+    // dereferences, with no overloaded deref or call that could observe.
+    fn inert_place(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(ref path) => matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)),
+            E::Unary(UnOp::Deref, inner) => {
+                self.check.expr_adjustments(inner).iter().all(|adj| {
+                    !matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                }) && self.inert_place(inner)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => self.inert_place(inner),
+            _ => false,
+        }
     }
 
     // Emit the projection receiver. A builtin Box autoderef adjustment on
     // it denotes the boxed content in Rust; the materialized representation
     // is already the content, so the box-copy path must not fire.
     fn branch_receiver(&mut self, receiver: &'tcx Expr<'tcx>) -> Code {
+        if !self.inert_place(receiver) {
+            return Err("branch projection receiver with effects".into());
+        }
         let previous = std::mem::replace(&mut self.suppress_box_copy, true);
         let base = self.expr(receiver);
         self.suppress_box_copy = previous;
@@ -74,14 +100,14 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return None;
         };
         let unwrap_id = self.check.type_dependent_def_id(e.hir_id)?;
-        if self.tcx.item_name(unwrap_id).as_str() != "unwrap" {
+        if !self.real_option_method(unwrap_id, "unwrap") {
             return None;
         }
         let E::MethodCall(_, inner, [], _) = take_call.kind else {
             return None;
         };
         let take_id = self.check.type_dependent_def_id(take_call.hir_id)?;
-        if self.tcx.item_name(take_id).as_str() != "take" {
+        if !self.real_option_method(take_id, "take") {
             return None;
         }
         let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
@@ -129,7 +155,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return None;
         };
         let id = self.check.type_dependent_def_id(e.hir_id)?;
-        if self.tcx.item_name(id).as_str() != "take" {
+        if !self.real_option_method(id, "take") {
             return None;
         }
         let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
@@ -205,6 +231,17 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 Res::Def(hir::def::DefKind::Ctor(..), _)
             )
         {
+            // Only a proven erased local reboxes: a real Box value already
+            // is a blood box and wrapping it again would double the layer.
+            let E::Path(ref arg_path) = arg.kind else {
+                return Err("branch assignment of computed box".into());
+            };
+            if !matches!(
+                self.check.qpath_res(arg_path, arg.hir_id),
+                Res::Local(key) if self.erased_boxes.contains(&key)
+            ) {
+                return Err("branch assignment of non-erased box".into());
+            }
             reboxed = true;
             format!("std.Box.new({})", self.expr(arg)?)
         } else {
