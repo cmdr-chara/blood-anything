@@ -1012,13 +1012,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             {
                 let inner = self.instantiate_ty(field.ty(self.tcx(), args).skip_norm_wip());
                 let env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                if let Some(width) = self.lower.scalar_width(inner)
-                    && let Ok(layout) = self.tcx().layout_of(env.as_query_input(ty))
+                if let Ok(layout) = self.tcx().layout_of(env.as_query_input(ty))
+                    && let Ok(inner_layout) = self.tcx().layout_of(env.as_query_input(inner))
                     && layout.fields.offset(0) == Size::ZERO
-                    && layout.size == Size::from_bits(width)
+                    && layout.size == inner_layout.size
+                    && layout.size.bits() != 0
                     && let Some(bits) = value.try_to_bits(layout.size)
                 {
-                    let payload = self.scalar_const_value(inner, bits)?;
+                    let payload = if self.lower.scalar_width(inner).is_some() {
+                        self.scalar_const_value(inner, bits)?
+                    } else {
+                        self.const_value(value, inner)?
+                    };
                     let name = self.lower.ty(ty)?;
                     let types = &self.lower.program.types;
                     if types.name(def.did()).as_ref() != Ok(&name)
@@ -4761,23 +4766,121 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     value
                 } else {
                     let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
-                    // A resolved Fn* method can be a closure. Its signature
-                    // lives in the closure args and is invalid for fn_sig.
-                    if !matches!(self.tcx().def_kind(resolved),
-                        hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
-                        || !self.tcx().is_mir_available(resolved)
-                        || self.tcx().intrinsic(resolved).is_some()
-                        || self
-                            .tcx()
-                            .fn_sig(resolved)
-                            .skip_binder()
-                            .safety()
-                            .is_unsafe()
-                        || self.depth >= 7
+                    // A resolved Fn* method can be a closure. Evaluate the
+                    // closure body structurally: zero-capture error factories
+                    // and other affine combinators cannot go through the
+                    // scalar machine, but their MIR is still exact control
+                    // flow. The second ABI input is the compiler-generated
+                    // argument tuple.
+                    let closure_value = if self.tcx().def_kind(resolved) == hir::def::DefKind::Closure {
+                        if self.depth >= 7 || args.len() != 2 {
+                            return Err(format!("mir closure call {}", self.tcx().def_path_str(resolved)));
+                        }
+                        let Some((closure_id, closure_args, captures)) =
+                            self.closure_operand(&args[0].node)
+                        else {
+                            return Err("mir closure receiver".into());
+                        };
+                        let tuple = inputs[1].clone();
+                        let call_args = if tuple.ty.is_unit() {
+                            Vec::new()
+                        } else {
+                            match tuple.shape {
+                                MirShape::Tuple(fields) => fields,
+                                _ => {
+                                    let ty::Tuple(fields) = tuple.ty.kind() else {
+                                        return Err("mir closure argument tuple".into());
+                                    };
+                                    fields
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(index, field)| MirValue {
+                                            text: if fields.len() == 1 {
+                                                format!("({}).field0", tuple.text)
+                                            } else {
+                                                format!("({}).{}", tuple.text, index)
+                                            },
+                                            ty: field,
+                                            shape: MirShape::Plain,
+                                        })
+                                        .collect()
+                                }
+                            }
+                        };
+                        let body = self.tcx().optimized_mir(closure_id);
+                        if body.arg_count != call_args.len() + 1 {
+                            return Err("mir closure arity".into());
+                        }
+                        let raw_env = body.local_decls[mir::Local::from_usize(1)].ty;
+                        let env_ty = self.normalize_ty(
+                            ty::EarlyBinder::bind(self.tcx(), raw_env)
+                                .instantiate(self.tcx(), closure_args)
+                                .skip_normalization(),
+                        );
+                        let mut nested_env = HashMap::new();
+                        nested_env.insert(
+                            mir::Local::from_usize(1),
+                            MirValue {
+                                text: "closure environment".into(),
+                                ty: env_ty,
+                                shape: MirShape::Adt {
+                                    variant: rustc_abi::VariantIdx::ZERO,
+                                    fields: captures,
+                                },
+                            },
+                        );
+                        for (index, input) in call_args.into_iter().enumerate() {
+                            nested_env.insert(mir::Local::from_usize(index + 2), input);
+                        }
+                        let mut nested = MirInline {
+                            lower: self.lower,
+                            body,
+                            args: closure_args,
+                            depth: self.depth + 1,
+                            frame: MirInline::next_frame(),
+                            aliases: std::cell::RefCell::new(HashMap::new()),
+                            alias_shapes: std::cell::RefCell::new(HashMap::new()),
+                            closures: std::cell::RefCell::new(HashMap::new()),
+                            closure_refs: std::cell::RefCell::new(HashMap::new()),
+                            machine: false,
+                            effect_machine: self.effect_machine,
+                            has_bounds_check: false,
+                            enum_constraints: Vec::new(),
+                            fmt_tail: false,
+                            mutable_view_declarations: Vec::new(),
+                        };
+                        let mut nested_gas = 160;
+                        let mut nested_path = HashSet::new();
+                        let result = nested.eval_block(
+                            mir::BasicBlock::ZERO,
+                            nested_env,
+                            &mut nested_gas,
+                            &mut nested_path,
+                        ).map_err(|error| {
+                            format!("{} in closure {}", error, self.tcx().def_path_str(closure_id))
+                        })?;
+                        Some(result)
+                    } else {
+                        None
+                    };
+                    if closure_value.is_none()
+                        && (!matches!(self.tcx().def_kind(resolved),
+                            hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
+                            || !self.tcx().is_mir_available(resolved)
+                            || self.tcx().intrinsic(resolved).is_some()
+                            || self
+                                .tcx()
+                                .fn_sig(resolved)
+                                .skip_binder()
+                                .safety()
+                                .is_unsafe()
+                            || self.depth >= 7)
                     {
                         return Err(format!("mir call {}", self.tcx().def_path_str(resolved)));
                     }
-                    if let Some(indexed) = self.mir_slice_index(
+                    if let Some(value) = closure_value {
+                        value
+                    } else if let Some(indexed) = self.mir_slice_index(
                         resolved,
                         &inputs,
                         destination.local.as_usize(),
@@ -9163,7 +9266,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if id.is_local() {
             return Ok(None);
         }
-        self.inline_mir_call(id, args, e, hir_args)
+        self.inline_mir_call(id, args, e, hir_args, false)
     }
 
     // The enum path must name the unit constructor itself. Constants and
@@ -9302,6 +9405,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
         e: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
+        allow_local_structured: bool,
     ) -> Result<Option<String>, String> {
         if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
@@ -9535,10 +9639,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)
         };
         let result = match structured_result {
-                Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
+                Ok(result)
+                    if id.is_local()
+                        && !allow_local_structured
+                        && !matches!(result.shape, MirShape::LocalTail(_)) =>
+                {
                     return Ok(None);
                 }
-                Err(_) if id.is_local() => return Ok(None),
+                Err(_) if id.is_local() && !allow_local_structured => return Ok(None),
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
                 Err(_structured_error) => {

@@ -8985,7 +8985,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         if can_inline
             && let Some(code) =
-                self.inline_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
+                self.inline_mir_call(target, types, e, &args.iter().collect::<Vec<_>>(), false)?
         {
             return Ok(code);
         }
@@ -9070,7 +9070,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(code);
             }
         }
-        let key = self.call_key(target, types)?;
+        let key = match self.call_key(target, types) {
+            Ok(key) => key,
+            Err(error)
+                if target.is_local()
+                    && (error.contains("concrete trait witness") || error.contains("unresolved trait argument"))
+                    && self.tcx.is_mir_available(target) =>
+            {
+                if let Some(code) = self.inline_mir_call(target, types, site, args, true)? {
+                    return Ok(code);
+                }
+                return Err(error);
+            }
+            Err(error) => return Err(error),
+        };
         if key.is_original()
             && self.program.functions.get(&key).is_some_and(|f| !f.loan_operations.is_empty())
             && let Some(result) = self.loan_writeback(site, key, types, args)
@@ -16695,7 +16708,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if target.is_local()
                 && all.len() == 2
                 && self.inline_dynamic_argument(target, all[1])
-                && let Some(code) = self.inline_mir_call(target, types, e, &all)?
+                && let Some(code) = self.inline_mir_call(target, types, e, &all, false)?
             {
                 return Ok(code);
             }
