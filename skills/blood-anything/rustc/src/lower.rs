@@ -13148,6 +13148,28 @@ let {pair} = {value}[{at}].clone()
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        // A host-backed parameter position admits only a token that already
+        // backs a host collection — a parameter of the current function
+        // typed as one. A locally built native map has no host identity, so
+        // the call must fail conservatively rather than pass the native map
+        // where the protocol token belongs.
+        if let E::Call(fun, args) = e.kind
+            && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+            && !self.tcx.trait_of_assoc(callee).is_some()
+            && let Some(target) = self.program.functions.get(&Key::original(callee))
+        {
+            for &position in &target.hash_host_params {
+                let Some(arg) = args.get(position as usize) else {
+                    continue;
+                };
+                let token = self
+                    .expr_local_through_refs(arg)
+                    .is_some_and(|binding| self.host_token_binding(binding));
+                if !token {
+                    return Err("host-backed parameter given a native map".into());
+                }
+            }
+        }
         if self.program.types.format_arguments(self.check.expr_ty(e))
             && let Some((tokens, ctors, _)) = self.fmt_parse_write(e)
             && ctors.is_empty()

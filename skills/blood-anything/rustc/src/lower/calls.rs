@@ -19178,6 +19178,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
         {
+            // Host-backed borrowed map: get resolves through the extern
+            // service against the real host collection — present keys yield
+            // the exact stored value, absent keys none, matching the shared
+            // reference read since u64 copies out transparently.
+            if self.program.types.hash_map(ty)
+                && name == "get"
+                && args.len() == 1
+                && let Some(binding) = self.expr_local_through_refs(receiver)
+                && self.host_token_binding(binding)
+            {
+                let token = self.expr(receiver)?;
+                // the key arrives behind the shared reference of the get
+                // signature; the cell protocol needs the scalar itself
+                let key_expr = {
+                    let mut inner = &args[0];
+                    while let E::AddrOf(_, hir::Mutability::Not, next) = inner.kind {
+                        inner = next;
+                    }
+                    inner
+                };
+                let key = self.expr(key_expr)?;
+                self.effects.needs.insert("BaHashHost".into());
+                let present = self.unique_local(format!("baHas{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {present} = BaHashHost.map_has({token}, {key})"),
+                    format!(
+                        "if {present} == 1u64 {{ Option<u64>.Some(BaHashHost.map_value_for({token}, {key})) }} else {{ Option<u64>.None }}"
+                    ),
+                ]));
+            }
             return self.hash_operation(receiver, ty, name, args);
         }
         if matches!(name, "copied" | "cloned")

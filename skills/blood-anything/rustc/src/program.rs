@@ -1304,6 +1304,11 @@ struct HashHostScan<'a, 'tcx> {
     // pays for itself there; pure reduction chains keep the native path so
     // callers composing native maps stay well-typed.
     for_looped: HashSet<hir::HirId>,
+    // binding -> (callee, param position) uses where the map is only passed
+    // along to a plain local function. Forwarding is sound exactly when the
+    // callee itself types that parameter as a host token, resolved by the
+    // outer fixpoint since scan order is not dependency order.
+    forwarded: HashMap<hir::HirId, HashSet<(DefId, u32)>>,
 }
 
 impl HashHostScan<'_, '_> {
@@ -1410,6 +1415,33 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for HashHostScan<'_, 'tcx> {
                 self.for_looped.insert(binding);
             }
         }
+        if let hir::ExprKind::Call(func, args) = expr.kind
+            && let hir::ExprKind::Path(ref qpath) = func.kind
+            && let Res::Def(DefKind::Fn, callee) = self.check.qpath_res(qpath, func.hir_id)
+            && callee.is_local()
+        {
+            // forwarding through a plain free function: the map never opens
+            // here, so the use is sound exactly when the callee types that
+            // position as a host token — recorded for the outer fixpoint
+            for (position, arg) in args.iter().enumerate() {
+                let mut base = arg;
+                loop {
+                    match base.kind {
+                        hir::ExprKind::AddrOf(_, hir::Mutability::Not, next)
+                        | hir::ExprKind::DropTemps(next)
+                        | hir::ExprKind::Use(next, _) => base = next,
+                        _ => break,
+                    }
+                }
+                if let Some(binding) = self.binding_of(base) {
+                    self.approved.insert(base.hir_id);
+                    self.forwarded
+                        .entry(binding)
+                        .or_default()
+                        .insert((callee, position as u32));
+                }
+            }
+        }
         if let hir::ExprKind::MethodCall(seg, receiver, _args, _) = expr.kind {
             // Only a genuine inherent std/alloc/core read-only method whose
             // receiver base IS the candidate approves the receiver path —
@@ -1465,12 +1497,12 @@ fn hash_host_scalar(ty: Ty<'_>) -> bool {
 }
 
 // The parameter indexes of a function body that qualify for host backing.
-fn hash_host_params<'tcx>(
+fn hash_host_params<'a, 'tcx>(
     tcx: TyCtxt<'tcx>,
-    check: &TypeckResults<'tcx>,
-    body: &hir::Body<'tcx>,
+    check: &'a TypeckResults<'tcx>,
+    body: &'a hir::Body<'tcx>,
     types: &Types<'tcx>,
-) -> HashSet<u32> {
+) -> HashHostScan<'a, 'tcx> {
     let mut candidates = Vec::new();
     for (index, param) in body.params.iter().enumerate() {
         let ty = check.pat_ty(param.pat);
@@ -1496,7 +1528,15 @@ fn hash_host_params<'tcx>(
         candidates.push((index as u32, binding));
     }
     if candidates.is_empty() {
-        return HashSet::new();
+        return HashHostScan {
+            tcx,
+            check,
+            candidates: Vec::new(),
+            approved: HashSet::new(),
+            bad: HashSet::new(),
+            for_looped: HashSet::new(),
+            forwarded: HashMap::new(),
+        };
     }
     let mut scan = HashHostScan {
         tcx,
@@ -1505,13 +1545,49 @@ fn hash_host_params<'tcx>(
         approved: HashSet::new(),
         bad: HashSet::new(),
         for_looped: HashSet::new(),
+        forwarded: HashMap::new(),
     };
     hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    candidates
-        .into_iter()
-        .filter(|(_, binding)| !scan.bad.contains(binding) && scan.for_looped.contains(binding))
-        .map(|(index, _)| index)
-        .collect()
+    scan
+}
+
+// Fixpoint resolution of host-backed params across a crate: a binding
+// qualifies when it is directly iterated in a proven for-loop, or when
+// every use is forwarding into callees that themselves type the position
+// as a host token. Starts from the for-looped seeds and grows monotonically.
+fn resolve_hash_host<'tcx>(
+    scans: &HashMap<DefId, (Vec<(u32, hir::HirId)>, HashHostScan<'_, 'tcx>)>,
+) -> HashMap<DefId, HashSet<u32>> {
+    let mut qualified: HashMap<DefId, HashSet<u32>> = HashMap::new();
+    loop {
+        let mut grew = false;
+        for (id, (candidates, scan)) in scans {
+            for (index, binding) in candidates {
+                if scan.bad.contains(binding)
+                    || qualified.get(id).is_some_and(|set| set.contains(index))
+                {
+                    continue;
+                }
+                let direct = scan.for_looped.contains(binding);
+                let uses = scan.forwarded.get(binding);
+                let forwarding = uses.is_some_and(|uses| {
+                    !uses.is_empty()
+                        && uses.iter().all(|(callee, position)| {
+                            qualified
+                                .get(callee)
+                                .is_some_and(|set| set.contains(position))
+                        })
+                });
+                if direct || forwarding {
+                    qualified.entry(*id).or_default().insert(*index);
+                    grew = true;
+                }
+            }
+        }
+        if !grew {
+            return qualified;
+        }
+    }
 }
 
 struct TraitUseScan<'a, 'tcx> {
@@ -2433,6 +2509,23 @@ fn needed_trait_uses<'tcx>(
     let tcx = types.tcx;
     let mut scans = HashMap::new();
     let mut edges: HashMap<DefId, Vec<(u32, DefId, u32)>> = HashMap::new();
+    // host-backed hash params resolve crate-wide in a first pass: scan every
+    // body, then grow the qualified set from the directly iterated seeds
+    // through forwarding-only callers.
+    let mut host_scans: HashMap<DefId, (Vec<(u32, hir::HirId)>, HashHostScan<'_, 'tcx>)> = HashMap::new();
+    for &id in ids {
+        if !id.is_local() {
+            continue;
+        }
+        let body = tcx.hir_body_owned_by(id.expect_local());
+        let check = tcx.typeck(body.id().hir_id.owner.def_id);
+        let host_scan = hash_host_params(tcx, check, body, types);
+        if !host_scan.candidates.is_empty() {
+            let candidates = host_scan.candidates.clone();
+            host_scans.insert(id, (candidates, host_scan));
+        }
+    }
+    let host_qualified = resolve_hash_host(&host_scans);
     for &id in ids {
         if !id.is_local() {
             continue;
@@ -2452,7 +2545,7 @@ fn needed_trait_uses<'tcx>(
             all_trait_impls: &types.all_trait_impls,
         };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-        let hash_host = hash_host_params(tcx, check, body, types);
+        let hash_host = host_qualified.get(&id).cloned().unwrap_or_default();
         let sig = tcx
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
         let absent = direct_tail(body.value).is_some_and(|tail| loan_option_none(tcx, check, tail));
@@ -8928,6 +9021,8 @@ fn hash_host_service() -> String {
     service.push_str("    fn map_len(token: u64) -> u64 = \"map_len\"\n");
     service.push_str("    fn map_key_at(token: u64, at: u64) -> u64 = \"map_key_at\"\n");
     service.push_str("    fn map_value_at(token: u64, at: u64) -> u64 = \"map_value_at\"\n");
+    service.push_str("    fn map_has(token: u64, key: u64) -> u64 = \"map_has\"\n");
+    service.push_str("    fn map_value_for(token: u64, key: u64) -> u64 = \"map_value_for\"\n");
     service.push('}');
     service
 }
