@@ -182,6 +182,32 @@ impl<'tcx> Types<'tcx> {
     pub(crate) fn tree(&self, ty: Ty<'tcx>) -> Option<&VectorTree> {
         self.vector_trees.get(&ty.ty_adt_def()?.did())
     }
+
+    // A mutable parameter or place typed `Option<Box<N>>` where N is a
+    // binary tree node is representationally the packed rows themselves:
+    // the empty sequence is None and the rows otherwise. Recognition is
+    // purely type-driven, so callers and callees agree on the ABI without
+    // any body analysis.
+    pub(crate) fn branch_rows(&self, ty: Ty<'tcx>) -> Option<(&BinaryTree, Ty<'tcx>)> {
+        let inner = match ty.kind() {
+            ty::Ref(_, inner, _) => *inner,
+            _ => ty,
+        };
+        let ty::Adt(option, args) = inner.kind() else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(option.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let boxed = args.type_at(0);
+        let node = self.boxed_value(boxed)?;
+        let def = node.ty_adt_def()?;
+        let tree = self.binary_trees.get(&def.did())?;
+        let ty::Adt(_, node_args) = node.kind() else {
+            return None;
+        };
+        Some((tree, node_args.type_at(0)))
+    }
 }
 
 impl BinaryTree {

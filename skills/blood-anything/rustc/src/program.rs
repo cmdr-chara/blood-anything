@@ -4578,6 +4578,19 @@ impl<'tcx> Function<'tcx> {
                     .push((name, types.blood(Ty::new_slice(tcx, *element))?));
                 continue;
             }
+            // A mutable parameter typed `&mut Option<Box<N>>` over a binary
+            // tree node is the packed rows representation itself: the empty
+            // sequence is the absent branch. Writeback of the rows is the
+            // ordinary mutable-parameter discipline, so callers pass the
+            // rows place directly.
+            if let ty::Ref(_, _, hir::Mutability::Mut) = ty.kind()
+                && let Some((tree, item)) = types.branch_rows(ty)
+            {
+                self.effects.mutable.insert(index);
+                let element = types.blood(item)?;
+                self.params.push((name, tree.storage(&element)));
+                continue;
+            }
             let mapped = match ty.peel_refs().kind() {
                 // A borrowed symbolic array can be viewed as a slice on
                 // entry. Owned arrays instead use the Vec embedding below so

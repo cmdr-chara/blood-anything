@@ -506,6 +506,38 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.is_option_method(id) && self.tcx.item_name(id).as_str() == "take"
                         })
             }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, _) => {
+                // The edge rows borrowed mutably straight into a call whose
+                // parameter is representationally the rows themselves: the
+                // writeback discipline of mutable parameters is exact, since
+                // the field already stores the same rows.
+                let Some((_, hir::Node::Expr(call))) = parents.next() else {
+                    return false;
+                };
+                let E::Call(fun, cargs) = call.kind else {
+                    return false;
+                };
+                let Some(position) = cargs.iter().position(|arg| arg.hir_id == parent.hir_id)
+                else {
+                    return false;
+                };
+                let ty::FnDef(id, fn_args) = self.check.expr_ty(fun).kind() else {
+                    return false;
+                };
+                let sig = self
+                    .tcx
+                    .fn_sig(*id)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .skip_binder();
+                let Some(input) = sig.inputs().get(position) else {
+                    return false;
+                };
+                // Recognition is structural on the identity instantiation:
+                // the rows shape of the parameter does not depend on how
+                // the caller instantiates the tree payload.
+                self.program.types.branch_rows(*input).is_some()
+            }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => {
                 if let Some(cursor) = self.branch_destination(parent) {
                     return matches!(edge.kind, E::Field(_, name) if self.branch_cursor_edge(base, name.name) == Some(cursor));
