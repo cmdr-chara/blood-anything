@@ -64,5 +64,40 @@ pub fn insert_oracle() -> String {
         let r = tr.remove(&v);
         out.push_str(&format!("R{}={}:{};", v, r as u8, rows_of(&tr.root)));
     }
+    // remove invoked directly on the rows place through the generic helper:
+    // mixed present/absent values at varying depth after rotations
+    let mut rx: Option<Box<AVLNode<u32>>> = None;
+    for v in [20u32, 10, 30, 5, 15, 25, 35, 3, 7] {
+        insert(&mut rx, v);
+    }
+    for v in [3u32, 20, 99, 10, 30, 5, 15, 25, 35, 7] {
+        let r = remove(&mut rx, &v);
+        out.push_str(&format!("X{}={}:{};", v, r as u8, rows_of(&rx)));
+    }
+    // merge invoked directly on whole subtree roots: balanced, skewed and
+    // single-element combinations record the merged rows
+    let merge_case = |lv: &[u32], rv: &[u32], tag: u32, out: &mut String| {
+        let mut ml: Option<Box<AVLNode<u32>>> = None;
+        for v in lv { insert(&mut ml, *v); }
+        let mut mr: Option<Box<AVLNode<u32>>> = None;
+        for v in rv { insert(&mut mr, *v); }
+        let merged = merge(ml.take().unwrap(), mr.take().unwrap());
+        let wrapper = Some(merged);
+        out.push_str(&format!("G{}=1:{};", tag, rows_of(&wrapper)));
+    };
+    merge_case(&[3u32, 1, 2], &[8u32, 7, 9], 0, &mut out);
+    merge_case(&[5u32], &[10u32, 8, 12, 11], 1, &mut out);
+    merge_case(&[1u32, 2, 3, 4, 5], &[6u32], 2, &mut out);
+    // clear_returning is the proven reassignment+return shape: the tree is
+    // emptied and the writeback must stay dead
+    let mut tc: Option<Box<AVLNode<u32>>> = None;
+    for v in [5u32, 3, 8] {
+        insert(&mut tc, v);
+    }
+    clear_returning(&mut tc);
+    out.push_str(&format!("C0=1:{};", rows_of(&tc)));
+    let mut te: Option<Box<AVLNode<u32>>> = None;
+    clear_returning(&mut te);
+    out.push_str(&format!("C1=1:{};", rows_of(&te)));
     out
 }

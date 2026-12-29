@@ -87,7 +87,19 @@ class AvlInsert(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr[-600:])
         return out
 
+    CLEAR_FIXTURE = (
+        "\npub fn clear_returning(tree: &mut Option<Box<AVLNode<u32>>>) {\n"
+        "    if let Some(node) = tree {\n"
+        "        node.height = 1;\n"
+        "        *tree = None;\n"
+        "        return;\n"
+        "    } else {}\n"
+        "}\n"
+    )
+
     def test_insert_matches_rust(self):
+        with open(self.crate / "src/avl_tree.rs", "a") as extra:
+            extra.write(self.CLEAR_FIXTURE)
         steps = self.oracle()
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
@@ -156,6 +168,55 @@ class AvlInsert(unittest.TestCase):
                 lines.append("    }")
             literal = "[" + rows + "]" if rows else "[]"
             lines.append(f"    assert rowsT == {literal}")
+        # remove invoked directly on rows through the generic helper
+        lines.append("    let rowsX: Vec<((u32, u64), u64)> = []")
+        for v in [20, 10, 30, 5, 15, 25, 35, 3, 7]:
+            lines.append(f"    let ignoredX{v} = insert<u32>(mut rowsX, move {v}u32)")
+        for key, result, rows in steps.get("X", []):
+            value = int(key[1:])
+            lines.append(f"    let r{key} = remove<u32>(mut rowsX, {value}u32)")
+            lines.append(f"    assert r{key} == {str(result).lower()}")
+            literal = "[" + rows + "]" if rows else "[]"
+            lines.append(f"    assert rowsX == {literal}")
+        # merge invoked directly: subtree rows are opened back into boxes the
+        # same way the writeback boundary does, merged, and the result is
+        # repacked for the full-tree comparison
+        for key, _result, rows in steps.get("G", []):
+            tag = int(key[1:])
+            left_vals, right_vals = {
+                0: ([3, 1, 2], [8, 7, 9]),
+                1: ([5], [10, 8, 12, 11]),
+                2: ([1, 2, 3, 4, 5], [6]),
+            }[tag]
+            lines.append(f"    let rowsGl{tag}: Vec<((u32, u64), u64)> = []")
+            for v in left_vals:
+                lines.append(f"    let ignoredGl{tag}_{v} = insert<u32>(mut rowsGl{tag}, move {v}u32)")
+            lines.append(f"    let rowsGr{tag}: Vec<((u32, u64), u64)> = []")
+            for v in right_vals:
+                lines.append(f"    let ignoredGr{tag}_{v} = insert<u32>(mut rowsGr{tag}, move {v}u32)")
+            lines.append(f"    let optGl{tag} = baOpenBranch<u32>(mut rowsGl{tag})")
+            lines.append(f"    let optGr{tag} = baOpenBranch<u32>(mut rowsGr{tag})")
+            lines.append(f"    if optGl{tag} is .Some(boxGl{tag}) {{")
+            lines.append(f"        if optGr{tag} is .Some(boxGr{tag}) {{")
+            lines.append(f"            let merged{tag} = merge<u32>(move boxGl{tag}, move boxGr{tag})")
+            lines.append(f"            let rowsM{tag} = baPackBranch<u32>(move Option<std.Box<AVLNode<u32>>>.Some(merged{tag}))")
+            literal = "[" + rows + "]" if rows else "[]"
+            lines.append(f"            assert rowsM{tag} == {literal}")
+            lines.append("        } else {")
+            lines.append("            assert false")
+            lines.append("        }")
+            lines.append("    } else {")
+            lines.append("        assert false")
+            lines.append("    }")
+        # clear_returning: the proven reassignment+return shape empties the tree
+        lines.append("    let rowsC: Vec<((u32, u64), u64)> = []")
+        for v in [5, 3, 8]:
+            lines.append(f"    let ignoredC{v} = insert<u32>(mut rowsC, move {v}u32)")
+        lines.append("    clear_returning(mut rowsC)")
+        lines.append("    assert rowsC == []")
+        lines.append("    let rowsCe: Vec<((u32, u64), u64)> = []")
+        lines.append("    clear_returning(mut rowsCe)")
+        lines.append("    assert rowsCe == []")
         lines.append("    let rowsH: Vec<((u32, u64), u64)> = []")
         for key, result, rows in steps.get("H", []):
             value = int(key[1:])
