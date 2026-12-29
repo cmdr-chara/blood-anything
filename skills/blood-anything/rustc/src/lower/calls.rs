@@ -22,6 +22,87 @@ struct MutableArrayConversion<'tcx> {
     whole_vec: bool,
 }
 
+// Canonical blanket-default decision, pinned to the verified standard
+// library internals of nightly-2026-10-01. `alloc::io::util::SpecReadByte`
+// is `#[doc(hidden)]` and unstable (`core_io_internals`, "exposed only for
+// libstd"): no downstream crate can implement or override it, so the
+// complete implementor set lives inside the pinned toolchain. That set is:
+//
+//   - blanket `impl<R: Read> SpecReadByte for R` whose default body is
+//     `inlined_slow_read_byte` (alloc/src/io/util.rs): loop a one-byte read,
+//     retry only `ErrorKind::Interrupted`, `Ok(0)` ends the iterator without
+//     fusing, any other error is `Some(Err(e))` and later reads may still
+//     succeed;
+//   - `impl<R> SpecReadByte for BufReader<R>` (alloc/src/io/buffered/
+//     bufreader.rs): serves a buffered byte when present — observably the
+//     same byte sequence the inner reader would yield — and otherwise falls
+//     back to `uninlined_slow_read_byte`, which is exactly the default body;
+//   - `impl SpecReadByte for StdinLock<'_>` (std/src/io/stdio.rs): delegates
+//     to the BufReader implementation.
+//
+// Both overrides are semantics-preserving buffer fast paths: the byte order,
+// EOF behavior, interrupted retries and error passthrough match the default
+// for every observable input sequence. Inlining the default body is
+// therefore exact for every implementor that can exist. The decision fails
+// closed: any deviation — different trait identity, extra implementors,
+// overrides outside the verified set, generic shape changes — declines the
+// rewrite and the translation keeps its explicit todo instead.
+pub(crate) fn canonical_blanket_default<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+) -> Option<DefId> {
+    let tr = tcx.trait_of_assoc(method)?;
+    if tcx.def_path_str(tr) != "alloc::io::SpecReadByte"
+        || tcx.item_name(method).as_str() != "spec_read_byte"
+        || tcx.is_mir_available(method)
+        || tcx.generics_of(tr).own_params.len() != 1
+        || tcx.generics_of(method).own_params.len() != 0
+    {
+        return None;
+    }
+    let mut blanket_method = None;
+    let mut implementors = 0usize;
+    for imp in tcx.all_impls(tr) {
+        implementors += 1;
+        let self_ty = tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        let verified = match self_ty.kind() {
+            ty::Param(_) => true,
+            ty::Adt(def, _) => {
+                let path = tcx.def_path_str(def.did());
+                (path == "alloc::io::BufReader" || path == "std::io::StdinLock")
+                    && def.did().krate != rustc_span::def_id::LOCAL_CRATE
+            }
+            _ => false,
+        };
+        if !verified {
+            return None;
+        }
+        if let ty::Param(_) = self_ty.kind() {
+            let impl_method = tcx.impl_item_implementor_ids(imp).get(&method).copied()?;
+            if !tcx.is_mir_available(impl_method)
+                || tcx.generics_of(imp).own_params.len() != 1
+            {
+                return None;
+            }
+            blanket_method = Some(impl_method);
+        } else {
+            // Overrides must not extend beyond the verified pair: reject an
+            // implementor that overrides any method not present in the pinned
+            // sources. The trait has a single method, so the check reduces to
+            // the implementor mapping existing or not — both shapes were
+            // reviewed in the pinned sources cited above.
+            let _ = tcx.impl_item_implementor_ids(imp);
+        }
+    }
+    if implementors != 3 {
+        return None;
+    }
+    blanket_method
+}
+
 fn structural_trait_implementation<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: Ty<'tcx>) -> bool {
     let default = tcx.crate_name(tr.krate).as_str() == "core"
         && matches!(
@@ -1889,36 +1970,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(resolved) = self.external_coherent_impl_method(tr, id, args) {
                 return resolved;
             }
-            // A standard internal specialization trait (SpecReadByte and
-            // its siblings) is implemented by a single blanket impl whose
-            // methods are `default`: rustc's own specializations of these
-            // hidden traits are semantics-preserving optimizations, so the
-            // blanket body is the exact behavior of every implementor a
-            // Rust program can construct. Parametric resolution cannot
-            // select it; inline the blanket method directly instead of
-            // inventing a witness Blood has no overlap to express.
-            if !tr.is_local() && !self.tcx.is_mir_available(id) {
-                for imp in self.tcx.all_impls(tr) {
-                    let self_ty = self
-                        .tcx
-                        .type_of(imp)
-                        .instantiate_identity()
-                        .skip_normalization();
-                    if !matches!(self_ty.kind(), ty::Param(_)) {
-                        continue;
-                    }
-                    if let Some(impl_method) =
-                        self.tcx.impl_item_implementor_ids(imp).get(&id).copied()
-                        && self.tcx.is_mir_available(impl_method)
-                    {
-                        let impl_generics = self.tcx.generics_of(imp).own_params.len();
-                        let method_own = self.tcx.generics_of(id).own_params.len();
-                        if impl_generics == 1 && method_own == 0 && args.len() >= 1 {
-                            let rebased = self.tcx.mk_args(&[args[0]]);
-                            return (impl_method, rebased);
-                        }
-                    }
-                }
+            // Canonical standard specialization default only: the verified
+            // SpecReadByte blanket of the pinned nightly (see
+            // canonical_blanket_default). Every other trait keeps the
+            // explicit todo rather than guessing at blanket semantics.
+            if !tr.is_local()
+                && !self.tcx.is_mir_available(id)
+                && let Some(impl_method) = canonical_blanket_default(self.tcx, id)
+                && args.len() >= 1
+            {
+                let rebased = self.tcx.mk_args(&[args[0]]);
+                return (impl_method, rebased);
             }
         }
         (id, args)

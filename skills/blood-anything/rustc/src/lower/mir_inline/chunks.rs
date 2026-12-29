@@ -39,6 +39,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             closures: Default::default(),
             closure_refs: Default::default(),
             machine: false,
+            cell_locals: std::cell::RefCell::new(HashMap::new()),
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
