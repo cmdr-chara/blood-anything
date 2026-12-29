@@ -4675,7 +4675,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         destination.local.as_usize(),
                     )?
                 } else if self.tcx().is_intrinsic(id, sym::saturating_sub) {
-                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?
+                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local), &[])?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
                         .tcx()
@@ -4744,6 +4744,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         nested_args,
                         inputs,
                         self.local_ty(destination.local),
+                        &[],
                     )?
                 } else if self.lower.inherent_slice_method(id, &["get_unchecked"]) {
                     let [source, _] = inputs.as_slice() else {
@@ -4791,7 +4792,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                 ) || self.tcx().is_lang_item(id, LangItem::TryTraitBranch)
                     || self.tcx().is_lang_item(id, LangItem::TryTraitFromResidual))
                 {
-                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?
+                    self.machine_call(id, nested_args, inputs, self.local_ty(destination.local), &[])?
                 } else if let Some(value) = self.transparent_handle_deref(
                     id,
                     nested_args,
@@ -5488,10 +5489,30 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // assertions trap through Blood `assert`, like Rust; unwinding does not
     // exist, so cleanup edges are dropped exactly as they would be on a trap.
     fn eval_machine(&mut self, inputs: Vec<MirValue<'tcx>>) -> Result<String, String> {
+        self.eval_machine_hoisted(inputs, &[])
+    }
+
+    fn eval_machine_hoisted(
+        &mut self,
+        inputs: Vec<MirValue<'tcx>>,
+        hoist: &[bool],
+    ) -> Result<String, String> {
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
         let mut declarations = Vec::new();
         for (index, input) in inputs.into_iter().enumerate() {
             let local = mir::Local::from_usize(index + 1);
+            // A hoisted affine input aliases the caller's slot directly:
+            // the source is never reassigned, MIR kills it at the move,
+            // and no binding is emitted at all — so there is no move for
+            // the dispatch loop to repeat. The consumption is exactly the
+            // one MIR proves.
+            if hoist.get(index).copied().unwrap_or(false)
+                && !input.text.is_empty()
+                && matches!(input.shape, MirShape::Plain)
+            {
+                env.insert(local, input);
+                continue;
+            }
             if matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 // A borrow of a decomposed virtual adapter arrives empty of
                 // text but carrying the referent's structural shape: the
@@ -7086,8 +7107,56 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     for operand in args.iter() {
                         call_inputs.push(self.eval_operand(&operand.node, &env)?);
                     }
+                    // A by-value input moved straight out of an outer machine
+                    // local is re-bound textually inside the dispatch loop by
+                    // the nested machine — a move Blood must reject because
+                    // the arm can run again. When the source local is never
+                    // reassigned (a single write or a parameter never
+                    // written), every read observes the same value and MIR
+                    // kills the local at the move, so the binding can be
+                    // erased entirely: the nested frame aliases the source
+                    // slot and no move is ever emitted. Reassignment would
+                    // make the aliased value diverge from the value at the
+                    // move point, so only the single-assignment case is
+                    // proven.
+                    let hoist: Vec<bool> = args
+                        .iter()
+                        .zip(call_inputs.iter())
+                        .map(|(operand, input)| {
+                            // Copy of a non-Copy type is only emitted by
+                            // rustc where the source is dead afterwards —
+                            // a last-use consumption. Invariance makes the
+                            // aliasing exact either way: the slot value never
+                            // changes, so copy/move distinction is moot.
+                            let place = match &operand.node {
+                                mir::Operand::Move(place) | mir::Operand::Copy(place) => place,
+                                _ => return false,
+                            };
+                            if !place.projection.is_empty()
+                                || matches!(input.ty.kind(), ty::Ref(..))
+                            {
+                                return false;
+                            }
+                            let data = input.ty;
+                            !self.machine_erased_copy(data, 0)
+                                && !data.is_unit()
+                                && self.assignments(place.local) == 1
+                                && env.get(&place.local).is_some_and(|slot| {
+                                    // Only an actual machine slot is invariant:
+                                    // an unevaluated or opaque local carries an
+                                    // expression whose re-evaluation inside the
+                                    // nested frame would duplicate its effects.
+                                    slot.text
+                                        == format!(
+                                            "baMa{}x{}",
+                                            self.depth,
+                                            place.local.as_usize()
+                                        )
+                                })
+                        })
+                        .collect();
                     let dest_ty = self.local_ty(destination.local);
-                    let mut value = self.machine_call(id, nested_args, call_inputs, dest_ty)?;
+                    let mut value = self.machine_call(id, nested_args, call_inputs, dest_ty, &hoist)?;
                     if let MirShape::MutSliceAddress { setup, .. } = &mut value.shape
                         && let Some(setup_text) = setup.take()
                     {
@@ -8155,6 +8224,7 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
         nested_args: ty::GenericArgsRef<'tcx>,
         inputs: Vec<MirValue<'tcx>>,
         dest_ty: Ty<'tcx>,
+        hoist: &[bool],
     ) -> Result<MirValue<'tcx>, String> {
         let (constructor_id, _) = self.lower.resolved(id, nested_args);
         if let Some(value) = self.mutable_slice_constructor(constructor_id, &inputs, dest_ty)? {
@@ -9024,7 +9094,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
                 && matches!(input.shape, MirShape::Adt { .. } | MirShape::Tuple(_))
         });
         let text = if receiver_alias && virtual_receiver {
-            nested.eval_machine(inputs)?
+            nested.eval_machine_hoisted(inputs, hoist)?
         } else if receiver_alias {
             nested
                 .aliases
@@ -9059,7 +9129,7 @@ if {overflow} {{ Option<(u64, u64)>.None }} else {{ Option<(u64, u64)>.Some(({lo
             }
             nested.eval_machine_seeded(seeded_env, declarations, None)?
         } else {
-            nested.eval_machine(inputs)?
+            nested.eval_machine_hoisted(inputs, hoist)?
         };
         if matches!(dest_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
             let target = nested
@@ -9522,7 +9592,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let text = if Some(id) == tcx.lang_items().clone_fn() {
                 format!("({}).clone()", current.text)
             } else {
-                machine.machine_call(id, args, vec![current], output)?.text
+                machine.machine_call(id, args, vec![current], output, &[])?.text
             };
             let next = machine.lower.unique_local(format!("baTransformed{index}"));
             let ty = machine.lower.ty(output)?;

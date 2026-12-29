@@ -190,7 +190,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         && inputs.iter().all(|v| v.ty.is_integral() || v.ty.ty_adt_def()
                             .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::Option)))
                     {
-                        let value = self.machine_call(id, site, inputs, dest)?;
+                        let value = self.machine_call(id, site, inputs, dest, &[])?;
                         let name = self.lower.chunk_local("baChunkLimit");
                         setup.push(format!("let {name}: {} = {}", self.lower.ty(dest)?, value.text));
                         self.value(name, dest)
@@ -249,7 +249,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 .ok_or("chunk map witness")?
                         }
                     } else {
-                        self.machine_call(method, site, vec![input], output)?
+                        self.machine_call(method, site, vec![input], output, &[])?
                     };
                     result = Some(value.text);
                     current = local;

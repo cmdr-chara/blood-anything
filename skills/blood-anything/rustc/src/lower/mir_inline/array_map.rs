@@ -94,6 +94,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             tcx.mk_args(&[inner.into()]),
             vec![receiver],
             Ty::new_option(tcx, item),
+            &[],
         )?;
         let output = self.machine_local_type(dest)?;
         let found = self.lower.unique_local("baFound".into());
