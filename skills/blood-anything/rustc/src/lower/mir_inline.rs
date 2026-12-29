@@ -3153,6 +3153,38 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
     // Render a parametric trait dispatch discovered inside dependency MIR.
     // Only the MIR machine can carry a single mutable caller place
     // through dispatch. Value-level inlining accepts shared inputs.
+    // The Item type of a parametric receiver is only usable when rustc's
+    // projection of it normalizes in the caller's environment to exactly
+    // the type the machine expects inside the Option output of next.
+    fn next_item_proven(&self, implementor_ty: Ty<'tcx>, output_ty: Ty<'tcx>) -> bool {
+        let tcx = self.tcx();
+        let Some(iterator) = tcx.lang_items().iterator_trait() else {
+            return false;
+        };
+        let Some(item_assoc) = tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+        else {
+            return false;
+        };
+        let proj = Ty::new_projection(
+            tcx,
+            ty::IsRigid::No,
+            item_assoc,
+            tcx.mk_args(&[implementor_ty.into()]),
+        );
+        let normalized = self.normalize_ty(proj);
+        if normalized.has_aliases() {
+            return false;
+        }
+        let ty::Adt(def, args) = output_ty.kind() else {
+            return false;
+        };
+        tcx.is_diagnostic_item(rustc_span::sym::Option, def.did()) && args.type_at(0) == normalized
+    }
+
     fn mir_trait_operation(
         &mut self,
         method: DefId,
@@ -3193,7 +3225,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // Item parameter of Blood's all-or-nothing Iterator witness. Such a
         // use may still fall back to an exactly resolved default body.
         if hidden_param_bound && !crate::types::associated_types(self.tcx(), owner).is_empty() {
-            return Ok(None);
+            // Iterator::next determines Item exactly: its output is
+            // Option<Item>, so the machine type of the destination pins the
+            // witness parameter — but only when rustc's own projection
+            // normalizes to that same type in this environment.
+            let next_determines_item = self.tcx().is_lang_item(method, LangItem::IteratorNext)
+                && self.next_item_proven(implementor_ty, output_ty);
+            if !next_determines_item {
+                return Ok(None);
+            }
         }
         if !self.mir_trait_bound_proven(owner, implementor_ty) {
             return Ok(None);
