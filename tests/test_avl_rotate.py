@@ -331,6 +331,54 @@ class AvlRotate(unittest.TestCase):
             "early exit in borrow region must refuse",
         )
 
+    def test_selector_materialized_once(self):
+        # The selector is materialized before extraction and the writeback
+        # reuses that binding: mutating the selector local during the loan
+        # must not redirect the restore. Structural check on generated blood.
+        port = self.translate()
+        text = (port / "port.blood").read_text()
+        i = text.find("fn avl_tree__AVLNode_T__rebalance")
+        body = text[i:i + 1800]
+        import re as re_
+        sel = re_.search(r"let (baBranchSel\d+) = side", body)
+        self.assertIsNotNone(sel, body[:600])
+        name = sel.group(1)
+        self.assertIn(f"match {name} {{ .Left => std.mem.replace", body)
+        tail = body[body.find("baBranchRepack"):]
+        self.assertIn(f"match {name} {{ .Left =>", tail)
+
+    def test_closure_capture_refuses(self):
+        source = REAL_SOURCE.read_text()
+        broken = source.replace(
+            "if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+            "let capture = || subtree.height;\n        if capture() == usize::MAX { return }\n        if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+        )
+        self.assertNotEqual(broken, source)
+        (self.crate / "src/avl_tree.rs").write_text(broken)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(
+            items["avl_tree::AVLNode::<T>::rebalance"]["todo"],
+            "closure capture of the loan must refuse",
+        )
+
+    def test_alias_of_loan_refuses(self):
+        source = REAL_SOURCE.read_text()
+        broken = source.replace(
+            "if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+            "let alias = &mut *subtree;\n        if alias.height == usize::MAX { return }\n        if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+        )
+        self.assertNotEqual(broken, source)
+        (self.crate / "src/avl_tree.rs").write_text(broken)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(
+            items["avl_tree::AVLNode::<T>::rebalance"]["todo"],
+            "secondary alias of the loan must refuse",
+        )
+
     def test_non_erased_box_assignment_refuses(self):
         # `*self.child_mut(side) = Some(Box::new(...))` stores a real box,
         # not the erased materialized local: reboxing it again would double

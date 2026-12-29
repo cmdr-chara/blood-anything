@@ -367,7 +367,7 @@ pub struct IteratorMethod {
 pub(crate) struct BranchLoan<'tcx> {
     pub block: hir::HirId,
     pub receiver: &'tcx Expr<'tcx>,
-    pub selector: &'tcx Expr<'tcx>,
+    pub selector_name: String,
     pub pairs: Vec<(String, String)>,
     pub name: String,
     pub end: usize,
@@ -10252,7 +10252,7 @@ let {pair} = {value}[{at}].clone()
                     loan_key.local_id.as_u32() + 1,
                     &loan.name.clone(),
                     loan.receiver,
-                    loan.selector,
+                    &loan.selector_name.clone(),
                     &loan.pairs.clone(),
                 )?);
             }
@@ -10269,8 +10269,21 @@ let {pair} = {value}[{at}].clone()
                         && let Some((receiver, selector, pairs)) =
                             self.branch_scoped_loan_shape(init)
                     {
+                        // The selector is materialized once before the
+                        // extraction: re-evaluating it at writeback time
+                        // could observe a mutation performed through the
+                        // loan itself and restore the rows into the wrong
+                        // child. The Rust call evaluates it exactly once at
+                        // the projection, so binding it here is identical.
+                        let sel_name = self.unique_local(format!(
+                            "baBranchSel{}",
+                            key.local_id.as_u32()
+                        ));
+                        let sel_value = self.expr(selector).map_err(|cause| {
+                            format!("branch scoped loan selector: {cause}")
+                        })?;
                         let extraction = self
-                            .branch_scoped_extraction(init, receiver, selector, &pairs)
+                            .branch_scoped_extraction(init, receiver, selector, &pairs, Some(&sel_name))
                             .map_err(|cause| format!("branch scoped loan: {cause}"))?;
                         let mut scanned = Vec::new();
                         for (later, stmt) in b.stmts.iter().enumerate().skip(statement_index + 1)
@@ -10281,8 +10294,16 @@ let {pair} = {value}[{at}].clone()
                             match stmt.kind {
                                 StmtKind::Let(inner) => {
                                     if let Some(value) = inner.init {
+                                        if self.is_alias_of(value, key) {
+                                            return Err("branch scoped loan alias".into());
+                                        }
                                         let (u, e, x) = self.scan_local_uses(key, value);
                                         uses += u;
+                                        esc |= e;
+                                        exit |= x;
+                                    }
+                                    if let Some(els) = inner.els {
+                                        let (_, e, x) = self.scan_local_block(key, els);
                                         esc |= e;
                                         exit |= x;
                                     }
@@ -10326,6 +10347,7 @@ let {pair} = {value}[{at}].clone()
                             return Err("branch scoped loan escapes".into());
                         }
                         let name = self.local_name(key);
+                        lines.push(format!("let {sel_name} = {sel_value}"));
                         lines.push(format!("let {name} = {extraction}"));
                         self.erased_boxes.insert(key);
                         self.branch_loans.insert(
@@ -10333,7 +10355,7 @@ let {pair} = {value}[{at}].clone()
                             BranchLoan {
                                 block: b.hir_id,
                                 receiver,
-                                selector,
+                                selector_name: sel_name,
                                 pairs,
                                 name,
                                 end: end_use + 1,
@@ -11522,7 +11544,7 @@ let {pair} = {value}[{at}].clone()
                 loan_key.local_id.as_u32() + 1,
                 &loan.name.clone(),
                 loan.receiver,
-                loan.selector,
+                &loan.selector_name.clone(),
                 &loan.pairs.clone(),
             )?);
         }

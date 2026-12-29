@@ -110,6 +110,37 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
     }
 
+    pub(super) fn scan_local_block(
+        &self,
+        key: hir::HirId,
+        block: &'tcx hir::Block<'tcx>,
+    ) -> (usize, bool, bool) {
+        let mut scan = UseScan {
+            check: self.check.raw,
+            key,
+            uses: 0,
+            closure_escape: false,
+            early_exit: false,
+            depth: 0,
+        };
+        intravisit::walk_block(&mut scan, block);
+        (scan.uses, scan.closure_escape, scan.early_exit)
+    }
+
+    // A binding whose initializer is exactly the loaned place — possibly
+    // behind reborrows and dereferences — is a secondary alias of the loan.
+    // Uses through it are invisible to the scan keyed on the original
+    // binding, so the shape is rejected rather than tracked.
+    pub(super) fn is_alias_of(&self, init: &Expr<'tcx>, key: hir::HirId) -> bool {
+        match init.kind {
+            E::Path(ref path) => {
+                self.check.qpath_res(path, init.hir_id) == Res::Local(key)
+            }
+            E::AddrOf(_, _, inner) | E::Unary(UnOp::Deref, inner) => self.is_alias_of(inner, key),
+            _ => false,
+        }
+    }
+
     pub(super) fn scan_local_uses(&self, key: hir::HirId, expr: &Expr<'tcx>) -> (usize, bool, bool) {
         let mut scan = UseScan {
             check: self.check.raw,
@@ -158,8 +189,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         selector: &'tcx Expr<'tcx>,
         pairs: &[(String, String)],
+        prepared_selector: Option<&str>,
     ) -> Code {
-        self.branch_take_unwrap_emission(e, receiver, selector, pairs)
+        self.branch_take_unwrap_emission(e, receiver, selector, pairs, prepared_selector)
     }
 
     // The conditional writeback packing the content back into the owner.
@@ -168,13 +200,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         hir_serial: u32,
         name: &str,
         receiver: &'tcx Expr<'tcx>,
-        selector: &'tcx Expr<'tcx>,
+        selector_name: &str,
         pairs: &[(String, String)],
     ) -> Code {
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
         let base = self.branch_receiver(receiver)?;
-        let sel = self.expr(selector)?;
+        let sel = selector_name.to_string();
         let packed = self.unique_local(format!("baBranchRepack{hir_serial}"));
         let mut arms = Vec::new();
         for (variant, field) in pairs {
@@ -231,7 +263,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return None;
         }
         let (receiver, selector, pairs) = self.branch_choice_projection(inner)?;
-        Some(self.branch_take_unwrap_emission(e, receiver, selector, &pairs))
+        Some(self.branch_take_unwrap_emission(e, receiver, selector, &pairs, None))
     }
 
     fn branch_take_unwrap_emission(
@@ -240,8 +272,12 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         selector: &'tcx Expr<'tcx>,
         pairs: &[(String, String)],
+        prepared_selector: Option<&str>,
     ) -> Code {
-        let sel = self.expr(selector)?;
+        let sel = match prepared_selector {
+            Some(prepared) => prepared.to_string(),
+            None => self.expr(selector)?,
+        };
         let node = self.check.expr_ty_adjusted(receiver).peel_refs();
         let item = self.tree_item(node)?;
         let base = self.branch_receiver(receiver)?;
