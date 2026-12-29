@@ -12130,16 +12130,26 @@ let {pair} = {value}[{at}].clone()
             }
             crate::program::LoanProjectionKind::EnumVariantIndexed(variant, index_id, _) => {
                 let payload_ty = self.ty(loan.payload)?;
-                let option = format!("Option<Vec<{payload_ty}>>");
                 let index_expr = match self.tcx.hir_node(*index_id) {
                     hir::Node::Expr(expr) => expr,
                     _ => return Err("loan index expression".into()),
                 };
                 let index = self.expr(index_expr)?;
                 let idx_local = self.unique_local(format!("baLoanIdx{}", index_id.local_id.as_u32()));
-                Ok(block(&[format!(
-                    "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
-                )]))
+                let optional = normalized_signature(self.tcx, self.key).is_ok_and(|sig| {
+                    matches!(sig.output().kind(), ty::Adt(def, _)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+                });
+                if optional {
+                    let option = format!("Option<Vec<{payload_ty}>>");
+                    Ok(block(&[format!(
+                        "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ {option}.Some([(baLoanVec[{idx_local}]).clone(), ({owner}).clone()]) }} else {{ {option}.None }} }}, _ => {option}.None }}"
+                    )]))
+                } else {
+                    Ok(block(&[format!(
+                        "match {owner} {{ .{variant} {{ field0: baLoanVec }} => {{ let {idx_local}: u64 = {index}; if {idx_local} < baLoanVec.len() {{ [(baLoanVec[{idx_local}]).clone(), ({owner}).clone()] }} else {{ assert false }} }}, _ => {{ assert false }} }}"
+                    )]))
+                }
             }
             crate::program::LoanProjectionKind::EnumVariantKeyed(_, None, ..) => {
                 let body = self.tcx.hir_body_owned_by(self.key.id.expect_local());

@@ -340,6 +340,57 @@ assert remaining == {owner}u64
 }
 '''
 
+INDEX_OR_INSERT_ORACLE = r'''
+use serde_json::{json, value::Index, Value};
+
+fn main() {
+    let mut rows = Vec::new();
+    for (mut value, input, index) in [
+        (json!([null,true,false]), "Value.Array([Value.Null, Value.Bool(true), Value.Bool(false)])", 1usize),
+        (json!([null,false]), "Value.Array([Value.Null, Value.Bool(false)])", 0),
+        (json!([[true]]), "Value.Array([Value.Array([Value.Bool(true)])])", 0),
+    ] {
+        let selected = match index.index_or_insert(&mut value) {
+            Value::Bool(true) => 3,
+            Value::Bool(false) => 2,
+            Value::Array(a) => 10 + a.len(),
+            Value::Null => 1,
+            _ => unreachable!(),
+        };
+        let owner = if let Value::Array(items) = value { items.len() } else { 7 };
+        let body = format!(r#"
+let v: Value = {input}
+let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+assert pair.len() == 2u64
+let original: u64 = match pair[1] {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
+assert original == {owner}u64
+let score: u64 = match pair[0] {{
+    .Bool {{ field0: bit }} => if bit {{ 3u64 }} else {{ 2u64 }},
+    .Array {{ field0: nested }} => 10u64 + nested.len(),
+    .Null => 1u64,
+    _ => 99u64
+}}
+assert score == {selected}u64
+"#);
+        rows.push(json!({"symbol": "usize_index_or_insert", "kind": "state", "body": body}));
+    }
+    for (input, index) in [
+        ("Value.Bool(true)", 0usize),
+        ("Value.Array([Value.Bool(false)])", 1usize),
+        ("Value.Array([])", usize::MAX),
+    ] {
+        let body = format!(r#"
+let v: Value = {input}
+let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+let _: u64 = pair.len()
+"#);
+        rows.push(json!({"symbol": "usize_index_or_insert", "kind": "panic", "body": body}));
+    }
+    println!("{}", serde_json::to_string(&rows).unwrap());
+}
+'''
+
+
 @unittest.skipUnless((JSON / "Cargo.toml").is_file() and shutil.which("blood"),
                      "requires pinned serde_json and native Blood")
 class JsonNumberCoverage(unittest.TestCase):
@@ -419,6 +470,18 @@ class JsonNumberCoverage(unittest.TestCase):
         body = report["bodies"][symbol]
         self.assertEqual(len(body["comparisons"]), 7)
         self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+
+    def test_index_or_insert_required_loan(self):
+        symbol = "usize_index_or_insert"
+        with tempfile.TemporaryDirectory() as tmp:
+            rows, report = self.coverage(Path(tmp), INDEX_OR_INSERT_ORACLE, symbol)
+        self.assertEqual(len(rows), 6)
+        body = report["bodies"][symbol]
+        self.assertEqual(len(body["comparisons"]), 6)
+        self.assertEqual(set(body["reached_by"]), set(body["comparisons"]))
+        kinds = [comparison["kind"] for comparison in body["comparisons"].values()]
+        self.assertEqual(kinds.count("panic"), 3)
+        self.assertEqual(kinds.count("state"), 3)
 
     def test_unicode_escape_coverage(self):
         symbol = "read__StrRead__a__decode_hex_escape"

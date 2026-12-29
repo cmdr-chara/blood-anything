@@ -9,6 +9,7 @@ use hir::{
     def_id::DefId,
 };
 use rustc_abi::Size;
+use rustc_middle::ty::adjustment::Adjust;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
@@ -3449,7 +3450,7 @@ fn loan_projection<'tcx>(
         });
     }
     let tail = direct_tail(body.value)?;
-    if !optional {
+    if !optional && !matches!(tail.kind, hir::ExprKind::Match(..)) {
         if let Some((base, field)) = optional_loan_field(types, check, tail, payload)
             && loan_path_local(check, base) == Some(root)
             && check.expr_ty(base).peel_refs() == owner
@@ -3504,7 +3505,10 @@ fn loan_projection<'tcx>(
         if arm.guard.is_some() {
             return None;
         }
-        if matches!(arm.pat.kind, PatKind::Wild) && loan_option_none(tcx, check, arm.body) {
+        if matches!(arm.pat.kind, PatKind::Wild)
+            && (loan_option_none(tcx, check, arm.body)
+                || (!optional && never_diverging(check, arm.body)))
+        {
             none = true;
         } else if let Some((name, _)) = loan_some_binding(tcx, check, arm) {
             if none {
@@ -3551,6 +3555,62 @@ fn loan_projection<'tcx>(
     })
 }
 
+fn never_diverging<'tcx>(check: &TypeckResults<'tcx>, expr: &hir::Expr<'tcx>) -> bool {
+    check.expr_ty(expr).is_never()
+        || check
+            .expr_adjustments(expr)
+            .iter()
+            .any(|adjustment| matches!(adjustment.kind, Adjust::NeverToAny))
+        || match expr.kind {
+            hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => {
+                never_diverging(check, inner)
+            }
+            hir::ExprKind::Block(block, _) => {
+                block.stmts.is_empty()
+                    && block.expr.is_some_and(|tail| never_diverging(check, tail))
+            }
+            _ => false,
+        }
+}
+
+fn inert_index_loan_expr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &hir::Expr<'tcx>,
+) -> bool {
+    use hir::ExprKind as E;
+    match expr.kind {
+        E::Lit(_) | E::Path(_) => true,
+        E::Field(base, _) => inert_index_loan_expr(tcx, check, base),
+        E::MethodCall(segment, receiver, [], _) if segment.ident.name.as_str() == "len" => {
+            let receiver_ty = check.expr_ty(receiver).peel_refs();
+            let std_sequence = matches!(receiver_ty.kind(), ty::Slice(..))
+                || matches!(receiver_ty.kind(), ty::Adt(def, _)
+                    if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
+            std_sequence
+                && check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| tcx.trait_of_assoc(id).is_none())
+                && inert_index_loan_expr(tcx, check, receiver)
+        }
+        E::DropTemps(inner) | E::Use(inner, _) => inert_index_loan_expr(tcx, check, inner),
+        _ => false,
+    }
+}
+
+fn inert_index_loan_prelude<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    block: &hir::Block<'tcx>,
+) -> bool {
+    block.stmts.iter().all(|statement| match statement.kind {
+        hir::StmtKind::Let(local) => {
+            local.init.is_some_and(|init| inert_index_loan_expr(tcx, check, init))
+        }
+        _ => false,
+    })
+}
+
 // Both indexed projections return the selected value and a snapshot of the
 // original enum. The caller can then update just the borrowed element.
 fn loan_indexed_variant_binding<'tcx>(
@@ -3587,6 +3647,32 @@ fn loan_indexed_variant_binding<'tcx>(
     let mut body = arm.body;
     while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
         body = inner;
+    }
+    if let hir::ExprKind::Block(block, _) = body.kind {
+        if !inert_index_loan_prelude(tcx, check, block) {
+            return None;
+        }
+        body = block.expr?;
+        while let hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) = body.kind {
+            body = inner;
+        }
+    }
+    if let hir::ExprKind::MethodCall(segment, lookup, [fallback], _) = body.kind
+        && segment.ident.name.as_str() == "unwrap_or_else"
+    {
+        if !check
+            .type_dependent_def_id(body.hir_id)
+            .is_some_and(|method| types.is_option_method(method))
+        {
+            return None;
+        }
+        let hir::ExprKind::Closure(closure) = fallback.kind else {
+            return None;
+        };
+        if !never_diverging(check, tcx.hir_body(closure.body).value) {
+            return None;
+        }
+        body = lookup;
     }
     let hir::ExprKind::MethodCall(_, receiver, [index], _) = body.kind else {
         return None;

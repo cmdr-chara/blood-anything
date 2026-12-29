@@ -228,6 +228,49 @@ pub fn custom(v: &mut Val, i: Idx) -> Option<&mut Val> {
 pub fn probe(x: u32) -> u32 { x }
 """, "custom"))
 
+    def test_required_indexed_loan_and_effectful_preludes(self):
+        self.source.write_text("""
+pub enum Val { Arr(Vec<Val>), N(u32) }
+
+pub fn arr_index_or_insert(v: &mut Val, i: usize) -> &mut Val {
+    match v {
+        Val::Arr(vec) => {
+            let len = vec.len();
+            vec.get_mut(i).unwrap_or_else(|| panic!("missing {} of {}", i, len))
+        }
+        _ => panic!("wrong variant"),
+    }
+}
+
+pub fn effectful(v: &mut Val, i: usize) -> &mut Val {
+    match v {
+        Val::Arr(vec) => {
+            vec.push(Val::N(0));
+            vec.get_mut(i).unwrap_or_else(|| panic!("missing"))
+        }
+        _ => panic!("wrong variant"),
+    }
+}
+
+pub fn effectful_wildcard(v: &mut Val, i: usize) -> &mut Val {
+    match v {
+        Val::Arr(vec) => vec.get_mut(i).unwrap_or_else(|| panic!("missing")),
+        _ => {
+            *v = Val::N(0);
+            panic!("wrong variant")
+        }
+    }
+}
+
+pub fn probe(x: u32) -> u32 { x }
+""")
+        subprocess.run([*CLI, self.source, self.port], check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertIsNone(todos["arr_index_or_insert"])
+        self.assertEqual(todos["effectful"], "mutable loan projection")
+        self.assertEqual(todos["effectful_wildcard"], "mutable loan projection")
+
     def test_caller_cannot_repeat_computed_index_or_inspect_storage(self):
         self.source.write_text("""
 pub enum Val { Arr(Vec<Val>), N(u32) }
