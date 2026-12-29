@@ -1039,6 +1039,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         shape: MirShape::Closure(id, closure_args, captures),
                     });
                 }
+                // A reborrowed closure forwarded into a nested call: the
+                // reborrow local is second-class, its only uses are
+                // invocation and forwarding, so the chain resolves to the
+                // closure identity itself and the nested frame invokes the
+                // same body — exactly the reborrow semantics, since a
+                // reborrowed FnMut IS the same callable state.
+                if place.projection.is_empty()
+                    && self.closure_refs.borrow().contains_key(&place.local)
+                    && let Some((id, closure_args, captures)) = self.closure_operand(operand)
+                {
+                    return Ok(MirValue {
+                        text: String::new(),
+                        ty: self.place_ty_of(operand),
+                        shape: MirShape::Closure(id, closure_args, captures),
+                    });
+                }
                 let value = self.eval_place(*place, env)?;
                 // Machine variables outlive a MIR move: a block can run again,
                 // so a moved non-Copy value must be duplicated.
@@ -5516,6 +5532,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 env.insert(local, input);
                 continue;
             }
+            if let MirShape::Closure(id, closure_args, captures) = &input.shape {
+                // A closure carried through a reborrow crosses the machine
+                // boundary as the same virtual callable — even when its
+                // type is the mutable reference the reborrow produced.
+                let entry = (*id, *closure_args, captures.clone());
+                self.closures.borrow_mut().insert(local, entry);
+                continue;
+            }
             if matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 // A borrow of a decomposed virtual adapter arrives empty of
                 // text but carrying the referent's structural shape: the
@@ -6262,6 +6286,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 {
                                     // FnMut borrows the same cursor that previous next()
                                     // calls advanced. Preserve its stable place, not a copy.
+                                    captures.push(value);
+                                    continue;
+                                }
+                                // A capture that is itself a reborrowed closure
+                                // is second-class exactly like the closure it
+                                // resolves to: the wrapper only ever invokes it,
+                                // so the virtual shape crosses into the capture
+                                // vector unmaterialized — there is no machine
+                                // slot a mutable borrow could zero-initialise.
+                                if matches!(value.shape, MirShape::Closure(..))
+                                    && value.text.is_empty()
+                                {
                                     captures.push(value);
                                     continue;
                                 }
@@ -9974,10 +10010,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
         {
-            return Ok(None);
+                        return Ok(None);
         }
         if args.len() != self.tcx.generics_of(id).count() {
-            return Ok(None);
+                        return Ok(None);
         }
         let recovered_inputs: Vec<(Ty<'tcx>, Option<(Ty<'tcx>, Ty<'tcx>)>)> = hir_args
             .iter()
@@ -10052,7 +10088,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if unsafe_read && !super::range_reader::shared_range_reader(
             &self.program.types, self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e),
         ) {
-            return Ok(None);
+                        return Ok(None);
         }
         let mutable_input_count = input_types
             .iter()
@@ -10069,7 +10105,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .and_then(|item| item.trait_item_def_id())
                 .is_some_and(|method| self.tcx.is_lang_item(method, LangItem::IteratorNext));
             if !iterator_item || !self.program.types.snapshot_borrowed_output(output) {
-                return Ok(None);
+                                return Ok(None);
             }
         }
         // Keep shared local references connected to their original binding.
@@ -10121,10 +10157,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
         {
-            return Ok(None);
+                        return Ok(None);
         }
         if body.arg_count != hir_args.len() {
-            return Ok(None);
+                        return Ok(None);
         }
         let mut closure_inputs = Vec::new();
         for (index, arg) in hir_args.iter().enumerate() {
@@ -10133,13 +10169,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let ty::Closure(_, args) = input_types[index].kind()
                 && !args.as_closure().upvar_tys().is_empty()
             {
-                return Ok(None);
+                                return Ok(None);
             }
             if let Some((_, setup)) = &input
                 && !setup.is_empty()
                 && !Self::borrowed_closure_arg(body, mir::Local::from_usize(index + 1))
             {
-                return Ok(None);
+                                return Ok(None);
             }
             closure_inputs.push(input);
         }
@@ -10151,7 +10187,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let mut setup = Vec::new();
             let Some(place) = self.exclusive_place(hir_args[index], &mut setup)? else {
-                return Ok(None);
+                                return Ok(None);
             };
             mutable_targets[index] = Some((place, setup));
         }
@@ -10232,7 +10268,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let result = match structured_result {
                 Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
-                    return Ok(None);
+                                        return Ok(None);
                 }
                 Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
@@ -10275,12 +10311,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if MirInline::shape_has_address(&result.shape)
             || MirInline::shape_has_erased_dyn(&result.shape)
         {
-            return Ok(None);
+                        return Ok(None);
         }
         let output = self.check.expr_ty(e);
         let result = if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind() {
             if !self.program.types.snapshot_ref(output) {
-                return Ok(None);
+                                return Ok(None);
             }
             MirValue {
                 text: format!("({}).clone()", result.text),
