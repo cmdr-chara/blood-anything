@@ -22,6 +22,13 @@ pub fn duplicate<T: Copy>(x: T) -> T {
 pub fn duplicate_clone<T: Clone>(x: T) -> T {
     x.clone()
 }
+
+// The input moves in and is cloned exactly once inside: any implicit
+// duplication of the moved value would apply the custom clone twice.
+pub fn pair_clone<T: Clone>(x: T) -> (T, T) {
+    let y = x.clone();
+    (x, y)
+}
 """
 
 APP_LIB = """
@@ -56,6 +63,17 @@ impl Clone for Cp {
 pub fn gen_dup_cp(x: u64) -> u64 {
     let r = gen_dup(Cp(x % 50));
     r.0
+}
+
+pub struct Nc(pub u64);
+impl Clone for Nc {
+    fn clone(&self) -> Self { Nc(self.0 + 1) }
+}
+
+// Exactly one custom clone runs: a = original, b = clone — 2x+1.
+pub fn pair_nc(x: u64) -> u64 {
+    let (a, b) = dep::pair_clone(Nc(x % 50));
+    a.0 + b.0
 }
 
 pub struct Dropped(pub u64);
@@ -148,6 +166,9 @@ class CrossCrateInstantiation(unittest.TestCase):
                 "    assert entry_two(42u32) == 42u32\n"
                 "    assert gen_dup_cp(0u64) == 1u64\n"
                 "    assert gen_dup_cp(42u64) == 43u64\n"
+                "    assert pair_nc(0u64) == 1u64\n"
+                "    assert pair_nc(10u64) == 21u64\n"
+                "    assert pair_nc(42u64) == 85u64\n"
                 "}\n")
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", Path(temporary) / "db"],
