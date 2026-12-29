@@ -545,6 +545,37 @@ test "consume once" {
 }
 """
 
+CHANNEL_SOURCE = r"""
+#[derive(Copy, Clone)]
+pub struct Pixel { channels: [u8; 2], alpha: u8 }
+pub fn visit<F: FnMut(usize, u8)>(mut f: F, n: usize) {
+    for i in 0..n { f(i, i as u8 + 2); }
+}
+pub fn write(buf: &mut [Pixel], n: usize) {
+    visit(|i, v| buf[i].channels[1] = v, n);
+    visit(|i, v| buf[i].alpha = v, n);
+}
+pub fn forward(buf: &mut [Pixel], n: usize) { write(buf, n) }
+pub fn indirect(buf: &mut [Pixel], n: usize) { forward(buf, n) }
+pub fn side_effect(buf: &mut [u8], n: usize) {
+    let mut pos = 0;
+    visit(|_, v| buf[{ pos += 1; pos }] = v, n);
+}
+pub fn moved(buf: &mut [u8], n: usize) {
+    visit(move |i, v| buf[i] = v, n);
+}
+"""
+
+CHANNEL_ORACLE = r"""
+fn main() {
+    for n in 0..=3 {
+        let mut buf = [Pixel { channels: [19, 20], alpha: 21 }; 3];
+        indirect(&mut buf, n);
+        for p in buf { println!("{} {} {}", p.channels[0], p.channels[1], p.alpha); }
+    }
+}
+"""
+
 SLICE_SOURCE = r"""
 pub fn repeat<F: FnMut(&mut [u8]) -> Result<(), u8>>(
     buf: &mut [u8], mut apply: F,
@@ -1299,6 +1330,25 @@ class FieldCallbacks(unittest.TestCase):
         self.compare(
             FALLIBLE_SOURCE, FALLIBLE_ORACLE, FALLIBLE_NATIVE, {"bad"}, ("via",), 5,
         )
+
+    def test_callback_writes_to_captured_slice_fields(self):
+        def native(oracle):
+            lines = oracle.splitlines()
+            self.assertEqual(len(lines), 12)
+            checks = []
+            for n in range(4):
+                for name in ("write", "forward", "indirect"):
+                    checks.append(f'test "channel {name} {n}" {{')
+                    checks.append("let buf: [Pixel; 3] = [Pixel { channels: [19, 20], alpha: 21 }; 3]")
+                    checks.append(f"{name}(mut buf, {n})")
+                    for i, line in enumerate(lines[n * 3:n * 3 + 3]):
+                        a, b, c = map(int, line.split())
+                        checks.append(f"assert buf[{i}].channels[0] == {a} && buf[{i}].channels[1] == {b}")
+                        checks.append(f"assert buf[{i}].alpha == {c}")
+                    checks.append("}")
+            return "\n".join(checks)
+
+        self.compare(CHANNEL_SOURCE, CHANNEL_ORACLE, native, {"side_effect", "moved"}, (), 12)
 
     def test_fallible_callback_reborrows_the_same_slice(self):
         def native(oracle):

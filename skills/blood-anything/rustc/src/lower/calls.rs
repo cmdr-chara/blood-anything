@@ -2967,6 +2967,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.closure_literal_body(expr, body, Some(&[true, true]), ClosureForm::TupleFold)
     }
 
+    // A callback can write through a captured slice parameter without
+    // copying its storage. Allow only builtin projections and a scalar
+    // supplied by the callback, so no reference can escape the assignment.
+    fn slice_store_capture(
+        &self,
+        capture: &ty::CapturedPlace<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+    ) -> bool {
+        let key = capture.get_root_variable();
+        if !matches!(capture.info.capture_kind,
+            ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable | ty::BorrowKind::UniqueImmutable))
+            || !matches!(capture.place.base_ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+            || !self.id.is_local()
+            || !self.tcx.hir_body_owned_by(self.id.expect_local()).params.iter()
+                .any(|arg| matches!(arg.pat.kind, PatKind::Binding(_, id, _, None) if id == key))
+        {
+            return false;
+        }
+        let E::Assign(mut place, value, _) = body.value.kind else {
+            return false;
+        };
+        let parameter = |expr: &Expr<'tcx>| {
+            self.expr_local(expr).is_some_and(|id| body.params.iter().any(|arg| {
+                matches!(arg.pat.kind, PatKind::Binding(hir::BindingMode::NONE, param, _, None) if param == id)
+            }))
+        };
+        if !parameter(value) || !self.check.expr_ty(value).is_primitive()
+            || !self.check.expr_adjustments(value).is_empty()
+        {
+            return false;
+        }
+        loop {
+            match place.kind {
+                E::Field(base, _) if self.check.expr_adjustments(base).is_empty() => place = base,
+                E::Index(base, index, _)
+                    if self.check.expr_ty(index) == self.tcx.types.usize
+                        && (parameter(index) || matches!(index.kind, E::Lit(_))) =>
+                {
+                    if self.expr_local(base) == Some(key) {
+                        return self.check.expr_ty(base) == self.check.instantiate(capture.place.base_ty);
+                    }
+                    if !matches!(self.check.expr_ty(base).kind(), ty::Array(..)) {
+                        return false;
+                    }
+                    place = base;
+                }
+                _ => return false,
+            }
+        }
+    }
+
     fn closure_literal_shape(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>, bare: bool) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
@@ -2998,6 +3050,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{{ () -> {} => ({value}).clone() }}", self.ty(ty)?));
         }
         for capture in self.tcx.closure_captures(closure.def_id) {
+            if self.slice_store_capture(capture, body) {
+                continue;
+            }
             if !capture.place.projections.is_empty() {
                 return Err("unsupported closure capture".into());
             }
