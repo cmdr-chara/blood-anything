@@ -1,0 +1,47 @@
+warning: unused variable: `iterator`
+    --> src/lower/mir_inline.rs:3535:18
+     |
+3535 |         let Some(iterator) = tcx.lang_items().iterator_trait() else {
+     |                  ^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_iterator`
+     |
+     = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused variable: `structured_error`
+     --> src/lower/mir_inline.rs:10847:21
+      |
+10847 |                 Err(structured_error) => {
+      |                     ^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_structured_error`
+
+warning: unused variable: `cause`
+     --> src/lower/mir_inline.rs:10886:29
+      |
+10886 |                         Err(cause) => {
+      |                             ^^^^^ help: if this is intentional, prefix it with an underscore: `_cause`
+
+warning: unused variable: `args`
+     --> src/lower.rs:16913:40
+      |
+16913 |             E::MethodCall(_, receiver, args, _) if self.is_key(receiver) => {
+      |                                        ^^^^ help: if this is intentional, prefix it with an underscore: `_args`
+
+warning: method `resolved_default_instance` is never used
+   --> src/lower/calls.rs:809:19
+    |
+106 | impl<'tcx> Lower<'_, 'tcx> {
+    | -------------------------- method in this implementation
+...
+809 |     pub(super) fn resolved_default_instance(
+    |                   ^^^^^^^^^^^^^^^^^^^^^^^^^
+    |
+    = note: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+warning: `package.homepage` is redundant with `package.repository`
+  --> Cargo.toml:23:12
+   |
+22 | repository = "https://github.com/image-rs/image"
+   |              -----------------------------------
+23 | homepage = "https://github.com/image-rs/image"
+   |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   |
+   = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`

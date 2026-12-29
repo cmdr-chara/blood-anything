@@ -1,0 +1,4704 @@
+{
+  "diagnostics": [
+    "builders::Builder: external type regex_automata::meta::Config: external type regex_automata::util::prefilter::Prefilter: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+    "builders::string::RegexBuilder: unsupported item builders::Builder",
+    "builders::string::RegexSetBuilder: unsupported item builders::Builder",
+    "builders::bytes::RegexBuilder: unsupported item builders::Builder",
+    "builders::bytes::RegexSetBuilder: unsupported item builders::Builder",
+    "regex::bytes::Regex: external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+    "regex::bytes::Matches: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regex::bytes::CaptureMatches: external type regex_automata::meta::CapturesMatches: borrowed field Ext_regex_automata__meta__CapturesMatches.re",
+    "regex::bytes::Split: external type regex_automata::meta::Split: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regex::bytes::SplitN: external type regex_automata::meta::SplitN: external type regex_automata::meta::Split: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regex::string::Regex: external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+    "regex::string::Matches: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regex::string::CaptureMatches: external type regex_automata::meta::CapturesMatches: borrowed field Ext_regex_automata__meta__CapturesMatches.re",
+    "regex::string::Split: external type regex_automata::meta::Split: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regex::string::SplitN: external type regex_automata::meta::SplitN: external type regex_automata::meta::Split: external type regex_automata::meta::FindMatches: borrowed field Ext_regex_automata__meta__FindMatches.re",
+    "regexset::bytes::RegexSet: external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+    "regexset::string::RegexSet: external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc"
+  ],
+  "functions": [
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:51:5: 51:28",
+      "mut_params": [],
+      "name": "builders__Builder_default",
+      "needs": [],
+      "rust": "<builders::Builder as core::default::Default>::default",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_default"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:60:5: 63:35",
+      "mut_params": [],
+      "name": "builders__Builder_new",
+      "needs": [],
+      "rust": "builders::Builder::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:70:5: 70:62",
+      "mut_params": [],
+      "name": "builders__Builder_build_one_string",
+      "needs": [],
+      "rust": "builders::Builder::build_one_string",
+      "todo": "external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:87:5: 87:68",
+      "mut_params": [],
+      "name": "builders__Builder_build_one_bytes",
+      "needs": [],
+      "rust": "builders::Builder::build_one_bytes",
+      "todo": "external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:104:5: 104:66",
+      "mut_params": [],
+      "name": "builders__Builder_build_many_string",
+      "needs": [],
+      "rust": "builders::Builder::build_many_string",
+      "todo": "external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:121:5: 121:72",
+      "mut_params": [],
+      "name": "builders__Builder_build_many_bytes",
+      "needs": [],
+      "rust": "builders::Builder::build_many_bytes",
+      "todo": "external type regex_automata::meta::Regex: external type alloc::sync::Arc: custom Drop for Ext_alloc__sync__Arc",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:138:5: 138:62",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_case_insensitive",
+      "needs": [],
+      "rust": "builders::Builder::case_insensitive",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:143:5: 143:56",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_multi_line",
+      "needs": [],
+      "rust": "builders::Builder::multi_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:148:5: 148:66",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_dot_matches_new_line",
+      "needs": [],
+      "rust": "builders::Builder::dot_matches_new_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:153:5: 153:50",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_crlf",
+      "needs": [],
+      "rust": "builders::Builder::crlf",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:158:5: 158:60",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_line_terminator",
+      "needs": [],
+      "rust": "builders::Builder::line_terminator",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:164:5: 164:56",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_swap_greed",
+      "needs": [],
+      "rust": "builders::Builder::swap_greed",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:169:5: 169:63",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_ignore_whitespace",
+      "needs": [],
+      "rust": "builders::Builder::ignore_whitespace",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:174:5: 174:53",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_unicode",
+      "needs": [],
+      "rust": "builders::Builder::unicode",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:179:5: 179:51",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_octal",
+      "needs": [],
+      "rust": "builders::Builder::octal",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:184:5: 184:59",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_size_limit",
+      "needs": [],
+      "rust": "builders::Builder::size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:189:5: 189:63",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_dfa_size_limit",
+      "needs": [],
+      "rust": "builders::Builder::dfa_size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:194:5: 194:57",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__Builder_nest_limit",
+      "needs": [],
+      "rust": "builders::Builder::nest_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new____str__1___str"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:223:9: 223:50",
+      "mut_params": [],
+      "name": "builders__string__RegexBuilder_new",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:232:9: 232:52",
+      "mut_params": [],
+      "name": "builders__string__RegexBuilder_build",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::build",
+      "todo": "blocked by builders__Builder_build_one_string",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_unicode"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:293:9: 293:66",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_unicode",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::unicode",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_case_insensitive"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:322:9: 322:75",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_case_insensitive",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::case_insensitive",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_multi_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:361:9: 361:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_multi_line",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::multi_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dot_matches_new_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:392:9: 395:31",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_dot_matches_new_line",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::dot_matches_new_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_crlf"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:450:9: 450:63",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_crlf",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::crlf",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_line_terminator"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:521:9: 521:73",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_line_terminator",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::line_terminator",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_swap_greed"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:548:9: 548:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_swap_greed",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::swap_greed",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_ignore_whitespace"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:616:9: 616:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_ignore_whitespace",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::ignore_whitespace",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_octal"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:651:9: 651:64",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_octal",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::octal",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:690:9: 690:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_size_limit",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dfa_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:733:9: 733:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_dfa_size_limit",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::dfa_size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_nest_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:774:9: 774:70",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexBuilder_nest_limit",
+      "needs": [],
+      "rust": "builders::string::RegexBuilder::nest_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:798:9: 801:27",
+      "mut_params": [],
+      "name": "builders__string__RegexSetBuilder_new",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:811:9: 811:55",
+      "mut_params": [],
+      "name": "builders__string__RegexSetBuilder_build",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::build",
+      "todo": "blocked by builders__Builder_build_many_string",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_unicode"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:872:9: 872:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_unicode",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::unicode",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_case_insensitive"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:901:9: 901:78",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_case_insensitive",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::case_insensitive",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_multi_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:940:9: 940:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_multi_line",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::multi_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dot_matches_new_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:971:9: 974:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_dot_matches_new_line",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::dot_matches_new_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_crlf"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1027:9: 1027:66",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_crlf",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::crlf",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_line_terminator"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1108:9: 1108:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_line_terminator",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::line_terminator",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_swap_greed"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1129:9: 1129:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_swap_greed",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::swap_greed",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_ignore_whitespace"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1181:9: 1184:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_ignore_whitespace",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::ignore_whitespace",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_octal"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1219:9: 1219:67",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_octal",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::octal",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1263:9: 1263:75",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_size_limit",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dfa_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1306:9: 1309:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_dfa_size_limit",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::dfa_size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_nest_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1350:9: 1350:73",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__string__RegexSetBuilder_nest_limit",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::nest_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new____str__1___str"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1383:9: 1383:50",
+      "mut_params": [],
+      "name": "builders__bytes__RegexBuilder_new",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:1392:9: 1392:52",
+      "mut_params": [],
+      "name": "builders__bytes__RegexBuilder_build",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::build",
+      "todo": "blocked by builders__Builder_build_one_bytes",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_unicode"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1463:9: 1463:66",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_unicode",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::unicode",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_case_insensitive"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1492:9: 1492:75",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_case_insensitive",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::case_insensitive",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_multi_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1531:9: 1531:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_multi_line",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::multi_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dot_matches_new_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1562:9: 1565:31",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_dot_matches_new_line",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::dot_matches_new_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_crlf"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1620:9: 1620:63",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_crlf",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::crlf",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_line_terminator"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1694:9: 1694:73",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_line_terminator",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::line_terminator",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_swap_greed"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1721:9: 1721:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_swap_greed",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::swap_greed",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_ignore_whitespace"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1795:9: 1795:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_ignore_whitespace",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::ignore_whitespace",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_octal"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1830:9: 1830:64",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_octal",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::octal",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1869:9: 1869:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_size_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dfa_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1912:9: 1912:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_dfa_size_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::dfa_size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_nest_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1953:9: 1953:70",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexBuilder_nest_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexBuilder::nest_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:1977:9: 1980:27",
+      "mut_params": [],
+      "name": "builders__bytes__RegexSetBuilder_new",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/builders.rs:1990:9: 1990:55",
+      "mut_params": [],
+      "name": "builders__bytes__RegexSetBuilder_build",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::build",
+      "todo": "blocked by builders__Builder_build_many_bytes",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_unicode"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2063:9: 2063:69",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_unicode",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::unicode",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_case_insensitive"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2092:9: 2092:78",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_case_insensitive",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::case_insensitive",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_multi_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2131:9: 2131:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_multi_line",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::multi_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dot_matches_new_line"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2162:9: 2165:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_dot_matches_new_line",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::dot_matches_new_line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_crlf"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2218:9: 2218:66",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_crlf",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::crlf",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_line_terminator"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2292:9: 2292:76",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_line_terminator",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::line_terminator",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_swap_greed"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2313:9: 2313:72",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_swap_greed",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::swap_greed",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_ignore_whitespace"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2365:9: 2368:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_ignore_whitespace",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::ignore_whitespace",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_octal"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2403:9: 2403:67",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_octal",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::octal",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2447:9: 2447:75",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_size_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_dfa_size_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2490:9: 2493:34",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_dfa_size_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::dfa_size_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_nest_limit"
+      ],
+      "fails": [],
+      "location": "src/builders.rs:2534:9: 2534:73",
+      "mut_params": [
+        0
+      ],
+      "name": "builders__bytes__RegexSetBuilder_nest_limit",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::nest_limit",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/error.rs:35:5: 35:72",
+      "mut_params": [],
+      "name": "error__Error_from_meta_build_error",
+      "needs": [],
+      "rust": "error::Error::from_meta_build_error",
+      "todo": "method alloc::string::ToString::to_string",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/error.rs:60:5: 60:34",
+      "mut_params": [],
+      "name": "error__Error_description",
+      "needs": [],
+      "rust": "<error::Error as core::error::Error>::description",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/error.rs:69:5: 69:73",
+      "mut_params": [],
+      "name": "error__Error_fmt",
+      "needs": [],
+      "rust": "<error::Error as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/error.rs:85:5: 85:73",
+      "mut_params": [],
+      "name": "error__Error_fmt_debug",
+      "needs": [],
+      "rust": "<error::Error as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "imp"
+      ],
+      "fails": [],
+      "location": "src/find_byte.rs:5:1: 5:70",
+      "mut_params": [],
+      "name": "find_byte",
+      "needs": [],
+      "rust": "find_byte::find_byte",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/find_byte.rs:12:5: 12:57",
+      "mut_params": [],
+      "name": "imp",
+      "needs": [],
+      "rust": "find_byte::find_byte::imp",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:159:5: 159:73",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_fmt",
+      "needs": [],
+      "rust": "<regex::bytes::Regex as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:166:5: 166:73",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::Regex as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/bytes.rs:175:5: 175:49",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_from_str",
+      "needs": [],
+      "rust": "<regex::bytes::Regex as core::str::FromStr>::from_str",
+      "todo": "blocked by regex__bytes__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/bytes.rs:184:5: 184:49",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_try_from",
+      "needs": [],
+      "rust": "<regex::bytes::Regex as core::convert::TryFrom<&str>>::try_from",
+      "todo": "blocked by regex__bytes__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/bytes.rs:193:5: 193:51",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_try_from_2",
+      "needs": [],
+      "rust": "<regex::bytes::Regex as core::convert::TryFrom<alloc::string::String>>::try_from",
+      "todo": "blocked by regex__bytes__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__bytes__RegexBuilder_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/bytes.rs:231:5: 231:49",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_new",
+      "needs": [],
+      "rust": "regex::bytes::Regex::new",
+      "todo": "blocked by builders__bytes__RegexBuilder_build",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_is_match_at"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:255:5: 255:52",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_is_match",
+      "needs": [],
+      "rust": "regex::bytes::Regex::is_match",
+      "todo": "blocked by regex__bytes__Regex_is_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_find_at"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:283:5: 283:68",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_find",
+      "needs": [],
+      "rust": "regex::bytes::Regex::find",
+      "todo": "blocked by regex__bytes__Regex_find_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:315:5: 315:78",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_find_iter",
+      "needs": [],
+      "rust": "regex::bytes::Regex::find_iter",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_captures_at"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:406:5: 406:75",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_captures",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures",
+      "todo": "blocked by regex__bytes__Regex_captures_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:473:5: 476:32",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_captures_iter",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures_iter",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:615:5: 615:72",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_split",
+      "needs": [],
+      "rust": "regex::bytes::Regex::split",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:690:5: 694:24",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_splitn",
+      "needs": [],
+      "rust": "regex::bytes::Regex::splitn",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_replacen"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:808:5: 812:23",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_replace",
+      "needs": [],
+      "rust": "regex::bytes::Regex::replace",
+      "todo": "blocked by regex__bytes__Regex_replacen",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_replacen"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:908:5: 912:23",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_replace_all",
+      "needs": [],
+      "rust": "regex::bytes::Regex::replace_all",
+      "todo": "blocked by regex__bytes__Regex_replacen",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:973:5: 978:23",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_replacen",
+      "needs": [],
+      "rust": "regex::bytes::Regex::replacen",
+      "todo": "iterator source regex::bytes::Matches<'_, '_>",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_shortest_match_at"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1064:5: 1064:67",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_shortest_match",
+      "needs": [],
+      "rust": "regex::bytes::Regex::shortest_match",
+      "todo": "blocked by regex__bytes__Regex_shortest_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1099:5: 1103:23",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_shortest_match_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::shortest_match_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1137:5: 1137:69",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_is_match_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::is_match_at",
+      "todo": "method regex_automata::meta::Regex::is_match",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1169:5: 1173:27",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_find_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::find_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1206:5: 1210:30",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_captures_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_captures_read_at"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1251:5: 1255:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__bytes__Regex_captures_read",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures_read",
+      "todo": "blocked by regex__bytes__Regex_captures_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1288:5: 1293:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__bytes__Regex_captures_read_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures_read_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1306:5: 1311:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__bytes__Regex_read_captures_at",
+      "needs": [],
+      "rust": "regex::bytes::Regex::read_captures_at",
+      "todo": "blocked by regex__bytes__Regex_captures_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1329:5: 1329:33",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_as_str",
+      "needs": [],
+      "rust": "regex::bytes::Regex::as_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1379:5: 1379:52",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_capture_names",
+      "needs": [],
+      "rust": "regex::bytes::Regex::capture_names",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1410:5: 1410:40",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_captures_len",
+      "needs": [],
+      "rust": "regex::bytes::Regex::captures_len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1450:5: 1450:55",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_static_captures_len",
+      "needs": [],
+      "rust": "regex::bytes::Regex::static_captures_len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1472:5: 1472:56",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_capture_locations",
+      "needs": [],
+      "rust": "regex::bytes::Regex::capture_locations",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Regex_capture_locations"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1482:5: 1482:48",
+      "mut_params": [],
+      "name": "regex__bytes__Regex_locations",
+      "needs": [],
+      "rust": "regex::bytes::Regex::locations",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1553:5: 1553:33",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__start",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::start",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1568:5: 1568:31",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__end",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::end",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1579:5: 1579:35",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__is_empty",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::is_empty",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1585:5: 1585:31",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__len",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1592:5: 1592:51",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__range",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::range",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1598:5: 1598:39",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__as_bytes",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::as_bytes",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1604:5: 1604:70",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__new",
+      "needs": [],
+      "rust": "regex::bytes::Match::<'h>::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__as_bytes"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1610:5: 1610:69",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::Match<'h> as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__as_bytes"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1623:5: 1623:38",
+      "mut_params": [],
+      "name": "__h__u8__from",
+      "needs": [],
+      "rust": "regex::bytes::<impl core::convert::From<regex::bytes::Match<'h>> for &'h [u8]>::from",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__range"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1629:5: 1629:53",
+      "mut_params": [],
+      "name": "core__ops__Range_usize__from",
+      "needs": [],
+      "rust": "regex::bytes::<impl core::convert::From<regex::bytes::Match<'h>> for core::ops::Range<usize>>::from",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1715:5: 1715:53",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__get",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::get",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Captures__h__get"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1737:5: 1737:41",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__get_match",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::get_match",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1771:5: 1771:56",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__name",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::name",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1857:5: 1857:71",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__extract",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::extract",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1926:5: 1926:64",
+      "mut_params": [
+        2
+      ],
+      "name": "regex__bytes__Captures__h__expand",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::expand",
+      "todo": "method regex_automata::util::captures::Captures::interpolate_bytes_into",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1956:5: 1956:59",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__iter",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1978:5: 1978:31",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__len",
+      "needs": [],
+      "rust": "regex::bytes::Captures::<'h>::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1984:5: 1984:73",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::Captures<'h> as core::fmt::Debug>::fmt",
+      "todo": "blocked by _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Captures__h__get",
+        "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+        "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+        "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1997:13: 1997:77",
+      "mut_params": [],
+      "name": "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::bytes::Captures<'h> as core::fmt::Debug>::fmt::CapturesDebugMap<'a> as core::fmt::Debug>::fmt",
+      "todo": "blocked by _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2015:13: 2015:77",
+      "mut_params": [],
+      "name": "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::bytes::Captures<'h> as core::fmt::Debug>::fmt::Key<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__start",
+        "regex__bytes__Match__h__end",
+        "regex__bytes__Match__h__as_bytes"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2027:13: 2027:77",
+      "mut_params": [],
+      "name": "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::bytes::Captures<'h> as core::fmt::Debug>::fmt::Value<'a> as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Captures__h__get",
+        "regex__bytes__Match__h__as_bytes"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2065:5: 2065:49",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__index",
+      "needs": [],
+      "rust": "<regex::bytes::Captures<'h> as core::ops::Index<usize>>::index",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Captures__h__name",
+        "regex__bytes__Match__h__as_bytes"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2091:5: 2091:54",
+      "mut_params": [],
+      "name": "regex__bytes__Captures__h__index_2",
+      "needs": [],
+      "rust": "<regex::bytes::Captures<'h> as core::ops::Index<&'n str>>::index",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2165:5: 2165:58",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureLocations_get",
+      "needs": [],
+      "rust": "regex::bytes::CaptureLocations::get",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2202:5: 2202:31",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureLocations_len",
+      "needs": [],
+      "rust": "regex::bytes::CaptureLocations::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__CaptureLocations_get"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2216:5: 2216:58",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureLocations_pos",
+      "needs": [],
+      "rust": "regex::bytes::CaptureLocations::pos",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2246:5: 2246:44",
+      "mut_params": [],
+      "name": "regex__bytes__Matches__r___h__next",
+      "needs": [],
+      "rust": "<regex::bytes::Matches<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::bytes::Matches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2253:5: 2253:28",
+      "mut_params": [],
+      "name": "regex__bytes__Matches__r___h__count",
+      "needs": [],
+      "rust": "<regex::bytes::Matches<'r, 'h> as core::iter::Iterator>::count",
+      "todo": "unsupported item regex::bytes::Matches",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2290:5: 2290:47",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureMatches__r___h__next",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureMatches<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::bytes::CaptureMatches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2300:5: 2300:28",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureMatches__r___h__count",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureMatches<'r, 'h> as core::iter::Iterator>::count",
+      "todo": "unsupported item regex::bytes::CaptureMatches",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2334:5: 2334:43",
+      "mut_params": [],
+      "name": "regex__bytes__Split__r___h__next",
+      "needs": [],
+      "rust": "<regex::bytes::Split<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::bytes::Split.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2369:5: 2369:43",
+      "mut_params": [],
+      "name": "regex__bytes__SplitN__r___h__next",
+      "needs": [],
+      "rust": "<regex::bytes::SplitN<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::bytes::SplitN.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2374:5: 2374:50",
+      "mut_params": [],
+      "name": "regex__bytes__SplitN__r___h__size_hint",
+      "needs": [],
+      "rust": "<regex::bytes::SplitN<'r, 'h> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2398:5: 2398:50",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__bytes__CaptureNames__r__next",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureNames<'r> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2403:5: 2403:50",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureNames__r__size_hint",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureNames<'r> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2408:5: 2408:28",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureNames__r__count",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureNames<'r> as core::iter::Iterator>::count",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__bytes__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2443:5: 2443:52",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__bytes__SubCaptureMatches__c___h__next",
+      "needs": [],
+      "rust": "<regex::bytes::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2450:5: 2450:50",
+      "mut_params": [],
+      "name": "regex__bytes__SubCaptureMatches__c___h__size_hint",
+      "needs": [],
+      "rust": "<regex::bytes::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2455:5: 2455:28",
+      "mut_params": [],
+      "name": "regex__bytes__SubCaptureMatches__c___h__count",
+      "needs": [],
+      "rust": "<regex::bytes::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::count",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2514:5: 2514:63",
+      "mut_params": [
+        0
+      ],
+      "name": "no_expansion",
+      "needs": [],
+      "rust": "regex::bytes::Replacer::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2540:5: 2540:57",
+      "mut_params": [
+        0
+      ],
+      "name": "by_ref",
+      "needs": [],
+      "rust": "regex::bytes::Replacer::by_ref",
+      "todo": "loan wrapper return",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2546:5: 2546:73",
+      "mut_params": [],
+      "name": "__a__u8__N__replace_append",
+      "needs": [],
+      "rust": "<&'a [u8; N] as regex::bytes::Replacer>::replace_append",
+      "todo": "unevaluated array length",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2550:5: 2550:56",
+      "mut_params": [
+        0
+      ],
+      "name": "__a__u8__N__no_expansion",
+      "needs": [],
+      "rust": "<&'a [u8; N] as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2556:5: 2556:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "_u8__N__replace_append",
+      "needs": [],
+      "rust": "<[u8; N] as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2560:5: 2560:56",
+      "mut_params": [
+        0
+      ],
+      "name": "_u8__N__no_expansion",
+      "needs": [],
+      "rust": "<[u8; N] as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2566:5: 2566:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a__u8__replace_append",
+      "needs": [],
+      "rust": "<&'a [u8] as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2570:5: 2570:56",
+      "mut_params": [
+        0
+      ],
+      "name": "__a__u8__no_expansion",
+      "needs": [],
+      "rust": "<&'a [u8] as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2576:5: 2576:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a_alloc__vec__Vec_u8__replace_append",
+      "needs": [],
+      "rust": "<&'a alloc::vec::Vec<u8> as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2580:5: 2580:56",
+      "mut_params": [
+        0
+      ],
+      "name": "__a_alloc__vec__Vec_u8__no_expansion",
+      "needs": [],
+      "rust": "<&'a alloc::vec::Vec<u8> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2586:5: 2586:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "alloc__vec__Vec_u8__replace_append",
+      "needs": [],
+      "rust": "<alloc::vec::Vec<u8> as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2590:5: 2590:56",
+      "mut_params": [
+        0
+      ],
+      "name": "alloc__vec__Vec_u8__no_expansion",
+      "needs": [],
+      "rust": "<alloc::vec::Vec<u8> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2596:5: 2596:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "alloc__borrow__Cow__a___u8___replace_append",
+      "needs": [],
+      "rust": "<alloc::borrow::Cow<'a, [u8]> as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2600:5: 2600:56",
+      "mut_params": [
+        0
+      ],
+      "name": "alloc__borrow__Cow__a___u8___no_expansion",
+      "needs": [],
+      "rust": "<alloc::borrow::Cow<'a, [u8]> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2606:5: 2606:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a_alloc__borrow__Cow__a___u8___replace_append",
+      "needs": [],
+      "rust": "<&'a alloc::borrow::Cow<'a, [u8]> as regex::bytes::Replacer>::replace_append",
+      "todo": "blocked by regex__bytes__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_2____u8_"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2610:5: 2610:56",
+      "mut_params": [
+        0
+      ],
+      "name": "__a_alloc__borrow__Cow__a___u8___no_expansion",
+      "needs": [],
+      "rust": "<&'a alloc::borrow::Cow<'a, [u8]> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2620:5: 2620:73",
+      "mut_params": [
+        2
+      ],
+      "name": "F_replace_append",
+      "needs": [],
+      "rust": "<F as regex::bytes::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2635:5: 2635:73",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "regex__bytes__ReplacerRef__a__R__replace_append",
+      "needs": [],
+      "rust": "<regex::bytes::ReplacerRef<'a, R> as regex::bytes::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2639:5: 2639:63",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__bytes__ReplacerRef__a__R__no_expansion",
+      "needs": [],
+      "rust": "<regex::bytes::ReplacerRef<'a, R> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2667:5: 2667:70",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "regex__bytes__NoExpand__s__replace_append",
+      "needs": [],
+      "rust": "<regex::bytes::NoExpand<'s> as regex::bytes::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2671:5: 2671:56",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__bytes__NoExpand__s__no_expansion",
+      "needs": [],
+      "rust": "<regex::bytes::NoExpand<'s> as regex::bytes::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "find_byte"
+      ],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2684:1: 2684:74",
+      "mut_params": [],
+      "name": "no_expansion_2",
+      "needs": [],
+      "rust": "regex::bytes::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:157:5: 157:73",
+      "mut_params": [],
+      "name": "regex__string__Regex_fmt",
+      "needs": [],
+      "rust": "<regex::string::Regex as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:164:5: 164:73",
+      "mut_params": [],
+      "name": "regex__string__Regex_fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::Regex as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/string.rs:173:5: 173:49",
+      "mut_params": [],
+      "name": "regex__string__Regex_from_str",
+      "needs": [],
+      "rust": "<regex::string::Regex as core::str::FromStr>::from_str",
+      "todo": "blocked by regex__string__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/string.rs:182:5: 182:49",
+      "mut_params": [],
+      "name": "regex__string__Regex_try_from",
+      "needs": [],
+      "rust": "<regex::string::Regex as core::convert::TryFrom<&str>>::try_from",
+      "todo": "blocked by regex__string__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/string.rs:191:5: 191:51",
+      "mut_params": [],
+      "name": "regex__string__Regex_try_from_2",
+      "needs": [],
+      "rust": "<regex::string::Regex as core::convert::TryFrom<alloc::string::String>>::try_from",
+      "todo": "blocked by regex__string__Regex_new",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__string__RegexBuilder_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regex/string.rs:229:5: 229:49",
+      "mut_params": [],
+      "name": "regex__string__Regex_new",
+      "needs": [],
+      "rust": "regex::string::Regex::new",
+      "todo": "blocked by builders__string__RegexBuilder_build",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_is_match_at"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:253:5: 253:51",
+      "mut_params": [],
+      "name": "regex__string__Regex_is_match",
+      "needs": [],
+      "rust": "regex::string::Regex::is_match",
+      "todo": "blocked by regex__string__Regex_is_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_find_at"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:281:5: 281:67",
+      "mut_params": [],
+      "name": "regex__string__Regex_find",
+      "needs": [],
+      "rust": "regex::string::Regex::find",
+      "todo": "blocked by regex__string__Regex_find_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:313:5: 313:77",
+      "mut_params": [],
+      "name": "regex__string__Regex_find_iter",
+      "needs": [],
+      "rust": "regex::string::Regex::find_iter",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_captures_at"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:404:5: 404:74",
+      "mut_params": [],
+      "name": "regex__string__Regex_captures",
+      "needs": [],
+      "rust": "regex::string::Regex::captures",
+      "todo": "blocked by regex__string__Regex_captures_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:469:5: 472:32",
+      "mut_params": [],
+      "name": "regex__string__Regex_captures_iter",
+      "needs": [],
+      "rust": "regex::string::Regex::captures_iter",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:602:5: 602:71",
+      "mut_params": [],
+      "name": "regex__string__Regex_split",
+      "needs": [],
+      "rust": "regex::string::Regex::split",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:677:5: 681:24",
+      "mut_params": [],
+      "name": "regex__string__Regex_splitn",
+      "needs": [],
+      "rust": "regex::string::Regex::splitn",
+      "todo": "construction of omitted partial field",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_replacen"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:791:5: 795:22",
+      "mut_params": [],
+      "name": "regex__string__Regex_replace",
+      "needs": [],
+      "rust": "regex::string::Regex::replace",
+      "todo": "blocked by regex__string__Regex_replacen",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_replacen"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:891:5: 895:22",
+      "mut_params": [],
+      "name": "regex__string__Regex_replace_all",
+      "needs": [],
+      "rust": "regex::string::Regex::replace_all",
+      "todo": "blocked by regex__string__Regex_replacen",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:956:5: 961:22",
+      "mut_params": [],
+      "name": "regex__string__Regex_replacen",
+      "needs": [],
+      "rust": "regex::string::Regex::replacen",
+      "todo": "iterator source regex::string::Matches<'_, '_>",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_shortest_match_at"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1047:5: 1047:66",
+      "mut_params": [],
+      "name": "regex__string__Regex_shortest_match",
+      "needs": [],
+      "rust": "regex::string::Regex::shortest_match",
+      "todo": "blocked by regex__string__Regex_shortest_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1082:5: 1086:23",
+      "mut_params": [],
+      "name": "regex__string__Regex_shortest_match_at",
+      "needs": [],
+      "rust": "regex::string::Regex::shortest_match_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1120:5: 1120:68",
+      "mut_params": [],
+      "name": "regex__string__Regex_is_match_at",
+      "needs": [],
+      "rust": "regex::string::Regex::is_match_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1154:5: 1158:27",
+      "mut_params": [],
+      "name": "regex__string__Regex_find_at",
+      "needs": [],
+      "rust": "regex::string::Regex::find_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1193:5: 1197:30",
+      "mut_params": [],
+      "name": "regex__string__Regex_captures_at",
+      "needs": [],
+      "rust": "regex::string::Regex::captures_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_captures_read_at"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1243:5: 1247:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__string__Regex_captures_read",
+      "needs": [],
+      "rust": "regex::string::Regex::captures_read",
+      "todo": "blocked by regex__string__Regex_captures_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1283:5: 1288:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__string__Regex_captures_read_at",
+      "needs": [],
+      "rust": "regex::string::Regex::captures_read_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1301:5: 1306:27",
+      "mut_params": [
+        1
+      ],
+      "name": "regex__string__Regex_read_captures_at",
+      "needs": [],
+      "rust": "regex::string::Regex::read_captures_at",
+      "todo": "blocked by regex__string__Regex_captures_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1324:5: 1324:33",
+      "mut_params": [],
+      "name": "regex__string__Regex_as_str",
+      "needs": [],
+      "rust": "regex::string::Regex::as_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1374:5: 1374:52",
+      "mut_params": [],
+      "name": "regex__string__Regex_capture_names",
+      "needs": [],
+      "rust": "regex::string::Regex::capture_names",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1405:5: 1405:40",
+      "mut_params": [],
+      "name": "regex__string__Regex_captures_len",
+      "needs": [],
+      "rust": "regex::string::Regex::captures_len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1445:5: 1445:55",
+      "mut_params": [],
+      "name": "regex__string__Regex_static_captures_len",
+      "needs": [],
+      "rust": "regex::string::Regex::static_captures_len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1471:5: 1471:56",
+      "mut_params": [],
+      "name": "regex__string__Regex_capture_locations",
+      "needs": [],
+      "rust": "regex::string::Regex::capture_locations",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Regex_capture_locations"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1481:5: 1481:48",
+      "mut_params": [],
+      "name": "regex__string__Regex_locations",
+      "needs": [],
+      "rust": "regex::string::Regex::locations",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1557:5: 1557:33",
+      "mut_params": [],
+      "name": "regex__string__Match__h__start",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::start",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1573:5: 1573:31",
+      "mut_params": [],
+      "name": "regex__string__Match__h__end",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::end",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1584:5: 1584:35",
+      "mut_params": [],
+      "name": "regex__string__Match__h__is_empty",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::is_empty",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1590:5: 1590:31",
+      "mut_params": [],
+      "name": "regex__string__Match__h__len",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1601:5: 1601:51",
+      "mut_params": [],
+      "name": "regex__string__Match__h__range",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::range",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1607:5: 1607:36",
+      "mut_params": [],
+      "name": "regex__string__Match__h__as_str",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::as_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1613:5: 1613:69",
+      "mut_params": [],
+      "name": "regex__string__Match__h__new",
+      "needs": [],
+      "rust": "regex::string::Match::<'h>::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1619:5: 1619:69",
+      "mut_params": [],
+      "name": "regex__string__Match__h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::Match<'h> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1629:5: 1629:37",
+      "mut_params": [],
+      "name": "__h_str_from",
+      "needs": [],
+      "rust": "regex::string::<impl core::convert::From<regex::string::Match<'h>> for &'h str>::from",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__range"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1635:5: 1635:53",
+      "mut_params": [],
+      "name": "core__ops__Range_usize__from_2",
+      "needs": [],
+      "rust": "regex::string::<impl core::convert::From<regex::string::Match<'h>> for core::ops::Range<usize>>::from",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1721:5: 1721:53",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__get",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::get",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Captures__h__get"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1744:5: 1744:41",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__get_match",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::get_match",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1778:5: 1778:56",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__name",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::name",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1864:5: 1864:69",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__extract",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::extract",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1933:5: 1933:62",
+      "mut_params": [
+        2
+      ],
+      "name": "regex__string__Captures__h__expand",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::expand",
+      "todo": "method regex_automata::util::captures::Captures::interpolate_string_into",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1963:5: 1963:59",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__iter",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1985:5: 1985:31",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__len",
+      "needs": [],
+      "rust": "regex::string::Captures::<'h>::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "_regex__string__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:1991:5: 1991:73",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::Captures<'h> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Captures__h__get",
+        "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+        "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+        "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2004:13: 2004:77",
+      "mut_params": [],
+      "name": "_regex__string__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::string::Captures<'h> as core::fmt::Debug>::fmt::CapturesDebugMap<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2022:13: 2022:77",
+      "mut_params": [],
+      "name": "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::string::Captures<'h> as core::fmt::Debug>::fmt::Key<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__start",
+        "regex__string__Match__h__end",
+        "regex__string__Match__h__as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2034:13: 2034:77",
+      "mut_params": [],
+      "name": "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug",
+      "needs": [],
+      "rust": "<<regex::string::Captures<'h> as core::fmt::Debug>::fmt::Value<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Captures__h__get",
+        "regex__string__Match__h__as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2070:5: 2070:48",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__index",
+      "needs": [],
+      "rust": "<regex::string::Captures<'h> as core::ops::Index<usize>>::index",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Captures__h__name",
+        "regex__string__Match__h__as_str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2096:5: 2096:53",
+      "mut_params": [],
+      "name": "regex__string__Captures__h__index_2",
+      "needs": [],
+      "rust": "<regex::string::Captures<'h> as core::ops::Index<&'n str>>::index",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2170:5: 2170:58",
+      "mut_params": [],
+      "name": "regex__string__CaptureLocations_get",
+      "needs": [],
+      "rust": "regex::string::CaptureLocations::get",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2207:5: 2207:31",
+      "mut_params": [],
+      "name": "regex__string__CaptureLocations_len",
+      "needs": [],
+      "rust": "regex::string::CaptureLocations::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__CaptureLocations_get"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2221:5: 2221:58",
+      "mut_params": [],
+      "name": "regex__string__CaptureLocations_pos",
+      "needs": [],
+      "rust": "regex::string::CaptureLocations::pos",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2251:5: 2251:44",
+      "mut_params": [],
+      "name": "regex__string__Matches__r___h__next",
+      "needs": [],
+      "rust": "<regex::string::Matches<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::string::Matches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2258:5: 2258:28",
+      "mut_params": [],
+      "name": "regex__string__Matches__r___h__count",
+      "needs": [],
+      "rust": "<regex::string::Matches<'r, 'h> as core::iter::Iterator>::count",
+      "todo": "unsupported item regex::string::Matches",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2295:5: 2295:47",
+      "mut_params": [],
+      "name": "regex__string__CaptureMatches__r___h__next",
+      "needs": [],
+      "rust": "<regex::string::CaptureMatches<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::string::CaptureMatches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2305:5: 2305:28",
+      "mut_params": [],
+      "name": "regex__string__CaptureMatches__r___h__count",
+      "needs": [],
+      "rust": "<regex::string::CaptureMatches<'r, 'h> as core::iter::Iterator>::count",
+      "todo": "unsupported item regex::string::CaptureMatches",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2339:5: 2339:42",
+      "mut_params": [],
+      "name": "regex__string__Split__r___h__next",
+      "needs": [],
+      "rust": "<regex::string::Split<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::string::Split.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2374:5: 2374:42",
+      "mut_params": [],
+      "name": "regex__string__SplitN__r___h__next",
+      "needs": [],
+      "rust": "<regex::string::SplitN<'r, 'h> as core::iter::Iterator>::next",
+      "todo": "unavailable field regex::string::SplitN.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2379:5: 2379:50",
+      "mut_params": [],
+      "name": "regex__string__SplitN__r___h__size_hint",
+      "needs": [],
+      "rust": "<regex::string::SplitN<'r, 'h> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2403:5: 2403:50",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__string__CaptureNames__r__next",
+      "needs": [],
+      "rust": "<regex::string::CaptureNames<'r> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2408:5: 2408:50",
+      "mut_params": [],
+      "name": "regex__string__CaptureNames__r__size_hint",
+      "needs": [],
+      "rust": "<regex::string::CaptureNames<'r> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2413:5: 2413:28",
+      "mut_params": [],
+      "name": "regex__string__CaptureNames__r__count",
+      "needs": [],
+      "rust": "<regex::string::CaptureNames<'r> as core::iter::Iterator>::count",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regex__string__Match__h__new"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2448:5: 2448:52",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__string__SubCaptureMatches__c___h__next",
+      "needs": [],
+      "rust": "<regex::string::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2455:5: 2455:50",
+      "mut_params": [],
+      "name": "regex__string__SubCaptureMatches__c___h__size_hint",
+      "needs": [],
+      "rust": "<regex::string::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2460:5: 2460:28",
+      "mut_params": [],
+      "name": "regex__string__SubCaptureMatches__c___h__count",
+      "needs": [],
+      "rust": "<regex::string::SubCaptureMatches<'c, 'h> as core::iter::Iterator>::count",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2518:5: 2518:62",
+      "mut_params": [
+        0
+      ],
+      "name": "no_expansion_3",
+      "needs": [],
+      "rust": "regex::string::Replacer::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2544:5: 2544:57",
+      "mut_params": [
+        0
+      ],
+      "name": "by_ref_2",
+      "needs": [],
+      "rust": "regex::string::Replacer::by_ref",
+      "todo": "loan wrapper return",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2550:5: 2550:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a_str_replace_append",
+      "needs": [],
+      "rust": "<&'a str as regex::string::Replacer>::replace_append",
+      "todo": "blocked by regex__string__Captures__h__expand",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_4___str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2554:5: 2554:55",
+      "mut_params": [
+        0
+      ],
+      "name": "__a_str_no_expansion",
+      "needs": [],
+      "rust": "<&'a str as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2560:5: 2560:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a_alloc__string__String_replace_append",
+      "needs": [],
+      "rust": "<&'a alloc::string::String as regex::string::Replacer>::replace_append",
+      "todo": "blocked by __a_str_replace_append",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_4___str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2564:5: 2564:55",
+      "mut_params": [
+        0
+      ],
+      "name": "__a_alloc__string__String_no_expansion",
+      "needs": [],
+      "rust": "<&'a alloc::string::String as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2570:5: 2570:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "alloc__string__String_replace_append",
+      "needs": [],
+      "rust": "<alloc::string::String as regex::string::Replacer>::replace_append",
+      "todo": "blocked by __a_str_replace_append",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_4___str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2574:5: 2574:55",
+      "mut_params": [
+        0
+      ],
+      "name": "alloc__string__String_no_expansion",
+      "needs": [],
+      "rust": "<alloc::string::String as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2580:5: 2580:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "alloc__borrow__Cow__a__str__replace_append",
+      "needs": [],
+      "rust": "<alloc::borrow::Cow<'a, str> as regex::string::Replacer>::replace_append",
+      "todo": "blocked by __a_str_replace_append",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_4___str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2584:5: 2584:55",
+      "mut_params": [
+        0
+      ],
+      "name": "alloc__borrow__Cow__a__str__no_expansion",
+      "needs": [],
+      "rust": "<alloc::borrow::Cow<'a, str> as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2590:5: 2590:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "__a_alloc__borrow__Cow__a__str__replace_append",
+      "needs": [],
+      "rust": "<&'a alloc::borrow::Cow<'a, str> as regex::string::Replacer>::replace_append",
+      "todo": "blocked by __a_str_replace_append",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "no_expansion_4___str"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2594:5: 2594:55",
+      "mut_params": [
+        0
+      ],
+      "name": "__a_alloc__borrow__Cow__a__str__no_expansion",
+      "needs": [],
+      "rust": "<&'a alloc::borrow::Cow<'a, str> as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2604:5: 2604:72",
+      "mut_params": [
+        2
+      ],
+      "name": "F_replace_append_2",
+      "needs": [],
+      "rust": "<F as regex::string::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2619:5: 2619:72",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "regex__string__ReplacerRef__a__R__replace_append",
+      "needs": [],
+      "rust": "<regex::string::ReplacerRef<'a, R> as regex::string::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2623:5: 2623:55",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__string__ReplacerRef__a__R__no_expansion",
+      "needs": [],
+      "rust": "<regex::string::ReplacerRef<'a, R> as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2651:5: 2651:69",
+      "mut_params": [
+        0,
+        2
+      ],
+      "name": "regex__string__NoExpand__s__replace_append",
+      "needs": [],
+      "rust": "<regex::string::NoExpand<'s> as regex::string::Replacer>::replace_append",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2655:5: 2655:55",
+      "mut_params": [
+        0
+      ],
+      "name": "regex__string__NoExpand__s__no_expansion",
+      "needs": [],
+      "rust": "<regex::string::NoExpand<'s> as regex::string::Replacer>::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "find_byte"
+      ],
+      "fails": [],
+      "location": "src/regex/string.rs:2668:1: 2668:72",
+      "mut_params": [],
+      "name": "no_expansion_4",
+      "needs": [],
+      "rust": "regex::string::no_expansion",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__bytes__RegexSetBuilder_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regexset/bytes.rs:158:5: 161:35",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_new",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::new",
+      "todo": "blocked by builders__bytes__RegexSetBuilder_build",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__bytes__RegexSetBuilder_new____str__0___str"
+      ],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:183:5: 183:31",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_empty",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::empty",
+      "todo": "method core::result::Result::<T, E>::unwrap",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__bytes__RegexSet_is_match_at"
+      ],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:214:5: 214:52",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_is_match",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::is_match",
+      "todo": "blocked by regexset__bytes__RegexSet_is_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:248:5: 248:69",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_is_match_at",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::is_match_at",
+      "todo": "method regex_automata::meta::Regex::is_match",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__bytes__RegexSet_matches_at"
+      ],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:291:5: 291:57",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_matches",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::matches",
+      "todo": "blocked by regexset__bytes__RegexSet_matches_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:329:5: 329:74",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_matches_at",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::matches_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:350:5: 355:14",
+      "mut_params": [
+        1
+      ],
+      "name": "regexset__bytes__RegexSet_matches_read_at",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::matches_read_at",
+      "todo": "call to regex_automata::Input::<'h>::new",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:379:5: 384:14",
+      "mut_params": [
+        1
+      ],
+      "name": "regexset__bytes__RegexSet_read_matches_at",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::read_matches_at",
+      "todo": "blocked by regexset__bytes__RegexSet_matches_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:400:5: 400:31",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_len",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:415:5: 415:35",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_is_empty",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::is_empty",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:448:5: 448:40",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_patterns",
+      "needs": [],
+      "rust": "regexset::bytes::RegexSet::patterns",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:454:5: 454:25",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_default",
+      "needs": [],
+      "rust": "<regexset::bytes::RegexSet as core::default::Default>::default",
+      "todo": "blocked by regexset__bytes__RegexSet_empty",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:481:5: 481:38",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_matched_any",
+      "needs": [],
+      "rust": "regexset::bytes::SetMatches::matched_any",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:499:5: 499:38",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_matched_all",
+      "needs": [],
+      "rust": "regexset::bytes::SetMatches::matched_all",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:528:5: 528:48",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_matched",
+      "needs": [],
+      "rust": "regexset::bytes::SetMatches::matched",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:558:5: 558:31",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_len",
+      "needs": [],
+      "rust": "regexset::bytes::SetMatches::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:604:5: 604:45",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_iter",
+      "needs": [],
+      "rust": "regexset::bytes::SetMatches::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:613:5: 613:41",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_into_iter",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatches as core::iter::IntoIterator>::into_iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__bytes__SetMatches_iter"
+      ],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:623:5: 623:41",
+      "mut_params": [],
+      "name": "__a_regexset__bytes__SetMatches_into_iter",
+      "needs": [],
+      "rust": "<&'a regexset::bytes::SetMatches as core::iter::IntoIterator>::into_iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:664:5: 664:40",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__bytes__SetMatchesIntoIter_next",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIntoIter as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:673:5: 673:50",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatchesIntoIter_size_hint",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIntoIter as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:679:5: 679:45",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__bytes__SetMatchesIntoIter_next_back",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIntoIter as core::iter::DoubleEndedIterator>::next_back",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:707:5: 707:40",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__bytes__SetMatchesIter__a__next",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIter<'a> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:711:5: 711:50",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatchesIter__a__size_hint",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIter<'a> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:717:5: 717:45",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__bytes__SetMatchesIter__a__next_back",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIter<'a> as core::iter::DoubleEndedIterator>::next_back",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__bytes__RegexSet_patterns"
+      ],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:725:5: 725:73",
+      "mut_params": [],
+      "name": "regexset__bytes__RegexSet_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::bytes::RegexSet as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__string__RegexSetBuilder_new"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/regexset/string.rs:154:5: 157:35",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_new",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::new",
+      "todo": "blocked by builders__string__RegexSetBuilder_build",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__string__RegexSetBuilder_new____str__0___str"
+      ],
+      "fails": [],
+      "location": "src/regexset/string.rs:179:5: 179:31",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_empty",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::empty",
+      "todo": "method core::result::Result::<T, E>::unwrap",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__string__RegexSet_is_match_at"
+      ],
+      "fails": [],
+      "location": "src/regexset/string.rs:210:5: 210:51",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_is_match",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::is_match",
+      "todo": "blocked by regexset__string__RegexSet_is_match_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:244:5: 244:68",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_is_match_at",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::is_match_at",
+      "todo": "method regex_automata::meta::Regex::is_match",
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__string__RegexSet_matches_at"
+      ],
+      "fails": [],
+      "location": "src/regexset/string.rs:287:5: 287:56",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_matches",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::matches",
+      "todo": "blocked by regexset__string__RegexSet_matches_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:325:5: 325:73",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_matches_at",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::matches_at",
+      "todo": "method regex_automata::Input::<'h>::span",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:346:5: 351:14",
+      "mut_params": [
+        1
+      ],
+      "name": "regexset__string__RegexSet_matches_read_at",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::matches_read_at",
+      "todo": "call to regex_automata::Input::<'h>::new",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:375:5: 380:14",
+      "mut_params": [
+        1
+      ],
+      "name": "regexset__string__RegexSet_read_matches_at",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::read_matches_at",
+      "todo": "blocked by regexset__string__RegexSet_matches_read_at",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:396:5: 396:31",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_len",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:411:5: 411:35",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_is_empty",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::is_empty",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:444:5: 444:40",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_patterns",
+      "needs": [],
+      "rust": "regexset::string::RegexSet::patterns",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:450:5: 450:25",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_default",
+      "needs": [],
+      "rust": "<regexset::string::RegexSet as core::default::Default>::default",
+      "todo": "blocked by regexset__string__RegexSet_empty",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:477:5: 477:38",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_matched_any",
+      "needs": [],
+      "rust": "regexset::string::SetMatches::matched_any",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:495:5: 495:38",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_matched_all",
+      "needs": [],
+      "rust": "regexset::string::SetMatches::matched_all",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:524:5: 524:48",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_matched",
+      "needs": [],
+      "rust": "regexset::string::SetMatches::matched",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:554:5: 554:31",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_len",
+      "needs": [],
+      "rust": "regexset::string::SetMatches::len",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:600:5: 600:45",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_iter",
+      "needs": [],
+      "rust": "regexset::string::SetMatches::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:609:5: 609:41",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_into_iter",
+      "needs": [],
+      "rust": "<regexset::string::SetMatches as core::iter::IntoIterator>::into_iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__string__SetMatches_iter"
+      ],
+      "fails": [],
+      "location": "src/regexset/string.rs:619:5: 619:41",
+      "mut_params": [],
+      "name": "__a_regexset__string__SetMatches_into_iter",
+      "needs": [],
+      "rust": "<&'a regexset::string::SetMatches as core::iter::IntoIterator>::into_iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:660:5: 660:40",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__string__SetMatchesIntoIter_next",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIntoIter as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:669:5: 669:50",
+      "mut_params": [],
+      "name": "regexset__string__SetMatchesIntoIter_size_hint",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIntoIter as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:675:5: 675:45",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__string__SetMatchesIntoIter_next_back",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIntoIter as core::iter::DoubleEndedIterator>::next_back",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:703:5: 703:40",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__string__SetMatchesIter__a__next",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIter<'a> as core::iter::Iterator>::next",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:707:5: 707:50",
+      "mut_params": [],
+      "name": "regexset__string__SetMatchesIter__a__size_hint",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIter<'a> as core::iter::Iterator>::size_hint",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:713:5: 713:45",
+      "mut_params": [
+        0
+      ],
+      "name": "regexset__string__SetMatchesIter__a__next_back",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIter<'a> as core::iter::DoubleEndedIterator>::next_back",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "regexset__string__RegexSet_patterns"
+      ],
+      "fails": [],
+      "location": "src/regexset/string.rs:721:5: 721:73",
+      "mut_params": [],
+      "name": "regexset__string__RegexSet_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::string::RegexSet as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1378:1: 1378:54",
+      "mut_params": [],
+      "name": "escape",
+      "needs": [],
+      "rust": "escape",
+      "todo": null,
+      "verifiable": false
+    }
+  ],
+  "instances": [
+    {
+      "calls": [
+        "builders__Builder_default"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/builders.rs:60:5: 63:35",
+      "mut_params": [],
+      "name": "builders__Builder_new____str__1___str",
+      "needs": [],
+      "rust": "builders::Builder::new",
+      "todo": null,
+      "types": [
+        "[&str; 1]",
+        "&str"
+      ],
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "find_byte"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2684:1: 2684:74",
+      "mut_params": [],
+      "name": "no_expansion_2____u8_",
+      "needs": [],
+      "rust": "regex::bytes::no_expansion",
+      "todo": null,
+      "types": [
+        "&[u8]"
+      ],
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "find_byte"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2668:1: 2668:72",
+      "mut_params": [],
+      "name": "no_expansion_4___str",
+      "needs": [],
+      "rust": "regex::string::no_expansion",
+      "todo": null,
+      "types": [
+        "&str"
+      ],
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new____str__0___str"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/builders.rs:1977:9: 1980:27",
+      "mut_params": [],
+      "name": "builders__bytes__RegexSetBuilder_new____str__0___str",
+      "needs": [],
+      "rust": "builders::bytes::RegexSetBuilder::new",
+      "todo": null,
+      "types": [
+        "[&str; 0]",
+        "&str"
+      ],
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_new____str__0___str"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/builders.rs:798:9: 801:27",
+      "mut_params": [],
+      "name": "builders__string__RegexSetBuilder_new____str__0___str",
+      "needs": [],
+      "rust": "builders::string::RegexSetBuilder::new",
+      "todo": null,
+      "types": [
+        "[&str; 0]",
+        "&str"
+      ],
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "builders__Builder_default"
+      ],
+      "consts": [],
+      "fails": [],
+      "location": "src/builders.rs:60:5: 63:35",
+      "mut_params": [],
+      "name": "builders__Builder_new____str__0___str",
+      "needs": [],
+      "rust": "builders::Builder::new",
+      "todo": null,
+      "types": [
+        "[&str; 0]",
+        "&str"
+      ],
+      "verifiable": false
+    }
+  ],
+  "derived": [
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:43:17: 43:22",
+      "mut_params": [],
+      "name": "builders__Builder_fmt_debug",
+      "needs": [],
+      "rust": "<builders::Builder as core::fmt::Debug>::fmt",
+      "todo": "whole use of partial struct regex_automata::meta::Config",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:211:21: 211:26",
+      "mut_params": [],
+      "name": "builders__string__RegexBuilder_fmt_debug",
+      "needs": [],
+      "rust": "<builders::string::RegexBuilder as core::fmt::Debug>::fmt",
+      "todo": "whole use of partial struct builders::Builder",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:786:21: 786:26",
+      "mut_params": [],
+      "name": "builders__string__RegexSetBuilder_fmt_debug",
+      "needs": [],
+      "rust": "<builders::string::RegexSetBuilder as core::fmt::Debug>::fmt",
+      "todo": "whole use of partial struct builders::Builder",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:1371:21: 1371:26",
+      "mut_params": [],
+      "name": "builders__bytes__RegexBuilder_fmt_debug",
+      "needs": [],
+      "rust": "<builders::bytes::RegexBuilder as core::fmt::Debug>::fmt",
+      "todo": "whole use of partial struct builders::Builder",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/builders.rs:1965:21: 1965:26",
+      "mut_params": [],
+      "name": "builders__bytes__RegexSetBuilder_fmt_debug",
+      "needs": [],
+      "rust": "<builders::bytes::RegexSetBuilder as core::fmt::Debug>::fmt",
+      "todo": "whole use of partial struct builders::Builder",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/error.rs:7:17: 7:26",
+      "mut_params": [],
+      "name": "error__Error_eq_derived",
+      "needs": [],
+      "rust": "<error::Error as core::cmp::PartialEq>::eq",
+      "todo": "call to core::intrinsics::unreachable",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:1535:27: 1535:36",
+      "mut_params": [],
+      "name": "regex__bytes__Match__h__eq_derived",
+      "needs": [],
+      "rust": "<regex::bytes::Match<'h> as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2136:17: 2136:22",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureLocations_fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureLocations as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2236:10: 2236:15",
+      "mut_params": [],
+      "name": "regex__bytes__Matches__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::Matches<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::bytes::Matches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2280:10: 2280:15",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureMatches__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureMatches<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::bytes::CaptureMatches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2324:10: 2324:15",
+      "mut_params": [],
+      "name": "regex__bytes__Split__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::Split<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::bytes::Split.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2359:10: 2359:15",
+      "mut_params": [],
+      "name": "regex__bytes__SplitN__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::SplitN<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::bytes::SplitN.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2391:17: 2391:22",
+      "mut_params": [],
+      "name": "regex__bytes__CaptureNames__r__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::CaptureNames<'r> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2433:17: 2433:22",
+      "mut_params": [],
+      "name": "regex__bytes__SubCaptureMatches__c___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::SubCaptureMatches<'c, 'h> as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2631:10: 2631:15",
+      "mut_params": [],
+      "name": "regex__bytes__ReplacerRef__a__R__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::ReplacerRef<'a, R> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/bytes.rs:2663:17: 2663:22",
+      "mut_params": [],
+      "name": "regex__bytes__NoExpand__s__fmt_debug",
+      "needs": [],
+      "rust": "<regex::bytes::NoExpand<'s> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:1538:27: 1538:36",
+      "mut_params": [],
+      "name": "regex__string__Match__h__eq_derived",
+      "needs": [],
+      "rust": "<regex::string::Match<'h> as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2141:17: 2141:22",
+      "mut_params": [],
+      "name": "regex__string__CaptureLocations_fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::CaptureLocations as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2241:10: 2241:15",
+      "mut_params": [],
+      "name": "regex__string__Matches__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::Matches<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::string::Matches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2285:10: 2285:15",
+      "mut_params": [],
+      "name": "regex__string__CaptureMatches__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::CaptureMatches<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::string::CaptureMatches.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2329:10: 2329:15",
+      "mut_params": [],
+      "name": "regex__string__Split__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::Split<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::string::Split.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2364:10: 2364:15",
+      "mut_params": [],
+      "name": "regex__string__SplitN__r___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::SplitN<'r, 'h> as core::fmt::Debug>::fmt",
+      "todo": "unavailable field regex::string::SplitN.haystack",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2396:17: 2396:22",
+      "mut_params": [],
+      "name": "regex__string__CaptureNames__r__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::CaptureNames<'r> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2438:17: 2438:22",
+      "mut_params": [],
+      "name": "regex__string__SubCaptureMatches__c___h__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::SubCaptureMatches<'c, 'h> as core::fmt::Debug>::fmt",
+      "todo": "fmt debug nonlocal",
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2615:10: 2615:15",
+      "mut_params": [],
+      "name": "regex__string__ReplacerRef__a__R__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::ReplacerRef<'a, R> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regex/string.rs:2647:17: 2647:22",
+      "mut_params": [],
+      "name": "regex__string__NoExpand__s__fmt_debug",
+      "needs": [],
+      "rust": "<regex::string::NoExpand<'s> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:462:17: 462:22",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatches_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatches as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:655:10: 655:15",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatchesIntoIter_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIntoIter as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/bytes.rs:701:17: 701:22",
+      "mut_params": [],
+      "name": "regexset__bytes__SetMatchesIter__a__fmt_debug",
+      "needs": [],
+      "rust": "<regexset::bytes::SetMatchesIter<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:458:17: 458:22",
+      "mut_params": [],
+      "name": "regexset__string__SetMatches_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::string::SetMatches as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:651:10: 651:15",
+      "mut_params": [],
+      "name": "regexset__string__SetMatchesIntoIter_fmt_debug",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIntoIter as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/regexset/string.rs:697:17: 697:22",
+      "mut_params": [],
+      "name": "regexset__string__SetMatchesIter__a__fmt_debug",
+      "needs": [],
+      "rust": "<regexset::string::SetMatchesIter<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    }
+  ],
+  "parser": "rustc_driver",
+  "toolchain": "nightly-2026-10-01",
+  "source_sha256": "7ed421505991a07d5e94cb1655d634ced8fe942e9ce34e601c8b3b7b632c4921",
+  "origin": "Cargo.toml",
+  "directory": "HEAD/regex/port",
+  "symbols": [
+    "builders__Builder_default",
+    "builders__Builder_new",
+    "builders__Builder_case_insensitive",
+    "builders__Builder_multi_line",
+    "builders__Builder_dot_matches_new_line",
+    "builders__Builder_crlf",
+    "builders__Builder_line_terminator",
+    "builders__Builder_swap_greed",
+    "builders__Builder_ignore_whitespace",
+    "builders__Builder_unicode",
+    "builders__Builder_octal",
+    "builders__Builder_size_limit",
+    "builders__Builder_dfa_size_limit",
+    "builders__Builder_nest_limit",
+    "builders__string__RegexBuilder_new",
+    "builders__string__RegexBuilder_unicode",
+    "builders__string__RegexBuilder_case_insensitive",
+    "builders__string__RegexBuilder_multi_line",
+    "builders__string__RegexBuilder_dot_matches_new_line",
+    "builders__string__RegexBuilder_crlf",
+    "builders__string__RegexBuilder_line_terminator",
+    "builders__string__RegexBuilder_swap_greed",
+    "builders__string__RegexBuilder_ignore_whitespace",
+    "builders__string__RegexBuilder_octal",
+    "builders__string__RegexBuilder_size_limit",
+    "builders__string__RegexBuilder_dfa_size_limit",
+    "builders__string__RegexBuilder_nest_limit",
+    "builders__string__RegexSetBuilder_new",
+    "builders__string__RegexSetBuilder_unicode",
+    "builders__string__RegexSetBuilder_case_insensitive",
+    "builders__string__RegexSetBuilder_multi_line",
+    "builders__string__RegexSetBuilder_dot_matches_new_line",
+    "builders__string__RegexSetBuilder_crlf",
+    "builders__string__RegexSetBuilder_line_terminator",
+    "builders__string__RegexSetBuilder_swap_greed",
+    "builders__string__RegexSetBuilder_ignore_whitespace",
+    "builders__string__RegexSetBuilder_octal",
+    "builders__string__RegexSetBuilder_size_limit",
+    "builders__string__RegexSetBuilder_dfa_size_limit",
+    "builders__string__RegexSetBuilder_nest_limit",
+    "builders__bytes__RegexBuilder_new",
+    "builders__bytes__RegexBuilder_unicode",
+    "builders__bytes__RegexBuilder_case_insensitive",
+    "builders__bytes__RegexBuilder_multi_line",
+    "builders__bytes__RegexBuilder_dot_matches_new_line",
+    "builders__bytes__RegexBuilder_crlf",
+    "builders__bytes__RegexBuilder_line_terminator",
+    "builders__bytes__RegexBuilder_swap_greed",
+    "builders__bytes__RegexBuilder_ignore_whitespace",
+    "builders__bytes__RegexBuilder_octal",
+    "builders__bytes__RegexBuilder_size_limit",
+    "builders__bytes__RegexBuilder_dfa_size_limit",
+    "builders__bytes__RegexBuilder_nest_limit",
+    "builders__bytes__RegexSetBuilder_new",
+    "builders__bytes__RegexSetBuilder_unicode",
+    "builders__bytes__RegexSetBuilder_case_insensitive",
+    "builders__bytes__RegexSetBuilder_multi_line",
+    "builders__bytes__RegexSetBuilder_dot_matches_new_line",
+    "builders__bytes__RegexSetBuilder_crlf",
+    "builders__bytes__RegexSetBuilder_line_terminator",
+    "builders__bytes__RegexSetBuilder_swap_greed",
+    "builders__bytes__RegexSetBuilder_ignore_whitespace",
+    "builders__bytes__RegexSetBuilder_octal",
+    "builders__bytes__RegexSetBuilder_size_limit",
+    "builders__bytes__RegexSetBuilder_dfa_size_limit",
+    "builders__bytes__RegexSetBuilder_nest_limit",
+    "error__Error_description",
+    "error__Error_fmt",
+    "error__Error_fmt_debug",
+    "find_byte",
+    "imp",
+    "regex__bytes__Regex_fmt",
+    "regex__bytes__Regex_fmt_debug",
+    "regex__bytes__Regex_as_str",
+    "regex__bytes__Regex_capture_names",
+    "regex__bytes__Regex_captures_len",
+    "regex__bytes__Regex_static_captures_len",
+    "regex__bytes__Regex_capture_locations",
+    "regex__bytes__Regex_locations",
+    "regex__bytes__Match__h__start",
+    "regex__bytes__Match__h__end",
+    "regex__bytes__Match__h__is_empty",
+    "regex__bytes__Match__h__len",
+    "regex__bytes__Match__h__range",
+    "regex__bytes__Match__h__as_bytes",
+    "regex__bytes__Match__h__new",
+    "__h__u8__from",
+    "core__ops__Range_usize__from",
+    "regex__bytes__Captures__h__get",
+    "regex__bytes__Captures__h__get_match",
+    "regex__bytes__Captures__h__name",
+    "regex__bytes__Captures__h__extract",
+    "regex__bytes__Captures__h__iter",
+    "regex__bytes__Captures__h__len",
+    "_regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+    "regex__bytes__Captures__h__index",
+    "regex__bytes__Captures__h__index_2",
+    "regex__bytes__CaptureLocations_get",
+    "regex__bytes__CaptureLocations_len",
+    "regex__bytes__CaptureLocations_pos",
+    "regex__bytes__SplitN__r___h__size_hint",
+    "regex__bytes__CaptureNames__r__next",
+    "regex__bytes__CaptureNames__r__size_hint",
+    "regex__bytes__CaptureNames__r__count",
+    "regex__bytes__SubCaptureMatches__c___h__next",
+    "regex__bytes__SubCaptureMatches__c___h__size_hint",
+    "regex__bytes__SubCaptureMatches__c___h__count",
+    "no_expansion",
+    "__a__u8__N__no_expansion",
+    "_u8__N__no_expansion",
+    "__a__u8__no_expansion",
+    "__a_alloc__vec__Vec_u8__no_expansion",
+    "alloc__vec__Vec_u8__no_expansion",
+    "alloc__borrow__Cow__a___u8___no_expansion",
+    "__a_alloc__borrow__Cow__a___u8___no_expansion",
+    "F_replace_append",
+    "regex__bytes__ReplacerRef__a__R__replace_append",
+    "regex__bytes__ReplacerRef__a__R__no_expansion",
+    "regex__bytes__NoExpand__s__replace_append",
+    "regex__bytes__NoExpand__s__no_expansion",
+    "no_expansion_2",
+    "regex__string__Regex_fmt",
+    "regex__string__Regex_fmt_debug",
+    "regex__string__Regex_as_str",
+    "regex__string__Regex_capture_names",
+    "regex__string__Regex_captures_len",
+    "regex__string__Regex_static_captures_len",
+    "regex__string__Regex_capture_locations",
+    "regex__string__Regex_locations",
+    "regex__string__Match__h__start",
+    "regex__string__Match__h__end",
+    "regex__string__Match__h__is_empty",
+    "regex__string__Match__h__len",
+    "regex__string__Match__h__range",
+    "regex__string__Match__h__as_str",
+    "regex__string__Match__h__new",
+    "regex__string__Match__h__fmt_debug",
+    "__h_str_from",
+    "core__ops__Range_usize__from_2",
+    "regex__string__Captures__h__get",
+    "regex__string__Captures__h__get_match",
+    "regex__string__Captures__h__name",
+    "regex__string__Captures__h__extract",
+    "regex__string__Captures__h__iter",
+    "regex__string__Captures__h__len",
+    "regex__string__Captures__h__fmt_debug",
+    "_regex__string__Captures__h__as_core__fmt__Debug___fmt__CapturesDebugMap__a__fmt_debug",
+    "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug",
+    "_regex__string__Captures__h__as_core__fmt__Debug___fmt__Value__a__fmt_debug",
+    "regex__string__Captures__h__index",
+    "regex__string__Captures__h__index_2",
+    "regex__string__CaptureLocations_get",
+    "regex__string__CaptureLocations_len",
+    "regex__string__CaptureLocations_pos",
+    "regex__string__SplitN__r___h__size_hint",
+    "regex__string__CaptureNames__r__next",
+    "regex__string__CaptureNames__r__size_hint",
+    "regex__string__CaptureNames__r__count",
+    "regex__string__SubCaptureMatches__c___h__next",
+    "regex__string__SubCaptureMatches__c___h__size_hint",
+    "regex__string__SubCaptureMatches__c___h__count",
+    "no_expansion_3",
+    "__a_str_no_expansion",
+    "__a_alloc__string__String_no_expansion",
+    "alloc__string__String_no_expansion",
+    "alloc__borrow__Cow__a__str__no_expansion",
+    "__a_alloc__borrow__Cow__a__str__no_expansion",
+    "F_replace_append_2",
+    "regex__string__ReplacerRef__a__R__replace_append",
+    "regex__string__ReplacerRef__a__R__no_expansion",
+    "regex__string__NoExpand__s__replace_append",
+    "regex__string__NoExpand__s__no_expansion",
+    "no_expansion_4",
+    "regexset__bytes__RegexSet_len",
+    "regexset__bytes__RegexSet_is_empty",
+    "regexset__bytes__RegexSet_patterns",
+    "regexset__bytes__SetMatches_matched_any",
+    "regexset__bytes__SetMatches_matched_all",
+    "regexset__bytes__SetMatches_matched",
+    "regexset__bytes__SetMatches_len",
+    "regexset__bytes__SetMatches_iter",
+    "regexset__bytes__SetMatches_into_iter",
+    "__a_regexset__bytes__SetMatches_into_iter",
+    "regexset__bytes__SetMatchesIntoIter_next",
+    "regexset__bytes__SetMatchesIntoIter_size_hint",
+    "regexset__bytes__SetMatchesIntoIter_next_back",
+    "regexset__bytes__SetMatchesIter__a__next",
+    "regexset__bytes__SetMatchesIter__a__size_hint",
+    "regexset__bytes__SetMatchesIter__a__next_back",
+    "regexset__bytes__RegexSet_fmt_debug",
+    "regexset__string__RegexSet_len",
+    "regexset__string__RegexSet_is_empty",
+    "regexset__string__RegexSet_patterns",
+    "regexset__string__SetMatches_matched_any",
+    "regexset__string__SetMatches_matched_all",
+    "regexset__string__SetMatches_matched",
+    "regexset__string__SetMatches_len",
+    "regexset__string__SetMatches_iter",
+    "regexset__string__SetMatches_into_iter",
+    "__a_regexset__string__SetMatches_into_iter",
+    "regexset__string__SetMatchesIntoIter_next",
+    "regexset__string__SetMatchesIntoIter_size_hint",
+    "regexset__string__SetMatchesIntoIter_next_back",
+    "regexset__string__SetMatchesIter__a__next",
+    "regexset__string__SetMatchesIter__a__size_hint",
+    "regexset__string__SetMatchesIter__a__next_back",
+    "regexset__string__RegexSet_fmt_debug",
+    "escape"
+  ],
+  "translated": 208,
+  "blocked": 103,
+  "needs_port": true,
+  "verified_symbols": [],
+  "verified_samples": 0,
+  "seed": 42,
+  "edges": false,
+  "edition": null
+}

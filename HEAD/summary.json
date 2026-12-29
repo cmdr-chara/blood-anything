@@ -1,0 +1,102 @@
+[
+  {
+    "crate": "Rust",
+    "rc": 0,
+    "runtime": 2.96603791002417,
+    "ok": 1162,
+    "total": 1337,
+    "impl": 178,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "image",
+    "rc": 0,
+    "runtime": 5.732258144998923,
+    "ok": 885,
+    "total": 1441,
+    "impl": 184,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "imageproc",
+    "rc": 0,
+    "runtime": 2.7447115810064133,
+    "ok": 372,
+    "total": 504,
+    "impl": 179,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "itertools",
+    "rc": 0,
+    "runtime": 1.9892367440043017,
+    "ok": 671,
+    "total": 914,
+    "impl": 127,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "itoa",
+    "rc": 0,
+    "runtime": 0.41082046102383174,
+    "ok": 26,
+    "total": 26,
+    "impl": 29,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "json",
+    "rc": 0,
+    "runtime": 1.6003711230005138,
+    "ok": 927,
+    "total": 1009,
+    "impl": 72,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "libm",
+    "rc": 0,
+    "runtime": 1.3857643349911086,
+    "ok": 1029,
+    "total": 1029,
+    "impl": 294,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "log",
+    "rc": 0,
+    "runtime": 0.5147186759859324,
+    "ok": 81,
+    "total": 81,
+    "impl": 3,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "regex",
+    "rc": 0,
+    "runtime": 1.3059037940111011,
+    "ok": 208,
+    "total": 311,
+    "impl": 13,
+    "check_rc": 0,
+    "diagnostics": 0
+  },
+  {
+    "crate": "ryu",
+    "rc": 0,
+    "runtime": 0.38824259501416236,
+    "ok": 40,
+    "total": 40,
+    "impl": 17,
+    "check_rc": 0,
+    "diagnostics": 0
+  }
+]

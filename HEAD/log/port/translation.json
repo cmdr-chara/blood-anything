@@ -1,0 +1,1317 @@
+{
+  "diagnostics": [],
+  "functions": [
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:510:5: 510:46",
+      "mut_params": [],
+      "name": "Level_eq",
+      "needs": [],
+      "rust": "<Level as core::cmp::PartialEq<LevelFilter>>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:517:5: 517:72",
+      "mut_params": [],
+      "name": "Level_partial_cmp",
+      "needs": [],
+      "rust": "<Level as core::cmp::PartialOrd<LevelFilter>>::partial_cmp",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_from_usize"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/lib.rs:524:5: 524:57",
+      "mut_params": [],
+      "name": "Level_from_str",
+      "needs": [],
+      "rust": "<Level as core::str::FromStr>::from_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_as_str"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:536:5: 536:59",
+      "mut_params": [],
+      "name": "Level_fmt",
+      "needs": [],
+      "rust": "<Level as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:542:5: 542:45",
+      "mut_params": [],
+      "name": "Level_from_usize",
+      "needs": [],
+      "rust": "Level::from_usize",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:555:5: 555:26",
+      "mut_params": [],
+      "name": "Level_max",
+      "needs": [],
+      "rust": "Level::max",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "LevelFilter_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:561:5: 561:49",
+      "mut_params": [],
+      "name": "Level_to_level_filter",
+      "needs": [],
+      "rust": "Level::to_level_filter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:568:5: 568:41",
+      "mut_params": [],
+      "name": "Level_as_str",
+      "needs": [],
+      "rust": "Level::as_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:586:5: 586:48",
+      "mut_params": [],
+      "name": "Level_iter",
+      "needs": [],
+      "rust": "Level::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:606:5: 606:45",
+      "mut_params": [],
+      "name": "Level_increment_severity",
+      "needs": [],
+      "rust": "Level::increment_severity",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:627:5: 627:45",
+      "mut_params": [],
+      "name": "Level_decrement_severity",
+      "needs": [],
+      "rust": "Level::decrement_severity",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_eq"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:660:5: 660:40",
+      "mut_params": [],
+      "name": "LevelFilter_eq",
+      "needs": [],
+      "rust": "<LevelFilter as core::cmp::PartialEq<Level>>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:667:5: 667:66",
+      "mut_params": [],
+      "name": "LevelFilter_partial_cmp",
+      "needs": [],
+      "rust": "<LevelFilter as core::cmp::PartialOrd<Level>>::partial_cmp",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "LevelFilter_from_usize"
+      ],
+      "fails": [
+        "BaError0"
+      ],
+      "location": "src/lib.rs:674:5: 674:63",
+      "mut_params": [],
+      "name": "LevelFilter_from_str",
+      "needs": [],
+      "rust": "<LevelFilter as core::str::FromStr>::from_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "LevelFilter_as_str"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:686:5: 686:59",
+      "mut_params": [],
+      "name": "LevelFilter_fmt",
+      "needs": [],
+      "rust": "<LevelFilter as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:692:5: 692:51",
+      "mut_params": [],
+      "name": "LevelFilter_from_usize",
+      "needs": [],
+      "rust": "LevelFilter::from_usize",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:706:5: 706:32",
+      "mut_params": [],
+      "name": "LevelFilter_max",
+      "needs": [],
+      "rust": "LevelFilter::max",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:714:5: 714:44",
+      "mut_params": [],
+      "name": "LevelFilter_to_level",
+      "needs": [],
+      "rust": "LevelFilter::to_level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:721:5: 721:41",
+      "mut_params": [],
+      "name": "LevelFilter_as_str",
+      "needs": [],
+      "rust": "LevelFilter::as_str",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:739:5: 739:48",
+      "mut_params": [],
+      "name": "LevelFilter_iter",
+      "needs": [],
+      "rust": "LevelFilter::iter",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "LevelFilter_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:759:5: 759:45",
+      "mut_params": [],
+      "name": "LevelFilter_increment_severity",
+      "needs": [],
+      "rust": "LevelFilter::increment_severity",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "LevelFilter_from_usize"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:781:5: 781:45",
+      "mut_params": [],
+      "name": "LevelFilter_decrement_severity",
+      "needs": [],
+      "rust": "LevelFilter::decrement_severity",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:795:5: 795:29",
+      "mut_params": [],
+      "name": "MaybeStaticStr__a__get",
+      "needs": [],
+      "rust": "MaybeStaticStr::<'a>::get",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr__a__get",
+        "MaybeStaticStr__a__get"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:806:5: 806:39",
+      "mut_params": [],
+      "name": "MaybeStaticStr_____eq",
+      "needs": [],
+      "rust": "<MaybeStaticStr<'_> as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr__a__get",
+        "MaybeStaticStr__a__get"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:812:5: 812:55",
+      "mut_params": [],
+      "name": "MaybeStaticStr_____cmp",
+      "needs": [],
+      "rust": "<MaybeStaticStr<'_> as core::cmp::Ord>::cmp",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr_____cmp"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:818:5: 818:71",
+      "mut_params": [],
+      "name": "MaybeStaticStr_____partial_cmp",
+      "needs": [],
+      "rust": "<MaybeStaticStr<'_> as core::cmp::PartialOrd>::partial_cmp",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr__a__get"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:824:5: 824:56",
+      "mut_params": [
+        1
+      ],
+      "name": "MaybeStaticStr_____hash",
+      "needs": [],
+      "rust": "<MaybeStaticStr<'_> as core::hash::Hash>::hash",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "RecordBuilder__a__new"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:905:5: 905:42",
+      "mut_params": [],
+      "name": "Record__a__builder",
+      "needs": [],
+      "rust": "Record::<'a>::builder",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:911:5: 911:46",
+      "mut_params": [],
+      "name": "Record__a__args",
+      "needs": [],
+      "rust": "Record::<'a>::args",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:917:5: 917:44",
+      "mut_params": [],
+      "name": "Record__a__metadata",
+      "needs": [],
+      "rust": "Record::<'a>::metadata",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__level"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:923:5: 923:33",
+      "mut_params": [],
+      "name": "Record__a__level",
+      "needs": [],
+      "rust": "Record::<'a>::level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__target"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:929:5: 929:36",
+      "mut_params": [],
+      "name": "Record__a__target",
+      "needs": [],
+      "rust": "Record::<'a>::target",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr__a__get"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:935:5: 935:49",
+      "mut_params": [],
+      "name": "Record__a__module_path",
+      "needs": [],
+      "rust": "Record::<'a>::module_path",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:941:5: 941:61",
+      "mut_params": [],
+      "name": "Record__a__module_path_static",
+      "needs": [],
+      "rust": "Record::<'a>::module_path_static",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MaybeStaticStr__a__get"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:950:5: 950:42",
+      "mut_params": [],
+      "name": "Record__a__file",
+      "needs": [],
+      "rust": "Record::<'a>::file",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:956:5: 956:54",
+      "mut_params": [],
+      "name": "Record__a__file_static",
+      "needs": [],
+      "rust": "Record::<'a>::file_static",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:965:5: 965:38",
+      "mut_params": [],
+      "name": "Record__a__line",
+      "needs": [],
+      "rust": "Record::<'a>::line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__builder",
+        "MetadataBuilder__a__build"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1054:5: 1054:38",
+      "mut_params": [],
+      "name": "RecordBuilder__a__new",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1070:5: 1070:79",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__args",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::args",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1077:5: 1077:81",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__metadata",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::metadata",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1084:5: 1084:68",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__level",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1091:5: 1091:72",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__target",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::target",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1098:5: 1098:83",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__module_path",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::module_path",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1105:5: 1105:95",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__module_path_static",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::module_path_static",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1112:5: 1112:76",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__file",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::file",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1119:5: 1119:88",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__file_static",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::file_static",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1126:5: 1126:72",
+      "mut_params": [
+        0
+      ],
+      "name": "RecordBuilder__a__line",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::line",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1141:5: 1141:38",
+      "mut_params": [],
+      "name": "RecordBuilder__a__build",
+      "needs": [],
+      "rust": "RecordBuilder::<'a>::build",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "RecordBuilder__a__new"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1147:5: 1147:25",
+      "mut_params": [],
+      "name": "RecordBuilder_____default",
+      "needs": [],
+      "rust": "<RecordBuilder<'_> as core::default::Default>::default",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MetadataBuilder__a__new"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1199:5: 1199:44",
+      "mut_params": [],
+      "name": "Metadata__a__builder",
+      "needs": [],
+      "rust": "Metadata::<'a>::builder",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1205:5: 1205:33",
+      "mut_params": [],
+      "name": "Metadata__a__level",
+      "needs": [],
+      "rust": "Metadata::<'a>::level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1211:5: 1211:36",
+      "mut_params": [],
+      "name": "Metadata__a__target",
+      "needs": [],
+      "rust": "Metadata::<'a>::target",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1245:5: 1245:40",
+      "mut_params": [],
+      "name": "MetadataBuilder__a__new",
+      "needs": [],
+      "rust": "MetadataBuilder::<'a>::new",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1256:5: 1256:68",
+      "mut_params": [
+        0
+      ],
+      "name": "MetadataBuilder__a__level",
+      "needs": [],
+      "rust": "MetadataBuilder::<'a>::level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1263:5: 1263:74",
+      "mut_params": [
+        0
+      ],
+      "name": "MetadataBuilder__a__target",
+      "needs": [],
+      "rust": "MetadataBuilder::<'a>::target",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1270:5: 1270:40",
+      "mut_params": [],
+      "name": "MetadataBuilder__a__build",
+      "needs": [],
+      "rust": "MetadataBuilder::<'a>::build",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "MetadataBuilder__a__new"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1276:5: 1276:25",
+      "mut_params": [],
+      "name": "MetadataBuilder_____default",
+      "needs": [],
+      "rust": "<MetadataBuilder<'_> as core::default::Default>::default",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1319:5: 1319:44",
+      "mut_params": [],
+      "name": "NopLogger_enabled",
+      "needs": [],
+      "rust": "<NopLogger as Log>::enabled",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1323:5: 1323:30",
+      "mut_params": [],
+      "name": "NopLogger_log",
+      "needs": [],
+      "rust": "<NopLogger as Log>::log",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1324:5: 1324:20",
+      "mut_params": [],
+      "name": "NopLogger_flush",
+      "needs": [],
+      "rust": "<NopLogger as Log>::flush",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1331:5: 1331:51",
+      "mut_params": [],
+      "name": "_T_enabled",
+      "needs": [],
+      "rust": "<&T as Log>::enabled",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1335:5: 1335:35",
+      "mut_params": [],
+      "name": "_T_log",
+      "needs": [],
+      "rust": "<&T as Log>::log",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1338:5: 1338:20",
+      "mut_params": [],
+      "name": "_T_flush",
+      "needs": [],
+      "rust": "<&T as Log>::flush",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1384:1: 1384:41",
+      "mut_params": [],
+      "name": "set_max_level",
+      "needs": [
+        "BaAtomicUsize29"
+      ],
+      "rust": "set_max_level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1408:1: 1408:53",
+      "mut_params": [],
+      "name": "set_max_level_racy",
+      "needs": [
+        "BaAtomicUsize29",
+        "std.Unsafe"
+      ],
+      "rust": "set_max_level_racy",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1429:1: 1429:34",
+      "mut_params": [],
+      "name": "max_level",
+      "needs": [
+        "BaAtomicUsize29"
+      ],
+      "rust": "max_level",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "set_logger_inner"
+      ],
+      "fails": [
+        "BaError1"
+      ],
+      "location": "src/lib.rs:1511:1: 1511:74",
+      "mut_params": [],
+      "name": "set_logger",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaStaticDynLog24"
+      ],
+      "rust": "set_logger",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError1"
+      ],
+      "location": "src/lib.rs:1516:1: 1518:37",
+      "mut_params": [],
+      "name": "set_logger_inner",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaStaticDynLog24"
+      ],
+      "rust": "set_logger_inner",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [
+        "BaError1"
+      ],
+      "location": "src/lib.rs:1562:1: 1562:86",
+      "mut_params": [],
+      "name": "set_logger_racy",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaStaticDynLog24",
+        "std.Unsafe"
+      ],
+      "rust": "set_logger_racy",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1585:5: 1585:59",
+      "mut_params": [],
+      "name": "SetLoggerError_fmt",
+      "needs": [],
+      "rust": "<SetLoggerError as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1600:5: 1600:59",
+      "mut_params": [],
+      "name": "ParseLevelError_fmt",
+      "needs": [],
+      "rust": "<ParseLevelError as core::fmt::Display>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1610:1: 1610:36",
+      "mut_params": [],
+      "name": "logger",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaStaticDynLog24"
+      ],
+      "rust": "logger",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/__private_api.rs:25:5: 25:60",
+      "mut_params": [],
+      "name": "__a_____a_str____a_str___into_kvs",
+      "needs": [],
+      "rust": "__private_api::<impl __private_api::sealed::KVs<'a> for &'a [(&'a str, &'a str)]>::into_kvs",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/__private_api.rs:32:5: 32:60",
+      "mut_params": [],
+      "name": "___into_kvs",
+      "needs": [],
+      "rust": "__private_api::<impl __private_api::sealed::KVs<'a> for ()>::into_kvs",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "logger",
+        "NopLogger_enabled",
+        "__private_api__GlobalLogger_enabled"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:44:5: 44:51",
+      "mut_params": [],
+      "name": "__private_api__GlobalLogger_enabled",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaHostDynLog128",
+        "BaStaticDynLog24"
+      ],
+      "rust": "<__private_api::GlobalLogger as Log>::enabled",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "logger",
+        "NopLogger_log",
+        "__private_api__GlobalLogger_log"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:48:5: 48:35",
+      "mut_params": [],
+      "name": "__private_api__GlobalLogger_log",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaHostDynLog129",
+        "BaStaticDynLog24"
+      ],
+      "rust": "<__private_api::GlobalLogger as Log>::log",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "logger",
+        "NopLogger_flush",
+        "__private_api__GlobalLogger_flush"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:52:5: 52:20",
+      "mut_params": [],
+      "name": "__private_api__GlobalLogger_flush",
+      "needs": [
+        "BaAtomicUsize25",
+        "BaHostDynLog130",
+        "BaStaticDynLog24"
+      ],
+      "rust": "<__private_api::GlobalLogger as Log>::flush",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Record__a__builder",
+        "RecordBuilder__a__args",
+        "RecordBuilder__a__level",
+        "RecordBuilder__a__target",
+        "RecordBuilder__a__module_path_static",
+        "RecordBuilder__a__file_static",
+        "RecordBuilder__a__line",
+        "RecordBuilder__a__build"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:58:1: 64:2",
+      "mut_params": [],
+      "name": "log_impl",
+      "needs": [],
+      "rust": "__private_api::log_impl",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "log_impl"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:86:1: 94:12",
+      "mut_params": [],
+      "name": "log",
+      "needs": [],
+      "rust": "__private_api::log",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__builder",
+        "MetadataBuilder__a__level",
+        "MetadataBuilder__a__target",
+        "MetadataBuilder__a__build"
+      ],
+      "fails": [],
+      "location": "src/__private_api.rs:105:1: 105:70",
+      "mut_params": [],
+      "name": "enabled",
+      "needs": [],
+      "rust": "__private_api::enabled",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/__private_api.rs:110:1: 110:43",
+      "mut_params": [],
+      "name": "loc",
+      "needs": [],
+      "rust": "__private_api::loc",
+      "todo": null,
+      "verifiable": false
+    }
+  ],
+  "instances": [],
+  "derived": [
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:481:23: 481:32",
+      "mut_params": [],
+      "name": "Level_eq_derived",
+      "needs": [],
+      "rust": "<Level as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:481:55: 481:60",
+      "mut_params": [],
+      "name": "Level_fmt_debug",
+      "needs": [],
+      "rust": "<Level as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:642:23: 642:32",
+      "mut_params": [],
+      "name": "LevelFilter_eq_derived",
+      "needs": [],
+      "rust": "<LevelFilter as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:642:55: 642:60",
+      "mut_params": [],
+      "name": "LevelFilter_fmt_debug",
+      "needs": [],
+      "rust": "<LevelFilter as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:787:23: 787:28",
+      "mut_params": [],
+      "name": "MaybeStaticStr__a__fmt_debug",
+      "needs": [],
+      "rust": "<MaybeStaticStr<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__fmt_debug",
+        "MaybeStaticStr__a__fmt_debug",
+        "MaybeStaticStr__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:874:17: 874:22",
+      "mut_params": [],
+      "name": "Record__a__fmt_debug",
+      "needs": [],
+      "rust": "<Record<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Record__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1035:10: 1035:15",
+      "mut_params": [],
+      "name": "RecordBuilder__a__fmt_debug",
+      "needs": [],
+      "rust": "<RecordBuilder<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1190:21: 1190:30",
+      "mut_params": [],
+      "name": "Metadata__a__eq_derived",
+      "needs": [],
+      "rust": "<Metadata<'a> as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Level_fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1190:55: 1190:60",
+      "mut_params": [],
+      "name": "Metadata__a__fmt_debug",
+      "needs": [],
+      "rust": "<Metadata<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1232:14: 1232:23",
+      "mut_params": [],
+      "name": "MetadataBuilder__a__eq_derived",
+      "needs": [],
+      "rust": "<MetadataBuilder<'a> as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [
+        "Metadata__a__fmt_debug"
+      ],
+      "fails": [],
+      "location": "src/lib.rs:1232:48: 1232:53",
+      "mut_params": [],
+      "name": "MetadataBuilder__a__fmt_debug",
+      "needs": [],
+      "rust": "<MetadataBuilder<'a> as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1581:10: 1581:15",
+      "mut_params": [],
+      "name": "SetLoggerError_fmt_debug",
+      "needs": [],
+      "rust": "<SetLoggerError as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1596:10: 1596:15",
+      "mut_params": [],
+      "name": "ParseLevelError_fmt_debug",
+      "needs": [],
+      "rust": "<ParseLevelError as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/lib.rs:1596:17: 1596:26",
+      "mut_params": [],
+      "name": "ParseLevelError_eq_derived",
+      "needs": [],
+      "rust": "<ParseLevelError as core::cmp::PartialEq>::eq",
+      "todo": null,
+      "verifiable": false
+    },
+    {
+      "calls": [],
+      "fails": [],
+      "location": "src/__private_api.rs:40:10: 40:15",
+      "mut_params": [],
+      "name": "__private_api__GlobalLogger_fmt_debug",
+      "needs": [],
+      "rust": "<__private_api::GlobalLogger as core::fmt::Debug>::fmt",
+      "todo": null,
+      "verifiable": false
+    }
+  ],
+  "parser": "rustc_driver",
+  "toolchain": "nightly-2026-10-01",
+  "source_sha256": "d609aacbf0051aadfced27defab67c4abe2fb392a3065c1dc00f1aebd46fff7f",
+  "origin": "Cargo.toml",
+  "directory": "HEAD/log/port",
+  "symbols": [
+    "Level_eq",
+    "Level_partial_cmp",
+    "Level_from_str",
+    "Level_fmt",
+    "Level_from_usize",
+    "Level_max",
+    "Level_to_level_filter",
+    "Level_as_str",
+    "Level_iter",
+    "Level_increment_severity",
+    "Level_decrement_severity",
+    "LevelFilter_eq",
+    "LevelFilter_partial_cmp",
+    "LevelFilter_from_str",
+    "LevelFilter_fmt",
+    "LevelFilter_from_usize",
+    "LevelFilter_max",
+    "LevelFilter_to_level",
+    "LevelFilter_as_str",
+    "LevelFilter_iter",
+    "LevelFilter_increment_severity",
+    "LevelFilter_decrement_severity",
+    "MaybeStaticStr__a__get",
+    "MaybeStaticStr_____eq",
+    "MaybeStaticStr_____cmp",
+    "MaybeStaticStr_____partial_cmp",
+    "MaybeStaticStr_____hash",
+    "Record__a__builder",
+    "Record__a__args",
+    "Record__a__metadata",
+    "Record__a__level",
+    "Record__a__target",
+    "Record__a__module_path",
+    "Record__a__module_path_static",
+    "Record__a__file",
+    "Record__a__file_static",
+    "Record__a__line",
+    "RecordBuilder__a__new",
+    "RecordBuilder__a__args",
+    "RecordBuilder__a__metadata",
+    "RecordBuilder__a__level",
+    "RecordBuilder__a__target",
+    "RecordBuilder__a__module_path",
+    "RecordBuilder__a__module_path_static",
+    "RecordBuilder__a__file",
+    "RecordBuilder__a__file_static",
+    "RecordBuilder__a__line",
+    "RecordBuilder__a__build",
+    "RecordBuilder_____default",
+    "Metadata__a__builder",
+    "Metadata__a__level",
+    "Metadata__a__target",
+    "MetadataBuilder__a__new",
+    "MetadataBuilder__a__level",
+    "MetadataBuilder__a__target",
+    "MetadataBuilder__a__build",
+    "MetadataBuilder_____default",
+    "NopLogger_enabled",
+    "NopLogger_log",
+    "NopLogger_flush",
+    "_T_enabled",
+    "_T_log",
+    "_T_flush",
+    "set_max_level",
+    "set_max_level_racy",
+    "max_level",
+    "set_logger",
+    "set_logger_inner",
+    "set_logger_racy",
+    "SetLoggerError_fmt",
+    "ParseLevelError_fmt",
+    "logger",
+    "__a_____a_str____a_str___into_kvs",
+    "___into_kvs",
+    "__private_api__GlobalLogger_enabled",
+    "__private_api__GlobalLogger_log",
+    "__private_api__GlobalLogger_flush",
+    "log_impl",
+    "log",
+    "enabled",
+    "loc"
+  ],
+  "translated": 81,
+  "blocked": 0,
+  "needs_port": false,
+  "verified_symbols": [],
+  "verified_samples": 0,
+  "seed": 42,
+  "edges": false,
+  "edition": null
+}

@@ -6035,6 +6035,21 @@ pub struct Program<'tcx> {
     // half-open tuple representation: (trait, implementor, item, default reductions).
     pub enumerate_witness_required: std::cell::Cell<bool>,
     pub enumerate_blanket_forwarded: std::cell::RefCell<std::collections::HashSet<DefId>>,
+    // Concrete map witness instantiations required by witness dispatch:
+    // (rendered map implementor, rendered inner implementor, input item,
+    // wrapper struct, output item). The rows are monomorphic because
+    // calling the extracted fn value typechecks exactly when every item
+    // type is a concrete scalar.
+    pub map_iterator_impls:
+        std::cell::RefCell<Vec<(String, String, String, String, String)>>,
+    // Element types for which the nominal vec cursor needs its own
+    // Iterator witness row.
+    pub vec_iter_impls: std::cell::RefCell<Vec<String>>,
+    // Concrete types needing the identity IntoIterator blanket row:
+    // (rendered implementor, rendered item). Rust's blanket impl is the
+    // only candidate for an iterator type, so coherence makes the
+    // identity dispatch exact.
+    pub into_iter_blanket_impls: std::cell::RefCell<Vec<(String, String)>>,
     pub std_range_iterator_impls:
         std::cell::RefCell<Vec<(DefId, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
@@ -6693,7 +6708,25 @@ impl<'tcx> Program<'tcx> {
         Some(format!("{prefix}{}(arg0, arg1)", target.name))
     }
 
-    fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+    // The concrete item type a synthesized Iterator witness row would
+    // yield for this implementor: the vec cursor element or the map
+    // closure output.
+    pub fn concrete_iterator_item(&self, actual: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(_, args) = actual.kind() else {
+            return None;
+        };
+        if self.types.vec_into_iter(actual) {
+            return Some(args.type_at(0));
+        }
+        if crate::types::std_iter_adaptor(self.types.tcx, actual) == Some("map")
+            && let ty::FnPtr(sig_tys, _) = args.type_at(1).kind()
+        {
+            return Some(sig_tys.skip_binder().output());
+        }
+        None
+    }
+
+    pub fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
         if tcx.lang_items().iterator_trait() == Some(owner)
             && crate::types::is_std_iter_fuse(tcx, actual)
@@ -6755,6 +6788,141 @@ impl<'tcx> Program<'tcx> {
                     .filter(|op| op.owner == owner)
                     .all(|op| tcx.trait_of_assoc(op.method) == Some(owner)
                         && op.projection.is_none() && op.result == slice);
+        }
+        if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+            && !actual.has_non_region_param()
+        {
+            // The blanket IntoIterator impl for iterators is the identity:
+            // coherence admits no other candidate for a concrete iterator
+            // type. The row is sound exactly when the Iterator witness the
+            // blanket requires is itself synthesizable.
+            let Some(iterator) = tcx.lang_items().iterator_trait() else {
+                return false;
+            };
+            if !self.concrete_local_witness_supported(iterator, actual) {
+                return false;
+            }
+            let Ok(implementor) = self.types.blood(actual) else {
+                return false;
+            };
+            // The associated item type of the Iterator row is the map output
+            // or the vec element; recover it from the Iterator operations in
+            // scope, defaulting to the vec element for plain cursors.
+            let item = if let ty::Adt(_, vec_args) = actual.kind() {
+                if self.types.vec_into_iter(actual) {
+                    self.types.blood(vec_args.type_at(0)).ok()
+                } else if crate::types::std_iter_adaptor(tcx, actual) == Some("map")
+                    && let ty::FnPtr(sig_tys, _) = vec_args.type_at(1).kind()
+                {
+                    self.types.blood(sig_tys.skip_binder().output()).ok()
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let Some(item) = item else {
+                return false;
+            };
+            let entry = (implementor, item);
+            let mut impls = self.into_iter_blanket_impls.borrow_mut();
+            if !impls.contains(&entry) {
+                impls.push(entry);
+            }
+            return true;
+        }
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && self.types.vec_into_iter(actual)
+            && let ty::Adt(_, vec_args) = actual.kind()
+        {
+            // The nominal vec cursor row is sound for exactly the genuine
+            // vec::IntoIter the constructor proved: the row target is the
+            // translator-owned nominal struct, never a plain Vec. Element
+            // must be a concrete scalar for the row arithmetic.
+            let element_ty = vec_args.type_at(0);
+            let scalar = element_ty.is_primitive()
+                && !crate::types::wide_int(element_ty)
+                && !element_ty.has_non_region_param();
+            if !scalar {
+                return false;
+            }
+            let Ok(element) = self.types.blood(element_ty) else {
+                return false;
+            };
+            let operations: BTreeMap<String, Operation> = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            if vec_iter_implementation(tcx, &trait_name(tcx, owner), &element, &operations).is_none() {
+                return false;
+            }
+            let mut impls = self.vec_iter_impls.borrow_mut();
+            if !impls.contains(&element) {
+                impls.push(element);
+            }
+            return true;
+        }
+        if tcx.lang_items().iterator_trait() == Some(owner)
+            && crate::types::std_iter_adaptor(tcx, actual) == Some("map")
+            && let ty::Adt(_, map_args) = actual.kind()
+        {
+            let inner = map_args.type_at(0);
+            let closure = map_args.type_at(1);
+            // The inner must itself carry a witness row, proven
+            // recursively; the closure must be a wrapper-eligible fn
+            // pointer so the row can call it through the nominal struct.
+            if !self.types.vec_into_iter(inner) {
+                return false;
+            }
+            if !self.concrete_local_witness_supported(owner, inner) {
+                return false;
+            }
+            let Some(wrapper) = self.types.map_fnptr_wrapper(closure) else {
+                return false;
+            };
+            let ty::FnPtr(sig_tys, _) = closure.kind() else {
+                return false;
+            };
+            let sig = sig_tys.skip_binder();
+            let output_ty = sig.output();
+            if !output_ty.is_primitive()
+                || crate::types::wide_int(output_ty)
+                || output_ty.has_non_region_param()
+            {
+                return false;
+            }
+            let Ok(output) = self.types.blood(output_ty) else {
+                return false;
+            };
+            let ty::Adt(_, inner_args) = inner.kind() else {
+                return false;
+            };
+            let Ok(input) = self.types.blood(inner_args.type_at(0)) else {
+                return false;
+            };
+            let Ok(inner_rendered) = self.types.blood(inner) else {
+                return false;
+            };
+            let Ok(implementor) = self.types.blood(actual) else {
+                return false;
+            };
+            let operations: BTreeMap<String, Operation> = self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .map(|op| (op.name.clone(), op.clone()))
+                .collect();
+            if map_iterator_implementation(tcx, &trait_name(tcx, owner), &implementor, &output, &operations).is_none() {
+                return false;
+            }
+            let entry = (implementor, inner_rendered, input, wrapper, output);
+            let mut impls = self.map_iterator_impls.borrow_mut();
+            if !impls.contains(&entry) {
+                impls.push(entry);
+            }
+            return true;
         }
         if self.types.tcx.lang_items().iterator_trait() == Some(owner)
             && self.types.integer_range(actual)
@@ -9632,6 +9800,199 @@ pub(crate) fn fuse_reduction_loop(
     )
 }
 
+// Monomorphic Iterator witness rows for the nominal vec cursor and the
+// std Map adapter over it. Every item type is a concrete scalar, so the
+// extracted fn value inside the map closure wrapper typechecks: affine
+// generics would hit blood's view_escapes on the call. Reduction rows
+// loop over the row's own next — within the blood universe the inner
+// cursor is a next-machine, so the loop is consumption-identical to any
+// std override the type could dispatch to.
+fn scalar_iterator_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    item: &str,
+    trait_name_str: &str,
+    next_self: &str,
+    size_hint_body: &str,
+) -> Option<String> {
+    let replace = |text: &str| replace_type_tokens(text, &[("Self_Item".into(), item.into())]);
+    let scalar_cmp = |op: &str| {
+        let decl = replace(&operation.declaration);
+        Some(format!("{decl} {{\n    {op}\n}}"))
+    };
+    let method = match operation.name.as_str() {
+        "next" => format!("{} {{\n    {}\n}}", replace(&operation.declaration), next_self),
+        "size_hint" => format!("{} {{\n    {}\n}}", replace(&operation.declaration), size_hint_body),
+        "item_clone" => scalar_cmp("arg0".into())?,
+        "item_cmp" => scalar_cmp(
+            "if arg0 < arg1 {
+        Ext_std__cmp__Ordering.Less
+    } else if arg0 > arg1 {
+        Ext_std__cmp__Ordering.Greater
+    } else {
+        Ext_std__cmp__Ordering.Equal
+    }"
+            .into(),
+        )?,
+        "item_eq" => scalar_cmp("arg0 == arg1".into())?,
+        "item_ne" => scalar_cmp("arg0 != arg1".into())?,
+        "item_lt" => scalar_cmp("arg0 < arg1".into())?,
+        "count" => {
+            let body = "let baCountN: u64 = 0u64
+    while true {
+        match TRAITNAME.next(mut arg0) {
+            .Some(baCountItem) => baCountN += 1u64,
+            .None => break,
+        }
+    }
+    baCountN"
+                .replace("TRAITNAME", trait_name_str);
+            format!("{} {{\n    {}\n}}", replace(&operation.declaration), body)
+        }
+        "last" => {
+            let body = "let baLastOut: Option<ITEM> = .None
+    while true {
+        match TRAITNAME.next(mut arg0) {
+            .Some(baLastItem) => baLastOut = .Some(baLastItem),
+            .None => break,
+        }
+    }
+    baLastOut"
+                .replace("TRAITNAME", trait_name_str)
+                .replace("ITEM", item);
+            format!("{} {{\n    {}\n}}", replace(&operation.declaration), body)
+        }
+        _ if iterator_collect_row(tcx, operation) => {
+            let body = "let baCollOut: Vec<ITEM> = []
+    while true {
+        match TRAITNAME.next(mut arg0) {
+            .Some(baCollItem) => baCollOut.push(baCollItem),
+            .None => break,
+        }
+    }
+    baCollOut"
+                .replace("TRAITNAME", trait_name_str)
+                .replace("ITEM", item);
+            format!("{} {{\n    {}\n}}", replace(&operation.declaration), body)
+        }
+        "nth" => {
+            let body = "let baNthN = arg1
+    while true {
+        match TRAITNAME.next(mut arg0) {
+            .Some(baNthItem) => {
+                if baNthN == 0u64 {
+                    return .Some(baNthItem)
+                }
+                baNthN -= 1u64
+            },
+            .None => return .None,
+        }
+    }
+    .None"
+                .replace("TRAITNAME", trait_name_str);
+            format!("{} {{\n    {}\n}}", replace(&operation.declaration), body)
+        }
+        _ => return None,
+    };
+    Some(method)
+}
+
+fn vec_iter_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_name_str: &str,
+    element: &str,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    let mut methods = Vec::new();
+    for operation in operations.values() {
+        if iterator_find_trait_default(tcx, operation, operations).is_some()
+            || iterator_size_hint_trait_default(tcx, operation).is_some()
+            || iterator_terminal_trait_default(tcx, operation, operations).is_some()
+            || iterator_reduction_trait_default(tcx, operation, operations).is_some()
+        {
+            continue;
+        }
+        let next_body = "if arg0.pos >= arg0.data.len() {
+        .None
+    } else {
+        let baVecIterItem: ITEM = arg0.data[arg0.pos]
+        arg0.pos += 1
+        .Some(baVecIterItem)
+    }"
+            .replace("ITEM", element);
+        let size_hint_body = "let baVecIterLeft: u64 = arg0.data.len() - arg0.pos
+    (baVecIterLeft, .Some(baVecIterLeft))"
+            .to_string();
+        let method = scalar_iterator_method(
+            tcx,
+            operation,
+            element,
+            trait_name_str,
+            &next_body,
+            &size_hint_body,
+        )?;
+        methods.push(method);
+    }
+    if methods.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "impl {trait_name_str}<{element}> for BaVecIter<{element}> {{
+    {}
+}}",
+        methods.join("\n    ")
+    ))
+}
+
+fn map_iterator_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_name_str: &str,
+    implementor: &str,
+    output: &str,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    let mut methods = Vec::new();
+    for operation in operations.values() {
+        if iterator_find_trait_default(tcx, operation, operations).is_some()
+            || iterator_size_hint_trait_default(tcx, operation).is_some()
+            || iterator_terminal_trait_default(tcx, operation, operations).is_some()
+            || iterator_reduction_trait_default(tcx, operation, operations).is_some()
+        {
+            continue;
+        }
+        let next_body = "let baMapCur = move arg0.iter
+    let baMapOut = TRAITNAME.next(mut baMapCur)
+    arg0.iter = baMapCur
+    match baMapOut {
+        .Some(baMapItem) => {
+            let baMapG = arg0.f.f
+            .Some(baMapG(baMapItem))
+        },
+        .None => .None,
+    }"
+        .replace("TRAITNAME", trait_name_str);
+        let size_hint_body = "TRAITNAME.size_hint(arg0.iter)".replace("TRAITNAME", trait_name_str);
+        let method = scalar_iterator_method(
+            tcx,
+            operation,
+            output,
+            trait_name_str,
+            &next_body,
+            &size_hint_body,
+        )?;
+        methods.push(method);
+    }
+    if methods.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "impl {trait_name_str}<{output}> for {implementor} {{
+    {}
+}}",
+        methods.join("\n    ")
+    ))
+}
+
 fn enumerate_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
@@ -10434,6 +10795,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         enumerate_witness_required: std::cell::Cell::new(false),
+        map_iterator_impls: std::cell::RefCell::new(Vec::new()),
+        vec_iter_impls: std::cell::RefCell::new(Vec::new()),
+        into_iter_blanket_impls: std::cell::RefCell::new(Vec::new()),
         enumerate_blanket_forwarded: std::cell::RefCell::new(std::collections::HashSet::new()),
         std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
@@ -12411,6 +12775,53 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
                     methods.join("\n    ")
                 ));
+            }
+            let mut vec_iter_seen = std::collections::HashSet::new();
+            for element in program.vec_iter_impls.borrow().iter() {
+                if vec_iter_seen.insert(element.clone())
+                    && let Some(row) = vec_iter_implementation(tcx, &name, element, &operations)
+                {
+                    definitions.push(row);
+                }
+            }
+            let mut map_seen = std::collections::HashSet::new();
+            for (implementor, _inner, _input, _wrapper, output) in program.map_iterator_impls.borrow().iter() {
+                if map_seen.insert((implementor.clone(), output.clone()))
+                    && let Some(row) = map_iterator_implementation(tcx, &name, implementor, output, &operations)
+                {
+                    definitions.push(row);
+                }
+            }
+        }
+        if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, id) {
+            let mut seen = std::collections::HashSet::new();
+            for (implementor, item) in program.into_iter_blanket_impls.borrow().iter() {
+                if !seen.insert((implementor.clone(), item.clone())) {
+                    continue;
+                }
+                let mut methods = Vec::new();
+                let mut coverable = true;
+                for operation in operations.values() {
+                    if operation.name.as_str() == "into_iter" {
+                        let declaration = replace_type_tokens(
+                            &operation.declaration,
+                            &[
+                                ("Self_Item".into(), item.clone()),
+                                ("Self_IntoIter".into(), implementor.clone()),
+                            ],
+                        );
+                        methods.push(format!("{declaration} {{ arg0 }}"));
+                    } else {
+                        coverable = false;
+                        break;
+                    }
+                }
+                if coverable {
+                    definitions.push(format!(
+                        "impl {name}<{item}, {implementor}> for {implementor} {{\n    {}\n}}",
+                        methods.join("\n    ")
+                    ));
+                }
             }
         }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)

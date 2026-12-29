@@ -1,0 +1,6 @@
+Package {
+    name: "baport"
+    version: "0.1.0"
+    toolchain: "0.0.23"
+    ffi: Ffi { symbols: ["acos", "acosf", "asin", "asinf", "atan", "atan2", "atan2f", "atanf", "cos", "cosf", "cosh", "coshf", "exp", "exp2", "exp2f", "expf", "fmod", "fmodf", "hypot", "hypotf", "log", "log10", "log10f", "log2", "log2f", "logf", "pow", "powf", "sin", "sinf", "sinh", "sinhf", "tan", "tanf", "tanh", "tanhf"] }
+}

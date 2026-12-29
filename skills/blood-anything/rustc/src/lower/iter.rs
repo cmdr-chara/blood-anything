@@ -9597,6 +9597,49 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             setup.push(format!("for {binder} in {source} {body}"));
             return Ok(block(&setup));
         }
+        // Concrete iterators with a synthesized witness row (std::iter::Map
+        // over the vec cursor and the cursor itself) have no machine
+        // pipeline. The witness row is the exact consumer: next advances
+        // the sole cursor in place, in order, to exhaustion.
+        {
+            let source_ty = self.check.expr_ty(source);
+            if matches!(source_ty.kind(), ty::Adt(..))
+                && let Some(iterator) = self.tcx.lang_items().iterator_trait()
+                && let Some(item_ty) = self.program.concrete_iterator_item(source_ty)
+                && self.program.concrete_local_witness_supported(iterator, source_ty)
+                && self.program.types.blood(source_ty).is_ok()
+                && self.program.types.blood(item_ty).is_ok()
+                && !item_ty.has_non_region_param()
+            {
+                self.concrete_witnesses.push((iterator, source_ty));
+                let n = head.hir_id.local_id.as_u32();
+                let cursor = self.unique_local(format!("baWitnessCursor{n}"));
+                let next_value = self.unique_local(format!("baWitnessNext{n}"));
+                let binder = self.unique_local(format!("baItem{n}"));
+                let mut steps = Vec::new();
+                let mut setup = Vec::new();
+                setup.push(format!(
+                    "let {cursor}: {} = {}",
+                    self.ty(source_ty)?,
+                    self.expr(source)?
+                ));
+                self.bind_pattern(field.pat, &binder, &mut steps)?;
+                steps.push(self.loop_body(head.hir_id, false, some.body)?);
+                let trait_name = crate::types::trait_name(self.tcx, iterator);
+                setup.push(format!(
+                    "while true {{
+    let {next_value}: Option<{}> = {trait_name}.next(mut {cursor})
+    match {next_value} {{
+        .Some({binder}) => {},
+        .None => break,
+    }}
+}}",
+                    self.ty(item_ty)?,
+                    block(&steps),
+                ));
+                return Ok(block(&setup));
+            }
+        }
         let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
         let mut item = binder.clone();
         let mut steps = Vec::new();
