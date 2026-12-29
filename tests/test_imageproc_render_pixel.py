@@ -48,6 +48,9 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
         Ext_image__Luma<u8> { field0: [f(move p.field0[0], move b.field0[0])] }
     }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Luma<u8> { field0: [f(move p.field0[0])] }
+    }
     fn subpixel_clamp_f32(move x: f32) -> u8 {
         if x < 255.0f32 {
             if x > 0.0f32 { x.to_u8() } else { 0u8 }
@@ -77,6 +80,9 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     }
     fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
         Ext_image__Rgb<u8> { field0: [f(move p.field0[0], move b.field0[0]), f(move p.field0[1], move b.field0[1]), f(move p.field0[2], move b.field0[2])] }
+    }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Rgb<u8> { field0: [f(move p.field0[0]), f(move p.field0[1]), f(move p.field0[2])] }
     }
     fn subpixel_clamp_f32(move x: f32) -> u8 {
         if x < 255.0f32 {

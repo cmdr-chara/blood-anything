@@ -8429,6 +8429,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     enum Witness {
         Trait(DefId),
         Method(rustc_span::Symbol),
+        Storable,
     }
     type Requirement<'tcx> = (Witness, ty::GenericArgsRef<'tcx>);
     let mut seed_map: HashMap<Key, Vec<Requirement<'_>>> = HashMap::new();
@@ -8540,7 +8541,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let seeds = seed_map.entry(id).or_default();
         seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
         seeds.extend(
-            lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
+            lower.method_witnesses.into_iter().map(|(name, args)| {
+                if name.as_str() == "std.Storable" {
+                    (Witness::Storable, args)
+                } else {
+                    (Witness::Method(name), args)
+                }
+            }),
         );
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
@@ -8678,9 +8685,28 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 {
                     continue;
                 }
-                let instantiated = ty::EarlyBinder::bind(tcx, requirement)
+                let raw_instantiated = ty::EarlyBinder::bind(tcx, requirement)
                     .instantiate(tcx, args)
                     .skip_normalization();
+                // A caller can constrain a projection that is rigid in the
+                // callee (for example Pixel::Subpixel = u8). Propagate the
+                // rustc-proven normal form, but keep lifetime-bearing types
+                // rigid: trait selection may still depend on those regions.
+                let caller_env = ty::TypingEnv::post_analysis(tcx, caller.id);
+                let instantiated = tcx.mk_args_from_iter(raw_instantiated.iter().map(|arg| {
+                    let Some(arg_ty) = arg.as_type() else {
+                        return arg;
+                    };
+                    if arg_ty.walk().any(|part| part.as_region().is_some()) {
+                        return arg_ty.into();
+                    }
+                    tcx.try_normalize_erasing_regions(
+                        caller_env,
+                        ty::Unnormalized::new_wip(arg_ty),
+                    )
+                    .unwrap_or(arg_ty)
+                    .into()
+                }));
                 if let Witness::Trait(tr) = kind
                     && !instantiated.type_at(0).has_non_region_param()
                 {
@@ -8776,6 +8802,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             if !self_ty.has_non_region_param() {
                 // A concrete call must use the selected Rust body. There is
                 // no blanket Blood method implementation for arbitrary types.
+                if matches!(kind, Witness::Storable) {
+                    // Storable is a structural Blood constraint. Only a
+                    // generic parameter needs the propagated explicit bound;
+                    // a concrete instantiation is already constrained by its
+                    // representation.
+                    continue;
+                }
                 if matches!(kind, Witness::Method(_)) {
                     unwritable.insert(*key);
                 }
@@ -8802,6 +8835,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let (mut bound, parameterized) = match kind {
                 Witness::Trait(tr) => (trait_name(tcx, tr), program.types.encodes_trait_type_parameters(tr)),
                 Witness::Method(name) => (name.to_string(), true),
+                Witness::Storable => ("std.Storable".into(), false),
             };
             // Standard iterator witnesses encode the inherited Item as a
             // trait parameter in Blood even though the Rust trait itself has
