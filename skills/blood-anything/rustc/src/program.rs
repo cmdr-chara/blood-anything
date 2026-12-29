@@ -2682,6 +2682,46 @@ fn propagation_type_string<'tcx>(
     }
 }
 
+// Method-generic parameters whose formal types sit in the error position
+// of the method's own Result output unify with the fail channel of every
+// caller: only those can ever be promoted onto the trait as a pinned
+// parameter. Positional names come from rustc parameter identity.
+fn fail_channel_param_names(tcx: TyCtxt<'_>, method: DefId) -> Vec<String> {
+    if !matches!(tcx.def_kind(method), hir::def::DefKind::AssocFn) {
+        return Vec::new();
+    }
+    let output = tcx
+        .instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate_identity().skip_normalization(),
+        )
+        .output();
+    let ty::Adt(def, args) = output.kind() else {
+        return Vec::new();
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) {
+        return Vec::new();
+    }
+    let indices: Vec<u32> = args
+        .type_at(1)
+        .walk()
+        .filter_map(|part| part.as_type())
+        .filter_map(|t| match t.kind() {
+            ty::Param(param) => Some(param.index),
+            _ => None,
+        })
+        .collect();
+    tcx.generics_of(method)
+        .own_params
+        .iter()
+        .filter(|param| {
+            matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                && param.name != rustc_span::kw::SelfUpper
+                && indices.contains(&param.index)
+        })
+        .map(|param| crate::types::type_param_name(param.name, param.index))
+        .collect()
+}
+
 fn ensure_generic_bound(generics: &mut Vec<String>, name: &str, bound: &str) {
     for declaration in generics.iter_mut() {
         let head = declaration.split(':').next().unwrap_or("").trim();
@@ -4139,6 +4179,16 @@ impl<'tcx> Function<'tcx> {
                 format!("arg{index}")
             };
             let rendered = types.signature_type(*input)?;
+            // Rust passes owned types by value: the binding is a move of
+            // the caller's ownership, exactly what the Blood parameter mode
+            // states. Shared references are already reads; a body storing
+            // the parameter into an aggregate moves it out, which a plain
+            // read parameter cannot express.
+            let name = if input.is_ref() || types.is_copy(*input) {
+                name
+            } else {
+                format!("move {name}")
+            };
             self.params.push((name, rendered));
         }
         self.output = types.signature_type(sig.output())?;
@@ -6055,6 +6105,13 @@ impl<'tcx> Function<'tcx> {
             push_generic_declaration(&mut self.generics, declaration);
         }
         self.projections.extend(symbolic_names);
+        // Method-generic parameters promoted onto the trait itself are
+        // synthetic: rustc's caller bounds cannot name them, so their
+        // arguments come from the instantiation types at this function's own
+        // operation uses. Sorted by positional name to match the canonical
+        // order the trait declaration is emitted with; a conflicting pair of
+        // instantiations cannot be expressed as one bound and is left out,
+        // which validation later refuses as an unsupported dispatch.
         let mut text = if tcx.is_diagnostic_item(rustc_span::sym::AsRef, owner) {
             let mut flat = false;
             let mut slice_targets = Vec::<(ty::Ty<'tcx>, String)>::new();
@@ -11503,6 +11560,194 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ensure_generic_bound(&mut f.generics, name, bound);
         }
     }
+    // Method-generic parameters promoted onto a trait must be pinned in
+    // every witness requirement on that trait, including in bodies that
+    // never instantiate the method themselves: Blood fixes trait arity for
+    // every use. The pin is the error type of the function's own output,
+    // matching the invariant that a method-generic error parameter unifies
+    // with the error feeding the enclosing Result; without such an output
+    // the argument stays unpinned and the port rejects the dispatch rather
+    // than guessing. Only parameters some body instantiates parametrically
+    // are promoted, so this uses the global operations inventory.
+    let mut promoted_params: HashMap<DefId, Vec<String>> = HashMap::new();
+    let mut fail_channel_methods: HashMap<DefId, Vec<String>> = HashMap::new();
+    for f in program.functions.values() {
+        for op in &f.operations {
+            if fail_channel_methods.contains_key(&op.method) {
+                continue;
+            }
+            let method_output = if matches!(
+                tcx.def_kind(op.method),
+                hir::def::DefKind::AssocFn
+            ) {
+                tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(op.method).instantiate_identity().skip_normalization(),
+                )
+                .output()
+            } else {
+                continue;
+            };
+            let names = fail_channel_param_names(tcx, op.method);
+            fail_channel_methods.insert(op.method, names);
+        }
+    }
+    for f in program.functions.values() {
+        for op in &f.operations {
+            for (name, ty) in &op.method_types {
+                if ty.has_non_region_param()
+                    && fail_channel_methods
+                        .get(&op.method)
+                        .is_some_and(|names| names.contains(name))
+                {
+                    let entry = promoted_params.entry(op.owner).or_default();
+                    if !entry.contains(name) {
+                        entry.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    for params in promoted_params.values_mut() {
+        params.sort();
+    }
+    if !promoted_params.is_empty() {
+        // Only bodies that actually carry the witness requirement vote:
+        // the pin must be a type their own dispatch can observe, not an
+        // unrelated error type that merely dominates the crate.
+        let mut pin_votes: HashMap<DefId, HashMap<String, usize>> = HashMap::new();
+        for (key, f) in &program.functions {
+            let output = tcx.fn_sig(key.id).skip_binder().skip_binder().output();
+            if let ty::Adt(def, args) = output.kind()
+                && tcx.is_diagnostic_item(rustc_span::sym::Result, def.did())
+                && let Ok(rendered) = program.types.signature_type(args.type_at(1))
+            {
+                for owner in promoted_params.keys() {
+                    if !f.traits.iter().any(|(tr, _)| tr == owner) {
+                        continue;
+                    }
+                    *pin_votes
+                        .entry(*owner)
+                        .or_default()
+                        .entry(rendered.clone())
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        let dominant_pin: HashMap<DefId, String> = pin_votes
+            .into_iter()
+            .filter_map(|(owner, votes)| {
+                votes
+                    .into_iter()
+                    .max_by_key(|(_, count)| *count)
+                    .map(|(pin, _)| (owner, pin))
+            })
+            .collect();
+        let mut rewrites: Vec<(Key<'_>, usize, String)> = Vec::new();
+        for (key, f) in &program.functions {
+            for (owner, params) in &promoted_params {
+                // Trait arity is positional: associated projections and
+                // encoded type parameters come first, promoted parameters
+                // last. Counting the arguments already present in the bound
+                // text against that total is exact however the arguments
+                // were pinned.
+                let base_arity = crate::types::associated_types(tcx, *owner).len()
+                    + tcx
+                        .generics_of(*owner)
+                        .own_params
+                        .iter()
+                        .filter(|param| {
+                            program.types.encodes_trait_type_parameters(*owner)
+                                && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                                && param.name != rustc_span::kw::SelfUpper
+                        })
+                        .count();
+                let output = tcx
+                    .fn_sig(key.id)
+                    .skip_binder()
+                    .skip_binder()
+                    .output();
+                let pin = match output.kind() {
+                    ty::Adt(def, args)
+                        if tcx.is_diagnostic_item(rustc_span::sym::Result, def.did()) =>
+                    {
+                        let raw = args.type_at(1);
+                        // The signature often writes the error as the
+                        // implementor's own projection: normalizing through
+                        // the impl exposes the parameter it carries, which
+                        // is the pin a generic body must use.
+                        let normalized = tcx
+                            .try_normalize_erasing_regions(
+                                ty::TypingEnv::post_analysis(tcx, key.id),
+                                ty::Unnormalized::new_wip(raw),
+                            )
+                            .unwrap_or(raw);
+                        program.types.signature_type(normalized).ok()
+                    }
+                    _ => None,
+                };
+                let pin = pin.or_else(|| {
+                    // Bodies whose output is not a plain Result (projection
+                    // or compositor shapes) share the crate's error type in
+                    // practice: a witness row exists only for the types some
+                    // implementation actually uses, so the dominant pin is
+                    // the one every row is emitted for. A wrong guess leaves
+                    // the dispatch without a row, which validation refuses.
+                    dominant_pin.get(owner).cloned()
+                });
+                let Some(pin) = pin else {
+                    continue;
+                };
+                if !f.traits.iter().any(|(tr, _)| tr == owner) {
+                    continue;
+                }
+                let trait_text = crate::types::trait_name(tcx, *owner);
+                for (index, entry) in f.generics.iter().enumerate() {
+                    let Some(colon) = entry.find(": ") else {
+                        continue;
+                    };
+                    let mut bounds: Vec<String> = entry[colon + 2..]
+                        .split(" + ")
+                        .map(|b| b.to_string())
+                        .collect();
+                    let mut changed = false;
+                    for bound in bounds.iter_mut() {
+                        let Some(open) = bound.find('<') else {
+                            continue;
+                        };
+                        if bound[..open].trim() != trait_text || !bound.ends_with('>') {
+                            continue;
+                        }
+                        let inner = &bound[open + 1..bound.len() - 1];
+                        let mut args: Vec<String> =
+                            inner.split(", ").map(|a| a.to_string()).collect();
+                        let expected = base_arity + params.len();
+                        if args.len() >= expected {
+                            continue;
+                        }
+                        for _ in 0..(expected - args.len()) {
+                            args.push(pin.clone());
+                        }
+                        *bound = format!("{}<{}>", &bound[..open], args.join(", "));
+                        changed = true;
+                    }
+                    if changed {
+                        rewrites.push((
+                            *key,
+                            index,
+                            format!("{}: {}", &entry[..colon], bounds.join(" + ")),
+                        ));
+                    }
+                }
+            }
+        }
+        for (key, index, rewritten) in rewrites {
+            if let Some(f) = program.functions.get_mut(&key) {
+                if index < f.generics.len() {
+                    f.generics[index] = rewritten;
+                }
+            }
+        }
+    }
     // Consistency of parametric carrying rows: a body admitted through a
     // row whose prerequisites never materialize would leave the port
     // type-invalid. Refuse every dependent of a row that cannot be rendered
@@ -11820,6 +12065,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         });
         if let Some(path) = nested {
             params.push(path.parameter(tcx));
+        }
+        // Method-generic type parameters of the caller bind as parameters of
+        // the trait itself: a generic caller dispatches through its bound,
+        // so the operation declaration names the parameter in the trait's
+        // scope. One parameter per distinct positional name, in first-use
+        // order, after every associated projection.
+        for op in operations.values() {
+            // Same fail-channel rule as the operation emission: only a
+            // method-generic parameter the method's own Result carries in
+            // error position unifies across uses strongly enough to become
+            // a trait parameter.
+            let promotable = fail_channel_param_names(tcx, op.method);
+            for (name, ty) in &op.method_types {
+                if ty.has_non_region_param()
+                    && promotable.contains(name)
+                    && !params.contains(name)
+                {
+                    params.push(name.clone());
+                }
+            }
         }
         let declarations: Vec<_> = operations
             .values()
