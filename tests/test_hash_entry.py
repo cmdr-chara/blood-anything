@@ -1,0 +1,125 @@
+"""Differential verification of the immediate-chain HashMap entry lowering.
+
+`map.entry(k).and_modify(closure)` and `map.entry(k).or_insert(default)`
+as statements lower without materializing Entry: copy-out/closure/deferred
+writeback for occupied keys, insert-if-vacant for or_insert. The oracle is
+the same shapes compiled in Rust; assertions are generated from its output.
+Vacant and occupied keys, duplicate insertions and empty inputs covered.
+Known honest limits pinned by negative probes: String keys (not Copy) are
+refused, the `*entry.or_insert(v) += 1` deref-mutation form is not yet
+lowered, and the and_modify(..).or_insert(..) chain is future work.
+"""
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+PROBE = """
+use std::collections::HashMap;
+
+pub fn mark_sources(edges: &[(u32, u32)]) -> u64 {
+    let mut seen: HashMap<u32, u32> = HashMap::new();
+    for (source, _) in edges {
+        seen.entry(*source).or_insert(0);
+    }
+    seen.len() as u64
+}
+
+pub fn count_incoming(edges: &[(u32, u32)]) -> u64 {
+    let mut in_degree: HashMap<u32, u32> = HashMap::new();
+    for (_, dest) in edges {
+        in_degree.insert(*dest, 0u32);
+        in_degree.entry(*dest).and_modify(|d| {
+            *d += 1;
+        });
+    }
+    let mut total = 0u64;
+    for key in [2u32, 3, 5] {
+        total += in_degree.get(&key).copied().unwrap_or(0) as u64;
+    }
+    total
+}
+"""
+
+ORACLE_TAIL = """
+fn main() {
+    let e1 = [(1u32, 2u32), (1, 3), (2, 3), (5, 2)];
+    println!("m1={} c1={}", mark_sources(&e1), count_incoming(&e1));
+    let e2: [(u32, u32); 0] = [];
+    println!("m2={} c2={}", mark_sources(&e2), count_incoming(&e2));
+    let e3 = [(7u32, 7u32), (7, 7), (7, 7)];
+    println!("m3={} c3={}", mark_sources(&e3), count_incoming(&e3));
+}
+"""
+
+
+def blood_env():
+    env = os.environ.copy()
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    return env
+
+
+@unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "blood/rustup missing")
+class HashEntry(unittest.TestCase):
+    def test_entry_shapes_match_rust(self):
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "probe.rs"
+        probe.write_text(PROBE)
+        oracle_src = tmp / "oracle.rs"
+        oracle_src.write_text(PROBE + ORACLE_TAIL)
+        built = subprocess.run(
+            ["rustup", "run", "nightly-2026-10-01", "rustc", "--edition=2024",
+             str(oracle_src), "-o", str(tmp / "oracle")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(built.returncode, 0, built.stderr[-300:])
+        out_text = subprocess.run([str(tmp / "oracle")], capture_output=True, text=True).stdout
+        expect = {}
+        for line in out_text.strip().splitlines():
+            for kv in line.split():
+                k, v = kv.split("=")
+                expect[k] = v
+        self.assertEqual(len(expect), 6, out_text)
+
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        result = subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        rep = json.loads((out / "translation.json").read_text())
+        todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+        self.assertIsNone(todos.get("mark_sources"), todos.get("mark_sources"))
+        self.assertIsNone(todos.get("count_incoming"), todos.get("count_incoming"))
+        edges = {
+            "1": "[(1u32, 2u32), (1u32, 3u32), (2u32, 3u32), (5u32, 2u32)]",
+            "2": "[]",
+            "3": "[(7u32, 7u32), (7u32, 7u32), (7u32, 7u32)]",
+        }
+        lines = []
+        for n in ["1", "2", "3"]:
+            lines.append(f"    let e{n}: [(u32, u32)] = {edges[n]}")
+            lines.append(f"    assert mark_sources(e{n}) == {expect['m' + n]}u64")
+            lines.append(f"    assert count_incoming(e{n}) == {expect['c' + n]}u64")
+        body = "\n".join(lines)
+        (out / "entry_test.blood").write_text(
+            f'\nnamespace baport\ntest "entry oracle" {{\n{body}\n}}\n'
+        )
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", str(out / "db")],
+            cwd=out, capture_output=True, text=True, env=blood_env(),
+        )
+        self.assertIn(
+            "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-500:]
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

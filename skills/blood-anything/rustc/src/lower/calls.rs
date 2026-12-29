@@ -14526,7 +14526,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(modify_id) = self.check.type_dependent_def_id(e.hir_id)
             && self.tcx.item_name(modify_id).as_str() == "and_modify"
             && let [callback] = args
-            && let Some((map_receiver, key)) = self.tree_entry_place(receiver)?
+            && let Some((map_receiver, key)) = (match self.tree_entry_place(receiver)? {
+                some @ Some(_) => some,
+                None => self.hash_entry_place(receiver)?,
+            })
         {
             // A statement-scoped BTreeMap entry does not expose its Entry
             // object. If the key is occupied, and_modify invokes the closure
@@ -14552,10 +14555,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let key_ty = params.type_at(0);
             let value_ty = params.type_at(1);
-            if !self.blood_ordered(key_ty)
-                || wide_int(key_ty)
+            let hash_entry = self.program.types.concrete_hash_map(map_ty);
+            if wide_int(key_ty)
                 || !self.program.types.is_copy(key_ty)
                 || !self.program.types.snapshot_cloneable_data(value_ty)
+                || !hash_entry && !self.blood_ordered(key_ty)
             {
                 return Err("entry modifier requires ordered snapshot data".into());
             }
@@ -14590,9 +14594,35 @@ impl<'tcx> Lower<'_, 'tcx> {
             let value_blood = self.ty(value_ty)?;
             let suffix = e.hir_id.local_id.as_u32();
             let ok = self.unique_local(format!("baModifyKey{suffix}"));
-            let at = self.unique_local(format!("baModifyAt{suffix}"));
             let cur = self.unique_local(format!("baModifyValue{suffix}"));
             lines.push(format!("let {ok}: {key_blood} = {}", self.expr(key)?));
+            if self.program.types.concrete_hash_map(map_ty) {
+                // Hash entry: the same copy-out/writeback argument as the
+                // ordered map — the entry borrow is exclusive, so no observer
+                // can distinguish the deferred reinsertion. Copy keys only:
+                // the key is needed for both the lookup and the reinsertion.
+                if matches!(key_ty.kind(), ty::Param(_)) {
+                    self.require_hash_bounds(key_ty)?;
+                } else if !self.program.types.hash_key(key_ty) {
+                    return Err("entry modifier key".into());
+                }
+                let probe = self.unique_local(format!("baModifyProbe{suffix}"));
+                let wrapped = self.unique_local(format!("baModifyWrapped{suffix}"));
+                let mut effect = vec![
+                    format!("let {cur}: {value_blood} = {wrapped}.clone()"),
+                    format!("defer {place}.insert({ok}, move {cur})"),
+                ];
+                let body = self.closure(callback, &[&cur], &mut effect)?;
+                effect.push(body);
+                lines.push(format!("let {probe} = ({place}.lookup({ok}))"));
+                lines.push(format!(
+                    "if {probe} is .Some({wrapped}) {}",
+                    block(&effect)
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            let at = self.unique_local(format!("baModifyAt{suffix}"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {place}.len() && {place}[{at}].0 < {ok} {{ {at} = {at} + 1 }}"
@@ -14604,6 +14634,63 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!(
                 "if {at} < {place}.len() && {place}[{at}].0 == {ok} {}",
                 block(&effect)
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        if let Some(or_id) = self.check.type_dependent_def_id(e.hir_id)
+            && self.tcx.item_name(or_id).as_str() == "or_insert"
+            && let [default] = args
+            && let Some((map_receiver, key)) = self.hash_entry_place(receiver)?
+        {
+            // `map.entry(key).or_insert(default)` as a statement: insert the
+            // default only when the key is vacant. The Entry object never
+            // escapes the chain. The default evaluates before the insertion
+            // in Rust as well — arguments first, then the method — and the
+            // lookup happens inside the method, so the correct order is:
+            // key, then default, then the vacancy check.
+            if !matches!(
+                self.tcx.parent_hir_node(e.hir_id),
+                hir::Node::Stmt(stmt) if matches!(stmt.kind, StmtKind::Semi(_))
+            ) {
+                return Err("or_insert result".into());
+            }
+            if !matches!(self.tcx.crate_name(or_id.krate).as_str(), "alloc" | "std")
+                || self.tcx.trait_of_assoc(or_id).is_some()
+            {
+                return Err("or_insert identity".into());
+            }
+            let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+            let ty::Adt(_, params) = map_ty.kind() else {
+                return Err("or_insert receiver".into());
+            };
+            let key_ty = params.type_at(0);
+            let value_ty = params.type_at(1);
+            if !self.program.types.is_copy(key_ty)
+                || !self.program.types.cloneable_data(value_ty)
+            {
+                return Err("or_insert copy".into());
+            }
+            if matches!(key_ty.kind(), ty::Param(_)) {
+                self.require_hash_bounds(key_ty)?;
+            } else if !self.program.types.hash_key(key_ty) {
+                return Err("or_insert key".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(map_receiver, &mut lines)? else {
+                return Err("or_insert receiver".into());
+            };
+            let key_blood = self.ty(key_ty)?;
+            let value_blood = self.ty(value_ty)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let ok = self.unique_local(format!("baOrKey{suffix}"));
+            let dv = self.unique_local(format!("baOrValue{suffix}"));
+            let probe = self.unique_local(format!("baOrProbe{suffix}"));
+            lines.push(format!("let {ok}: {key_blood} = {}", self.expr(key)?));
+            lines.push(format!("let {dv}: {value_blood} = {}", self.expr(default)?));
+            lines.push(format!("let {probe} = ({place}.lookup({ok}))"));
+            lines.push(format!(
+                "if {probe} is .None {{ {place}.insert({ok}, move {dv}) }}"
             ));
             lines.push("()".into());
             return Ok(block(&lines));
@@ -20950,6 +21037,34 @@ let {mapped}: {output_text} = {value}
         }
         let map_ty = self.check.expr_ty(map_receiver).peel_refs();
         if !self.program.types.tree_map(map_ty) {
+            return Ok(None);
+        }
+        Ok(Some((map_receiver, key)))
+    }
+
+    // The same immediate-chain shape for concrete hash maps: the Entry
+    // object never escapes — the receiver chain is `map.entry(key)`
+    // directly under and_modify, both methods genuinely std.
+    fn hash_entry_place(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = receiver.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.concrete_hash_map(map_ty) {
             return Ok(None);
         }
         Ok(Some((map_receiver, key)))
