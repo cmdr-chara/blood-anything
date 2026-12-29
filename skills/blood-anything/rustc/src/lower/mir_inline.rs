@@ -376,6 +376,56 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
 
+    // Invariance for nested-frame input aliasing: the slot must hold the
+    // same value at every point of the machine, because the aliased nested
+    // frame reads and writes it at the textual position of the move while
+    // the machine may revisit surrounding blocks. A single MIR write
+    // statement inside a loop executes many times, so instruction count is
+    // not execution count: only a parameter never written (its value is
+    // fixed by the caller) or a local written exactly once in the entry
+    // block (which runs exactly once per call, before any cycle) qualify.
+    // Writes through projections mutate part of the value without counting
+    // as whole-place assignments, so any projected write to the local
+    // disqualifies it. Writes through mutable borrows before the move are
+    // observed exactly by the aliased slot, and after the move borrow
+    // checking has already killed every borrow of the source.
+    fn machine_local_invariant(&self, local: mir::Local) -> bool {
+        if self.assignments(local) != 1 {
+            return false;
+        }
+        let projected_write = self
+            .body
+            .basic_blocks
+            .iter()
+            .any(|data| {
+                data.statements.iter().any(|statement| {
+                    matches!(&statement.kind, mir::StatementKind::Assign(assign)
+                        if assign.0.local == local && !assign.0.projection.is_empty())
+                }) || matches!(
+                    &data.terminator().kind,
+                    mir::TerminatorKind::Call { destination, .. }
+                        if destination.local == local && !destination.projection.is_empty()
+                )
+            });
+        if projected_write {
+            return false;
+        }
+        if local.as_usize() >= 1 && local.as_usize() <= self.body.arg_count {
+            return true;
+        }
+        self.body.basic_blocks[mir::START_BLOCK]
+            .statements
+            .iter()
+            .any(|statement| {
+                matches!(&statement.kind, mir::StatementKind::Assign(assign)
+                    if assign.0.as_local() == Some(local))
+            })
+            || matches!(
+                &self.body.basic_blocks[mir::START_BLOCK].terminator().kind,
+                mir::TerminatorKind::Call { destination, .. } if destination.as_local() == Some(local)
+            )
+    }
+
     // Semantic constructor detection: the callee body reduces to one ADT
     // aggregate of its inputs written to the return place, with no other
     // observable effect. Optimized MIR threads the inputs through straight
@@ -7093,7 +7143,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             let data = input.ty;
                             !self.machine_erased_copy(data, 0)
                                 && !data.is_unit()
-                                && self.assignments(place.local) == 1
+                                // A type with a user-written destructor
+                                // observes WHEN it is dropped: the move
+                                // destroys it at the end of the nested frame,
+                                // the aliased slot at the end of the outer
+                                // one. Deallocation-only destruction (Vec and
+                                // the adapters) is invisible in Blood, so only
+                                // a real Drop impl disqualifies.
+                                && !matches!(data.kind(), ty::Adt(def, _) if def.has_dtor(self.tcx()))
+                                && self.machine_local_invariant(place.local)
                                 && env.get(&place.local).is_some_and(|slot| {
                                     // Only an actual machine slot is invariant:
                                     // an unevaluated or opaque local carries an
