@@ -119,12 +119,13 @@ pub fn owned(v: String) { A.with(|c| c.borrow_mut().name = v) }
         blocked = {item["name"] for item in report["functions"] if item["todo"]}
         self.assertEqual(
             {name for name in blocked if not name.startswith("__rust_std_internal_init_fn")},
-            {"exclusive", "effect", "captured", "owned"},
+            {"effect", "captured", "owned"},
         )
         code = (self.port / "port.blood").read_text()
         services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadField\d+At\d+) \}", code))
         self.assertEqual(services["read"], services["write"])
         self.assertEqual(len({services[k] for k in ("read", "other", "sibling")}), 3)
+        self.assertRegex(code, r"fn exclusive\(\).*needs \{ BaThreadExclusive\d+At0Read \}")
 
     def test_refcell_record_snapshot(self):
         report = self.translate(r'''
@@ -1167,6 +1168,146 @@ pub fn dispatch(mode: i32, n: i32) -> i32 {
         self.run_owner_host(source, bridge, "rc_dispatch_host.rs",
                             ["dispatch", "acquire_guard", "execute", "release_guard"])
 
+    def test_one_shot_thread_adapters(self):
+        source = r"""
+use std::cell::{Cell, RefCell};
+struct Point { x: i32, bytes: Vec<u8> }
+impl Point {
+    fn shift(&mut self, delta: i32) -> i32 {
+        self.x += delta;
+        self.bytes.push(delta as u8);
+        assert!(STATE.with(|s| s.try_borrow().is_err()));
+        if delta == -3 { panic!("modified") }
+        self.x
+    }
+    fn scale(&self, factor: i32) -> i32 { self.x * factor }
+    fn clear(&mut self) { self.bytes.push(77); }
+    #[track_caller]
+    fn loc(&self) -> u32 { std::panic::Location::caller().line() }
+}
+struct Model { point: Point }
+thread_local! {
+    static INITIALIZATIONS: Cell<u32> = const { Cell::new(0) };
+    static STATE: RefCell<Model> = {
+        INITIALIZATIONS.set(INITIALIZATIONS.get() + 1);
+        RefCell::new(Model { point: Point { x: 19, bytes: vec![0, 255] } })
+    };
+    static OTHER: Point = Point { x: 8, bytes: vec![] };
+}
+fn access<R>(f: impl FnOnce(&mut Model) -> R) -> R { STATE.with(|s| f(&mut s.borrow_mut())) }
+fn point<R>(f: impl FnOnce(&mut Point) -> R) -> R { access(|model| f(&mut model.point)) }
+fn view<R>(f: impl FnOnce(&Model) -> R) -> R { STATE.with(|s| f(&s.borrow())) }
+fn forward<R>(f: impl FnOnce(&Point) -> R) -> R { OTHER.with(f) }
+pub fn shift_by(n: i32) -> i32 { point(|p| p.shift(n)) }
+pub fn direct(n: i32) -> i32 { STATE.with(|s| s.borrow_mut().point.shift(n)) }
+pub fn through(n: i32) -> i32 { access(|m| m.point.shift(n)) }
+pub fn tagged<T: Copy>(n: i32, _tag: T) -> i32 { point(|p| { p.shift(n) }) }
+pub fn middle(n: i32) -> i32 { tagged(n, 255u8) }
+pub fn outer(n: i32) -> i32 { middle(n) }
+pub fn checked(n: i32) -> Result<i32, u8> { if n == 0 { Err(42) } else { Ok(shift_by(n)) } }
+pub fn read() -> i32 { point(|p| p.x) }
+pub fn write(n: i32) { point(|p| { p.x = n; }); }
+pub fn exclusive() -> i32 { STATE.with(|s| s.borrow_mut().point.x) }
+pub fn custom() { STATE.with(|s| s.borrow_mut().point.clear()); }
+pub fn shared(n: i32) -> i32 { view(|m| m.point.scale(n)) }
+pub fn simple(n: i32) -> i32 { forward(|p| p.scale(n)) }
+
+fn impure<R>(f: impl FnOnce(&mut Point) -> R) -> R {
+    INITIALIZATIONS.set(70);
+    point(f)
+}
+fn twice(f: impl Fn(&Point) -> i32) -> i32 { forward(|p| f(p) + f(p)) }
+pub fn extra() -> i32 { impure(|p| p.x) }
+pub fn duplicate() -> i32 { twice(|p| p.x) }
+pub fn side_effect() -> i32 { point(|p| p.shift(read())) }
+pub fn outer_value(x: &mut i32) -> i32 { point(|_| { *x += 1; *x }) }
+pub fn ignored() -> i32 { point(|_| 99) }
+pub fn located() -> u32 { point(|p| p.loc()) }
+pub fn owned() -> Vec<u8> { point(|p| p.bytes.clone()) }
+pub fn alias() -> i32 { let key = &STATE; key.with(|s| s.borrow_mut().point.x) }
+pub fn sibling() -> i32 { point(|p| { p.clear(); p.x }) }
+pub fn discard() { point(|p| { p.shift(1); }) }
+struct Indirect;
+impl std::ops::Deref for Indirect {
+    type Target = Point;
+    fn deref(&self) -> &Point { panic!("not a field access") }
+}
+thread_local! { static WRAPPED: RefCell<Indirect> = RefCell::new(Indirect); }
+pub fn deref_effect() -> i32 { WRAPPED.with(|v| v.borrow_mut().x) }
+trait Impostor { fn run(&mut self) -> i32; }
+impl Impostor for Point { fn run(&mut self) -> i32 { self.shift(13) } }
+pub fn via_trait() -> i32 { point(|p| p.run()) }
+"""
+        report = self.translate(source)
+        functions = {f["name"]: f for f in report["functions"]}
+        for name in ("shift_by", "direct", "through", "tagged", "middle", "outer", "checked",
+                     "write", "read", "exclusive", "custom", "shared", "simple"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("extra", "duplicate", "side_effect", "outer_value", "ignored",
+                     "located", "owned", "alias", "sibling", "discard", "deref_effect", "via_trait"):
+            self.assertTrue(functions[name]["todo"], name)
+        for name in ("direct", "through", "tagged", "middle", "outer", "checked"):
+            self.assertEqual(functions[name]["needs"], functions["shift_by"]["needs"])
+        self.assertEqual(functions["exclusive"]["needs"], functions["read"]["needs"])
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        self.assertIsNone(instance["todo"])
+        bridge = r"""
+namespace baport
+extern service Host {
+    fn call(action: i32, id: u64, delta: i32) -> i64 = "access_op"
+}
+"""
+        layers = []
+        for name, method, args, value, action, ret in [
+            ("shift_by", "call_shift", ", delta: i32", "delta", 1, "i32"),
+            ("read", "read", "", "0", 2, "i32"),
+            ("write", "write", ", delta: i32", "delta", 3, "()"),
+            ("custom", "call_clear", "", "0", 4, "()"),
+            ("shared", "call_scale", ", delta: i32", "delta", 5, "i32"),
+            ("simple", "call_scale", ", delta: i32", "delta", 6, "i32"),
+        ]:
+            service, = functions[name]["needs"]
+            layer = f"Adapter{action}"
+            layers.append(layer)
+            success = "()" if ret == "()" else "result.to_i32()"
+            bridge += f"""
+layer {layer}: {service} needs {{ Host }} {{
+    fn enter() -> Option<u64> {{
+        let token = Host.call(0, 0u64, {action})
+        if token == 0i64 {{ .None }} else {{ .Some(token.to_u64()) }}
+    }}
+    fn {method}(id: u64{args}) -> Option<{ret}> {{
+        let result = Host.call({action}, id, {value})
+        if result == 4294967296i64 {{ .None }} else {{ .Some({success}) }}
+    }}
+    fn leave(id: u64) {{ assert Host.call(7, id, {action}) == 1i64 }}
+}}
+"""
+        bridge += r"""
+@export("adapt")
+pub fn adapt(mode: i32, n: i32) -> i32 {
+    provide { Host } {
+        provide { LAYERS } {
+            if mode == 0 { return shift_by(n) }
+            if mode == 1 { return direct(n) }
+            if mode == 2 { return through(n) }
+            if mode == 3 { return tagged<u8>(n, move 255u8) }
+            if mode == 4 { return SPECIAL(n, 255u8) }
+            if mode == 5 { return outer(n) }
+            if mode == 6 { return checked(n) catch { BaError0 { value: code } => code.to_i32() } }
+            if mode == 7 { return read() }
+            if mode == 8 { write(n); return 0 }
+            if mode == 9 { return exclusive() }
+            if mode == 10 { custom(); return 0 }
+            if mode == 11 { return shared(n) }
+            simple(n)
+        }
+    }
+}
+"""
+        bridge = bridge.replace("LAYERS", ", ".join(layers)).replace("SPECIAL", instance["name"])
+        self.run_owner_host(source, bridge, "thread_access_host.rs", ["adapt", "access_op"])
+
     def test_thread_local_vector_transfer(self):
         source = r"""
 use std::cell::RefCell;
@@ -1426,7 +1567,10 @@ pub fn side_effect() { SLOT.with(|s| *s.borrow_mut() = { reset_map(); None }); }
 '''
         report = self.translate(source)
         blocked = {f["name"] for f in report["functions"] if f["todo"]}
-        self.assertTrue({"custom", "exclusive"} <= blocked)
+        self.assertIn("exclusive", blocked)
+        custom = next(f for f in report["functions"] if f["name"] == "custom")
+        self.assertIsNone(custom["todo"])
+        self.assertRegex(custom["needs"][0], r"^BaThreadExclusive\d+Method\d+_\d+$")
         self.assertTrue({"replace_slot", "exclusive_slot", "side_effect"} <= blocked)
         code = (self.port / "port.blood").read_text()
         def key(name):

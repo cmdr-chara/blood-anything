@@ -1,3 +1,4 @@
+mod access;
 mod owner;
 mod record;
 pub(crate) use owner::{ThreadLoad, ThreadOwner};
@@ -271,6 +272,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
             && let Some(code) = self.local_record_call(key, args.type_at(0), callback)?
+        {
+            return Ok(Some(code));
+        }
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(code) = self.guarded_call(key, args.type_at(0), callback)?
         {
             return Ok(Some(code));
         }

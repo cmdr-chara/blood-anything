@@ -6556,6 +6556,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let [callback] = args
+            && matches!(callback.kind, E::Closure(_))
+            && let Some(code) = self.thread_adapter(fun, callback)?
+        {
+            return Ok(code);
+        }
         if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
