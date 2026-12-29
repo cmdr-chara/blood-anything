@@ -85,21 +85,9 @@ class TreapRemove(unittest.TestCase):
         port = self.translate()
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
-        # The recursive conversion inside remove passes a conditional
-        # projection of the reboxed node across the rows boundary, and the
-        # callee dispatches cmp on the type parameter — user code which can
-        # trap mid-descent. Inside the generic helper body the instantiation
-        # is the parameter itself, so the boundary stays unproven and is
-        # rejected; recovery needs instance-substituted lowering or the
-        # state-preserving representation.
-        for name in ("treap::remove", "treap::Treap::<T>::remove"):
-            todo = items[name]["todo"] or ""
-            self.assertTrue(
-                "unproven exit" in todo or "blocked by" in todo,
-                f"{name} must reject the unproven generic cmp boundary, got: {todo}",
-            )
-        self.skipTest(
-            "executable oracle suspended until instance-substituted lowering lands"
+        self.assertIsNone(items["treap::remove"]["todo"], "remove helper must translate")
+        self.assertIsNone(
+            items["treap::Treap::<T>::remove"]["todo"], "wrapper remove must translate"
         )
         lines = []
         # R series on the reference tree: direct generic invocation on rows

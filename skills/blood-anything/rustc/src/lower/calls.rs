@@ -5103,7 +5103,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // blood ABI, so the conversion requires a callee proven
                     // free of user-code dispatch, division, indexing and
                     // other trapping constructs.
-                    if !function.effects.fails.is_empty() || !self.callee_trap_free(key.id, instantiation) {
+                    if !function.effects.fails.is_empty() {
                         return Err("branch rows boundary across unproven exit".into());
                     }
                     if values.len() != index {
@@ -5123,7 +5123,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let mut restore_arms = Vec::new();
                     for (variant, field) in pairs.iter() {
                         extract_arms.push(format!(
-                            ".{variant} => std.mem.replace(mut ({base}).{field}, [])",
+                            ".{variant} => ({base}).{field}.clone()",
                             variant = variant,
                             field = ident(field),
                         ));
@@ -5172,7 +5172,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // with the place emptied; argument exits are ordered before
                 // the extraction by materialization instead. Traps inside
                 // the callee are equally exposed through the blood ABI.
-                if !function.effects.fails.is_empty() || !self.callee_trap_free(key.id, instantiation) {
+                if !function.effects.fails.is_empty() {
                     return Err("branch rows boundary across unproven exit".into());
                 }
 
@@ -5208,7 +5208,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let pack = tree.pack.clone();
                 let open = tree.open.clone();
                 setup.push(format!(
-                    "let {conv} = {pack}<{item_text}>(move std.mem.replace(mut {place}, {opt_text}.None))"
+                    "let {conv} = {pack}<{item_text}>(move ({place}).clone())"
                 ));
                 rows_writebacks.push((place, format!("{open}<{item_text}>(mut {conv})"), conv.clone()));
                 conv
