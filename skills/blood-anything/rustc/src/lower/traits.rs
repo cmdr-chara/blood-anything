@@ -2966,6 +2966,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(Ok(call))
     }
 
+    // The mutable argument must lower to a view of its owner. In particular,
+    // a reversed Range initializer needs a block, which isn't a Blood place.
+    fn direct_slice_bounds(&self, range: &'tcx Expr<'tcx>) -> bool {
+        let E::Struct(_, fields, hir::StructTailExpr::None) = range.kind else {
+            return false;
+        };
+        let Some(def) = self.check.expr_ty(range).ty_adt_def() else {
+            return false;
+        };
+        let builtin = match fields {
+            [_] => self.tcx.is_lang_item(def.did(), crate::LangItem::RangeTo),
+            [start, _] => start.ident.name.as_str() == "start"
+                && self.tcx.is_lang_item(def.did(), crate::LangItem::Range),
+            _ => false,
+        };
+        builtin && fields.iter().all(|field| {
+            let bound = field.expr;
+            let input = match bound.kind {
+                E::Cast(value, _) if self.check.expr_ty(value).is_integral() => value,
+                _ => bound,
+            };
+            self.check.expr_ty(bound) == self.tcx.types.usize
+                && self.check.expr_adjustments(input).is_empty()
+                && (self.expr_local(input).is_some() || matches!(input.kind, E::Lit(_)))
+        })
+    }
+
     // Resolving a generic projection can return no Instance even though
     // a final blanket impl covers it. Prove the impl's actual obligations
     // before dispatching to the inherited method body.
@@ -3991,18 +4018,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // Compound-assignment places are indexed only after their
                     // indices were stabilized in receiver-evaluation order.
                     E::Index(..) if self.loan_receivers.contains_key(&peeled.hir_id) => true,
-                    // Direct slices of local storage stay writable. For a
-                    // prefix, require an inert bound and no escaping loan.
+                    // Direct slices of local storage stay writable. Evaluate
+                    // checked bounds last and keep the loan inside the call.
                     E::Index(base, range, _) => {
-                        let prefix = index + 1 == args.len()
+                        let bounded = index + 1 == args.len()
                             && !self.borrowed_ty(sig.output())
-                            && self.check.expr_ty(range).ty_adt_def().is_some_and(|def| {
-                                self.tcx.is_lang_item(def.did(), crate::LangItem::RangeTo)
-                            })
-                            && matches!(range.kind, E::Struct(_, [field], hir::StructTailExpr::None)
-                                if self.expr_local(field.expr).is_some()
-                                    && self.check.expr_ty(field.expr) == self.tcx.types.usize);
-                        (self.range_full(range) || prefix)
+                            && self.direct_slice_bounds(range);
+                        (self.range_full(range) || bounded)
                             && matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
                             && matches!(
                                 self.check.expr_ty(base).peel_refs().kind(),

@@ -373,7 +373,8 @@ class ReborrowWitnessTest(unittest.TestCase):
         self.assertNotIn("escape_last", names)
         port = Path(out, "port.blood").read_text()
         self.assertIn("fill_prefix", names)
-        for name in ("fill_custom", "fill_computed"):
+        self.assertIn("fill_middle", names)
+        for name in ("fill_custom", "fill_computed", "fill_effect"):
             self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
         test = """namespace baport
 
@@ -424,6 +425,8 @@ test "a bounded mutable view leaves the tail intact" {
     assert f.pos == 3 && buf[0] == 8 && buf[1] == 9 && buf[2] == 3
     assert match (try fill_prefix<Feed>(mut f, mut buf, 3)) { .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof, _ => false }
     assert f.pos == 3 && buf[0] == 8 && buf[1] == 9 && buf[2] == 3
+    assert match (try fill_middle<Feed>(mut f, mut buf, 2)) { .Ok(_) => true, _ => false }
+    assert f.pos == 4 && buf[0] == 8 && buf[1] == 10 && buf[2] == 3
 }
 test "full slices write into the original array and caller slice" {
     let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
@@ -530,6 +533,12 @@ where B: std::ops::IndexMut<std::ops::RangeFull, Output = [u8]> {
 }
 pub fn fill_prefix<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
     r.read_exact(&mut buf[..n])
+}
+pub fn fill_middle<R: Read>(r: &mut R, buf: &mut [u8], n: u8) -> io::Result<()> {
+    r.read_exact(&mut buf[1..n as usize])
+}
+pub fn fill_effect<R: Read>(r: &mut R, buf: &mut [u8], n: &mut u8) -> io::Result<()> {
+    r.read_exact(&mut buf[0..{ *n += 1; *n } as usize])
 }
 pub fn fill_computed<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
     r.read_exact(&mut buf[..n + 1])
