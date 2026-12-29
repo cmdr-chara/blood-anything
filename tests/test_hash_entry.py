@@ -28,6 +28,21 @@ pub fn mark_sources(edges: &[(u32, u32)]) -> u64 {
     seen.len() as u64
 }
 
+
+pub fn count_all(edges: &[(u32, u32)]) -> u64 {
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for (_, dest) in edges {
+        counts.entry(*dest).and_modify(|d| {
+            *d += 1;
+        }).or_insert(1);
+    }
+    let mut total = 0u64;
+    for key in [2u32, 3, 5] {
+        total += counts.get(&key).copied().unwrap_or(0) as u64;
+    }
+    total
+}
+
 pub fn count_incoming(edges: &[(u32, u32)]) -> u64 {
     let mut in_degree: HashMap<u32, u32> = HashMap::new();
     for (_, dest) in edges {
@@ -52,6 +67,9 @@ fn main() {
     println!("m2={} c2={}", mark_sources(&e2), count_incoming(&e2));
     let e3 = [(7u32, 7u32), (7, 7), (7, 7)];
     println!("m3={} c3={}", mark_sources(&e3), count_incoming(&e3));
+    println!("k1={}", count_all(&e1));
+    println!("k2={}", count_all(&e2));
+    println!("k3={}", count_all(&e3));
 }
 """
 
@@ -83,7 +101,7 @@ class HashEntry(unittest.TestCase):
             for kv in line.split():
                 k, v = kv.split("=")
                 expect[k] = v
-        self.assertEqual(len(expect), 6, out_text)
+        self.assertEqual(len(expect), 9, out_text)
 
         scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
         out = tmp / "out"
@@ -98,6 +116,7 @@ class HashEntry(unittest.TestCase):
         todos = {f["name"]: f.get("todo") for f in rep["functions"]}
         self.assertIsNone(todos.get("mark_sources"), todos.get("mark_sources"))
         self.assertIsNone(todos.get("count_incoming"), todos.get("count_incoming"))
+        self.assertIsNone(todos.get("count_all"), todos.get("count_all"))
         edges = {
             "1": "[(1u32, 2u32), (1u32, 3u32), (2u32, 3u32), (5u32, 2u32)]",
             "2": "[]",
@@ -108,6 +127,7 @@ class HashEntry(unittest.TestCase):
             lines.append(f"    let e{n}: [(u32, u32)] = {edges[n]}")
             lines.append(f"    assert mark_sources(e{n}) == {expect['m' + n]}u64")
             lines.append(f"    assert count_incoming(e{n}) == {expect['c' + n]}u64")
+            lines.append(f"    assert count_all(e{n}) == {expect['k' + n]}u64")
         body = "\n".join(lines)
         (out / "entry_test.blood").write_text(
             f'\nnamespace baport\ntest "entry oracle" {{\n{body}\n}}\n'
@@ -119,6 +139,43 @@ class HashEntry(unittest.TestCase):
         self.assertIn(
             "executed=1 passed=1", run.stdout, (run.stdout + run.stderr)[-500:]
         )
+
+    def test_chain_mutation_ordering_refused(self):
+        # a closure writing the entry value before the final statement is
+        # refused: a trap inside the closure would expose partially mutated
+        # state in Rust but not in the copy-out lowering, so only
+        # final-statement writes are accepted
+        tmp = pathlib.Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        probe = tmp / "neg.rs"
+        probe.write_text(
+            """
+use std::collections::HashMap;
+pub fn bad(edges: &[(u32, u32)]) -> u64 {
+    let mut counts: HashMap<u32, u32> = HashMap::new();
+    for (_, dest) in edges {
+        counts.entry(*dest).and_modify(|d| {
+            *d += 1;
+            *d += 2;
+        }).or_insert(1);
+    }
+    0u64
+}
+"""
+        )
+        scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+        out = tmp / "out"
+        env = dict(os.environ)
+        env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+        subprocess.run(
+            ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+            cwd=scripts, capture_output=True, text=True, env=env,
+        )
+        rep = json.loads((out / "translation.json").read_text())
+        todo = rep["functions"][0].get("todo")
+        self.assertIsNotNone(todo, "the mid-body write closure must be refused")
+        self.assertIn("mutation ordering", str(todo))
+
 
 
 if __name__ == "__main__":
