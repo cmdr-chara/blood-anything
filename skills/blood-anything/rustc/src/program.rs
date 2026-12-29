@@ -13035,6 +13035,22 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 for operation in operations.values() {
                     let method_name = tcx.item_name(operation.method).as_str().to_string();
                     let method_name = method_name.as_str();
+                    if tcx.is_diagnostic_item(rustc_span::sym::Hash, id)
+                        && method_name == "hash"
+                        && matches!(operation.method_types.as_slice(), [(_, hasher)] if program.types.default_hasher(*hasher))
+                    {
+                        let width = &implementor[1..];
+                        let value = if implementor.starts_with('i') {
+                            format!("arg0.to_u{width}()")
+                        } else {
+                            "arg0".to_owned()
+                        };
+                        methods.push(format!(
+                            "fn {}(arg0: Self, mut arg1: BaSip) -> () {{ baSipWriteU{width}(mut arg1, {value}) }}",
+                            operation.name
+                        ));
+                        continue;
+                    }
                     if tcx.is_diagnostic_item(rustc_span::sym::Ord, id)
                         && matches!(method_name, "min" | "max")
                         && operation.arg_count == 2
@@ -14068,6 +14084,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         definitions.push(declaration);
     }
     let mut emitted = BTreeSet::new();
+    if program.types.helpers.borrow().contains("baSipNew") {
+        let big = tcx.data_layout.endian == rustc_abi::Endian::Big;
+        definitions.push(format!("priv fn baSipNativeBigEndian() -> bool {{ {big} }}"));
+    }
     for name in program.types.helpers.borrow().iter() {
         for source in crate::helpers::sources(name) {
             if emitted.insert(source.clone()) {

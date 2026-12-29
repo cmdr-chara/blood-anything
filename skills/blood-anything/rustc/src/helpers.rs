@@ -1400,6 +1400,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFloatDecimal" | "baFloatFormat" => {
             &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
         }
+        "baSipNew" => &[include_str!("helpers/sip_hash.blood")],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED_RESULT, PARSE_UNSIGNED],
         "baParseUnsignedResult" => &[PARSE_UNSIGNED_RESULT],

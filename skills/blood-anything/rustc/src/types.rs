@@ -3136,6 +3136,10 @@ impl<'tcx> Types<'tcx> {
                 if let Some(element) = self.tree_set_parts(ty) {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
+                if self.default_hasher(ty) {
+                    self.helpers.borrow_mut().insert("baSipNew".into());
+                    return Ok("BaSip".into());
+                }
                 if self.thread_rng(ty) {
                     self.witness_declarations.borrow_mut().insert(
                         "BaRngHandle".into(),
@@ -4099,6 +4103,51 @@ impl<'tcx> Types<'tcx> {
             }
             _ => self.hash_key(ty),
         }
+    }
+
+    // Resolve the actual builder and associated hasher via the default
+    // HashMap argument. A user-defined builder may implement the same trait.
+    pub fn default_hasher(&self, candidate: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        if !matches!(candidate.kind(), ty::Adt(def, _) if !def.did().is_local()) {
+            return false;
+        }
+        let Some(map) = tcx.get_diagnostic_item(sym::HashMap) else {
+            return false;
+        };
+        let Some(build) = tcx.get_diagnostic_item(sym::BuildHasher) else {
+            return false;
+        };
+        let builder = tcx.generics_of(map).param_at(2, tcx);
+        let state = tcx.type_of(builder.def_id).instantiate_identity().skip_normalization();
+        let items = associated_types(tcx, build);
+        let [item] = items.as_slice() else {
+            return false;
+        };
+        let projection = Ty::new_projection(tcx, ty::IsRigid::No, *item, [state]);
+        self.standard_random_state(state)
+            && self.normalized_alias(projection) == Some(candidate)
+    }
+
+    pub fn is_hasher_method(&self, method: DefId) -> bool {
+        let tcx = self.tcx;
+        let Some(owner) = tcx.trait_of_assoc(method) else {
+            return false;
+        };
+        let Some(build) = tcx.get_diagnostic_item(sym::BuildHasher) else {
+            return false;
+        };
+        let items = associated_types(tcx, build);
+        let [item] = items.as_slice() else {
+            return false;
+        };
+        let args = ty::GenericArgs::identity_for_item(tcx, *item);
+        tcx.explicit_item_bounds(*item)
+            .iter_instantiated_copied(tcx, args)
+            .any(|bound| {
+                bound.skip_norm_wip().0.as_trait_clause()
+                    .is_some_and(|clause| clause.skip_binder().def_id() == owner)
+            })
     }
 
     // Bind the builder by rustc identity and check the pinned field layout

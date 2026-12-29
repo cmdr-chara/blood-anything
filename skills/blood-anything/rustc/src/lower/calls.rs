@@ -5,6 +5,16 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+fn hash_width(ty: Ty<'_>) -> Option<u32> {
+    match ty.kind() {
+        ty::Uint(ty::UintTy::U8) | ty::Int(ty::IntTy::I8) => Some(8),
+        ty::Uint(ty::UintTy::U16) | ty::Int(ty::IntTy::I16) => Some(16),
+        ty::Uint(ty::UintTy::U32) | ty::Int(ty::IntTy::I32) => Some(32),
+        ty::Uint(ty::UintTy::U64) | ty::Int(ty::IntTy::I64) => Some(64),
+        _ => None,
+    }
+}
+
 fn verified_pod_cast(tcx: TyCtxt<'_>, id: DefId) -> bool {
     !id.is_local()
         && tcx.def_path_str(id) == "bytemuck::cast_slice"
@@ -3904,14 +3914,60 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| "missing Rc identity".into())
     }
 
+    // Find the sole operation that depends on the affine parameter. The
+    // other inputs, intermediate values and result must be independent of
+    // the substitution T = &U, even in calls with implicit type arguments.
+    fn shared_receiver_call(
+        check: &'tcx TypeckResults<'tcx>,
+        block: &'tcx hir::Block<'tcx>,
+        binding: hir::HirId,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        struct Dispatch<'tcx> {
+            check: &'tcx TypeckResults<'tcx>,
+            binding: hir::HirId,
+            call: Option<&'tcx Expr<'tcx>>,
+            invalid: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Dispatch<'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                let check = self.check;
+                if matches!(expr.kind, E::Closure(_) | E::ConstBlock(_))
+                    || check.expr_ty(expr).has_non_region_param()
+                    || check.expr_ty_adjusted(expr).has_non_region_param()
+                {
+                    self.invalid = true;
+                    return;
+                }
+                if let E::MethodCall(_, receiver, args, _) = expr.kind
+                    && matches!(receiver.kind, E::Path(ref path)
+                        if check.qpath_res(path, receiver.hir_id) == Res::Local(self.binding))
+                {
+                    if self.call.replace(expr).is_some() {
+                        self.invalid = true;
+                    }
+                    for arg in args {
+                        self.visit_expr(arg);
+                    }
+                } else if check.node_args(expr.hir_id).has_non_region_param() {
+                    self.invalid = true;
+                } else {
+                    hir::intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut scan = Dispatch { check, binding, call: None, invalid: false };
+        hir::intravisit::walk_block(&mut scan, block);
+        if scan.invalid { None } else { scan.call }
+    }
+
     // A wrapper taking T by value may be called with &U. Reuse its body
     // under a read convention only for a single shared method dispatch.
-    // Unit constructor arguments are independent of the substitution.
     fn shared_dispatch(
         &self,
         key: Key<'tcx>,
         site: ty::GenericArgsRef<'tcx>,
         inner: Ty<'tcx>,
+        index: usize,
     ) -> Option<()> {
         let tcx = self.tcx;
         let ty::Param(param) = inner.kind() else {
@@ -3919,28 +3975,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let local = key.id.as_local()?;
         let body = tcx.hir_body_owned_by(local);
-        let [input] = body.params else { return None };
+        let input = body.params.get(index)?;
         let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = input.pat.kind else {
             return None;
         };
         let E::Block(block, None) = body.value.kind else {
             return None;
         };
-        let call = block.expr?;
-        let E::MethodCall(_, receiver, args, _) = call.kind else {
+        let check = tcx.typeck(local);
+        let call = Self::shared_receiver_call(check, block, binding)?;
+        let E::MethodCall(_, receiver, _, _) = call.kind else {
             return None;
         };
-        let check = tcx.typeck(local);
-        if !block.stmts.is_empty()
-            || !matches!(receiver.kind, E::Path(ref path) if check.qpath_res(path, receiver.hir_id) == Res::Local(binding))
+        if check.expr_ty(body.value).has_non_region_param()
+            || body.params.iter().enumerate().any(|(i, p)| {
+                i != index && check.pat_ty(p.pat).has_non_region_param()
+            })
             || !matches!(check.expr_ty(receiver).kind(), ty::Param(p) if p.index == 0)
             || !matches!(check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == check.expr_ty(receiver))
-            || args.iter().any(|arg| {
-                !matches!(arg.kind, E::Path(ref path)
-                if matches!(check.qpath_res(path, arg.hir_id), Res::Def(DefKind::Ctor(..), _))
-                && !check.expr_ty(arg).has_non_region_param())
-            })
-            || check.expr_ty(call).has_non_region_param()
             || check.expr_ty(call) != check.expr_ty_adjusted(call)
         {
             return None;
@@ -4264,7 +4316,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 TerminatorKind::Return
                     if called
-                        && sources.get(&mir::RETURN_PLACE) == Some(&(body.arg_count, false)) =>
+                        // A unit result may be discarded in a temporary. The
+                        // call and all its operand origins were checked above.
+                        && (body.return_ty().is_unit()
+                            || sources.get(&mir::RETURN_PLACE) == Some(&(body.arg_count, false))) =>
                 {
                     return Some(());
                 }
@@ -5204,6 +5259,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 else {
                     continue;
                 };
+                // Generic Hash dispatch needs a complete implementation, even
+                // when a local type supplies its own generic Rust hash method.
+                if self.tcx.is_diagnostic_item(sym::Hash, owner)
+                    && !matches!(actual.peel_refs().kind(), ty::Param(_))
+                    && hash_width(actual.peel_refs()).is_none()
+                    && function.operations.iter().any(|op| op.owner == owner
+                        && matches!(op.method_types.as_slice(), [(_, hasher)] if self.program.types.default_hasher(*hasher)))
+                {
+                    return Err("unsupported concrete Hash witness".into());
+                }
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
                 let local = actual
                     .peel_refs()
@@ -5835,7 +5900,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     let name = format!("baRead_{}", function.name);
                     if key.args.is_none()
-                        && args.len() == 1
+                        && function.owned.len() == 1
                         && payload.is_none()
                         && bound_args.is_none()
                         && let Some(site) = instantiation
@@ -5843,7 +5908,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && site[0].as_type() == Some(expected)
                         && let ty::Ref(_, inner, hir::Mutability::Not) = *expected.kind()
                         && self.unique_local(name.clone()) == name
-                        && self.shared_dispatch(key, site, inner).is_some()
+                        && self.shared_dispatch(key, site, inner, index).is_some()
                     {
                         function.read_dispatch.set(true);
                         read_name = Some(name);
@@ -7527,20 +7592,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(owner) = self.tcx.impl_of_assoc(id)
             && let state = self.check.expr_ty(e)
             && self.tcx.type_of(owner).instantiate_identity().skip_normalization() == state
-            && self.program.types.standard_random_state(state)
         {
-            // Each call draws the next pair from the caller's thread-local key
-            // stream. Cloning the resulting record must never draw again.
-            let name = self.ty(state)?;
-            self.program.types.witness_declarations.borrow_mut().insert(
-                "BaHashKeys".into(),
-                "pub service BaHashKeys {\n    fn random_state() -> (u64, u64);\n}".into(),
-            );
-            self.effects.needs.insert("BaHashKeys".into());
-            return Ok(block(&[
-                "let baKeys: (u64, u64) = BaHashKeys.random_state()".into(),
-                format!("{name} {{ k0: baKeys.0, k1: baKeys.1 }}"),
-            ]));
+            if self.program.types.default_hasher(state) {
+                self.helper("baSipNew");
+                return Ok("baSipNew()".into());
+            }
+            if self.program.types.standard_random_state(state) {
+                // Each call draws the next pair from the caller's thread-local key
+                // stream. Cloning the resulting record must never draw again.
+                let name = self.ty(state)?;
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    "BaHashKeys".into(),
+                    "pub service BaHashKeys {\n    fn random_state() -> (u64, u64);\n}".into(),
+                );
+                self.effects.needs.insert("BaHashKeys".into());
+                return Ok(block(&[
+                    "let baKeys: (u64, u64) = BaHashKeys.random_state()".into(),
+                    format!("{name} {{ k0: baKeys.0, k1: baKeys.1 }}"),
+                ]));
+            }
         }
         let function = &self.program.functions[&self.key];
         if let Some(op) = &function.shared_operation
@@ -20614,6 +20684,65 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
 
+        if name == "hash"
+            && let [target] = args
+            && tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_diagnostic_item(sym::Hash, tr))
+            && self.program.types.default_hasher(self.check.expr_ty_adjusted(target).peel_refs())
+            && ty == adjusted.peel_refs()
+            && let Some(width) = hash_width(ty)
+        {
+            // Materialize the receiver before evaluating a mutable place.
+            let local = self.unique_local(format!("baHashInput{}", e.hir_id.local_id.as_u32()));
+            let value = self.expr(receiver)?;
+            let mut setup = vec![format!("let {local}: {} = {value}", self.ty(ty)?)];
+            let place = self.exclusive_place(target, &mut setup)?.ok_or("hash receiver place")?;
+            self.helper("baSipNew");
+            let bits = if ty.is_signed() { format!("{local}.to_u{width}()") } else { local };
+            setup.push(format!("baSipWriteU{width}(mut {place}, {bits})"));
+            return Ok(block(&setup));
+        }
+        if name == "finish" && args.is_empty()
+            && self.program.types.default_hasher(ty)
+            && self.program.types.is_hasher_method(id)
+        {
+            self.helper("baSipNew");
+            let state = self.expr(receiver)?;
+            return Ok(format!("baSipFinish({state})"));
+        }
+        if matches!(name, "build_hasher" | "hash_one")
+            && tcx.trait_of_assoc(id).is_some_and(|tr| tcx.is_diagnostic_item(sym::BuildHasher, tr))
+            && self.program.types.standard_random_state(ty)
+        {
+            self.helper("baSipNew");
+            let state = self.expr(receiver)?;
+            let local = self.unique_local(format!("baBuilder{}", e.hir_id.local_id.as_u32()));
+            let mut lines = vec![format!("let {local}: {} = {state}", self.ty(ty)?)];
+            let init = format!("baSipNewKeyed({local}.k0, {local}.k1)");
+            if args.is_empty() && name == "build_hasher" {
+                lines.push(init);
+                return Ok(block(&lines));
+            }
+            // Hash for &T forwards to T. Reuse the typed operation registered
+            // for this generic receiver, including its concrete Hasher type.
+            let [item] = args else { return Err("builder arguments".into()) };
+            let item_ty = self.check.expr_ty(item);
+            if !matches!(item_ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Param(_))) {
+                return Err("hash input without a shared generic witness".into());
+            }
+            let op = self.operations.iter().find(|op| {
+                tcx.is_diagnostic_item(sym::Hash, op.owner)
+                    && self.bound_trait(op.method, item_ty) == Some(op.owner)
+                    && tcx.item_name(op.method).as_str() == "hash"
+                    && matches!(op.method_types.as_slice(), [(_, hasher)] if self.program.types.default_hasher(*hasher))
+            }).ok_or("missing generic hash operation")?;
+            let method = format!("{}.{}", crate::types::trait_name(tcx, op.owner), op.name);
+            let value = self.expr(item)?;
+            let hasher = self.unique_local(format!("baState{}", e.hir_id.local_id.as_u32()));
+            lines.push(format!("let {hasher}: BaSip = {init}"));
+            lines.push(format!("{method}({value}, mut {hasher})"));
+            lines.push(format!("baSipFinish({hasher})"));
+            return Ok(block(&lines));
+        }
         if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             && tcx.trait_of_assoc(id).is_none()
             && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")

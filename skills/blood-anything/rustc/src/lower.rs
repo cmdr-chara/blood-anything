@@ -16071,7 +16071,7 @@ let {pair} = {value}[{at}].clone()
             {
                 self.scalar_conversion(x, ty)
             }
-            E::Repeat(value, _) => self.array_repeat(e, value),
+            E::Repeat(value, _) => self.array_repeat(e, value, false),
             E::Array(xs) | E::Tup(xs) => {
                 // Storing an exclusive borrow would copy its referent and lose
                 // every later write through it.
@@ -16255,6 +16255,17 @@ let {pair} = {value}[{at}].clone()
                         } else {
                             value
                         }
+                    } else if let E::Repeat(value, _) = field.expr.kind
+                        && let Some(def) = ty.ty_adt_def().filter(|def| def.is_struct())
+                        && let Some(decl) = def.non_enum_variant().fields.iter()
+                            .find(|decl| decl.name == field.ident.name)
+                        && let ty::Array(_, length) = self.tcx.type_of(decl.did)
+                            .instantiate_identity().skip_normalization().kind()
+                        && matches!(length.kind(), ty::ConstKind::Param(_))
+                    {
+                        // Specialization fixes N, but the shared struct declaration
+                        // still represents its [T; N] field as Vec<T>.
+                        self.array_repeat(field.expr, value, true)?
                     } else if self.program.types.key_table_field(ty, field.ident.name) {
                         let builder = self
                             .key_table_builder(field.expr)
@@ -16821,7 +16832,12 @@ let {pair} = {value}[{at}].clone()
         }
     }
 
-    fn array_repeat(&mut self, e: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+    fn array_repeat(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+        vector_field: bool,
+    ) -> Code {
         let ty::Array(item, len) = *self.check.expr_ty(e).kind() else {
             return Err("array repeat type".into());
         };
@@ -16853,6 +16869,8 @@ let {pair} = {value}[{at}].clone()
         // still evaluates the operand once for a zero-length array.
         let array = if let Some(length) = symbolic_len {
             format!("Vec.filled(BaConst_usize.value<{length}>(), {name})")
+        } else if vector_field {
+            format!("Vec.filled({}u64, {name})", len.expect("concrete field length"))
         } else if len == Some(0) {
             "[]".into()
         } else if self.program.types.contains_static_text(item) {
