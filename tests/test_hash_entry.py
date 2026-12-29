@@ -421,6 +421,101 @@ test "calm default on occupied inserts nothing" {
         )
 
 
+    def test_custom_hash_eq_instance_and_callers_refused(self):
+        # a generic entry body instantiated with a key type whose Hash/Eq
+        # are handwritten — even when pure and individually translatable —
+        # cannot be witnessed faithfully: blood hashes and compares
+        # structurally, so the instance must stay TODO and both callers
+        # must cascade. Counting side effects (thread-local) and a pure
+        # nonstandard congruence eq both refuse identically.
+        for tag, key_impl in [
+            (
+                "counting",
+                """
+use std::cell::Cell;
+thread_local! {
+    static HASH_CALLS: Cell<u64> = Cell::new(0);
+}
+#[derive(Clone, Copy)]
+pub struct K(pub u32);
+impl PartialEq for K {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl Eq for K {}
+impl std::hash::Hash for K {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        HASH_CALLS.with(|c| c.set(c.get() + 1));
+        self.0.hash(state);
+    }
+}
+""",
+            ),
+            (
+                "congruent",
+                """
+#[derive(Clone, Copy)]
+pub struct K(pub u32);
+impl PartialEq for K {
+    fn eq(&self, other: &Self) -> bool { self.0 % 2 == other.0 % 2 }
+}
+impl Eq for K {}
+impl std::hash::Hash for K {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (self.0 % 2).hash(state);
+    }
+}
+""",
+            ),
+        ]:
+            tmp = pathlib.Path(tempfile.mkdtemp())
+            self.addCleanup(shutil.rmtree, tmp, True)
+            probe = tmp / "probe.rs"
+            probe.write_text(
+                """
+use std::collections::HashMap;
+"""
+                + key_impl
+                + """
+pub fn count<K: std::hash::Hash + Eq + Copy>(edges: &Vec<(K, K)>) -> u64 {
+    let mut incoming: HashMap<K, usize> = HashMap::default();
+    for (source, destination) in edges {
+        incoming.entry(*source).or_insert(0);
+        *incoming.entry(*destination).or_insert(0) += 1;
+    }
+    incoming.len() as u64
+}
+
+pub fn caller_one() -> u64 {
+    let edges = vec![(K(1u32), K(2u32))];
+    count(&edges)
+}
+
+pub fn caller_two() -> u64 {
+    let edges = vec![(K(5u32), K(5u32))];
+    count(&edges) + caller_one()
+}
+"""
+            )
+            scripts = pathlib.Path(__file__).parent.parent / "skills/blood-anything/scripts"
+            out = tmp / "out"
+            env = dict(os.environ)
+            env["PATH"] = "/tmp/blood-tools:" + env.get("PATH", "")
+            result = subprocess.run(
+                ["python3", "ba.py", "translate", str(probe), str(out), "--rustc"],
+                cwd=scripts, capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr[-300:])
+            rep = json.loads((out / "translation.json").read_text())
+            todos = {f["name"]: f.get("todo") for f in rep["functions"]}
+            self.assertIsNone(todos.get("count"), tag + ": generic body must translate")
+            self.assertIsNotNone(todos.get("caller_one"), tag + ": caller_one must stay blocked")
+            self.assertIsNotNone(todos.get("caller_two"), tag + ": caller_two must stay blocked")
+            instances = rep.get("instances", [])
+            inst = [i for i in instances if i["rust"] == "count"]
+            self.assertTrue(inst, tag + ": instance missing")
+            self.assertIsNotNone(inst[0].get("todo"), tag + ": instance must stay TODO")
+
+
 
 if __name__ == "__main__":
     unittest.main()
