@@ -2117,8 +2117,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         // the type parameter, while a concrete array projection would look
         // like immutable copied storage.
         let mut snapshot = None;
+        let mut marker_params = Vec::new();
         let mut projected_output = None;
         if let Ok(sig) = normalized_signature(self.tcx, Key::original(target)) {
+            marker_params = self.program.types.phantom_parameters(sig, args)?;
             let output = sig.output();
             if output.has_aliases() {
                 projected_output = Some(output);
@@ -2446,6 +2448,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || marker_params.contains(&index)
                     || boxed_error(index, a)
                     || borrowed_iterator(index, a)
                     || stored_pointer(index, a)

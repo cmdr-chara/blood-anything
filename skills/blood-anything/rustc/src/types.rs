@@ -4029,6 +4029,44 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
+    // A Rust parameter can be stored as T and also tag a phantom wrapper.
+    // A single Blood type argument cannot represent both. Identify the
+    // parameters requiring specialization by their original binder index.
+    pub(crate) fn phantom_parameters(
+        &self,
+        sig: ty::FnSig<'tcx>,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Vec<usize>, String> {
+        let mut indices = Vec::new();
+        for part in sig.inputs_and_output.iter().flat_map(|ty| ty.walk()) {
+            let Some(ty::Adt(wrapper, fields)) = part.as_type().map(|ty| ty.kind()) else {
+                continue;
+            };
+            if fields.len() != 1 {
+                continue;
+            }
+            let Some(ty::Param(param)) = fields[0].as_type().map(|t| t.kind()) else {
+                continue;
+            };
+            let index = param.index as usize;
+            let Some(&arg) = args.get(index) else { continue };
+            if indices.contains(&index) || !self.needs_phantom_marker(*wrapper, self.tcx.mk_args(&[arg])) {
+                continue;
+            }
+            let actual = arg.expect_ty();
+            let env = ty::TypingEnv::fully_monomorphized();
+            if !self.is_copy(actual)
+                && (!actual.is_freeze(self.tcx, env)
+                    || self.has_observable_drop(actual, env)
+                    || !self.snapshot_cloneable_data(actual))
+            {
+                return Err("unverified phantom target".into());
+            }
+            indices.push(index);
+        }
+        Ok(indices)
+    }
+
     fn needs_phantom_marker(&self, def: ty::AdtDef<'tcx>, args: ty::GenericArgsRef<'tcx>) -> bool {
         if args.len() != 1 {
             return false;
