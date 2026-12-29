@@ -3950,10 +3950,15 @@ impl<'tcx> Function<'tcx> {
                 .error
                 .as_ref()
                 .is_some_and(|error| self.effects.fails.contains(error));
+        // External MIR bodies render their Result output directly rather
+        // than through the fail channel: the operation declarations use the
+        // same direct encoding, so a positional body returning std.Result
+        // is error-compatible with a fallible operation by construction.
+        let direct_result = self.output.starts_with("std.Result<");
         let error_matches = if operation.error_value {
-            self.error_value || forwards_error
+            self.error_value || forwards_error || direct_result
         } else if operation.fallible {
-            forwards_error
+            forwards_error || direct_result
         } else {
             self.error.is_none() && self.effects.fails.is_empty()
         };
@@ -6635,7 +6640,9 @@ impl<'tcx> Program<'tcx> {
                 .copied()
                 .unwrap_or(operation.method);
             let key = Key::original(target);
-            let function = self.functions.get(&key)?;
+            let Some(function) = self.functions.get(&key) else {
+                return None;
+            };
             if !function.supports_operation(operation) {
                 return None;
             }
@@ -9925,6 +9932,49 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ids.push(key);
         }
         if cursor >= ids.len() {
+            // A witness row must implement every operation the trait
+            // inventory carries, because Blood impls are complete. Methods
+            // the implementor does not override exist in Rust as trait
+            // defaults; nothing calls them directly, so demand them here or
+            // the row can never validate. The drain continues while this
+            // makes progress, since a default body can itself dispatch
+            // further operations.
+            let mut demanded = false;
+            let rows: Vec<_> = program.parametric_rows.borrow().clone();
+            for (row_trait, row_ty, _) in rows {
+                let Some((imp, _)) = program.resolve_carrying_impl(row_trait, row_ty) else {
+                    continue;
+                };
+                let mut operations = Vec::new();
+                for f in program.functions.values() {
+                    for op in &f.operations {
+                        if op.owner == row_trait && !operations.contains(&op.method) {
+                            operations.push(op.method);
+                        }
+                    }
+                }
+                for method in operations {
+                    let target = tcx
+                        .impl_item_implementor_ids(imp)
+                        .get(&method)
+                        .copied()
+                        .unwrap_or(method);
+                    if target.is_local()
+                        || !tcx.is_mir_available(target)
+                        || tcx.intrinsic(target).is_some()
+                    {
+                        continue;
+                    }
+                    let key = Key::original(target);
+                    if !program.functions.contains_key(&key) {
+                        program.demand_queue.borrow_mut().push(key);
+                        demanded = true;
+                    }
+                }
+            }
+            if demanded {
+                continue;
+            }
             break;
         }
         let id = ids[cursor];
