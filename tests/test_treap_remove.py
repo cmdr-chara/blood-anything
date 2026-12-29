@@ -180,6 +180,74 @@ class TreapRemove(unittest.TestCase):
                 f"{name}: unproven take shape must be conservatively rejected",
             )
 
+    def test_boundary_exit_counterproofs(self):
+        # Arguments evaluated after the selector extraction must not escape
+        # through `?` or return: the rows conversion is scoped to the call
+        # and an early exit would expose the empty place to the caller.
+        # panic! in a later argument is instead sound to accept: blood has
+        # no catch_unwind, so a diverging call leaves nothing observable.
+        with open(self.crate / "src/treap.rs", "a") as extra:
+            extra.write(
+                "\npub fn alias_in_arm(tree: &mut Option<Box<TreapNode<u32>>>) -> bool {\n"
+                "    if let Some(node) = tree {\n"
+                "        let alias = &mut **node;\n"
+                "        alias.priority = 1;\n"
+                "        node.left = None;\n"
+                "        return true;\n"
+                "    }\n"
+                "    false\n"
+                "}\n"
+                "\nfn sink2(tree: &mut Option<Box<TreapNode<u32>>>, flag: bool) -> bool {\n"
+                "    if tree.is_some() { flag } else { false }\n"
+                "}\n"
+                "\npub fn try_after_selector(node: &mut TreapNode<u32>, side: Side, value: Result<bool, ()>) -> Result<bool, ()> {\n"
+                "    Ok(sink2(node.child_mut(side), value?))\n"
+                "}\n"
+                "\npub fn return_after_selector(node: &mut TreapNode<u32>, side: Side, flag: bool) -> bool {\n"
+                "    sink2(node.child_mut(side), { if flag { return false; } true })\n"
+                "}\n"
+            )
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        for name in ("alias_in_arm", "try_after_selector", "return_after_selector"):
+            entry = items.get(f"treap::{name}")
+            self.assertIsNotNone(entry, f"{name} must be listed")
+            self.assertIsNotNone(
+                entry["todo"],
+                f"{name}: unproven boundary shape must be conservatively rejected",
+            )
+        # the plain sink must translate, so the rejections above are non-vacuous
+        self.assertIsNone(items["treap::sink2"]["todo"], "sink2 must translate")
+
+    def test_drop_node_is_not_rows(self):
+        # A node type with a Drop impl can never use the rows representation:
+        # extraction and writeback reorder drops observably.
+        drop_rs = self.crate / "src/dropnode.rs"
+        drop_rs.write_text(
+            "pub struct DropNode {\n"
+            "    pub value: u32,\n"
+            "    pub left: Option<Box<DropNode>>,\n"
+            "    pub right: Option<Box<DropNode>>,\n"
+            "}\n"
+            "impl Drop for DropNode { fn drop(&mut self) {} }\n"
+            "\npub fn insertlike(tree: &mut Option<Box<DropNode>>, value: u32) {\n"
+            "    if let Some(node) = tree {\n"
+            "        if value < node.value { insertlike(&mut node.left, value); }\n"
+            "    }\n"
+            "}\n"
+        )
+        with open(self.crate / "src/lib.rs", "a") as lib:
+            lib.write("\npub mod dropnode;\n")
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        entry = items.get("dropnode::insertlike")
+        self.assertIsNotNone(entry, "insertlike must be listed")
+        self.assertIsNotNone(
+            entry["todo"], "a Drop node must never enter the rows representation"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
