@@ -65,7 +65,7 @@ fn callback_value<'tcx>(tcx: TyCtxt<'tcx>, inner: Ty<'tcx>) -> bool {
     }
 }
 
-fn resolves<'tcx>(
+pub(super) fn resolves<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     site: hir::HirId,
@@ -217,12 +217,7 @@ impl ThreadOwner {
 
     pub(crate) fn input(&self, types: &Types<'_>) -> String {
         if self.exchanges() {
-            let handle = format!("BaThreadCallback{}", self.key.index.as_u32());
-            types
-                .witness_declarations
-                .borrow_mut()
-                .entry(handle.clone())
-                .or_insert_with(|| format!("pub struct {handle} {{ ticket: u64 }}"));
+            let handle = callback_handle(types, self.key);
             return format!("Option<{handle}>");
         }
         owner_type(types, self.key, self.optional)
@@ -238,6 +233,16 @@ impl ThreadOwner {
             && self.optional == next.optional
             && self.exchanges() == next.exchanges()
     }
+}
+
+pub(super) fn callback_handle(types: &Types<'_>, key: DefId) -> String {
+    let handle = format!("BaThreadCallback{}", key.index.as_u32());
+    types
+        .witness_declarations
+        .borrow_mut()
+        .entry(handle.clone())
+        .or_insert_with(|| format!("pub struct {handle} {{ ticket: u64 }}"));
+    handle
 }
 
 fn exchange_slot<'tcx>(

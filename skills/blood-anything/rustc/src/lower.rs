@@ -58,7 +58,7 @@ mod shared_read;
 pub(crate) use shared_read::SharedRead;
 mod text;
 mod thread_local;
-pub(crate) use thread_local::{ThreadLoad, ThreadOnce, ThreadOwner};
+pub(crate) use thread_local::{ThreadLoad, ThreadNotify, ThreadOnce, ThreadOwner};
 mod traits;
 pub(crate) use traits::{iterator_method_overridden, iterator_try_fold_overridden};
 mod transparent;

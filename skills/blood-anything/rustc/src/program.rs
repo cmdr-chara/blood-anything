@@ -193,6 +193,7 @@ pub struct Function<'tcx> {
     pub shared_read: Option<crate::lower::SharedRead<'tcx>>,
     pub thread_owner: Option<crate::lower::ThreadOwner>,
     pub thread_once: Option<crate::lower::ThreadOnce>,
+    pub thread_notify: Option<crate::lower::ThreadNotify>,
     pub thread_load: Option<crate::lower::ThreadLoad>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
@@ -4501,6 +4502,9 @@ impl<'tcx> Function<'tcx> {
             None
         };
         self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
+        if sig.output().is_unit() {
+            self.thread_notify = crate::lower::ThreadNotify::prove(types, body);
+        }
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let view_tail = match &view_loan {
@@ -4566,6 +4570,16 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if let Some(notify) = &self.thread_notify
+                && let Some((input, owned)) = notify.input(types, index)
+            {
+                if owned {
+                    self.owned.insert(index);
+                }
+                self.params.push((name, input));
+                self.erased_borrows = true;
+                continue;
+            }
             if let Some(projection) = &self.rc_projection
                 && let Some(input) = projection.input(types, index)
             {
@@ -7183,6 +7197,10 @@ impl<'tcx> Program<'tcx> {
             lower.state_loan_body(body)
         } else if let Some(adapter) = &self.functions[&key].thread_once {
             lower.thread_once_body(adapter)
+        } else if let Some(notify) = &self.functions[&key].thread_notify
+            && notify.direct()
+        {
+            lower.thread_notify_body(notify)
         } else if let Some(fold) = &self.functions[&key].entry_fold {
             Ok(fold.render())
         } else if let Some(fold) = &self.functions[&key].group_fold {

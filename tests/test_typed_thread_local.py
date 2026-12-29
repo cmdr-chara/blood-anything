@@ -836,6 +836,152 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
                         "-L", self.root, "-o", exe], check=True)
         subprocess.run([exe], check=True)
 
+    def test_thread_notification(self):
+        source = r"""
+#![allow(dead_code)]
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+pub type Item = Rc<RefCell<i32>>;
+pub enum Event<'a> { Item(&'a Item), Other(&'a str) }
+type Hook = fn(&Item);
+type Handler = for<'a> fn(Event<'a>);
+thread_local! {
+    static ONE: Cell<Option<Hook>> = const { Cell::new(None) };
+    static TWO: Cell<Option<fn(&Item, &'static str)>> = const { Cell::new(None) };
+    static MSG: Cell<Option<Handler>> = const { Cell::new(None) };
+    static BAD: Cell<Option<Hook>> = panic!("init");
+}
+pub fn install(value: Option<Hook>) -> Option<Hook> {
+    ONE.with(|slot| slot.replace(value))
+}
+pub fn notify(x: &Item) {
+    if let Some(f) = ONE.with(Cell::get) { f(x); }
+}
+pub fn matched(x: &Item) {
+    match ONE.with(Cell::get) { Some(h) => h(x), None => () }
+}
+pub fn fallback(x: &Item) {
+    match ONE.with(Cell::get) { Some(h) => h(x), None => { install(None); } }
+}
+#[allow(unconditional_recursion)]
+pub fn cycle(x: &Item) { cycle(x) }
+pub struct Owned(pub String);
+thread_local! { static DROP: Cell<Option<fn(Owned)>> = const { Cell::new(None) }; }
+pub fn drops(x: Owned) {
+    if let Some(f) = DROP.with(Cell::get) { f(x) }
+}
+pub fn tagged<T: Copy>(x: &Item, _tag: T) {
+    if let Some(f) = ONE.with(|cell| cell.get()) { f(x) }
+}
+pub fn relay(x: &Item, t: u8) { tagged(x, t) }
+pub fn outer(x: &Item) { relay(x, 2) }
+pub fn two(x: &Item, text: &'static str) {
+    let slot = TWO.with(Cell::get);
+    if let Some(f) = slot { f(x, text); }
+}
+pub fn message(event: Event<'_>) {
+    if let Ok(Some(f)) = MSG.try_with(Cell::get) { f(event); }
+}
+pub fn bounce(event: Event<'_>) { message(event) }
+pub fn lazy(x: &Item) { if let Some(f) = BAD.with(Cell::get) { f(x); } }
+pub fn effect(x: &Item) {
+    if let Some(f) = ONE.with(Cell::get) { install(None); f(x); }
+}
+pub fn transformed(x: &Item) {
+    if let Some(f) = ONE.with(Cell::get) { f(&x.clone()); }
+}
+pub fn wrong(_x: &Item, y: &Item) {
+    if let Some(f) = ONE.with(Cell::get) { f(y); }
+}
+pub fn twice(x: &Item) {
+    if let Some(f) = ONE.with(Cell::get) { f(x); f(x); }
+}
+pub fn custom(x: &Item) {
+    if let Some(f) = ONE.with(|slot| slot.replace(None)) { f(x); }
+}
+#[track_caller]
+pub fn tracked(x: &Item) { notify(x); }
+"""
+        report = self.translate(source)
+        funcs = {f["rust"]: f for f in report["functions"]}
+        for name in ("notify", "tagged", "relay", "outer", "two", "message", "bounce", "lazy", "matched"):
+            self.assertIsNone(funcs[name]["todo"], (name, funcs[name]["todo"]))
+        for name in ("tracked", "effect", "transformed", "wrong", "twice", "custom", "fallback", "drops"):
+            self.assertTrue(funcs[name]["todo"], name)
+        self.assertFalse(any("Notify" in service for service in funcs["cycle"]["needs"]))
+        instance, = [f for f in report["instances"] if f["rust"] == "tagged"]
+        for f in (instance, funcs["tagged"], funcs["relay"], funcs["outer"]):
+            self.assertIsNone(f["todo"])
+            self.assertEqual(f["needs"], funcs["notify"]["needs"])
+        self.assertEqual(funcs["message"]["needs"], funcs["bounce"]["needs"])
+        bridge = ["""
+namespace baport
+extern service Host {
+    fn select(key: i32) -> u64 = "select_callback"
+    fn deliver(key: i32, ticket: u64, arg: u64, text: u64) -> i32 = "deliver_callback"
+}
+"""]
+        events = []
+        for i, name in enumerate(("notify", "two", "message", "lazy")):
+            service, = funcs[name]["needs"]
+            suffix = re.fullmatch(r"BaThread(Try)?Notify(\d+)", service)[2]
+            handle = "BaThreadCallback" + suffix
+            ty = "BaThreadEvent" + suffix + "_0"
+            events.append(ty)
+            args = f"a0: {ty}"
+            setup = "let arg = a0.token"
+            skip = ""
+            text = "0u64"
+            if name == "two":
+                args += f", a1: BaThreadEvent{suffix}_1"
+                text = "a1.token"
+            if name == "message":
+                args = "move " + args
+                setup = f"let {ty} {{ token: arg }} = move a0"
+                skip = f"""
+    fn skip({args}) {{
+        {setup}
+        assert Host.deliver({i}, 0u64, arg, 0u64) == 1
+    }}"""
+            bridge.append(f"""
+layer Observe{i}: {service} needs {{ Host }} {{
+    fn read() -> Option<{handle}> {{
+        let ticket = Host.select({i})
+        assert ticket < 3u64
+        if ticket == 0u64 {{ .None }} else {{ .Some({handle} {{ ticket: ticket }}) }}
+    }}
+    fn invoke(callback: {handle}, {args}) -> bool {{
+        {setup}
+        Host.deliver({i}, callback.ticket, arg, {text}) == 1
+    }}{skip}
+}}
+""")
+        self.assertEqual(funcs["install"]["needs"], [funcs["notify"]["needs"][0].replace(
+            "BaThreadNotify", "BaThreadExchange")])
+        bridge.append(f"""
+@export("emit")
+pub fn emit(mode: i32, arg: u64, text: u64) -> i32 {{
+    provide {{ Host }} {{
+        provide {{ Observe0, Observe1, Observe2, Observe3 }} {{
+            let x = {events[0]} {{ token: arg }}
+            if mode == 0 {{ notify(x) }}
+            else if mode == 1 {{ tagged<u8>(x, move 2u8) }}
+            else if mode == 2 {{ {instance['name']}(x, 2u8) }}
+            else if mode == 3 {{ relay(x, 2u8) }}
+            else if mode == 4 {{ outer(x) }}
+            else if mode == 5 {{ two({events[1]} {{ token: arg }}, {events[1][:-1]}1 {{ token: text }}) }}
+            else if mode == 6 {{ message(move {events[2]} {{ token: arg }}) }}
+            else if mode == 7 {{ bounce(move {events[2]} {{ token: arg }}) }}
+            else if mode == 9 {{ matched(x) }}
+            else {{ lazy({events[3]} {{ token: arg }}) }}
+            1
+        }}
+    }}
+}}
+""")
+        self.run_owner_host(source, "".join(bridge), "tls_notify_host.rs",
+                            ["select_callback", "deliver_callback", "emit"])
+
     def test_thread_callback_exchange(self):
         source = r"""
 #![allow(dead_code)]

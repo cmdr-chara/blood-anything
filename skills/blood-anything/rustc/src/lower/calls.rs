@@ -4301,6 +4301,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved dynamic field projection".into());
             }
+        } else if let Some(notify) = &function.thread_notify {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].thread_notify.as_ref()
+                    .is_some_and(|caller| caller.forwards(notify, key.id, args))
+            {
+                return Err("unproved thread-local notification arguments".into());
+            }
         } else if let Some(dispatch) = &function.hook_dispatch {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].hook_dispatch.as_ref()
@@ -4740,6 +4747,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if index == 0 && function.dynamic_output.as_ref().is_some_and(|output| output.linear()) {
                 values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
+                continue;
+            }
+            if let Some(notify) = &function.thread_notify
+                && let Some(value) = notify.argument(index, &self.program.functions[&self.key].params)
+            {
+                values.push(value);
                 continue;
             }
             if let Some(owner) = &function.thread_owner
