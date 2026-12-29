@@ -10489,7 +10489,81 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if body.is_ok() {
             hidden_format_traits.extend(lower.hidden_format_traits);
         }
-        seeds.extend(propagated_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
+        // A Copy requirement on a composite type is structural in both
+        // languages: Blood derives Copy through tuples, options and
+        // references exactly like Rust. The only witness content is the
+        // Copy bound of each type parameter the composite embeds outside
+        // a shared reference — parameters behind & need nothing, since
+        // references are Copy regardless of the pointee. Rewrite the
+        // composite requirement into its leaf requirements here, at the
+        // seed, so the ordinary propagation carries them into every
+        // caller signature. Propagating the composite itself has no
+        // writable owner and would hard-fail the function.
+        let copy_trait = tcx.lang_items().copy_trait();
+        let expanded_refs: Vec<ty::TraitRef<'_>> = propagated_refs
+            .into_iter()
+            .flat_map(|r| {
+                let self_ty = r.args.type_at(0);
+                if Some(r.def_id) != copy_trait || matches!(self_ty.kind(), ty::Param(_)) {
+                    return vec![r];
+                }
+                // Leaves that are not plain type parameters (associated-type
+                // projections, opaque types) have no seed-time rewrite into a
+                // propagatable requirement: the composite requirement is kept
+                // as-is, which hard-fails the body exactly like before this
+                // rewrite — an honest loss, never an invalid emission.
+                fn copy_leaves<'tcx>(
+                    ty: Ty<'tcx>,
+                    behind: bool,
+                    out: &mut Vec<(u32, rustc_span::Symbol)>,
+                    unsupported: &mut bool,
+                ) {
+                    match ty.kind() {
+                        ty::Param(param) => {
+                            if !behind {
+                                out.push((param.index, param.name));
+                            }
+                        }
+                        ty::Ref(_, inner, _) => copy_leaves(*inner, true, out, unsupported),
+                        ty::Tuple(fields) => {
+                            for field in fields.iter() {
+                                copy_leaves(field, behind, out, unsupported);
+                            }
+                        }
+                        ty::Adt(def, args) if def.is_struct() || def.is_enum() => {
+                            for arg in args.iter() {
+                                if let Some(inner) = arg.as_type() {
+                                    copy_leaves(inner, behind, out, unsupported);
+                                }
+                            }
+                        }
+                        // Concrete leaves (usize, bool, ...) need no
+                        // requirement at all: both languages know them Copy.
+                        // Anything still mentioning a parameter or projection
+                        // that is not itself a plain parameter leaf cannot be
+                        // rewritten soundly at seed time.
+                        _ if !behind && ty.has_param() => *unsupported = true,
+                        _ if !behind && matches!(ty.kind(), ty::Alias(..)) => {
+                            *unsupported = true
+                        }
+                        _ => {}
+                    }
+                }
+                let mut leaves = Vec::new();
+                let mut unsupported = false;
+                copy_leaves(self_ty, false, &mut leaves, &mut unsupported);
+                if unsupported {
+                    return vec![r];
+                }
+                leaves
+                    .into_iter()
+                    .map(|(index, name)| {
+                        ty::TraitRef::new(tcx, r.def_id, [Ty::new_param(tcx, index, name)])
+                    })
+                    .collect()
+            })
+            .collect();
+        seeds.extend(expanded_refs.into_iter().map(|r| (Witness::Trait(r.def_id), r.args)));
         seeds.extend(
             lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
         );
