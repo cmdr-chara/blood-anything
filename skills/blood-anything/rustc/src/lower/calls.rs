@@ -4333,6 +4333,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
+        if std::env::var_os("BA_MIR_DEBUG").is_some() && !self.program.functions.contains_key(&key) {
+            eprintln!("invoke-miss {} local={}", self.tcx.def_path_str(key.id), key.id.is_local());
+        }
         let Some(function) = self.program.functions.get(&key) else {
             if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper, and a

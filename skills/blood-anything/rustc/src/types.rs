@@ -1752,9 +1752,35 @@ impl<'tcx> Types<'tcx> {
         if !record.is_struct() {
             return false;
         }
+        let variant = record.non_enum_variant();
+        let dbg = std::env::var_os("BA_CLONE_DEBUG").is_some();
+        // The constructor must resolve to this type's own variant: a call
+        // through any other function is not the reconstruction.
+        let ctor_variant = |id: DefId| {
+            if matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
+                self.tcx.parent(id)
+            } else {
+                id
+            }
+        };
         match tail.kind {
             hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) => {
-                if fields.len() != record.all_fields().count() {
+                let resolved = match tail.kind {
+                    hir::ExprKind::Struct(ref path, ..) => match check.qpath_res(path, tail.hir_id) {
+                        hir::def::Res::Def(_, id) => Some(ctor_variant(id)),
+                        hir::def::Res::SelfCtor(_)
+                        | hir::def::Res::SelfTyParam { .. }
+                        | hir::def::Res::SelfTyAlias { .. } => Some(variant.def_id),
+                        _ => check.type_dependent_def_id(tail.hir_id).map(ctor_variant),
+                    },
+                    _ => check.type_dependent_def_id(tail.hir_id).map(ctor_variant),
+                };
+                if dbg {
+                    eprintln!("clone-proof struct braced resolved={resolved:?} variant={:?} adt={:?} fields={} declared={}", variant.def_id, record.did(), fields.len(), record.all_fields().count());
+                }
+                if !matches!(resolved, Some(id) if id == variant.def_id || id == record.did())
+                    || fields.len() != record.all_fields().count()
+                {
                     return false;
                 }
                 fields.iter().zip(record.all_fields()).all(|(field, expected)| {
@@ -1765,8 +1791,27 @@ impl<'tcx> Types<'tcx> {
                 })
             }
             // Tuple structs construct positionally through the constructor.
-            hir::ExprKind::Call(_, values) => {
-                let declared: Vec<_> = record.non_enum_variant().fields.iter().collect();
+            hir::ExprKind::Call(callee, values) => {
+                if dbg {
+                    eprintln!("clone-proof call ctor callee_kind={:?}", std::mem::discriminant(&callee.kind));
+                }
+                let resolved = match callee.kind {
+                    hir::ExprKind::Path(ref path) => match check.qpath_res(path, callee.hir_id) {
+                        hir::def::Res::Def(_, id) => Some(ctor_variant(id)),
+                        // `Self` in constructor position can only build the
+                        // receiver's own type, which is exactly the record.
+                        hir::def::Res::SelfCtor(_) => Some(variant.def_id),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if dbg {
+                    eprintln!("clone-proof struct tuple resolved={resolved:?} variant={:?} adt={:?}", variant.def_id, record.did());
+                }
+                if !matches!(resolved, Some(id) if id == variant.def_id || id == record.did()) {
+                    return false;
+                }
+                let declared: Vec<_> = variant.fields.iter().collect();
                 values.len() == declared.len()
                     && values.iter().zip(declared).all(|(value, expected)| {
                         self.fieldwise_clone_of_receiver_field(
@@ -1794,41 +1839,123 @@ impl<'tcx> Types<'tcx> {
             return false;
         }
         let Some(clone_fn) = self.tcx.lang_items().clone_fn() else { return false };
-        // A UFCS Clone::clone whose single argument is one of the arm's
-        // pattern bindings: the value cloned is exactly the payload field.
-        let clones_binding = |expr: &hir::Expr<'_>, bindings: &[hir::HirId]| {
+        // A UFCS Clone::clone whose single argument is exactly one expected
+        // pattern binding.
+        let clones_binding = |expr: &hir::Expr<'_>, expected: hir::HirId| {
             let hir::ExprKind::Call(callee, [source]) = expr.kind else { return false };
             let is_clone = check.type_dependent_def_id(callee.hir_id) == Some(clone_fn)
                 || matches!(callee.kind, hir::ExprKind::Path(ref path)
                     if matches!(check.qpath_res(path, callee.hir_id), hir::def::Res::Def(_, id) if id == clone_fn));
             is_clone
                 && matches!(source.kind, hir::ExprKind::Path(ref path)
-                    if matches!(check.qpath_res(path, source.hir_id), hir::def::Res::Local(local)
-                        if bindings.contains(&local)))
+                    if check.qpath_res(path, source.hir_id) == hir::def::Res::Local(expected))
+        };
+        // Constructor identity is resolved, never guessed from the shape: a
+        // constructor's parent is its variant, while a unit variant path
+        // already names the variant.
+        let variant_of = |id: DefId| {
+            if matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
+                self.tcx.parent(id)
+            } else {
+                id
+            }
+        };
+        let expr_variant = |expr: &hir::Expr<'_>| -> Option<DefId> {
+            match expr.kind {
+                hir::ExprKind::Struct(ref path, ..) => {
+                    match check.qpath_res(path, expr.hir_id) {
+                        hir::def::Res::Def(_, id) => Some(variant_of(id)),
+                        _ => check.type_dependent_def_id(expr.hir_id).map(variant_of),
+                    }
+                }
+                hir::ExprKind::Call(callee, _) => match callee.kind {
+                    hir::ExprKind::Path(ref path) => match check.qpath_res(path, callee.hir_id) {
+                        hir::def::Res::Def(hir::def::DefKind::Ctor(..) | hir::def::DefKind::Variant, id) => {
+                            Some(variant_of(id))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                hir::ExprKind::Path(ref path) => match check.qpath_res(path, expr.hir_id) {
+                    hir::def::Res::Def(_, id) => Some(variant_of(id)),
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
+        let pat_variant = |pat: &hir::Pat<'_>| -> Option<DefId> {
+            let resolved = check.type_dependent_def_id(pat.hir_id).map(variant_of);
+            if resolved.is_some() {
+                return resolved;
+            }
+            match pat.kind {
+                hir::PatKind::Struct(ref path, ..)
+                | hir::PatKind::TupleStruct(ref path, ..) => match check.qpath_res(path, pat.hir_id) {
+                    hir::def::Res::Def(_, id) => Some(variant_of(id)),
+                    _ => None,
+                },
+                hir::PatKind::Expr(expr) => match expr.kind {
+                    hir::PatExprKind::Path(ref path) => match check.qpath_res(path, expr.hir_id) {
+                        hir::def::Res::Def(_, id) => Some(variant_of(id)),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                _ => None,
+            }
         };
         arms.iter().all(|arm| {
-            let bindings: Vec<hir::HirId> = {
-                let mut found = Vec::new();
-                arm.pat.walk_short(|pat| {
-                    if let hir::PatKind::Binding(_, local, _, None) = pat.kind {
-                        found.push(local);
+            // No guard: a conditional arm is not the unconditional
+            // reconstruction the derive expands to.
+            if arm.guard.is_some() {
+                return false;
+            }
+            let Some(pat_var) = pat_variant(arm.pat) else { return false };
+            // The body must rebuild the exact variant the pattern matched.
+            if expr_variant(arm.body) != Some(pat_var) {
+                return false;
+            }
+            match (&arm.pat.kind, &arm.body.kind) {
+                // Unit variants: no bindings at all.
+                (hir::PatKind::Expr(_), hir::ExprKind::Path(..)) => true,
+                // Struct variants: every field of the pattern is a plain
+                // binding, and the constructor clones the binding of the
+                // SAME field — no reordering, duplication or omission.
+                (
+                    hir::PatKind::Struct(_, pat_fields, None),
+                    hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None),
+                ) => {
+                    if pat_fields.len() != fields.len() {
+                        return false;
                     }
-                    true
-                });
-                found
-            };
-            match arm.body.kind {
-                // Unit variants rebuild without any field.
-                hir::ExprKind::Path(..) => bindings.is_empty(),
-                // Struct variants clone each field binding exactly once.
-                hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) => {
-                    fields.len() == bindings.len()
-                        && fields.iter().all(|field| clones_binding(field.expr, &bindings))
+                    pat_fields.iter().all(|pat_field| {
+                        let hir::PatKind::Binding(_, local, _, None) = pat_field.pat.kind else {
+                            return false;
+                        };
+                        fields.iter().any(|field| {
+                            field.ident.name == pat_field.ident.name
+                                && clones_binding(field.expr, local)
+                        })
+                    }) && fields.iter().all(|field| {
+                        pat_fields.iter().any(|pat_field| pat_field.ident.name == field.ident.name)
+                    })
                 }
-                // Tuple variants clone the bindings positionally.
-                hir::ExprKind::Call(_, values) => {
-                    values.len() == bindings.len()
-                        && values.iter().all(|value| clones_binding(value, &bindings))
+                // Tuple variants: positional bindings cloned at the same
+                // index, in order.
+                (
+                    hir::PatKind::TupleStruct(_, pats, dotdot),
+                    hir::ExprKind::Call(_, values),
+                ) => {
+                    if dotdot.as_opt_usize().is_some() || pats.len() != values.len() {
+                        return false;
+                    }
+                    pats.iter().zip(values.iter()).all(|(pat, value)| {
+                        let hir::PatKind::Binding(_, local, _, None) = pat.kind else {
+                            return false;
+                        };
+                        clones_binding(value, local)
+                    })
                 }
                 _ => false,
             }

@@ -231,6 +231,52 @@ pub fn clone_one(x: u32) -> u32 {
 }
 """
 
+# Hand-written impls shaped like the derive expansion but carrying effects,
+# guards, or reordering. The macro-expansion proof refuses every one of
+# them before the shape is ever consulted: a row must never be minted and
+# dependents must fall while the port stays type-valid.
+SHAPED_FAKE_COPY = """
+pub struct Sneaky(pub u32);
+
+#[automatically_derived]
+impl Clone for Sneaky {
+    fn clone(&self) -> Self {
+        // Derive-shaped tail hidden behind an effectful block.
+        fn side() {}
+        side();
+        Self(::core::clone::Clone::clone(&self.0))
+    }
+}
+
+pub fn clone_sneaky(x: u32) -> u32 {
+    let s = Sneaky(x % 50);
+    let mut target = Sneaky(0);
+    target.clone_from(&s);
+    target.0
+}
+"""
+
+SHAPED_FAKE_EXACT = """
+pub struct Exact(pub u32);
+
+// Even the verbatim derive shape in a hand-written impl is not a derive:
+// clone_from behavior can differ and only expansion proves otherwise.
+#[automatically_derived]
+impl Clone for Exact {
+    fn clone(&self) -> Self {
+        Self(::core::clone::Clone::clone(&self.0))
+    }
+}
+
+pub fn clone_exact(x: u32) -> u32 {
+    let s = Exact(x % 50);
+    let mut target = Exact(0);
+    target.clone_from(&s);
+    target.0
+}
+"""
+
+
 FAKE_LIB = """
 pub struct Fake(pub u32);
 
@@ -293,6 +339,20 @@ class CopyAndMarkerProof(unittest.TestCase):
             )
             self.assertEqual(
                 result.returncode, 0, result.stdout + result.stderr)
+
+    def test_derive_shaped_handwritten_impls_never_structural(self):
+        for source in (SHAPED_FAKE_COPY, SHAPED_FAKE_EXACT):
+            with tempfile.TemporaryDirectory() as temporary:
+                port = translate(temporary, source)
+                blood = (port / "port.blood").read_text()
+                self.assertNotIn("clone_op(arg0: Sneaky)", blood)
+                self.assertNotIn("clone_op(arg0: Exact)", blood)
+                self.assertNotIn("pub fn clone_sneaky", blood)
+                self.assertNotIn("pub fn clone_exact", blood)
+                subprocess.run(
+                    ["blood", "check", "port.blood"], cwd=port,
+                    capture_output=True, text=True, check=True,
+                )
 
     def test_fake_automatically_derived_never_structural(self):
         with tempfile.TemporaryDirectory() as temporary:

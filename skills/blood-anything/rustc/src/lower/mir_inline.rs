@@ -229,6 +229,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.instantiate_ty(place.ty(&self.body.local_decls, self.tcx()).ty)
     }
 
+    // A drop of a parametric value is inert exactly when rustc proves the
+    // type Copy in the caller's environment: Copy and Drop are mutually
+    // exclusive, so no instantiation can run user drop glue. Clone without
+    // Copy proves nothing about destruction and keeps the refusal.
+    fn copy_proven_in_caller(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Param(_))
+            && self.tcx().type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                ty,
+            )
+    }
+
     fn place_ty_of(&self, operand: &mir::Operand<'tcx>) -> Ty<'tcx> {
         self.instantiate_ty(operand.ty(&self.body.local_decls, self.tcx()))
     }
@@ -3819,6 +3831,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
                 if ty.needs_drop(self.tcx(), typing_env)
                     && self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
+                    && !self.copy_proven_in_caller(ty)
                 {
                     path.remove(&start);
                     return Err(format!("mir observable drop {ty}"));
@@ -5378,6 +5391,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         cells.release(ty, cells.slot(*place)?, &mut lines)?;
                     } else if self.lower.program.types.has_observable_drop(ty, ty::TypingEnv::post_analysis(self.tcx(), self.lower.id))
                         && !(data.is_cleanup && self.cloned_getter_input(*place, ty))
+                        && !self.copy_proven_in_caller(ty)
                     {
                         return Err("machine observable drop".into());
                     }
@@ -8507,13 +8521,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         hir_args: &[&'tcx Expr<'tcx>],
     ) -> Result<Option<String>, String> {
+        let mir_debug = std::env::var_os("BA_MIR_DEBUG").is_some();
+        macro_rules! bail {
+            ($spot:expr) => {{
+                if mir_debug {
+                    eprintln!("mir-inline bail {}: {}", $spot, self.tcx.def_path_str(id));
+                }
+                return Ok(None);
+            }};
+        }
+        if mir_debug {
+            eprintln!("mir-inline enter {} local={}", self.tcx.def_path_str(id), id.is_local());
+        }
         if !self.tcx.is_mir_available(id)
             || self.tcx.intrinsic(id).is_some()
         {
-            return Ok(None);
+            bail!("mir-availability");
         }
         if args.len() != self.tcx.generics_of(id).count() {
-            return Ok(None);
+            bail!("arg-count");
         }
         let recovered_inputs: Vec<(Ty<'tcx>, Option<(Ty<'tcx>, Ty<'tcx>)>)> = hir_args
             .iter()
@@ -8588,7 +8614,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if unsafe_read && !super::range_reader::shared_range_reader(
             &self.program.types, self.tcx.optimized_mir(id), &input_types, self.check.expr_ty(e),
         ) {
-            return Ok(None);
+            bail!("l8491");
         }
         let mutable_input_count = input_types
             .iter()
@@ -8605,7 +8631,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .and_then(|item| item.trait_item_def_id())
                 .is_some_and(|method| self.tcx.is_lang_item(method, LangItem::IteratorNext));
             if !iterator_item || !self.program.types.snapshot_borrowed_output(output) {
-                return Ok(None);
+                bail!("l8508");
             }
         }
         // Keep shared local references connected to their original binding.
@@ -8631,17 +8657,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
                     _ => {
+                        // A type parameter the caller proved Clone for owns
+                        // its value the way cloneable concrete data does:
+                        // Blood's own affine analysis accepts the move when
+                        // the caller never reuses it, and the witness bound
+                        // covers any copy the inlined body performs.
+                        let parametric_cloneable = input.has_non_region_param()
+                            && self.tcx.lang_items().clone_trait().is_some_and(|owner| {
+                                crate::program::Function::implied_trait(
+                                    self.tcx, self.id, owner, *input,
+                                )
+                            });
                         !self.program.types.is_copy(*input)
                             && !self.program.types.cloneable_data(*input)
                             && !self.mir_partial_view_mirror(*input)
+                            && !parametric_cloneable
                     }
                 })
         {
-            return Ok(None);
+            bail!("l8551");
         }
         let body = self.tcx.optimized_mir(id);
         if body.arg_count != hir_args.len() {
-            return Ok(None);
+            bail!("l8555");
         }
         let mut closure_inputs = Vec::new();
         for (index, arg) in hir_args.iter().enumerate() {
@@ -8650,13 +8688,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let ty::Closure(_, args) = input_types[index].kind()
                 && !args.as_closure().upvar_tys().is_empty()
             {
-                return Ok(None);
+                bail!("l8564");
             }
             if let Some((_, setup)) = &input
                 && !setup.is_empty()
                 && !Self::borrowed_closure_arg(body, mir::Local::from_usize(index + 1))
             {
-                return Ok(None);
+                bail!("l8570");
             }
             closure_inputs.push(input);
         }
@@ -8668,7 +8706,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let mut setup = Vec::new();
             let Some(place) = self.exclusive_place(hir_args[index], &mut setup)? else {
-                return Ok(None);
+                bail!("l8582");
             };
             mutable_targets[index] = Some((place, setup));
         }
@@ -8738,12 +8776,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let result = match structured_result {
                 Ok(result) if id.is_local() && !matches!(result.shape, MirShape::LocalTail(_)) => {
-                    return Ok(None);
+                    bail!("l8652");
                 }
                 Err(_) if id.is_local() => return Ok(None),
                 Ok(result) => result,
                 Err(_) if unsafe_read => return Ok(None),
                 Err(_structured_error) => {
+                    if mir_debug {
+                        eprintln!("mir-inline structured-err {}: {}", self.tcx.def_path_str(id), _structured_error);
+                    }
                     // Cyclic bodies cannot be structured expressions, but the
                     // state machine evaluates them as machine iterations.
                     let inputs: Vec<MirValue> = (0..hir_args.len())
@@ -8773,19 +8814,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_) => return Ok(None),
+                        Err(machine_error) => {
+                            if mir_debug {
+                                eprintln!("mir-inline machine-err {}: {}", self.tcx.def_path_str(id), machine_error);
+                            }
+                            bail!("substitute-fail");
+                        }
                     }
                 }
             };
         if MirInline::shape_has_address(&result.shape)
             || MirInline::shape_has_erased_dyn(&result.shape)
         {
-            return Ok(None);
+            bail!("l8694");
         }
         let output = self.check.expr_ty(e);
         let result = if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind() {
             if !self.program.types.snapshot_ref(output) {
-                return Ok(None);
+                bail!("l8699");
             }
             MirValue {
                 text: format!("({}).clone()", result.text),
