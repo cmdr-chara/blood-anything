@@ -359,7 +359,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         && matches!(base.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
                         && tcx.trait_of_assoc(id).is_some_and(|owner| tcx.lang_items().deref_mut_trait() == Some(owner))
                     {
-                        self.machine_call(id, site, inputs, dest)?
+                        self.machine_call(id, site, inputs, dest, &[])?
                     } else if let [base] = inputs.as_slice()
                         && matches!(dest.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
                         && matches!(base.ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
@@ -1289,7 +1289,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     } else if dest.is_integral()
                         && inputs.iter().all(|v| v.ty.is_integral())
                     {
-                        let value = self.machine_call(id, site, inputs, dest)?;
+                        let value = self.machine_call(id, site, inputs, dest, &[])?;
                         let name = self.lower.chunk_local("baEnumerateScalar");
                         setup.push(format!("let {name}: {} = {}", self.lower.ty(dest)?, value.text));
                         self.value(name, dest)
