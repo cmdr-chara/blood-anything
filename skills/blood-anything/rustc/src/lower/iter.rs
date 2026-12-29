@@ -4786,7 +4786,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Defer the reduction-override proofs on the left type. The right
         // side is only ever polled through next, so no reduction of it is
         // observable.
-        for name in ["try_fold", "try_for_each"] {
+        // eq delegates to eq_by internally, so both reroutes of the left
+        // type are observable, and the engine reductions as well.
+        for name in ["try_fold", "try_for_each", "eq_by"] {
             let Some(reduction) = self
                 .tcx
                 .associated_items(iterator)
@@ -4798,6 +4800,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.default_reductions.insert((reduction.def_id, left_param.index));
         }
         self.default_reductions.insert((method, left_param.index));
+        // The TrustedLen specialization needs both sides marked. Reduction
+        // overrides on the right are never observable — the right cursor is
+        // polled through next alone. The ne entry is a pure marker: the
+        // instantiation entries are deduplicated, so two eq entries for the
+        // same concrete type would collapse into one and the pair check
+        // could never fire. A right-side ne override is never observable
+        // either, so the only cost is refusing right-side ne-overriding
+        // types, conservative and sound.
+        if let Some(ne) = self
+            .tcx
+            .associated_items(iterator)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "ne")
+        {
+            self.default_reductions.insert((ne.def_id, right_param.index));
+        }
         // The cross equality witness requires the exact caller bound.
         let eq_trait = self.tcx.lang_items().get(crate::LangItem::PartialEq).ok_or("PartialEq")?;
         let owner = self.tcx.get_diagnostic_item(sym::IntoIterator).ok_or("IntoIterator")?;
