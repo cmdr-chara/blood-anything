@@ -3844,7 +3844,21 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             .enumerate()
             .map(|(index, input)| {
                 if mutable_inputs.contains(&index) {
-                    format!("mut {}", input.text)
+                    // A `mut` input is an exclusive borrow with writeback: the
+                    // callee mutates the caller's place in place. Cloning the
+                    // operand first — the move-duplication the machine
+                    // performs for values still live afterwards — would send
+                    // every write into the temporary copy and silently drop
+                    // the mutation (an infinite loop for iterator cursors).
+                    // The mutable input is already proven a stable caller
+                    // place above (MirShape::MutablePlace), so the original
+                    // place text is used verbatim and any duplication wrapper
+                    // is stripped.
+                    let mut text = input.text.clone();
+                    while let Some(inner) = text.strip_suffix(".clone()") {
+                        text = inner.to_string();
+                    }
+                    format!("mut {text}")
                 } else {
                     input.text.clone()
                 }
