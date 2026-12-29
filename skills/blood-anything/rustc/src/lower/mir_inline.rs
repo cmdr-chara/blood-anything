@@ -31,6 +31,7 @@ fn mir_input_drop_free<'tcx>(
     local: mir::Local,
     tcx: rustc_middle::ty::TyCtxt<'tcx>,
     mut drop_inert: impl FnMut(rustc_middle::ty::Ty<'tcx>) -> bool,
+    mut instantiate: impl FnMut(rustc_middle::ty::Ty<'tcx>) -> rustc_middle::ty::Ty<'tcx>,
 ) -> bool {
     let mut chain: Vec<mir::Local> = vec![local];
     let mut cursor = 0;
@@ -68,7 +69,13 @@ fn mir_input_drop_free<'tcx>(
             && chain.contains(&place.local)
         {
             let ty = place.ty(&body.local_decls, tcx).ty;
-            return !drop_inert(ty);
+            // Drop terminators in the generic MIR cover types that only
+            // possibly need glue: instantiated at the concrete arguments a
+            // drop-inert type makes the terminator a genuine no-op, so the
+            // proof must evaluate the instantiated type — the generic one
+            // is conservative to the point of refusing non-capturing
+            // closures moved through borrowed captures.
+            return !drop_inert(instantiate(ty));
         }
         false
     })
@@ -1236,18 +1243,52 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.const_value(value, ty)
     }
 
+    // Zero-sized captures without drop glue are transparent to the fused
+    // consumption: moving them is a no-op, they carry no data and nothing
+    // observable happens at the end of their lifetime. The demonstrated
+    // reconstructible shape is the non-capturing closure — ZST by
+    // construction, Copy, drop-inert and constructible from nothing — so a
+    // capture chain of closures over closures rematerializes exactly. Any
+    // other upvar type (including a ZST with Drop, whose destruction is
+    // observable, and capturing closures, whose type is not publicly
+    // constructible) stays a hard refusal.
+    fn zst_transparent_captures(
+        &self,
+        closure_args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<Vec<MirValue<'tcx>>> {
+        let upvars = closure_args.as_closure().upvar_tys();
+        if upvars.is_empty() {
+            return Some(Vec::new());
+        }
+        let mut captures = Vec::new();
+        for ty in upvars.iter() {
+            let ty::Closure(id, args) = ty.kind() else {
+                return None;
+            };
+            if !args.as_closure().upvar_tys().is_empty() {
+                return None;
+            }
+            captures.push(MirValue {
+                text: String::new(),
+                ty,
+                shape: MirShape::Closure(*id, *args, Vec::new()),
+            });
+        }
+        Some(captures)
+    }
+
     fn const_value(
         &mut self,
         value: mir::ConstValue,
         ty: Ty<'tcx>,
     ) -> Result<MirValue<'tcx>, String> {
         if let ty::Closure(id, args) = ty.kind()
-            && args.as_closure().upvar_tys().is_empty()
+            && let Some(captures) = self.zst_transparent_captures(args)
         {
             return Ok(MirValue {
                 text: String::new(),
                 ty,
-                shape: MirShape::Closure(*id, *args, Vec::new()),
+                shape: MirShape::Closure(*id, *args, captures),
             });
         }
         if ty.is_unit() || self.lower.ty(ty).ok().as_deref() == Some("()") {
@@ -5810,6 +5851,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if self.depth >= 1
                 && !matches!(input.ty.kind(), ty::Ref(..))
                 && !input.ty.is_unit()
+                // Closure and callable shapes never materialize as Blood
+                // values: the machine inlines every call, and the only
+                // closure types reaching the machine carry zero-sized
+                // drop-inert captures by construction, so there is no
+                // affine slot whose re-move inside the loop could be
+                // observed.
+                && !matches!(input.shape, MirShape::Closure(..) | MirShape::CallableParam(..))
                 && !self.lower.program.types.is_copy(input.ty)
                 && !self.machine_erased_copy(input.ty, 0)
             {
@@ -7260,7 +7308,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 ConstructorField::Const(operand) => {
                                     let operand_ty = self.place_ty_of(operand);
                                     if let ty::Closure(closure_id, closure_args) = operand_ty.kind()
-                                        && closure_args.as_closure().upvar_tys().is_empty()
+                                        && let Some(captures) =
+                                            self.zst_transparent_captures(closure_args)
                                     {
                                         field_values.push(MirValue {
                                             text: String::new(),
@@ -7268,7 +7317,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                             shape: MirShape::Closure(
                                                 *closure_id,
                                                 closure_args,
-                                                Vec::new(),
+                                                captures,
                                             ),
                                         });
                                     } else {
@@ -7376,11 +7425,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 else {
                                     return None;
                                 };
-                                if closure_args.as_closure().upvar_tys().is_empty() {
-                                    Some((*closure_id, *closure_args, Vec::new()))
-                                } else {
-                                    None
-                                }
+                                self.zst_transparent_captures(closure_args)
+                                    .map(|captures| (*closure_id, *closure_args, captures))
                             }
                             mir::Operand::RuntimeChecks(_) => None,
                         }
@@ -7741,9 +7787,13 @@ else "
                 match operand_ty.kind() {
                     ty::Ref(_, inner, _) => operand_ty = *inner,
                     ty::Closure(closure_id, closure_args)
-                        if closure_args.as_closure().upvar_tys().is_empty() =>
+                        if self.zst_transparent_captures(closure_args).is_some() =>
                     {
-                        return Some((*closure_id, *closure_args, Vec::new()));
+                        return Some((
+                            *closure_id,
+                            *closure_args,
+                            self.zst_transparent_captures(closure_args).unwrap_or_default(),
+                        ));
                     }
                     _ => break,
                 }
@@ -7772,11 +7822,8 @@ else "
                 let ty::Closure(closure_id, closure_args) = constant_ty.kind() else {
                     return None;
                 };
-                closure_args
-                    .as_closure()
-                    .upvar_tys()
-                    .is_empty()
-                    .then_some((*closure_id, *closure_args, Vec::new()))
+                self.zst_transparent_captures(closure_args)
+                    .map(|captures| (*closure_id, *closure_args, captures))
             }
             mir::Operand::RuntimeChecks(_) => None,
         }
@@ -10587,6 +10634,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 ty::TypingEnv::post_analysis(self.tcx, self.id),
                             )
                         },
+                        |dropped| {
+                            ty::EarlyBinder::bind(self.tcx, dropped)
+                                .instantiate(self.tcx, args)
+                                .skip_normalization()
+                        },
                     ) => false,
                     _ => {
                         !self.program.types.is_copy(*input)
@@ -10595,7 +10647,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
         {
-                        return Ok(None);
+            return Ok(None);
         }
         if body.arg_count != hir_args.len() {
                         return Ok(None);
