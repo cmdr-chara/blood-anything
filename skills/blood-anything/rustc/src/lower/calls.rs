@@ -5100,21 +5100,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || args
                             .iter()
                             .enumerate()
-                            .any(|(position, other)| position != index && self.has_try_desugar(other))
+                            .any(|(position, other)| position != index
+                                && (self.has_try_desugar(other) || self.has_never_expr(other)))
                     {
                         return Err("branch rows boundary across unproven exit".into());
                     }
-                    let mut keys: Vec<hir::HirId> = Vec::new();
-                    for part in [proj_receiver, selector] {
-                        match self.place_root(part) {
-                            Some(root) => keys.push(root),
-                            None if index > 0 => {
-                                return Err("branch rows boundary ordering unproven".into());
-                            }
-                            None => {}
-                        }
-                    }
-                    self.order_boundary_arguments(args, &mut values, &mut setup, index, &keys)?;
+                    self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
                     let serial = arg.hir_id.local_id.as_u32();
                     let sel_name = self.unique_local(format!("baProjSel{serial}"));
                     let rows_name = self.unique_local(format!("baProjRows{serial}"));
@@ -5157,15 +5148,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.inert_place(place_expr) {
                     return Err("branch rows boundary place with effects".into());
                 }
-                match self.place_root(place_expr) {
-                    Some(root) => {
-                        self.order_boundary_arguments(args, &mut values, &mut setup, index, &[root])?
-                    }
-                    None if index > 0 => {
-                        return Err("branch rows boundary ordering unproven".into());
-                    }
-                    None => {}
-                }
+                self.order_boundary_arguments(args, &mut values, &mut setup, index)?;
                 // The extraction setup is emitted before every argument of
                 // the invocation, so an exit through `?` in ANY other
                 // argument — not only the later ones — would leave the place
@@ -5174,7 +5157,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || args
                         .iter()
                         .enumerate()
-                        .any(|(position, other)| position != index && self.has_try_desugar(other))
+                        .any(|(position, other)| position != index
+                                && (self.has_try_desugar(other) || self.has_never_expr(other)))
                 {
                     return Err("branch rows boundary across unproven exit".into());
                 }
@@ -13597,28 +13581,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         values: &mut [String],
         setup: &mut Vec<String>,
         index: usize,
-        keys: &[hir::HirId],
     ) -> Result<(), String> {
+        // The whole prefix is materialized in order: a piecemeal selection
+        // reorders a mentioning argument ahead of earlier ones whose writes
+        // it must observe (`{x = 7; 1}` before `if cond { x } else { 9 }`).
         let mut ordered = Vec::new();
         for position in 0..index {
-            if keys
-                .iter()
-                .any(|key| self.mentions_local(args[position], *key))
-            {
-                let arg_ty = self.check.expr_ty_adjusted(args[position]);
-                let env = ty::TypingEnv::post_analysis(
-                    self.tcx,
-                    self.id.expect_local().to_def_id(),
-                );
-                let copy = self.tcx.type_is_copy_modulo_regions(env, arg_ty);
-                let value = values[position].clone();
-                if !copy || value.starts_with("move ") || value.starts_with("mut ") {
-                    return Err("branch rows boundary argument ordering".into());
-                }
-                let serial = args[position].hir_id.local_id.as_u32();
-                let tmp = self.unique_local(format!("baPreArg{serial}"));
-                ordered.push((position, tmp.clone(), format!("let {tmp} = {value}")));
+            let arg_ty = self.check.expr_ty_adjusted(args[position]);
+            let env = ty::TypingEnv::post_analysis(
+                self.tcx,
+                self.id.expect_local().to_def_id(),
+            );
+            let copy = self.tcx.type_is_copy_modulo_regions(env, arg_ty);
+            let value = values[position].clone();
+            if !copy || value.starts_with("move ") || value.starts_with("mut ") {
+                return Err("branch rows boundary argument ordering".into());
             }
+            let serial = args[position].hir_id.local_id.as_u32();
+            let tmp = self.unique_local(format!("baPreArg{serial}"));
+            ordered.push((position, tmp.clone(), format!("let {tmp} = {value}")));
         }
         for (position, tmp, line) in ordered {
             setup.push(line);
