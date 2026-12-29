@@ -2799,9 +2799,62 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // A witness row is shared by all callers. A type parameter from
         // one caller would escape its scope in the method declaration.
         let method_types = super::traits::method_type_arguments(self.tcx(), method, operation_args);
+        // A method type parameter of the caller is exact when it names one
+        // of the caller's own generics: the witness operation binds it as a
+        // parameter of the trait itself, so the generic caller dispatches
+        // through its bound rather than a concrete instance. Instantiation
+        // with the deserializer's own error type is how serde uses the
+        // method-generic visitor entry points at every real site. Only
+        // external MIR-only bodies dispatch this way: in local bodies the
+        // per-instance encoding already covers every concrete use, and
+        // promoting method type parameters onto shared traits such as the
+        // core Iterator witness would rewrite the arity of the whole port.
         if method_types.iter().any(|(_, ty)| ty.has_non_region_param()) {
+            // A method-generic parameter is only promotable onto the trait
+            // when it names the fail channel: serde's method-generic error
+            // types unify with the error of the enclosing Result at every
+            // use, so one pinned trait argument expresses them exactly.
+            // Value-position generics such as an iterator accumulator have
+            // a genuinely different type at every use; promoting them would
+            // rewrite the arity of shared witnesses without a pinning rule.
+            let fail_channel_carrier = {
+                let raw_sig = self
+                    .tcx()
+                    .fn_sig(method)
+                    .instantiate(self.tcx(), method_args);
+                let sig = self
+                    .tcx()
+                    .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+                match sig.output().kind() {
+                    ty::Adt(def, args)
+                        if self.tcx().is_diagnostic_item(rustc_span::sym::Result, def.did()) =>
+                    {
+                        let error = args.type_at(1);
+                        method_types.iter().any(|(_, ty)| {
+                            ty.has_non_region_param()
+                                && error
+                                    .walk()
+                                    .filter_map(|part| part.as_type())
+                                    .any(|inner| inner == *ty)
+                        })
+                    }
+                    _ => false,
+                }
+            };
+            if !fail_channel_carrier {
+                return Ok(None);
+            }
+        }
+        if self.lower.check.raw.is_some()
+            && method_types.iter().any(|(_, ty)| ty.has_non_region_param())
+        {
             return Ok(None);
         }
+        let parametric_method_types = method_types
+            .iter()
+            .filter(|(_, ty)| ty.has_non_region_param())
+            .map(|(n, _)| n.clone())
+            .collect::<Vec<_>>();
         let raw_sig = self
             .tcx()
             .fn_sig(method)
@@ -8940,14 +8993,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty = ty::EarlyBinder::bind(tcx, *input)
                 .instantiate(tcx, args)
                 .skip_normalization();
+            // The signature carries ownership modes in the parameter name;
+            // the binding itself is the bare identifier.
+            let binding = name
+                .strip_prefix("move ")
+                .or_else(|| name.strip_prefix("mut "))
+                .unwrap_or(name)
+                .to_string();
             if matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
-                aliases.insert(local, name.clone());
+                aliases.insert(local, binding);
                 continue;
             }
             env.insert(
                 local,
                 MirValue {
-                    text: name.clone(),
+                    text: binding,
                     ty,
                     shape: MirShape::Plain,
                 },
