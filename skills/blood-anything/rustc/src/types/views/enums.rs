@@ -5,12 +5,13 @@ fn scalar(ty: Ty<'_>) -> bool {
     ty.is_bool() || ty.is_char() || ty.is_numeric()
 }
 
-// Direct matches may ignore any payload, but only scalar fields may be
-// tested or bound. Local calls must take the same shared enum.
+// Shared text can be reborrowed as str, but the view carries neither
+// handle identity nor reference counts. All other opaque fields are erased.
 struct EnumUses<'a, 'tcx> {
     types: &'a Types<'tcx>,
     check: &'a ty::TypeckResults<'tcx>,
     binding: hir::HirId,
+    text_bindings: HashSet<hir::HirId>,
     valid: bool,
 }
 
@@ -27,6 +28,16 @@ impl<'tcx> Visitor<'tcx> for EnumUses<'_, 'tcx> {
                 self.valid &= self.safe_pattern(arm.pat);
                 self.visit_arm(arm);
             }
+        } else if let E::Let(binding) = expr.kind
+            && local_path(binding.init, self.binding)
+            && self.check.expr_adjustments(binding.init).is_empty()
+        {
+            self.valid = self.safe_pattern(binding.pat);
+        } else if let E::Path(ref path) = expr.kind
+            && let Res::Local(id) = self.check.qpath_res(path, expr.hir_id)
+            && self.text_bindings.contains(&id)
+        {
+            self.valid = super::super::shared_str(self.check.expr_ty_adjusted(expr));
         } else if local_path(expr, self.binding) {
             self.valid =
                 self.types
@@ -53,11 +64,12 @@ impl<'tcx> Visitor<'tcx> for EnumUses<'_, 'tcx> {
 }
 
 impl<'tcx> EnumUses<'_, 'tcx> {
-    fn safe_pattern(&self, pat: &'tcx hir::Pat<'tcx>) -> bool {
+    fn safe_pattern(&mut self, pat: &'tcx hir::Pat<'tcx>) -> bool {
         let check = self.check;
         let tcx = self.types.tcx;
         match pat.kind {
             PatKind::Wild => true,
+            PatKind::Ref(inner, _, hir::Mutability::Not) => self.safe_pattern(inner),
             PatKind::Or(parts) => parts.iter().all(|p| self.safe_pattern(p)),
             PatKind::TupleStruct(ref path, parts, dots) if dots.as_opt_usize().is_none() => {
                 let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, pat.hir_id) else {
@@ -68,12 +80,19 @@ impl<'tcx> EnumUses<'_, 'tcx> {
                 let fields = &def.variant_with_id(variant).fields;
                 parts.len() == fields.len()
                     && parts.iter().zip(fields).all(|(part, field)| {
-                        matches!(part.kind, PatKind::Wild)
-                            || scalar(
-                                tcx.type_of(field.did)
-                                    .instantiate_identity()
-                                    .skip_normalization(),
-                            )
+                        let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+                        if matches!(part.kind, PatKind::Wild) || scalar(ty) {
+                            return true;
+                        }
+                        if self.types.shared_text(ty)
+                            && let PatKind::Binding(_, id, _, None) = part.kind
+                            && matches!(*check.node_type(id).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if inner == ty)
+                        {
+                            self.text_bindings.insert(id);
+                            return true;
+                        }
+                        false
                     })
             }
             PatKind::Expr(e) => matches!(e.kind, hir::PatExprKind::Path(ref path)
@@ -169,6 +188,7 @@ impl<'tcx> Types<'tcx> {
             types: self,
             check: self.tcx.typeck_body(body.id()),
             binding,
+            text_bindings: HashSet::new(),
             valid: !def.variants().is_empty(),
         };
         uses.visit_expr(body.value);
@@ -188,7 +208,7 @@ impl<'tcx> Types<'tcx> {
                     .type_of(field.did)
                     .instantiate_identity()
                     .skip_normalization();
-                let value = if scalar(ty) {
+                let value = if scalar(ty) || self.shared_text(ty) {
                     self.field_type(ty)?
                 } else {
                     "()".into()

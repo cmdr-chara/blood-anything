@@ -16,7 +16,27 @@ pub struct Effect(i32);
 impl Clone for Effect {
     fn clone(&self) -> Self { panic!("custom clone") }
 }
-pub enum Kind { User(Box<Data>), Other(Rc<u8>), Code(i32), Hidden(Effect) }
+pub enum Kind { User(Box<Data>), Other(Rc<u8>), Code(i32), Hidden(Effect), Text(Rc<str>) }
+impl Kind {
+    pub fn is_other(&self) -> bool {
+        if let &Kind::Other(_) = self { true } else { false }
+    }
+    pub fn small_code(&self) -> bool {
+        if let Kind::Code(n) = self { *n < 0 } else { false }
+    }
+    pub fn read_other(&self) -> u8 {
+        if let Kind::Other(n) = self { **n } else { 0 }
+    }
+    pub fn text(&self) -> Option<&str> {
+        match self { Kind::Text(s) => Some(s), _ => None }
+    }
+    pub fn count(&self) -> usize {
+        if let Kind::Text(s) = self { Rc::strong_count(s) } else { 0 }
+    }
+    pub fn copy_handle(&self) -> Option<Rc<str>> {
+        match self { Kind::Text(s) => Some(s.clone()), _ => None }
+    }
+}
 pub struct Record { pub id: u8, kind: Kind }
 impl Record {
     pub fn data(&self) -> Option<&Data> { match &self.kind { Kind::User(v) => Some(v), _ => None } }
@@ -46,6 +66,7 @@ fn main() {
     for (i, kind) in [
         data(1.0), data(-0.0), data(f32::from_bits(0x7fc01234)),
         Kind::Other(Rc::new(9)), Kind::Code(-32), Kind::Hidden(Effect(5)),
+        Kind::Code(0), Kind::Text("".into()), Kind::Text("caffè 漢字".into()),
     ].into_iter().enumerate() {
         let record = Record { id: 1, kind };
         let (tag, user, code) = match &record.kind {
@@ -54,8 +75,22 @@ fn main() {
             Kind::Other(_) => (1, ".None".into(), ".None".into()),
             Kind::Code(n) => (2, ".None".into(), format!(".Some({n}i32)")),
             Kind::Hidden(_) => (3, ".None".into(), ".None".into()),
+            Kind::Text(_) => (4, ".None".into(), ".None".into()),
         };
         println!("test \"optional payload {i}\" {{");
+        let view = match &record.kind {
+            Kind::User(_) => "KindView.User { field0: () }".into(),
+            Kind::Other(_) => "KindView.Other { field0: () }".into(),
+            Kind::Code(n) => format!("KindView.Code {{ field0: {n}i32 }}"),
+            Kind::Hidden(_) => "KindView.Hidden { field0: () }".into(),
+            Kind::Text(s) => format!("KindView.Text {{ field0: {s:?} }}"),
+        };
+        println!("    assert Kind_is_other({view}) == {}", record.kind.is_other());
+        println!("    assert Kind_small_code({view}) == {}", record.kind.small_code());
+        match record.kind.text() {
+            Some(s) => println!("    assert match Kind_text({view}) {{ .Some(x) => x == {s:?}, .None => false }}"),
+            None => println!("    assert Kind_text({view}).is_none()"),
+        }
         println!("    let r = RecordView {{ id: 1u8, kind: {tag}u64, baVariant_1_User: {user}, baVariant_1_Code: {code} }}");
         println!("    assert Record_user(r) == {}", record.user());
         println!("    assert Record_score(r).to_bits() == {}u32", record.score().to_bits());
@@ -85,6 +120,8 @@ class VariantView(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             translated = {item["name"] for item in report["functions"] if not item["todo"]}
+            self.assertEqual({name for name in translated if name.startswith("Kind_")},
+                             {"Kind_is_other", "Kind_small_code", "Kind_text"})
             methods = {name for name in translated if name.startswith("Record_")}
             self.assertEqual(methods, {"Record_data", "Record_code", "Record_user",
                                        "Record_score", "Record_positive"})
@@ -98,7 +135,7 @@ class VariantView(unittest.TestCase):
                 ["blood", "test", "--engine", "native", "--db", root / "native"],
                 cwd=port, text=True,
             )
-            self.assertIn("picked=6 executed=6 passed=6 failed=0 skipped=0 refused=0", result)
+            self.assertIn("listed=0 picked=9 executed=9 passed=9 failed=0 skipped=0 refused=0", result)
 
 
 if __name__ == "__main__":

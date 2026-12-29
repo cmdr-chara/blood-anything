@@ -84,6 +84,73 @@ class ProjectedSlices(unittest.TestCase):
         report = json.loads((self.port / "translation.json").read_text())
         return [f["name"] for f in report["functions"] if f["todo"]]
 
+    def test_external_repetition_dispatches_clone(self):
+        dependency = """
+#[inline(never)]
+// An early-bound lifetime shifts T's index relative to the caller.
+pub fn repeat<'a, T: Copy + 'a>(x: &'a T, n: usize) -> Vec<T> { vec![*x; n] }
+#[derive(Copy)]
+pub struct External(pub u8);
+impl Clone for External { fn clone(&self) -> Self { External(self.0 + 2) } }
+"""
+        app = """
+#[derive(Copy)]
+pub struct X(pub u8);
+impl Clone for X { fn clone(&self) -> Self { X(self.0 + 1) } }
+pub fn repeated<T: Copy>(x: T, n: usize) -> Vec<T> { viewdep::repeat(&x, n) }
+pub fn first(x: X, n: usize) -> Vec<X> { repeated(x, n) }
+pub fn second(n: usize) -> Vec<X> { first(X(42), n) }
+pub fn local<T: Copy>(x: T, n: usize) -> Vec<T> { vec![x; n] }
+pub fn local_first(x: X, n: usize) -> Vec<X> { local(x, n) }
+pub fn local_second(n: usize) -> Vec<X> { local_first(X(42), n) }
+pub fn direct(n: usize) -> Vec<X> { vec![X(42); n] }
+use viewdep::External;
+pub fn external_mir(x: External, n: usize) -> Vec<External> { viewdep::repeat(&x, n) }
+pub fn external_hir(x: External, n: usize) -> Vec<External> { vec![x; n] }
+pub fn external_caller(x: External, n: usize) -> Vec<External> { local(x, n) }
+"""
+        self.assertCountEqual(
+            self.translate(dependency, app), ["external_mir", "external_hir", "external_caller"],
+        )
+        (self.app / "src/main.rs").write_text("""
+fn main() {
+    for n in 0..5 {
+        let values: Vec<_> = viewapp::second(n).iter().map(|x| x.0).collect();
+        for result in [viewapp::local_second(n), viewapp::direct(n)] {
+            assert_eq!(result.iter().map(|x| x.0).collect::<Vec<_>>(), values);
+        }
+        println!("{values:?}");
+    }
+}
+""")
+        rows = subprocess.check_output(
+            ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app, text=True,
+        ).splitlines()
+        self.assertEqual(len(rows), 5)
+        tests = ["namespace baport"]
+        for n, row in enumerate(rows):
+            tests.append(f'test "custom clone length {n}" {{')
+            x = "X { field0: 42u8 }"
+            for i, call in enumerate([
+                f"repeated<X>(move {x}, {n})", f"repeated__X({x}, {n})",
+                f"first({x}, {n})", f"second({n})",
+                f"local<X>(move {x}, {n})", f"local__X({x}, {n})",
+                f"local_first({x}, {n})", f"local_second({n})", f"direct({n})",
+            ]):
+                tests.append(f"    let result{i} = {call}")
+                tests.append(f"    assert result{i}.len() == {n}")
+                for at, value in enumerate(json.loads(row)):
+                    tests.append(f"    assert result{i}[{at}].field0 == {value}u8")
+            tests.append("}")
+        (self.port / "repeat_test.blood").write_text("\n".join(tests))
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.app.parent / "native"],
+            cwd=self.port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+            text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn("listed=0 picked=5 executed=5 passed=5 failed=0 skipped=0 refused=0", result.stdout)
+
     def test_reborrow_only_the_transparent_array(self):
         dependency = r"""
 #[repr(transparent)]
@@ -127,6 +194,25 @@ pub fn indexed(b: &mut Buffer, i: usize) {
         for j in 0..values.len() {
             *values.get_unchecked_mut(j) = (j as u8) + 17;
         }
+    }
+}
+pub fn per_write(b: &mut Buffer, i: usize, calls: &mut u8) {
+    let pixel = b.at(i);
+    for j in 0..i {
+        pixel.values()[{ *calls += 1; j }] = { *calls += 3; *calls };
+    }
+}
+pub fn per_write_again(b: &mut Buffer, i: usize) {
+    let pixel = b.at(i);
+    for j in 0..i {
+        pixel.values()[j] = j as u8;
+    }
+    pixel.values()[0] = 19;
+}
+pub fn per_write_redirect(b: &mut Buffer, i: usize) {
+    let pixel = b.at(i);
+    for j in 0..1 {
+        pixel.offset()[j] = 9;
     }
 }
 pub fn indexed_again(b: &mut Buffer, i: usize) {
@@ -195,7 +281,7 @@ pub fn capture(mut b: Buffer, i: usize, v: u8) -> Buffer {
         self.assertCountEqual(
             self.translate(dependency, app),
             ["twice", "delayed", "shift", "capture", "save_item", "capture_item",
-             "indexed_again", "indexed_capture"],
+             "indexed_again", "indexed_capture", "per_write_again", "per_write_redirect"],
         )
         (self.app / "src/main.rs").write_text("""
 fn main() {
@@ -207,15 +293,20 @@ fn main() {
         let mut b = viewdep::Buffer { data: vec![3, 5, 7, 9, 11] };
         viewapp::indexed(&mut b, i);
         println!("{:?}", b.data);
+        let mut calls = 0;
+        viewapp::per_write(&mut b, i, &mut calls);
+        println!("{:?}|{}", b.data, calls);
     }
 }
 """)
         results = subprocess.check_output(
             ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.app, text=True,
         ).splitlines()
-        self.assertEqual(len(results), 9)
+        self.assertEqual(len(results), 12)
         tests = ["namespace baport"]
-        for i, (expected, zipped, indexed) in enumerate(zip(results[::3], results[1::3], results[2::3])):
+        for i in range(3):
+            expected, zipped, indexed, written = results[4*i:4*i+4]
+            changed, calls = written.split("|")
             tests.append(f"""
 test "array at offset {i}" {{
     let b = Ext_viewdep__Buffer {{ data: [3, 5, 7, 9, 11] }}
@@ -231,6 +322,10 @@ test "array at offset {i}" {{
     indexed(mut buf, {i})
     let assigned: Vec<u8> = {indexed}
     assert buf.data == assigned
+    let calls: u8 = 0
+    per_write(mut buf, {i}, mut calls)
+    let changed: Vec<u8> = {changed}
+    assert buf.data == changed && calls == {calls}u8
 }}""")
         (self.port / "array_test.blood").write_text("\n".join(tests))
         native = subprocess.check_output(

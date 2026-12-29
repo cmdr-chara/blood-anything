@@ -19,6 +19,7 @@ pub(super) struct SliceReborrow<'a, 'tcx> {
     pub args: ty::GenericArgsRef<'tcx>,
     pub bounds: &'a str,
     pub statements: &'a mut Vec<String>,
+    pub at_access: Option<&'a mut Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -2733,7 +2734,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // A dependency may invoke a bound the caller's HIR never mentions.
         // Record it only once the corresponding Blood operation is selected.
         let record_bound = |lower: &Lower<'_, 'tcx>| {
-            if hidden_param_bound {
+            if hidden_param_bound
+                || super::calls::projected_receiver_bound(lower.tcx, implementor_ty, owner)
+            {
                 lower.propagated_refs.borrow_mut().push(ty::TraitRef::new(
                     lower.tcx, owner, [implementor_ty],
                 ));
@@ -3840,7 +3843,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     // Every earlier call or write in the panic branch has
                     // already been evaluated or rejected above.
                     path.remove(&start);
-                    return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
+                    return Ok(self.diverging(self.local_ty(destination.local)));
                 }
                 let mut fmt_write_values = None;
                 if self.fmt_tail && args.len() == 2 {
@@ -4111,7 +4114,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         return Err("mir diverging dependency call".into());
                     }
                     path.remove(&start);
-                    return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
+                    return Ok(self.diverging(self.local_ty(destination.local)));
                 } else if matches!(self.tcx().crate_name(id.krate).as_str(), "core" | "std")
                     && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
                     && matches!(self.tcx().item_name(id).as_str(), "new_display" | "new_debug")
@@ -4158,46 +4161,12 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     )?
                 {
                     operation
-                } else if matches!(
-                    self.tcx().def_path_str(id).as_str(),
-                    "alloc::vec::from_elem" | "std::vec::from_elem"
-                ) && inputs.len() == 2
+                } else if inputs.len() == 2
+                    && crate::program::repeated_vec_element(
+                        self.tcx(), id, self.place_ty(*destination),
+                    ) == Some(inputs[0].ty)
                 {
-                    // vec![elem; n] desugars to this exact standard function.
-                    // The replication clones the element once per slot, which
-                    // is the same shape the HIR lowering uses for the macro.
-                    let element = inputs[0].clone();
-                    let count = inputs[1].text.clone();
-                    let ty = self.instantiate(self.local_ty(destination.local));
-                    let ty = self.lower.program.types.blood(ty).unwrap_or_default();
-                    if ty.is_empty() {
-                        return Err("mir from_elem type".into());
-                    }
-                    if self
-                        .lower
-                        .program
-                        .types
-                        .blood(element.ty)
-                        .unwrap_or_default()
-                        .is_empty()
-                    {
-                        return Err("mir from_elem element type".into());
-                    }
-                    let vec = format!("baVecMir{}", destination.local.as_u32());
-                    let elem = format!("baElemMir{}", destination.local.as_u32());
-                    let text = format!(
-                        "{{ let {elem}: {} = {}
-let {vec}: {ty} = []
-while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
-{vec} }}",
-                        self.lower
-                            .program
-                            .types
-                            .blood(element.ty)
-                            .unwrap_or_default(),
-                        element.text
-                    );
-                    self.value(text, self.instantiate(self.local_ty(destination.local)))
+                    self.repeated_vec(&inputs, self.place_ty(*destination))?
                 } else if self.standard_slice_constructor(
                     id,
                     &inputs,
@@ -6532,6 +6501,13 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
     // Generic channel views can carry element offsets, but no alignment
     // proof is available to lower pointer casts until monomorphization.
     fn mutable_element_alignment(&self, element: Ty<'tcx>) -> Result<Option<u64>, String> {
+        if matches!(element.kind(), ty::Param(_))
+            && self.tcx().type_is_copy_modulo_regions(
+                ty::TypingEnv::post_analysis(self.tcx(), self.lower.id), element,
+            )
+        {
+            return Ok(None);
+        }
         if let ty::Alias(_, alias) = element.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
             && self.numeric_projection(def_id)
@@ -6756,7 +6732,12 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
         let MirShape::MutSliceAddress { element, start, end, projection: None, setup: None, .. } =
             &input.shape else { return Ok(None) };
         let ty::Ref(_, target, hir::Mutability::Mut) = *result.kind() else { return Ok(None) };
-        let ty::Param(param) = *target.kind() else { return Ok(None) };
+        if !matches!(target.kind(), ty::Param(_))
+            && !matches!(target.kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { .. }))
+        {
+            return Ok(None);
+        }
         let Some(owner) = tcx.trait_of_assoc(method) else { return Ok(None) };
         if self.lower.key.args.is_some()
             || args.types().collect::<Vec<_>>() != [target]
@@ -6777,7 +6758,7 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
             return Ok(None);
         }
         let witness = format!("BaView_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(method)));
-        let parameter = type_param_name(param.name, param.index);
+        let parameter = self.lower.ty(target)?;
         let view_args = tcx.mk_args(&[target.into(), (*element).into()]);
         self.lower.method_witnesses.push((rustc_span::Symbol::intern(&witness), view_args));
         // Copy alone permits borrowed handles. Callers cloning the backing
@@ -6806,6 +6787,44 @@ if (match {out} {{ .None => (0i64), .Some(_) => (1i64) }}) == (0i64) {{
                 setup: Some(setup),
             },
         }))
+    }
+
+    fn repeated_vec(
+        &mut self,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<MirValue<'tcx>, String> {
+        let [element, count] = inputs else { return Err("vector repetition arguments".into()) };
+        let ty = element.ty;
+        let text = if matches!(ty.kind(), ty::Param(_))
+            || self.lower.program.types.handwritten_clone_data(ty)
+        {
+            let owner = self.tcx().lang_items().clone_trait().ok_or("Clone trait")?;
+            if !self.mir_trait_bound_proven(owner, ty) {
+                return Err("vector repetition Clone".into());
+            }
+            self.lower.repeat_with_clone(
+                ty, element.text.clone(), count.text.clone(),
+                ["baMelemVal".into(), "baMelemLength".into(), "baMelemVec".into()],
+            )?
+        } else {
+            if let ty::Alias(_, alias) = ty.kind()
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && !self.numeric_projection(def_id)
+            {
+                return Err("machine projected repeat with observable Clone".into());
+            }
+            let vec_ty = self.lower.ty(dest_ty)?;
+            let elem_ty = self.lower.ty(ty)?;
+            format!(
+                "{{ let baMelemVal: {elem_ty} = {}
+let baMelemVec: {vec_ty} = []
+while baMelemVec.len() < {} {{ baMelemVec.push(baMelemVal.clone()) }}
+baMelemVec }}",
+                element.text, count.text
+            )
+        };
+        Ok(self.value(text, dest_ty))
     }
 
     fn machine_call(
@@ -7335,41 +7354,8 @@ let baMaSliceValue{} = {}
                         shape: MirShape::Plain,
                     });
                 }
-                ("from_elem", 2) if path.contains("vec") => {
-                    // vec![elem; n] desugars here; replication clones per slot.
-                    let element = inputs[0].clone();
-                    if let ty::Alias(_, alias) = element.ty.kind()
-                        && let ty::AliasTyKind::Projection { def_id } = alias.kind
-                        && !self.numeric_projection(def_id)
-                    {
-                        return Err("machine projected repeat with observable Clone".into());
-                    }
-                    let count = inputs[1].text.clone();
-                    let vec_ty = self.lower.program.types.blood(dest_ty).unwrap_or_default();
-                    let elem_ty = self
-                        .lower
-                        .program
-                        .types
-                        .blood(element.ty)
-                        .unwrap_or_default();
-                    if vec_ty.is_empty() || elem_ty.is_empty() {
-                        return Err("machine from_elem type".into());
-                    }
-                    let vec = "baMelemVec";
-                    let elem = "baMelemVal";
-                    let text = format!(
-                        "{{ let {elem}: {elem_ty} = {}
-let {vec}: {vec_ty} = []
-while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
-{vec} }}",
-                        element.text
-                    );
-                    return Ok(MirValue {
-                        text,
-                        ty: dest_ty,
-                        shape: MirShape::Plain,
-                    });
-                }
+                ("from_elem", 2) if crate::program::repeated_vec_element(self.tcx(), id, dest_ty)
+                    == Some(inputs[0].ty) => return self.repeated_vec(&inputs, dest_ty),
                 ("expect", 2) if path.contains("option") || path.contains("Option") => {
                     // None panics in Rust; the assert traps in Blood on the
                     // same inputs.
@@ -8127,7 +8113,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let result = machine.eval_machine_seeded(env, declarations, None)?;
         if let Some(reborrow) = slice {
-            let SliceReborrow { wrapper, element, project, args, bounds, statements } = reborrow;
+            let SliceReborrow { wrapper, element, project, args, bounds, statements, at_access } = reborrow;
             let base = machine.aliases.borrow_mut().remove(&mir::RETURN_PLACE)
                 .ok_or("missing slice base")?;
             let Some(MirShape::MutSliceAddress {
@@ -8152,7 +8138,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             lines.push(result);
             let range = block(&lines);
-            if let (ty::Param(param), Some(constructor)) = (wrapper.kind(), projection.as_ref()) {
+            if let Some(constructor) = projection.as_ref() {
                 let tcx = machine.tcx();
                 let owner = tcx.trait_of_assoc(project).ok_or("slice projection trait")?;
                 let sig = tcx.fn_sig(project).instantiate_identity().skip_normalization().skip_binder();
@@ -8171,7 +8157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // Require a separate witness for the reborrow, which can
                 // itself mutate the storage or return a narrower subrange.
                 let witness = format!("{constructor}_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(project)));
-                let parameter = type_param_name(param.name, param.index);
+                let parameter = machine.lower.ty(wrapper)?;
                 let view_args = tcx.mk_args(&[wrapper.into(), element.into()]);
                 self.method_witnesses.push((rustc_span::Symbol::intern(&witness), view_args));
                 self.program.types.witness_declarations.borrow_mut().insert(
@@ -8180,17 +8166,15 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn reborrow(mut data: [T], range: (u64, u64), tag: Option<Self>) -> (u64, u64)
 }}"),
                 );
-                statements.push(format!("let {bounds}: (u64, u64) = {{
-    let initial = {range}
-    {witness}.reborrow(mut {base}, initial, Option<{parameter}>.None)
-}}"));
+                let initial = self.unique_local(format!("{bounds}Initial"));
+                statements.push(format!("let {initial}: (u64, u64) = {range}"));
+                at_access.unwrap_or(statements).push(format!(
+                    "let {bounds}: (u64, u64) = {witness}.reborrow(mut {base}, {initial}, Option<{parameter}>.None)"
+                ));
             } else {
                 let layout = super::transparent::transparent_array(self.tcx, wrapper)
                     .filter(|layout| layout.element == element && self.program.types.is_copy(wrapper))
                     .ok_or("unproven mutable array layout")?;
-                if projection.is_some() {
-                    return Err("unexpected projected slice".into());
-                }
                 // With one field, any pure field-only projection from this
                 // receiver to an unsized array must borrow that field.
                 self.mir_mut_slice_place(project, args, receiver_place)?;
@@ -8613,10 +8597,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Keep shared local references connected to their original binding.
         // A constant path, unlike a local, may construct a fresh temporary.
-        let shared_local = |input: Ty<'tcx>, arg: &Expr<'tcx>| {
+        let shared_local = |lower: &Self, input: Ty<'tcx>, arg: &Expr<'tcx>| {
             matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Not))
-                && matches!(arg.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, path))
-                    if matches!(path.res, Res::Local(_)))
+                && (lower.temporary_loan_roots.contains_key(&arg.hir_id)
+                    || matches!(arg.kind, hir::ExprKind::Path(hir::QPath::Resolved(_, path))
+                        if matches!(path.res, Res::Local(_))))
         };
         if mutable_input_count > 1
             || input_types
@@ -8628,7 +8613,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // the unsize coercion. It is an input to the implementation
                     // selected for the object, not a move of the implementor.
                     _ if recovered.is_some() => false,
-                    _ if shared_local(*input, arg) => false,
+                    _ if shared_local(self, *input, arg) => false,
                     ty::Ref(_, _, hir::Mutability::Mut) => false,
                     ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                     _ if input.has_escaping_bound_vars() => true,
@@ -8683,7 +8668,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut env = HashMap::new();
         for (index, arg) in hir_args.iter().enumerate() {
             let input_ty = input_types[index];
-            let name = if shared_local(input_ty, arg) && !snapshot_shared(input_ty) {
+            let name = if shared_local(self, input_ty, arg) && !snapshot_shared(input_ty) {
                 self.expr(arg)?
             } else {
                 self.unique_local(format!("baMirArg{suffix}_{index}"))
@@ -8800,7 +8785,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut lines = Vec::new();
         for (index, arg) in hir_args.iter().enumerate() {
             let input_ty = input_types[index];
-            if shared_local(input_ty, arg) && !snapshot_shared(input_ty) {
+            if shared_local(self, input_ty, arg) && !snapshot_shared(input_ty) {
                 continue;
             }
             let name = &names[index];

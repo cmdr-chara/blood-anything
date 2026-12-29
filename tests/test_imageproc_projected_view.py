@@ -21,11 +21,13 @@ use imageproc::{
     },
     drawing::{flood_fill, flood_fill_mut},
     filter::{filter, filter_clamped, gaussian_blur_f32, horizontal_filter, laplacian_filter,
-             median_filter, separable_filter, separable_filter_equal, sharpen3x3, vertical_filter},
+             median_filter, separable_filter, separable_filter_equal, sharpen3x3, sharpen_gaussian,
+             vertical_filter},
     geometric_transformations::{rotate180, rotate180_mut, rotate270, rotate90, translate, Border},
     gradients::{horizontal_prewitt, horizontal_scharr, horizontal_sobel,
                 vertical_prewitt, vertical_scharr, vertical_sobel},
     image::{GrayImage, ImageBuffer, Luma, Pixel, Rgb, RgbImage},
+    integral_image::{integral_image, integral_squared_image},
     kernel::Kernel,
     map::WithChannel,
     seam_carving::{find_vertical_seam, remove_vertical_seam},
@@ -48,7 +50,7 @@ where
 
 fn check<P>(img: &Image<P>, patch: &Image<P>, fill: P)
 where
-    P: Pixel<Subpixel = u8> + WithChannel<u8, Pixel = P> + PartialEq,
+    P: Pixel<Subpixel = u8> + WithChannel<u8, Pixel = P> + WithChannel<u32> + PartialEq,
 {
     emit("input", img);
     let weights = [0.25f32, -0.5, 0.75, 1.0];
@@ -62,6 +64,8 @@ where
     let clamped: Image<P> = filter_clamped::<P, f32, u8>(img, Kernel::new(&weights, 2, 2));
     emit("filter_clamped", &clamped);
     emit("median_filter", &median_filter(img, 2, 1));
+    emit("integral_image", &integral_image::<P, u32>(img));
+    emit("integral_squared_image", &integral_squared_image::<P, u32>(img));
     emit("patch", patch);
     let (width, height) = img.dimensions();
     let (x, y) = (width / 2, height / 2);
@@ -139,6 +143,7 @@ fn main() {
         emit("separable_filter_equal", &separable_filter_equal(&gray, &k));
         emit("gaussian_blur_f32", &gaussian_blur_f32(&gray, 1.0));
         emit("sharpen3x3", &sharpen3x3(&gray));
+        emit("sharpen_gaussian", &sharpen_gaussian(&gray, 1.25, 1.5));
         emit("laplacian_filter", &laplacian_filter(&gray));
         emit("horizontal_prewitt", &horizontal_prewitt(&gray));
         emit("vertical_prewitt", &vertical_prewitt(&gray));
@@ -157,6 +162,12 @@ fn main() {
 
 
 FILTER_WITNESSES = """
+impl BaTrait_std_convert_From<u8> for u32 {
+    fn from_T(move value: u8) -> Self { value.to_u32() }
+}
+impl BaTrait_num_Zero for u32 {
+    fn zero() -> Self { 0u32 }
+}
 impl BaTrait_std_convert_Into<f32> for u8 {
     fn into_T(move x: Self) -> f32 { x.to_f32() }
 }
@@ -172,18 +183,9 @@ impl BaTrait_definitions_Clamp<f32> for u8 {
 
 def view_witness(pixel, channels):
     reads = ", ".join(f"p.field0[{i}]" for i in range(channels))
-    writes = "\n".join(
-        f"        data[start + {i}u64] = value.field0[{i}]" for i in range(channels)
-    )
     return f"""
 impl BaTrait_map_WithChannel<u8, {pixel}> for {pixel} {{
     fn pixel_CHANNEL_COUNT() -> u8 {{ {channels}u8 }}
-}}
-impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<u8> for {pixel} {{
-    fn reborrow(mut data: [u8], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {{
-        assert range.1 == range.0 + {channels}u64 && range.1 <= data.len()
-        range
-    }}
 }}
 impl BaOwned_BaTrait_image_Pixel_channels<u8> for {pixel} {{
     fn snapshot(p: Self) -> Vec<u8> {{ [{reads}] }}
@@ -191,16 +193,63 @@ impl BaOwned_BaTrait_image_Pixel_channels<u8> for {pixel} {{
 impl BaTrait_std_cmp_PartialEq for {pixel} {{
     fn eq(a: Self, b: Self) -> bool {{ a.field0 == b.field0 }}
 }}
-impl BaView_BaTrait_image_Pixel_from_slice_mut<u8> for {pixel} {{
-    fn prepare(mut data: [u8], start: u64, end: u64, tag: Option<Self>) -> () {{
+""" + mutable_view(pixel, channels, "u8")
+
+
+def mutable_view(pixel, channels, channel):
+    writes = "\n".join(
+        f"        data[start + {i}u64] = value.field0[{i}]" for i in range(channels)
+    )
+    return f"""
+impl BaView_BaTrait_image_Pixel_from_slice_mut_BaTrait_image_Pixel_channels_mut<{channel}> for {pixel} {{
+    fn reborrow(mut data: [{channel}], range: (u64, u64), tag: Option<Self>) -> (u64, u64) {{
+        assert range.1 == range.0 + {channels}u64 && range.1 <= data.len()
+        range
+    }}
+}}
+impl BaView_BaTrait_image_Pixel_from_slice_mut<{channel}> for {pixel} {{
+    fn prepare(mut data: [{channel}], start: u64, end: u64, tag: Option<Self>) -> () {{
         assert end <= data.len()
         assert end == start + {channels}u64
     }}
-    fn put(mut data: [u8], start: u64, end: u64, move value: Self) -> () {{
+    fn put(mut data: [{channel}], start: u64, end: u64, move value: Self) -> () {{
 {writes}
     }}
 }}
 """
+
+
+def integral_witness(pixel, channels):
+    output = pixel.replace("<u8>", "<u32>")
+    reads = ", ".join(f"data[{i}]" for i in range(channels))
+    # Trap if the integral calculation starts using unrelated pixel operations.
+    return f"""
+impl BaTrait_map_WithChannel<u32, {output}> for {pixel} {{
+    fn pixel_CHANNEL_COUNT() -> u8 {{ {channels}u8 }}
+}}
+impl BaIndex_BaTrait_image_Pixel_channels<u32> for {output} {{
+    fn get(p: Self, at: u64) -> u32 {{ p.field0[at] }}
+}}
+impl BaTrait_std_clone_Clone for {output} {{
+    fn clone_from(mut dst: Self, src: Self) -> () {{ dst = src }}
+    fn clone_op(p: Self) -> Self {{ p }}
+}}
+impl BaTrait_image_Pixel<u32> for {output} {{
+    fn CHANNEL_COUNT() -> u8 {{ {channels}u8 }}
+    fn channels(p: Self) -> [u32] {{ p.field0[..] }}
+    fn from_slice(data: [u32]) -> Self {{
+        assert data.len() == {channels}
+        {output} {{ field0: [{reads}] }}
+    }}
+    fn subpixel_zero() -> u32 {{ 0u32 }}
+    fn blend(mut dst: Self, src: Self) -> () {{ assert false }}
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u32, move u32) -> u32) -> Self {{ assert false }}
+    fn subpixel_clamp_f32(move x: f32) -> u32 {{ assert false }}
+    fn subpixel_from_P_Subpixel(move x: u32) -> f32 {{ assert false }}
+    fn subpixel_into_f32(move x: u32) -> f32 {{ assert false }}
+    fn to_luma(p: Self) -> Ext_image__Luma<u32> {{ assert false }}
+}}
+""" + mutable_view(output, channels, "u32")
 
 
 def image_value(pixel, width, height, values):
@@ -211,13 +260,12 @@ def image_value(pixel, width, height, values):
     )
 
 
-def tests_from_rust(results):
+def tests_from_rust(results, *, integral=False):
     gray = "Ext_image__Luma<u8>"
     rgb = "Ext_image__Rgb<u8>"
-    tests = [
-        "namespace baport", LUMA_WITNESS, RGB_WITNESS,
-        view_witness(gray, 1), view_witness(rgb, 3), FILTER_WITNESSES,
-    ]
+    witness = integral_witness if integral else view_witness
+    tests = ["namespace baport", LUMA_WITNESS, RGB_WITNESS,
+             witness(gray, 1), witness(rgb, 3), FILTER_WITNESSES]
     for line in results.splitlines():
         name, width, height, raw = line.split(" ", 3)
         if name == "input":
@@ -232,6 +280,8 @@ def tests_from_rust(results):
             continue
         if name == "seam":
             seam = json.loads(raw.removeprefix("VerticalSeam(").removesuffix(")"))
+            continue
+        if integral != (name in ("integral_image", "integral_squared_image")):
             continue
         tests.append(f'test "{name} {pixel} {w}x{h} matches Rust" {{')
         tests.append(f"    let image = {image}")
@@ -265,6 +315,13 @@ def tests_from_rust(results):
             extra = ", 1.0f32"
         elif name == "sharpen3x3":
             call = name
+        elif name == "sharpen_gaussian":
+            call = name
+            extra = ", 1.25f32, 1.5f32"
+        elif integral:
+            output = pixel.replace("<u8>", "<u32>")
+            call = f"{name}<{output}, {pixel}, u32>"
+            channel = "u32"
         elif name == "median_filter":
             call = f"median_filter<{pixel}>"
             extra = ", 2u32, 1u32"
@@ -291,7 +348,7 @@ def tests_from_rust(results):
             actual = "image"
         else:
             expression = f"{call}(image{extra})"
-            if name == "gaussian_blur_f32":
+            if name in ("gaussian_blur_f32", "sharpen_gaussian"):
                 expression = f"provide {{ BaFfi }} {{ {expression} }}"
             tests.append(f"    let result = {expression}")
             if name == "filter":
@@ -305,8 +362,17 @@ def tests_from_rust(results):
             f"    assert {actual}.height == {height}u32",
             f"    let expected: Vec<{channel}> = [{expected}]",
             f"    assert {actual}.data == expected",
-            "}",
         ])
+        if integral and pixel == gray:
+            instance = ("integral_image__image__Luma_u8__u32(image)" if name == "integral_image"
+                        else "integral_image_impl__image__Luma_u8__u32(image, true)")
+            tests.extend([
+                f"    let specialized = {instance}",
+                "    assert specialized.width == result.width && specialized.height == result.height",
+                "    assert specialized.data == expected",
+                "    assert image.data == original",
+            ])
+        tests.append("}")
     return "\n".join(tests) + "\n"
 
 
@@ -329,19 +395,27 @@ edition = "2021"
 imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
 """)
             results = subprocess.check_output(["cargo", "run", "--quiet"], cwd=root, text=True)
-            (port / "views.blood").write_text(tests_from_rust(results))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
-            check = subprocess.check_output(
-                ["blood", "--db", root / "check.db", "check", "--json", "--all-errors"],
-                cwd=port, env=env, text=True,
-            )
-            self.assertTrue(json.loads(check)["ok"])
-            self.assertEqual(json.loads(check)["diagnostics"], [])
-            native = subprocess.check_output(
-                ["blood", "--db", root / "native.db", "test", "--engine", "native", "views.blood"],
-                cwd=port, env=env, text=True,
-            )
-            self.assertIn("listed=0 picked=348 executed=348 passed=348 failed=0 skipped=0 refused=0", native)
+            # Blood selects impls by Self, so the two WithChannel output
+            # types for each input pixel need independent databases.
+            for integral, count in [(True, 24), (False, 354)]:
+                (port / "views.blood").write_text(tests_from_rust(results, integral=integral))
+                check = subprocess.run(
+                    ["blood", "--db", root / f"check-{count}.db", "check", "--json", "--all-errors"],
+                    cwd=port, env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+                self.assertTrue(json.loads(check.stdout)["ok"])
+                self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+                native = subprocess.run(
+                    ["blood", "--db", root / f"native-{count}.db", "test", "--engine", "native", "views.blood"],
+                    cwd=port, env=env, text=True, capture_output=True,
+                )
+                self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+                self.assertIn(
+                    f"listed=0 picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0",
+                    native.stdout,
+                )
 
             rust = subprocess.run(
                 ["cargo", "run", "--quiet", "--", "callback"], cwd=root, text=True, capture_output=True,

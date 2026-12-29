@@ -118,29 +118,72 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(false);
         }
-        let Some((base, start, end)) = self.reborrow_slice(view, init, key, lines)? else {
+        let Some((base, start, end)) = self.reborrow_slice(view, init, key, lines, None)? else {
             return Ok(false);
         };
         self.mutable_range_aliases.insert(key, MutableRangeAlias { base, start, end });
         Ok(true)
     }
 
-    fn indexed_write_loop(&self, block: &'tcx hir::Block<'tcx>, index: usize, key: hir::HirId) -> bool {
+    fn loop_write(&self, block: &'tcx hir::Block<'tcx>, index: usize) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
         let expr = match block.stmts.get(index).map(|s| s.kind) {
             Some(StmtKind::Expr(e) | StmtKind::Semi(e)) => e,
             None if let Some(e) = block.expr => e,
-            _ => return false,
+            _ => return None,
         };
         let expr = match expr.kind { E::DropTemps(e) => e, _ => expr };
-        let E::Match(head, [outer], MatchSource::ForLoopDesugar) = expr.kind else { return false };
-        let E::Call(_, [range]) = head.kind else { return false };
+        let E::Match(head, [outer], MatchSource::ForLoopDesugar) = expr.kind else { return None };
+        let E::Call(_, [range]) = head.kind else { return None };
+        let E::Loop(body, _, LoopSource::ForLoop, _) = outer.body.kind else { return None };
+        let (_, some) = Self::for_loop_step(body).ok()?;
+        let E::Block(body, None) = some.body.kind else { return None };
+        let [stmt] = body.stmts else { return None };
+        let StmtKind::Semi(assign) = stmt.kind else { return None };
+        let E::Assign(place, _, _) = assign.kind else { return None };
+        Some((range, place))
+    }
+
+    // The owner is borrowed once, even for an empty loop. The projection
+    // itself can mutate the wrapper and must run after each assignment RHS.
+    pub(super) fn projected_write_target(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        index: usize,
+        local: &'tcx hir::LetStmt<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some(view) = local.init else { return Ok(false) };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind else {
+            return Ok(false);
+        };
+        let Some((range, place)) = self.loop_write(block, index + 1) else { return Ok(false) };
+        let E::Index(base, at, _) = place.kind else { return Ok(false) };
+        let E::MethodCall(_, receiver, [], _) = base.kind else { return Ok(false) };
+        if local.els.is_some() || self.expr_local(receiver) != Some(key)
+            || self.check.expr_ty(view) != self.check.pat_ty(local.pat)
+            || !self.check.expr_ty(range).ty_adt_def().is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Range))
+            || self.check.type_dependent_def_id(place.hir_id).is_some()
+            || !self.builtin_index(base, at)
+            || !self.check.expr_adjustments(place).is_empty()
+            || self.check.expr_adjustments(receiver).iter().any(|adj| !matches!(
+                adj.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+            ))
+            || !self.tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), self.check.expr_ty(place))
+            || !self.single_local_use(block, key)
+        {
+            return Ok(false);
+        }
+        let mut projection = Vec::new();
+        let Some((base, start, end)) = self.reborrow_slice(view, base, key, lines, Some(&mut projection))? else {
+            return Ok(false);
+        };
+        self.indexed_reborrows.insert(place.hir_id, (MutableRangeAlias { base, start, end }, projection));
+        Ok(true)
+    }
+
+    fn indexed_write_loop(&self, block: &'tcx hir::Block<'tcx>, index: usize, key: hir::HirId) -> bool {
+        let Some((range, place)) = self.loop_write(block, index) else { return false };
         let E::Struct(_, fields, _) = range.kind else { return false };
-        let E::Loop(body, _, LoopSource::ForLoop, _) = outer.body.kind else { return false };
-        let Ok((_, some)) = Self::for_loop_step(body) else { return false };
-        let E::Block(body, None) = some.body.kind else { return false };
-        let [stmt] = body.stmts else { return false };
-        let StmtKind::Semi(assign) = stmt.kind else { return false };
-        let E::Assign(place, _, _) = assign.kind else { return false };
         let E::Unary(UnOp::Deref, getter) = place.kind else { return false };
         self.unchecked_slice_method(getter, true).is_some_and(|(base, at)| {
             self.expr_local(base) == Some(key) && self.check.expr_ty(at) == self.tcx.types.usize
@@ -190,7 +233,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !consumed || !self.check.expr_ty(next).is_unit() || !self.single_local_use(block, key) {
             return Ok(None);
         }
-        self.reborrow_slice(view, init, key, statements)
+        self.reborrow_slice(view, init, key, statements, None)
     }
 
     fn reborrow_slice(
@@ -199,6 +242,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         init: &'tcx Expr<'tcx>,
         key: hir::HirId,
         statements: &mut Vec<String>,
+        at_access: Option<&mut Vec<String>>,
     ) -> Result<Option<(String, String, String)>, String> {
         let E::MethodCall(_, source, params, _) = view.kind else { return Ok(None) };
         let ty::Ref(_, wrapper, hir::Mutability::Mut) = *self.check.expr_ty(view).kind() else {
@@ -237,7 +281,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut inputs = vec![source];
         inputs.extend(params);
         let reborrow = mir_inline::SliceReborrow {
-            wrapper, element, project, args: types, bounds: &bounds, statements,
+            wrapper, element, project, args: types, bounds: &bounds, statements, at_access,
         };
         let Some(base) = self.external_mir_mut_call_inner(
             method, args, view, &inputs, None, Some(reborrow),
@@ -307,6 +351,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Index(base, index, _) = place.kind else {
             return Ok(None);
         };
+        if let Some(rhs) = rhs
+            && let Some((alias, projection)) = self.indexed_reborrows.get(&place.hir_id).cloned()
+        {
+            let value = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+            let at = self.unique_local(format!("baAt{}", place.hir_id.local_id.as_u32()));
+            let ty = self.ty(self.check.expr_ty(place))?;
+            let mut lines = vec![format!("let {value}: {ty} = {}", self.value(rhs)?)];
+            lines.extend(projection);
+            lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+            lines.push(format!("assert {at} < {}", alias.length()));
+            lines.push(format!("{}[{} + {at}] = {value}", alias.base, alias.start));
+            return Ok(Some(block(&lines)));
+        }
         let E::MethodCall(_, receiver, [], _) = base.kind else {
             return Ok(None);
         };
@@ -318,16 +375,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let element = self.check.raw.expr_ty(place);
-        let ty::Alias(_, item) = element.kind() else {
+        if tcx.generics_of(method).count() != 1 {
             return Ok(None);
-        };
-        let ty::AliasTyKind::Projection { def_id } = item.kind else {
+        }
+        let source = self.check.raw.node_args(base.hir_id).type_at(0);
+        // An associated owner can fix the slice element to an ordinary
+        // parameter through an equality bound on the associated type.
+        let nested_read = rhs.is_none() && self.key.args.is_none()
+            && matches!(source.kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { .. }))
+            && matches!(element.kind(), ty::Param(_));
+        if !nested_read && !(matches!(source.kind(), ty::Param(_))
+            && matches!(element.kind(), ty::Alias(_, item)
+                if matches!(item.kind, ty::AliasTyKind::Projection { def_id } if tcx.parent(def_id) == owner)
+                    && item.args.len() == 1 && item.args.type_at(0) == source))
+        {
             return Ok(None);
-        };
-        let source = item.args.type_at(0);
-        let ty::Param(param) = *source.kind() else {
-            return Ok(None);
-        };
+        }
         let mode = if rhs.is_some() {
             hir::Mutability::Mut
         } else {
@@ -337,10 +401,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if owner.is_local()
             || self.check.type_dependent_def_id(place.hir_id).is_some()
             || !self.check.expr_adjustments(place).is_empty()
-            || tcx.parent(def_id) != owner
-            || item.args.len() != 1
-            || tcx.generics_of(method).count() != 1
-            || self.check.raw.node_args(base.hir_id).type_at(0) != source
             || !self.trait_bound_proven(owner, source)
             || track_caller(tcx, method)
             || !tcx.type_is_copy_modulo_regions(env, source)
@@ -379,7 +439,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             crate::types::trait_name(tcx, owner),
             ident(tcx.item_name(method))
         );
-        let parameter = type_param_name(param.name, param.index);
+        let parameter = self.ty(source)?;
         let actual = self.check.expr_ty(place);
         let rendered = self.ty(actual)?;
         let at = self.expr(index)?;
@@ -414,8 +474,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{name}.get({source}, {at})"),
             )
         };
-        self.owned_slice_bounds
-            .insert((parameter, format!("{name}<{rendered}>")));
+        if nested_read {
+            let args = tcx.mk_args(&[source.into(), element.into()]);
+            self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+        } else {
+            self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
+        }
         self.program.types.witness_declarations.borrow_mut().insert(
             name.clone(),
             format!("pub trait {name}<T> {{ {operation} }}"),

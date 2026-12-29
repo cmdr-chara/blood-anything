@@ -526,16 +526,22 @@ pub fn lower_hex_fmt(tcx: TyCtxt<'_>) -> Option<DefId> {
 fn callable<'tcx>(
     function: &Function<'tcx>,
     types: &Types<'tcx>,
-    id: DefId,
+    key: Key<'tcx>,
     param: &ty::GenericParamDef,
     direct: bool,
 ) -> Result<Option<Callable>, String> {
     let tcx = types.tcx;
+    let id = key.id;
     let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
     let mut inputs = None;
     let mut output = None;
     let mut kinds = Vec::new();
     for clause in tcx.param_env(id).caller_bounds() {
+        let clause = match key.args {
+            Some(args) => ty::EarlyBinder::bind(tcx, clause)
+                .instantiate(tcx, args).skip_normalization(),
+            None => clause,
+        };
         if let Some(bound) = clause.as_trait_clause()
             && let bound = tcx.instantiate_bound_regions_with_erased(bound)
             && is_param(bound.self_ty())
@@ -570,7 +576,13 @@ fn callable<'tcx>(
     if inputs != erased.projection_term.args.type_at(1) {
         return Err("ambiguous callback inputs".into());
     }
-    let ty::Tuple(raw_inputs) = inputs.kind() else {
+    let normalize = |ty| match key.args {
+        Some(_) => tcx.try_normalize_erasing_regions(
+            ty::TypingEnv::post_analysis(tcx, id), ty::Unnormalized::new_wip(ty),
+        ).map_err(|_| "unresolved callback type"),
+        None => Ok(ty),
+    };
+    let ty::Tuple(raw_inputs) = normalize(inputs)?.kind() else {
         return Ok(None);
     };
     let inputs: Vec<_> = raw_inputs
@@ -613,7 +625,7 @@ fn callable<'tcx>(
         return Ok(None);
     }
     let Some(erased_output) = erased.term.as_type() else { return Ok(None) };
-    let output = tcx.erase_and_anonymize_regions(erased_output);
+    let output = normalize(tcx.erase_and_anonymize_regions(erased_output))?;
     let env = ty::TypingEnv::post_analysis(tcx, id);
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
@@ -4014,7 +4026,7 @@ impl<'tcx> Function<'tcx> {
                     }) => (),
                 ty::GenericParamDefKind::Type { .. }
                     if let Some(usage) = callable_parameter(tcx, body, sig, param.index)
-                        && let Some(callable) = callable(self, types, id, param, usage == CallbackUse::Direct)? =>
+                        && let Some(callable) = callable(self, types, key, param, usage == CallbackUse::Direct)? =>
                 {
                     self.callables.insert(param.index, callable);
                 }
@@ -8874,8 +8886,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             })
             .collect();
         let propagated_refs: Vec<ty::TraitRef<'_>> = lower.propagated_refs.borrow().clone();
-        let propagation_edges: Vec<(DefId, ty::GenericArgsRef<'_>)> =
-            lower.propagation_edges.borrow().clone();
+        let propagation_edges = lower.propagation_edges.borrow().clone();
         let propagation_key_edges: Vec<(Key, ty::GenericArgsRef<'_>)> =
             lower.propagation_key_edges.borrow().clone();
         let seeds = seed_map.entry(id).or_default();
@@ -8887,7 +8898,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             lower.method_witnesses.into_iter().map(|(name, args)| (Witness::Method(name), args)),
         );
         for (target, args) in propagation_edges {
-            edge_list.push((id, Key::original(target), args));
+            edge_list.push((id, target, args));
         }
         for (target, args) in propagation_key_edges {
             composite_edge_list.push((id, target, args));
@@ -9013,8 +9024,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             for (kind, requirement) in callee_requirements {
                 // Ordering checks record the generic definition even when
                 // the call selected a concrete body. Only that body decides
-                // how the method is dispatched at this substitution.
-                if matches!(kind, Witness::Method(_))
+                // how the method is dispatched at this substitution. This
+                // also applies to Clone, e.g. a specialized vec![x; n] can
+                // copy inert data or invoke a local Clone body directly.
+                let generic_clone = callee.is_original()
+                    && matches!(kind, Witness::Trait(tr) if tcx.is_lang_item(tr, crate::LangItem::Clone));
+                if (matches!(kind, Witness::Method(_)) || generic_clone)
                     && !args.has_non_region_param()
                     && program.functions[caller].calls.iter().any(|call| {
                         call.target.id == callee.id

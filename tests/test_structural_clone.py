@@ -46,6 +46,14 @@ pub fn borrowed_caller() -> u64 {
     let y = clone_nested(Some(Some(&x)));
     match y { Some(Some(v)) => *v, _ => 0 }
 }
+#[derive(Clone)]
+pub struct LoanS<'a>(pub &'a String);
+pub fn loan_caller() -> u64 {
+    let s = "caffè東京".to_string();
+    let y = clone_nested(Some(Some(LoanS(&s))));
+    match y { Some(Some(v)) => v.0.len() as u64, _ => 0 }
+}
+pub fn forward_loan() -> u64 { loan_caller() }
 '''
 
 NEGATIVE = r'''
@@ -73,13 +81,6 @@ impl<T: Clone> Clone for G<T> {
 pub fn clone_generic_leaf<T: Clone>(x: Option<Option<G<T>>>) -> Option<Option<G<T>>> { x.clone() }
 pub fn clone_vec_leaf<T: Clone>(x: Option<Vec<T>>) -> Option<Vec<T>> { x.clone() }
 #[derive(Clone)]
-pub struct LoanS<'a>(pub &'a String);
-pub fn loan_caller() -> u64 {
-    let s = "abc".to_string();
-    let y = clone_nested(Some(Some(LoanS(&s))));
-    match y { Some(Some(v)) => v.0.len() as u64, _ => 0 }
-}
-#[derive(Clone)]
 pub struct LoanC<'a>(pub &'a Cell<u64>);
 pub fn cell_caller() -> u64 {
     let c = Cell::new(3u64);
@@ -96,6 +97,7 @@ fn main() {
     println!("array:{}", fixed_array_caller());
     println!("zero:{}", zero_array_caller());
     println!("borrowed:{}", borrowed_caller());
+    println!("loan:{}", forward_loan());
     let direct = clone_nested(Some(Some(Inc(8))));
     println!("direct:{}", match direct { Some(Some(v)) => v.0, _ => 0 });
     let direct_array = clone_array([Inc(4), Inc(5), Inc(6)]);
@@ -354,9 +356,18 @@ fn main() {
                 "clone_array0",
                 "zero_array_caller",
                 "borrowed_caller",
+                "loan_caller",
+                "forward_loan",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
 
+            # The concrete body can clone the immutable text snapshot
+            # directly. A shared Cell below still requires aliasing.
+            loan_instance, = [
+                item for item in report["instances"]
+                if item["rust"] == "clone_nested" and item["types"][0].startswith("LoanS<")
+            ]
+            self.assertIsNone(loan_instance["todo"])
             test = port / "structural_clone_test.blood"
             arr = expected["direct_array"].split(":")
             test.write_text(
@@ -367,6 +378,11 @@ fn main() {
                 f"    assert fixed_array_caller() == {expected['array']}\n"
                 f"    assert zero_array_caller() == {expected['zero']}\n"
                 f"    assert borrowed_caller() == {expected['borrowed']}\n"
+                f"    assert loan_caller() == {expected['loan']}\n"
+                f"    assert forward_loan() == {expected['loan']}\n"
+                f"    let text = {loan_instance['name']}(move Option<Option<LoanS>>.Some("
+                'Option<LoanS>.Some(LoanS { field0: "caffè東京" })))\n'
+                '    assert match text { .Some(.Some(v)) => v.field0 == "caffè東京", _ => false }\n'
                 "    let direct = clone_nested<Inc>(move Option<Option<Inc>>.Some(Option<Inc>.Some(Inc { field0: 8 })))\n"
                 f"    assert match direct {{ .Some(.Some(v)) => v.field0, _ => 0u64 }} == {expected['direct']}\n"
                 "    let direct_array = clone_array<Inc>(move [Inc { field0: 4 }, Inc { field0: 5 }, Inc { field0: 6 }])\n"
@@ -396,7 +412,6 @@ fn main() {
             self.assertEqual(items["clone_array_const"]["todo"], "symbolic array Clone length")
             self.assertEqual(items["clone_generic_leaf"]["todo"], "generic composite Clone leaf")
             self.assertIsNone(items["clone_vec_leaf"]["todo"])
-            self.assertEqual(items["loan_caller"]["todo"], "concrete trait witness")
             self.assertEqual(items["cell_caller"]["todo"], "unsupported item LoanC")
             negative_check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "negative-check-db"],

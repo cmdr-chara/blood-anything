@@ -31,6 +31,14 @@ fn structural_trait_implementation<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: Ty<'t
             if tcx.is_lang_item(def.did(), crate::LangItem::Option))
 }
 
+pub(super) fn projected_receiver_bound<'tcx>(tcx: TyCtxt<'tcx>, arg: Ty<'tcx>, tr: DefId) -> bool {
+    matches!(arg.kind(), ty::Alias(_, alias) if alias.args.len() > 1)
+        && tcx.generics_of(tr).count() == 1
+        && projection_has_trait(tcx, arg, tr)
+        && matches!(crate::types::associated_types(tcx, tr).as_slice(),
+            [item] if tcx.parent(*item) == tr)
+}
+
 fn projection_has_trait<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, tr: DefId) -> bool {
     let ty::Alias(_, alias) = ty.kind() else {
         return false;
@@ -2368,6 +2376,39 @@ impl<'tcx> Lower<'_, 'tcx> {
             }) && self.program.types.opaque_error_payload(actual).is_some()
         };
         let has_slice_witness = args.iter().enumerate().any(slice_witness);
+        // Resolve projected dependency types while retaining the callback's
+        // original binder. Its captured environment stays at the call site.
+        if args.len() == self.tcx.generics_of(target).count()
+            && let Some(function) = self.program.functions.get(&Key::original(target))
+            && args.types().any(|ty| matches!(ty.kind(), ty::Closure(..)))
+            && args.types().any(|ty| {
+                ty.ty_adt_def().is_some_and(|def| !def.did().is_local())
+                    && self.program.types.is_copy(ty)
+            })
+            && args.iter().enumerate().all(|(i, arg)| {
+                match arg.as_type() {
+                    Some(t) if matches!(t.kind(), ty::Closure(..)) => {
+                        function.callables.contains_key(&(i as u32))
+                    }
+                    Some(t) => !t.has_non_region_param() && (supported(t) || local_witness(i, arg)),
+                    None => arg.as_region().is_some(),
+                }
+            })
+        {
+            let identity = ty::GenericArgs::identity_for_item(self.tcx, target);
+            let mixed = self.tcx.mk_args_from_iter(args.iter().enumerate().map(|(i, arg)| {
+                if arg.as_type().is_some_and(|t| matches!(t.kind(), ty::Closure(..))) {
+                    identity[i]
+                } else {
+                    arg
+                }
+            }));
+            return Ok(Key {
+                id: target,
+                args: Some(self.tcx.erase_and_anonymize_regions(mixed)),
+                array_views: 0,
+            });
+        }
         // Keep the function item in the Rust instance key. At the Blood
         // boundary only a directly invoked scalar callback is reified.
         let direct_item = |index: usize, arg: ty::GenericArg<'tcx>| {
@@ -2699,7 +2740,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.types().any(|arg| crate::types::contains_opaque_trait_return(self.tcx, arg)) {
             return Err("opaque trait method return".into());
         }
-        self.propagation_edges.borrow_mut().push((target, args));
+        // A partial instance can discharge a method through its concrete
+        // receiver even when the original generic needs a witness.
+        self.propagation_edges.borrow_mut().push((key, args));
         for &(tr, index) in &function.traits {
             let arg = args.get(index as usize).and_then(|a| a.as_type());
             let forwarded = arg.is_some_and(|arg| {
@@ -2739,10 +2782,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(arg) = arg
                 && arg.has_non_region_param()
                 && (self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
-                    || (matches!(arg.kind(), ty::Alias(_, alias) if alias.args.len() > 1)
-                        && projection_has_trait(self.tcx, arg, tr)
-                        && matches!(crate::types::associated_types(self.tcx, tr).as_slice(),
-                            [item] if self.tcx.parent(*item) == tr)))
+                    || projected_receiver_bound(self.tcx, arg, tr))
                 && self.trait_bound_proven(tr, arg)
             {
                 // Neither blanket impls nor bounds on associated types of
@@ -5212,7 +5252,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.loan_operations.extend(function.loan_operations.iter().cloned());
                 type_param_name(param.name, param.index)
             } else if let Some(site) = instantiation
-                && self.propagation_edges.borrow().contains(&(key.id, site))
+                && self.propagation_edges.borrow().contains(&(key, site))
             {
                 state_methods::dispatch_arguments(self.program, key, site)
                     .ok_or("unproven default witness substitution")?
@@ -8186,9 +8226,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             // vec![expr; n] evaluates expr once, before n, even for n == 0.
             // User-defined Clone implementations may have observable effects.
-            let cloneable =
-                self.program.types.cloneable_data(element) && !self.handwritten_clone(element);
-            if !element.is_primitive() && !cloneable {
+            let custom = self.program.types.handwritten_clone_data(element);
+            if !element.is_primitive() && (!self.program.types.cloneable_data(element)
+                || (custom && !self.closed_copy(element))) {
                 return Err(format!("vector repetition requires Clone for {element}"));
             }
             let ty = self.ty(element)?;
@@ -8196,18 +8236,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let item = self.unique_local(format!("baElement{suffix}"));
             let length = self.unique_local(format!("baLength{suffix}"));
             let output = self.unique_local(format!("baVector{suffix}"));
-            if matches!(element.kind(), ty::Param(_)) {
-                // Vec::from_elem clones n - 1 times and moves the original
-                // into the last slot. Even a Copy type can customize Clone.
-                let witness = self.clone_witness().ok_or("vector repetition Clone witness")?;
-                return Ok(block(&[
-                    format!("let {item}: {ty} = {}", self.direct_value(value)?),
-                    format!("let {length}: u64 = {}", self.expr(count)?),
-                    format!("let {output}: Vec<{ty}> = []"),
-                    format!("while {output}.len() + 1u64 < {length} {{ {output}.push({witness}.clone_op({item})) }}"),
-                    format!("if {length} != 0u64 {{ {output}.push(move {item}) }}"),
-                    output,
-                ]));
+            if matches!(element.kind(), ty::Param(_)) || custom {
+                let value = self.direct_value(value)?;
+                let count = self.expr(count)?;
+                return self.repeat_with_clone(element, value, count, [item, length, output]);
             }
             let copy = if element.is_primitive() {
                 ""
@@ -13168,6 +13200,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // Vec::from_elem clones n - 1 times and moves the original into
+    // the last slot. Even a Copy type can customize Clone.
+    pub(super) fn repeat_with_clone(
+        &mut self,
+        element: Ty<'tcx>,
+        value: String,
+        count: String,
+        [item, length, output]: [String; 3],
+    ) -> Code {
+        let ty = self.ty(element)?;
+        if self.program.types.handwritten_clone_data(element)
+            && !self.handwritten_clone(element)
+        {
+            return Err("vector repetition needs an external Clone implementation".into());
+        }
+        let cloned = self.structural_witness_clone(item.clone(), element, 0)?;
+        Ok(block(&[
+            format!("let {item}: {ty} = {value}"),
+            format!("let {length}: u64 = {count}"),
+            format!("let {output}: Vec<{ty}> = []"),
+            format!("while {output}.len() + 1u64 < {length} {{ {output}.push({cloned}) }}"),
+            format!("if {length} != 0u64 {{ {output}.push(move {item}) }}"),
+            output,
+        ]))
+    }
+
     pub(super) fn projected_slice_snapshot(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -17764,12 +17822,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             // str::as_bytes needs a slice context in Blood. Keep the type
             // before coercion so owned vectors and arrays retain their storage.
             let source_ty = self.check.expr_ty(source_expr).peel_refs();
-            // `temporary.as_ref()` borrows an owner that Rust keeps alive
+            // A slice method borrows an owner that Rust keeps alive
             // until the end of the extend statement. Materialize that owner in
             // the same block, then reuse the materialized place while lowering
             // the method. This preserves both evaluation order and the exact
             // temporary lifetime without copying the input twice.
-            let as_ref_owner = match source_expr.kind {
+            let slice_owner = match source_expr.kind {
                 E::MethodCall(_, owner, [], _)
                     if matches!(source_ty.kind(), ty::Slice(_))
                         && !owner.is_syntactic_place_expr()
@@ -17777,13 +17835,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                             .check
                             .type_dependent_def_id(source_expr.hir_id)
                             .and_then(|method| tcx.trait_of_assoc(method))
-                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr)) =>
+                            .is_some_and(|tr| {
+                                let owner_ty = self.check.expr_ty(owner);
+                                tcx.is_diagnostic_item(sym::AsRef, tr)
+                                    || (!tr.is_local()
+                                        && self.program.types.is_copy(owner_ty)
+                                        && super::transparent::transparent_array(tcx, owner_ty)
+                                            .is_some_and(|layout| layout.element == elem))
+                            }) =>
                 {
                     Some(owner)
                 }
                 _ => None,
             };
-            let value = if let Some(owner) = as_ref_owner {
+            let value = if let Some(owner) = slice_owner {
                 let owner_ty = self.check.expr_ty(owner);
                 let temporary = self.unique_local(format!(
                     "baExtendOwner{}",

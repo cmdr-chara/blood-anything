@@ -86,6 +86,14 @@ fn value_tags() -> String {
         Value::Num(42.5),
         Value::Num(f64::from_bits(0x7ff8000012345678)),
         Value::str(""),
+        Value::str("caffè 🦀"),
+        Value::str("quote \" and newline\n"),
+        Value::str("  -42.5e2 "),
+        Value::str("-0"),
+        Value::str("1e309"),
+        Value::str("NaN"),
+        Value::str("0x1.8p1"),
+        Value::str("12.3x"),
         Value::Table(table.clone()),
         Value::Closure(LuaClosure::new(Default::default(), table.clone())),
         Value::Native(NativeFunction::new("probe", |_| Ok(0))),
@@ -99,7 +107,7 @@ fn value_tags() -> String {
             Value::Nil => "Nil".into(),
             Value::Bool(b) => format!("Bool {{ field0: {b} }}"),
             Value::Num(n) => format!("Num {{ field0: f64.from_bits({}u64) }}", n.to_bits()),
-            Value::Str(_) => "Str { field0: () }".into(),
+            Value::Str(s) => format!("Str {{ field0: {s:?} }}"),
             Value::Table(_) => "Table { field0: () }".into(),
             Value::Closure(_) => "Closure { field0: () }".into(),
             Value::Native(_) => "Native { field0: () }".into(),
@@ -115,10 +123,19 @@ fn value_tags() -> String {
             writeln!(test, "    assert value__Value_{method}(v{i}) == {expected}").unwrap();
         }
         writeln!(test, "    assert value__Value_type_name(v{i}) == {:?}", value.type_name()).unwrap();
-        match value.as_num() {
-            Some(n) => writeln!(test, "    assert match value__Value_as_num(v{i}) {{ .Some(x) => x.to_bits() == {}u64, .None => false }}", n.to_bits()),
-            None => writeln!(test, "    assert value__Value_as_num(v{i}).is_none()"),
+        match value.as_str() {
+            Some(s) => writeln!(test, "    assert match value__Value_as_str(v{i}) {{ .Some(x) => x == {s:?}, .None => false }}"),
+            None => writeln!(test, "    assert value__Value_as_str(v{i}).is_none()"),
         }.unwrap();
+        for (method, result) in [
+            ("value__Value_as_num", value.as_num()),
+            ("raw_tonumber", pz_kahlua::exec::raw_tonumber(value)),
+        ] {
+            match result {
+                Some(n) => writeln!(test, "    assert match {method}(v{i}) {{ .Some(x) => x.to_bits() == {}u64, .None => false }}", n.to_bits()),
+                None => writeln!(test, "    assert {method}(v{i}).is_none()"),
+            }.unwrap();
+        }
     }
     for (i, key) in values.iter().enumerate() {
         for (j, value) in values.iter().enumerate() {

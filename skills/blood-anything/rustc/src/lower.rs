@@ -386,7 +386,7 @@ pub struct Lower<'a, 'tcx> {
     pub method_witnesses: Vec<(rustc_span::Symbol, ty::GenericArgsRef<'tcx>)>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub hidden_format_traits: HashSet<DefId>,
-    pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
+    pub propagation_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
     pub propagation_key_edges: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
     pub state_methods: std::collections::BTreeMap<String, StateMethod>,
     pub loan_operations: BTreeSet<LoanOperation>,
@@ -433,6 +433,7 @@ pub struct Lower<'a, 'tcx> {
     mutable_array_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_tail_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_range_aliases: HashMap<hir::HirId, MutableRangeAlias>,
+    indexed_reborrows: HashMap<hir::HirId, (MutableRangeAlias, Vec<String>)>,
     // Locals whose Rust type is a mutable unit reference and whose value is
     // the one-element mutable slice representation (bound from a matched or
     // unwrapped view, never a plain reborrow).
@@ -809,6 +810,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             mutable_array_views: HashMap::new(),
             mutable_tail_views: HashMap::new(),
             mutable_range_aliases: HashMap::new(),
+            indexed_reborrows: HashMap::new(),
             unit_view_locals: HashSet::new(),
             suppress_deref_adjust_error: false,
             text_views: HashSet::new(),
@@ -10201,6 +10203,9 @@ let {pair} = {value}[{at}].clone()
                         statements.next();
                         continue;
                     }
+                    if self.projected_write_target(b, statement_index, local, &mut lines)? {
+                        continue;
+                    }
                     if let Some(call) = self.scoped_view_call(b, statement_index, local)? {
                         lines.extend(call);
                         statements.next();
@@ -12896,7 +12901,11 @@ let {pair} = {value}[{at}].clone()
                 "BaFmtArguments {{ text: {text}, literal: Option<str>.Some({text}) }}"
             )]));
         }
-        if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
+        // A materialized receiver must also be reused when an inlined
+        // method falls back to ordinary expression lowering.
+        if let Some(code) = self.temporary_loan_roots.get(&e.hir_id)
+            .or_else(|| self.expr_substitutions.get(&e.hir_id))
+        {
             return Ok(code.clone());
         }
         if !self.program.types.owned_chains.is_empty() && let Some(code) = self.chain_expr(e) {
