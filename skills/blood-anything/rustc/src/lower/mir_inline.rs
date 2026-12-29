@@ -5351,7 +5351,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         for (index, input) in inputs.into_iter().enumerate() {
             let local = mir::Local::from_usize(index + 1);
             if matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
-                if !matches!(input.shape, MirShape::MutablePlace | MirShape::MutSliceAddress { .. }) {
+                // A borrow of a decomposed virtual adapter arrives empty of
+                // text but carrying the referent's structural shape: the
+                // state lives in the outer machine's field locals, and the
+                // shape routes reads and writes to them exactly as inside
+                // one machine. Materializing the reference itself still
+                // fails at the use site.
+                let structural = input.text.is_empty()
+                    && matches!(input.shape, MirShape::Adt { .. } | MirShape::Tuple(_));
+                if !structural
+                    && !matches!(input.shape, MirShape::MutablePlace | MirShape::MutSliceAddress { .. })
+                {
                     return Err("machine mutable input is not a stable place".into());
                 }
                 self.aliases
@@ -5555,49 +5565,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             // used exactly once in this body, so evaluating the pure
             // constructor at preamble time cannot cross any read.
             // Hoisting evaluates the construction at preamble time, before
-            // any branching of the body. That is only the same program when
-            // every reachable block is dominated by the construction block:
-            // a path skipping it would otherwise observe the input already
-            // moved, and a panic or early return ahead of it would drop the
-            // input where the original still owned it.
-            let scan_bb = scan_bb_index;
-            let dominates_all = true && {
-                let mut dominators: Vec<HashSet<mir::BasicBlock>> =
-                    vec![HashSet::new(); self.body.basic_blocks.len()];
-                let count = self.body.basic_blocks.len();
-                dominators[mir::START_BLOCK.as_usize()].insert(mir::START_BLOCK);
-                let mut changed = true;
-                let mut rounds = 0usize;
-                while changed && rounds < count + 2 {
-                    changed = false;
-                    rounds += 1;
-                    for (bb, data) in self.body.basic_blocks.iter_enumerated() {
-                        if bb == mir::START_BLOCK {
-                            continue;
-                        }
-                        let mut new_set: Option<HashSet<mir::BasicBlock>> = None;
-                        for pred in self.body.basic_blocks.predecessors()[bb].iter() {
-                            let pred_set = dominators[pred.as_usize()].clone();
-                            new_set = Some(match new_set {
-                                None => pred_set,
-                                Some(acc) => acc.intersection(&pred_set).copied().collect(),
-                            });
-                        }
-                        let mut new_set = new_set.unwrap_or_default();
-                        new_set.insert(bb);
-                        if new_set != dominators[bb.as_usize()] {
-                            dominators[bb.as_usize()] = new_set;
-                            changed = true;
-                        }
-                        let _ = data;
-                    }
-                }
-                (0..count).all(|index| {
-                    dominators[index].is_empty()
-                        || dominators[index].contains(&scan_bb)
-                        || mir::BasicBlock::from_usize(index) == scan_bb
-                })
-            };
+            // any branching of the body. To dominate every reachable block,
+            // START_BLOCK included, the construction must sit in START_BLOCK
+            // itself: anything later can be skipped by an early return or
+            // preceded by a panic, and both reorder the input's move and drop.
+            let dominates_all = scan_bb_index == mir::START_BLOCK;
             let scan_env_snapshot = env.clone();
             let mut hoist_inputs: HashMap<usize, String> = HashMap::new();
             let mut hoistable = dominates_all;
@@ -5952,6 +5924,70 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             if self.assignments(dest.local) != 1 || !fixed_index {
                                 return Err("machine reassigned mutable borrow".into());
                             }
+                            // A reborrow of a closure held virtually inside
+                            // a decomposed adapter — `&mut self.f` inside
+                            // Map::next is the canonical case — is not a
+                            // place at all: the closure only ever gets
+                            // called, so register the reborrow local as the
+                            // closure itself and let the ordinary
+                            // closure-call machinery inline its body at the
+                            // call site.
+                            let closure_shape = {
+                                let base_shape = if let Some(shape) =
+                                    self.alias_shapes.borrow().get(&place.local).cloned()
+                                {
+                                    Some(shape)
+                                } else {
+                                    env.get(&place.local).map(|value| value.shape.clone())
+                                };
+                                let mut cursor = base_shape;
+                                for elem in place.projection {
+                                    cursor = match (cursor, elem) {
+                                        (Some(shape), mir::PlaceElem::Deref) => Some(shape),
+                                        (Some(MirShape::Adt { fields, .. }), mir::PlaceElem::Field(field, _))
+                                        | (Some(MirShape::Tuple(fields)), mir::PlaceElem::Field(field, _)) => {
+                                            fields.get(field.as_usize()).map(|value| value.shape.clone())
+                                        }
+                                        _ => None,
+                                    };
+                                }
+                                cursor
+                            };
+                            if let Some(MirShape::Closure(closure_id, closure_args, captures)) =
+                                closure_shape
+                            {
+                                self.closures.borrow_mut().insert(
+                                    dest.local,
+                                    (closure_id, closure_args, captures),
+                                );
+                                continue;
+                            }
+                            // A decomposed virtual adapter has no single
+                            // place text: its state lives in the machine
+                            // locals of its fields. The borrow must carry
+                            // the referent's structural shape so writes
+                            // through it keep routing to those locals —
+                            // including across a nested machine boundary,
+                            // where the reference becomes the receiver.
+                            // The structural probe is only a probe: places
+                            // that do not evaluate structurally — raw pointer
+                            // dereferences among them — fall through to the
+                            // ordinary place-target computation unharmed.
+                            if let Ok(referent) = self.eval_place(*place, &env)
+                                && referent.text.is_empty()
+                                && matches!(
+                                    referent.shape,
+                                    MirShape::Adt { .. } | MirShape::Tuple(_)
+                                )
+                            {
+                                self.aliases
+                                    .borrow_mut()
+                                    .insert(dest.local, String::new());
+                                self.alias_shapes
+                                    .borrow_mut()
+                                    .insert(dest.local, referent.shape);
+                                continue;
+                            }
                             let (target, shape) = self.machine_place_target_shape(*place, &env)?;
                             self.aliases.borrow_mut().insert(dest.local, target);
                             self.alias_shapes.borrow_mut().insert(dest.local, shape);
@@ -6121,6 +6157,80 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 if self.assignments(dest.local) != 1 {
                                     return Err("machine reassigned virtual aggregate".into());
                                 }
+                                // rustc inlines the adapter constructors as
+                                // aggregate rvalues, so decomposition happens
+                                // here rather than at a call terminator — the
+                                // effect is the same: materializable fields
+                                // become real machine locals, born zeroed and
+                                // assigned exactly where MIR constructs them,
+                                // while closure-bearing and virtual fields
+                                // stay inside the shape. A material field
+                                // without a machine zero cannot be born in
+                                // the preamble, and keeping its expression in
+                                // the shape would misroute later writes onto
+                                // a value that is not a place — the
+                                // construction is refused instead.
+                                let decompose = |fields: &[MirValue<'tcx>], selfref: &mut Self,
+                                                 declarations: &mut Vec<String>,
+                                                 lines: &mut Vec<String>|
+                                 -> Result<Vec<MirValue<'tcx>>, String> {
+                                    let mut out = Vec::new();
+                                    for (index, field) in fields.iter().enumerate() {
+                                        let stays = Self::shape_bears_closure(&field.shape)
+                                            || (field.text.is_empty()
+                                                && matches!(
+                                                    field.shape,
+                                                    MirShape::Adt { .. } | MirShape::Tuple(_)
+                                                ));
+                                        if stays {
+                                            out.push(field.clone());
+                                            continue;
+                                        }
+                                        let zero = selfref.machine_zero(field.ty).map_err(|_| {
+                                            "machine virtual aggregate material field without zero"
+                                                .to_string()
+                                        })?;
+                                        let rendered = selfref
+                                            .machine_local_type(field.ty)
+                                            .map_err(|_| {
+                                                "machine virtual aggregate field type".to_string()
+                                            })?;
+                                        let slot = format!(
+                                            "baMa{}x{}f{index}",
+                                            selfref.depth,
+                                            dest.local.as_usize()
+                                        );
+                                        declarations.push(format!(
+                                            "let {slot}: {rendered} = {zero}"
+                                        ));
+                                        lines.push(format!("{slot} = {}", field.text));
+                                        out.push(MirValue {
+                                            text: slot,
+                                            ty: field.ty,
+                                            shape: MirShape::Plain,
+                                        });
+                                    }
+                                    Ok(out)
+                                };
+                                let value = match value.shape {
+                                    MirShape::Adt { variant, fields } => {
+                                        let fields = decompose(&fields, self, &mut declarations, &mut lines)?;
+                                        MirValue {
+                                            text: String::new(),
+                                            ty: value.ty,
+                                            shape: MirShape::Adt { variant, fields },
+                                        }
+                                    }
+                                    MirShape::Tuple(fields) => {
+                                        let fields = decompose(&fields, self, &mut declarations, &mut lines)?;
+                                        MirValue {
+                                            text: String::new(),
+                                            ty: value.ty,
+                                            shape: MirShape::Tuple(fields),
+                                        }
+                                    }
+                                    _ => value,
+                                };
                                 env.insert(dest.local, value);
                                 continue;
                             }
