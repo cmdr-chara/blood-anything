@@ -40,7 +40,14 @@ extern "C" fn run_builder(ticket: u64, op: i32) -> bool {
             }
             4 => wrap_again(&owner, "first", flip),
             5 => wrap(&owner, "second", lower),
-            6 => return drop(owner),
+            6 | 7 => {
+                let key = if op == 6 { "x" } else { "ø\0" };
+                wrap(&owner, key, move |v| v ^ key.len() as u8);
+            }
+            8 | 9 => {
+                owner.add(if op == 8 { "x" } else { "ø\0" }, change);
+            }
+            -1 => return drop(owner),
             _ => unreachable!(),
         }
         assert_eq!(Box::into_raw(owner) as u64, ticket);
@@ -72,6 +79,10 @@ fn run(port: bool, mode: i32, fail: i32, panic_after: bool) -> (bool, Vec<u8>, V
                 5 | 6 => adapted(&mut ctx, 1u8),
                 7 => via(&mut ctx),
                 8 => via_outer(&mut ctx),
+                9 => repeated(&mut ctx),
+                10 | 11 => repeated_generic(&mut ctx, 1u8),
+                12 => repeat_inner(&mut ctx),
+                13 => repeat_outer(&mut ctx),
                 _ => unreachable!(),
             }
             assert!(!panic_after);
@@ -102,7 +113,7 @@ fn main() {
     unsafe {
         assert_eq!(blood_thread_enter(), 0);
     }
-    for mode in 0..9 {
+    for mode in 0..14 {
         for fail in 0..6 {
             for panic_after in [true, false] {
                 let expected = run(false, mode, fail, panic_after);

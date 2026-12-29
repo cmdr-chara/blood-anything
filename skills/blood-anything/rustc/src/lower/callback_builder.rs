@@ -16,10 +16,12 @@ pub(crate) struct CallbackBuilder<'tcx> {
     forward: Option<(DefId, hir::HirId)>,
 }
 
+#[derive(Clone)]
 struct Install<'tcx> {
     method: DefId,
     labels: &'tcx [Expr<'tcx>],
     callback: DefId,
+    captures_label: bool,
     adapters: Vec<(DefId, DefId)>,
 }
 
@@ -208,6 +210,64 @@ impl<'tcx> Registration<'tcx> {
     }
 }
 
+struct LabelLoop<'tcx> {
+    key: hir::HirId,
+    values: &'tcx [Expr<'tcx>],
+    call: &'tcx Expr<'tcx>,
+}
+
+impl<'tcx> LabelLoop<'tcx> {
+    // Only rustc's for-loop desugaring over an array of constant &str.
+    // Creating the array and dropping the unvisited suffix cannot run
+    // user code, including when an installation has already unwound.
+    fn prove(
+        tcx: TyCtxt<'tcx>,
+        check: &TypeckResults<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<Self> {
+        let E::Match(head, [arm], MatchSource::ForLoopDesugar) = expr.kind else {
+            return None;
+        };
+        let E::Call(into_iter, [array]) = head.kind else {
+            return None;
+        };
+        let E::Array(values) = array.kind else {
+            return None;
+        };
+        let E::Loop(block, None, LoopSource::ForLoop, _) = arm.body.kind else {
+            return None;
+        };
+        let (next, some) = Lower::for_loop_step(block).ok()?;
+        let E::Call(next_fn, [_]) = next.kind else {
+            return None;
+        };
+        let PatKind::Struct(_, [field], _) = some.pat.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind else {
+            return None;
+        };
+        if !matches!(check.expr_ty(into_iter).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IntoIterIntoIter))
+            || !matches!(check.expr_ty(next_fn).kind(), ty::FnDef(id, _) if tcx.is_lang_item(*id, crate::LangItem::IteratorNext))
+            || !check.expr_adjustments(array).is_empty()
+            || !matches!(check.expr_ty(array).kind(), ty::Array(element, _) if shared_str(*element))
+            || !shared_str(check.pat_ty(field.pat))
+            || values.is_empty()
+            || !values.iter().all(|value| text(check, value))
+        {
+            return None;
+        }
+        let E::Block(body, None) = some.body.kind else {
+            return None;
+        };
+        let call = match (body.stmts, body.expr) {
+            ([statement], None) if let StmtKind::Semi(expr) = statement.kind => expr,
+            _ => direct_tail(some.body)?,
+        };
+        Some(Self { key, values, call })
+    }
+}
+
 impl<'tcx> Install<'tcx> {
     fn prove(
         tcx: TyCtxt<'tcx>,
@@ -216,7 +276,14 @@ impl<'tcx> Install<'tcx> {
         binding: hir::HirId,
         builder: Ty<'tcx>,
         call: &'tcx Expr<'tcx>,
-    ) -> Option<Self> {
+        calls: &mut Vec<Self>,
+    ) -> Option<()> {
+        let mut call = call;
+        while let E::DropTemps(inner) = call.kind {
+            call = inner;
+        }
+        let iteration = LabelLoop::prove(tcx, check, call);
+        let call = iteration.as_ref().map_or(call, |it| it.call);
         let site = Checked {
             tcx,
             raw: check,
@@ -239,21 +306,42 @@ impl<'tcx> Install<'tcx> {
             return None;
         };
         let labels = step.labels;
-        if check.qpath_res(path, base.hir_id) != Res::Local(binding)
-            || !labels.iter().all(|arg| text(check, arg))
-        {
+        if check.qpath_res(path, base.hir_id) != Res::Local(binding) {
+            return None;
+        }
+        if let Some(it) = &iteration {
+            let [label] = labels else { return None };
+            if !matches!(label.kind, E::Path(ref path) if check.qpath_res(path, label.hir_id) == Res::Local(it.key))
+                || !builtin_reborrow(check.expr_adjustments(label))
+            {
+                return None;
+            }
+        } else if !labels.iter().all(|arg| text(check, arg)) {
             return None;
         }
         let callback = step.callback;
         // A zero-sized closure can still depend on its enclosing
         // type parameters. Only a concrete function item is reusable
         // across different instantiations of a generic parent.
+        let mut captures_label = false;
         let target = match (callback.kind, *check.expr_ty(callback).kind()) {
             (E::Closure(c), ty::Closure(target, _))
-                if tcx.generics_of(owner).count() == 0
-                    && !track_caller(tcx, target)
-                    && tcx.closure_captures(c.def_id).is_empty() =>
+                if tcx.generics_of(owner).count() == 0 && !track_caller(tcx, target) =>
             {
+                match tcx.closure_captures(c.def_id) {
+                    [] => {}
+                    [capture]
+                        if iteration
+                            .as_ref()
+                            .is_some_and(|it| it.key == capture.get_root_variable())
+                            && capture.place.projections.is_empty()
+                            && shared_str(capture.place.base_ty)
+                            && matches!(capture.info.capture_kind, ty::UpvarCapture::ByValue) =>
+                    {
+                        captures_label = true;
+                    }
+                    _ => return None,
+                }
                 target
             }
             (E::Path(_), ty::FnDef(target, args))
@@ -275,12 +363,24 @@ impl<'tcx> Install<'tcx> {
             adapters.push((step.target, wrapper));
             step = next;
         }
-        Some(Self {
+        let install = Self {
             method: step.target,
             labels,
             callback: target,
+            captures_label,
             adapters,
-        })
+        };
+        if let Some(it) = iteration {
+            for value in it.values {
+                calls.push(Self {
+                    labels: std::slice::from_ref(value),
+                    ..install.clone()
+                });
+            }
+        } else {
+            calls.push(install);
+        }
+        Some(())
     }
 }
 
@@ -406,10 +506,10 @@ impl<'tcx> CallbackBuilder<'tcx> {
                 let (StmtKind::Semi(call) | StmtKind::Expr(call)) = step.kind else {
                     return None;
                 };
-                calls.push(Install::prove(tcx, check, owner, binding, builder, call)?);
+                Install::prove(tcx, check, owner, binding, builder, call, &mut calls)?;
             }
             if let Some(tail) = block.expr {
-                calls.push(Install::prove(tcx, check, owner, binding, builder, tail)?);
+                Install::prove(tcx, check, owner, binding, builder, tail, &mut calls)?;
             }
             return Some(Self {
                 receiver: record.did(),
@@ -470,6 +570,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             } else {
                 let step = &proof.calls[i - 1];
+                if step.captures_label {
+                    decl.push_str("    // Capture the original static label0 by value.\n");
+                }
                 for &(adapter, wrapper) in &step.adapters {
                     decl.push_str(&format!(
                         "    // via {} wrapping {}\n",
