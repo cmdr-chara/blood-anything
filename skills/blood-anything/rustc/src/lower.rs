@@ -364,6 +364,15 @@ pub struct IteratorMethod {
     pub arguments: Vec<String>,
 }
 
+pub(crate) struct BranchLoan<'tcx> {
+    pub block: hir::HirId,
+    pub receiver: &'tcx Expr<'tcx>,
+    pub selector: &'tcx Expr<'tcx>,
+    pub pairs: Vec<(String, String)>,
+    pub name: String,
+    pub end: usize,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -453,6 +462,7 @@ pub struct Lower<'a, 'tcx> {
     // take+unwrap: their Rust type is a Box but the blood value is the bare
     // struct, so reboxing and as_mut erasure are exact only for these.
     erased_boxes: HashSet<hir::HirId>,
+    branch_loans: HashMap<hir::HirId, BranchLoan<'tcx>>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -824,6 +834,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             tree_call_fields: HashMap::new(),
             tree_cursors: HashSet::new(),
             erased_boxes: HashSet::new(),
+            branch_loans: HashMap::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -10229,11 +10240,105 @@ let {pair} = {value}[{at}].clone()
             if scope.as_ref().is_some_and(|s| s.end == statement_index) {
                 scope.take().unwrap().finish(&mut lines);
             }
+            let due: Vec<hir::HirId> = self
+                .branch_loans
+                .iter()
+                .filter(|(_, loan)| loan.end == statement_index && loan.block == b.hir_id)
+                .map(|(key, _)| *key)
+                .collect();
+            for loan_key in due {
+                let loan = self.branch_loans.remove(&loan_key).unwrap();
+                lines.push(self.branch_scoped_writeback(
+                    loan_key.local_id.as_u32() + 1,
+                    &loan.name.clone(),
+                    loan.receiver,
+                    loan.selector,
+                    &loan.pairs.clone(),
+                )?);
+            }
             match stmt.kind {
                 StmtKind::Let(local) => {
                     if let Some(call) = self.scoped_view_call(b, statement_index, local)? {
                         lines.extend(call);
                         statements.next();
+                        continue;
+                    }
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(_, key, _, None) = local.pat.kind
+                        && let Some((receiver, selector, pairs)) =
+                            self.branch_scoped_loan_shape(init)
+                    {
+                        let extraction = self
+                            .branch_scoped_extraction(init, receiver, selector, &pairs)
+                            .map_err(|cause| format!("branch scoped loan: {cause}"))?;
+                        let mut scanned = Vec::new();
+                        for (later, stmt) in b.stmts.iter().enumerate().skip(statement_index + 1)
+                        {
+                            let mut uses = 0;
+                            let mut esc = false;
+                            let mut exit = false;
+                            match stmt.kind {
+                                StmtKind::Let(inner) => {
+                                    if let Some(value) = inner.init {
+                                        let (u, e, x) = self.scan_local_uses(key, value);
+                                        uses += u;
+                                        esc |= e;
+                                        exit |= x;
+                                    }
+                                }
+                                StmtKind::Expr(expr) | StmtKind::Semi(expr) => {
+                                    let (u, e, x) = self.scan_local_uses(key, expr);
+                                    uses += u;
+                                    esc |= e;
+                                    exit |= x;
+                                }
+                                StmtKind::Item(_) => {}
+                            }
+                            scanned.push((later, uses, esc, exit));
+                        }
+                        let mut last = None;
+                        let mut escape = false;
+                        for (later, uses, esc, _) in &scanned {
+                            if *uses > 0 {
+                                last = Some(*later);
+                            }
+                            escape |= esc;
+                        }
+                        if let Some(tail) = b.expr {
+                            let (u, e, _) = self.scan_local_uses(key, tail);
+                            if u > 0 {
+                                escape = true;
+                            }
+                            escape |= e;
+                        }
+                        let Some(end_use) = last else {
+                            return Err("branch scoped loan without uses".into());
+                        };
+                        // An early exit inside the borrow region would skip the
+                        // writeback while the owner stays observable to the
+                        // caller, so it is rejected; exits after the last use
+                        // happen once the rows are already restored.
+                        if scanned.iter().any(|(later, _, _, exit)| *later <= end_use && *exit) {
+                            return Err("branch scoped loan early exit".into());
+                        }
+                        if escape {
+                            return Err("branch scoped loan escapes".into());
+                        }
+                        let name = self.local_name(key);
+                        lines.push(format!("let {name} = {extraction}"));
+                        self.erased_boxes.insert(key);
+                        self.branch_loans.insert(
+                            key,
+                            BranchLoan {
+                                block: b.hir_id,
+                                receiver,
+                                selector,
+                                pairs,
+                                name,
+                                end: end_use + 1,
+                            },
+                        );
                         continue;
                     }
                     // The entry match already acquired this guard.
@@ -11404,6 +11509,22 @@ let {pair} = {value}[{at}].clone()
         }
         if let Some(s) = scope {
             s.finish(&mut lines);
+        }
+        let remaining: Vec<hir::HirId> = self
+            .branch_loans
+            .iter()
+            .filter(|(_, loan)| loan.block == b.hir_id)
+            .map(|(key, _)| *key)
+            .collect();
+        for loan_key in remaining {
+            let loan = self.branch_loans.remove(&loan_key).unwrap();
+            lines.push(self.branch_scoped_writeback(
+                loan_key.local_id.as_u32() + 1,
+                &loan.name.clone(),
+                loan.receiver,
+                loan.selector,
+                &loan.pairs.clone(),
+            )?);
         }
         Ok(lines)
     }
@@ -13001,7 +13122,10 @@ let {pair} = {value}[{at}].clone()
                 return self.expr(arg);
             }
         }
-        let box_copy = !self.suppress_box_copy && self.box_copy_adjustment(e);
+        let erased_path = matches!(e.kind, E::Path(ref path)
+            if matches!(self.check.qpath_res(path, e.hir_id), Res::Local(key)
+                if self.erased_boxes.contains(&key)));
+        let box_copy = !erased_path && !self.suppress_box_copy && self.box_copy_adjustment(e);
         if box_copy
             && matches!(
                 self.check.expr_ty_adjusted(e).kind(),

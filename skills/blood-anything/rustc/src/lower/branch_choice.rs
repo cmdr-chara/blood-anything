@@ -6,6 +6,39 @@
 //! once per operation because each shape emits exactly one match on it,
 //! and the two fields are proven distinct by the recognition.
 use super::*;
+use hir::intravisit::{self, Visitor};
+
+struct UseScan<'a, 'tcx> {
+    check: &'a rustc_middle::ty::TypeckResults<'tcx>,
+    key: hir::HirId,
+    uses: usize,
+    closure_escape: bool,
+    early_exit: bool,
+    depth: usize,
+}
+
+impl<'v> Visitor<'v> for UseScan<'_, '_> {
+    fn visit_expr(&mut self, expr: &'v Expr<'v>) {
+        if let E::Path(ref path) = expr.kind
+            && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.key)
+        {
+            self.uses += 1;
+            if self.depth > 0 {
+                self.closure_escape = true;
+            }
+        }
+        if matches!(expr.kind, E::Ret(..) | E::Break(..)) {
+            self.early_exit = true;
+        }
+        if matches!(expr.kind, E::Closure(..)) {
+            self.depth += 1;
+            intravisit::walk_expr(self, expr);
+            self.depth -= 1;
+            return;
+        }
+        intravisit::walk_expr(self, expr);
+    }
+}
 
 impl<'b, 'tcx> Lower<'b, 'tcx> {
     // A method call of the shape `receiver.projection(selector)` where the
@@ -75,6 +108,93 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             E::DropTemps(inner) | E::Use(inner, _) => self.inert_place(inner),
             _ => false,
         }
+    }
+
+    pub(super) fn scan_local_uses(&self, key: hir::HirId, expr: &Expr<'tcx>) -> (usize, bool, bool) {
+        let mut scan = UseScan {
+            check: self.check.raw,
+            key,
+            uses: 0,
+            closure_escape: false,
+            early_exit: false,
+            depth: 0,
+        };
+        scan.visit_expr(expr);
+        (scan.uses, scan.closure_escape, scan.early_exit)
+    }
+
+    // `receiver.projection(selector).as_mut().unwrap()` binds the branch
+    // content as a scoped mutable borrow. The same atomic extraction as
+    // take applies, but the content must return to the owner before the
+    // owner becomes observable again: callers emit the writeback after the
+    // binding's last use. Option::as_mut on the projection result is the
+    // real core method, and the projection itself is proven as everywhere.
+    pub(super) fn branch_scoped_loan_shape(
+        &self,
+        init: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Vec<(String, String)>)> {
+        let E::MethodCall(_, as_mut_call, [], _) = init.kind else {
+            return None;
+        };
+        let unwrap_id = self.check.type_dependent_def_id(init.hir_id)?;
+        if !self.real_option_method(unwrap_id, "unwrap") {
+            return None;
+        }
+        let E::MethodCall(_, projection, [], _) = as_mut_call.kind else {
+            return None;
+        };
+        let as_mut_id = self.check.type_dependent_def_id(as_mut_call.hir_id)?;
+        if !self.real_option_method(as_mut_id, "as_mut") {
+            return None;
+        }
+        self.branch_choice_projection(projection)
+    }
+
+    // Extraction for the scoped loan: identical to take+unwrap, the struct
+    // value is bound unannotated and the binding recorded as erased.
+    pub(super) fn branch_scoped_extraction(
+        &mut self,
+        e: &Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: &[(String, String)],
+    ) -> Code {
+        self.branch_take_unwrap_emission(e, receiver, selector, pairs)
+    }
+
+    // The conditional writeback packing the content back into the owner.
+    pub(super) fn branch_scoped_writeback(
+        &mut self,
+        hir_serial: u32,
+        name: &str,
+        receiver: &'tcx Expr<'tcx>,
+        selector: &'tcx Expr<'tcx>,
+        pairs: &[(String, String)],
+    ) -> Code {
+        let node = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let item = self.tree_item(node)?;
+        let base = self.branch_receiver(receiver)?;
+        let sel = self.expr(selector)?;
+        let packed = self.unique_local(format!("baBranchRepack{hir_serial}"));
+        let mut arms = Vec::new();
+        for (variant, field) in pairs {
+            arms.push(format!(
+                ".{variant} => {{ ({base}).{field} = {packed} }}",
+                variant = variant,
+                field = ident(field),
+            ));
+        }
+        if arms.len() != 2 {
+            return Err("branch choice arity".into());
+        }
+        Ok(block(&[
+            format!(
+                "let {packed} = baPackBranch<{item}>(move Option<std.Box<{}>>.Some(std.Box.new({name})))",
+                self.ty(node)?,
+            ),
+            format!("match {sel} {{ {}, {} }}", arms[0], arms[1]),
+            "()".into(),
+        ]))
     }
 
     // Emit the projection receiver. A builtin Box autoderef adjustment on

@@ -14780,6 +14780,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.check.expr_ty_adjusted(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
         ) && self.box_write_place(receiver)
+            && !matches!(receiver.kind, E::Path(ref path)
+                if matches!(self.check.qpath_res(path, receiver.hir_id), Res::Local(key)
+                    if self.erased_boxes.contains(&key)))
         {
             return self.boxed_mut_method(e, receiver, args, id);
         }

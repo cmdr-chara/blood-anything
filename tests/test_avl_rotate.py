@@ -158,7 +158,57 @@ def installed():
     )
 
 
+REBALANCE_TEST = """
+test "rebalancecases" {
+    // left-left -> root 10 h2 kids 5|20
+    let a5 = ((5u64, 1u64), 0u64)
+    let a10 = ((10u64, 2u64), 1u64)
+    let nodeA = AVLNode<u64> { value: 20u64, height: 3u64, left: [a10, a5], right: [] }
+    avl_tree__AVLNode_T__rebalance<u64>(mut nodeA)
+    assert nodeA.value == 10u64
+    assert nodeA.height == 2u64
+    assert nodeA.left.len() == 1u64
+    assert nodeA.right.len() == 1u64
+    // left-right -> root 15 h2 kids 10|20
+    let b15 = ((15u64, 1u64), 0u64)
+    let b10 = ((10u64, 2u64), 0u64)
+    let nodeB = AVLNode<u64> { value: 20u64, height: 3u64, left: [b10, b15], right: [] }
+    avl_tree__AVLNode_T__rebalance<u64>(mut nodeB)
+    assert nodeB.value == 15u64
+    assert nodeB.height == 2u64
+    assert nodeB.left.len() == 1u64
+    assert nodeB.right.len() == 1u64
+    // right-right -> root 10 h2 kids 5|15
+    let c15 = ((15u64, 1u64), 0u64)
+    let c10 = ((10u64, 2u64), 0u64)
+    let nodeC = AVLNode<u64> { value: 5u64, height: 3u64, left: [], right: [c10, c15] }
+    avl_tree__AVLNode_T__rebalance<u64>(mut nodeC)
+    assert nodeC.value == 10u64
+    assert nodeC.height == 2u64
+    // right-left -> root 10 h2 kids 5|15
+    let d10 = ((10u64, 1u64), 0u64)
+    let d15 = ((15u64, 2u64), 1u64)
+    let nodeD = AVLNode<u64> { value: 5u64, height: 3u64, left: [], right: [d15, d10] }
+    avl_tree__AVLNode_T__rebalance<u64>(mut nodeD)
+    assert nodeD.value == 10u64
+    assert nodeD.height == 2u64
+    // balanced -> unchanged root 10 h2
+    let e5 = ((5u64, 1u64), 0u64)
+    let e15 = ((15u64, 1u64), 0u64)
+    let nodeE = AVLNode<u64> { value: 10u64, height: 2u64, left: [e5], right: [e15] }
+    avl_tree__AVLNode_T__rebalance<u64>(mut nodeE)
+    assert nodeE.value == 10u64
+    assert nodeE.height == 2u64
+    assert nodeE.left.len() == 1u64
+    assert nodeE.right.len() == 1u64
+}
+"""
+
 @unittest.skipUnless(installed(), "blood/rustup/pinned clone missing")
+
+
+
+
 class AvlRotate(unittest.TestCase):
     def setUp(self):
         tmp = Path(tempfile.mkdtemp(prefix="ba-avlrot-"))
@@ -208,18 +258,19 @@ class AvlRotate(unittest.TestCase):
         report = json.loads((port / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["avl_tree::AVLNode::<T>::rotate"]["todo"], "rotate must translate")
+        self.assertIsNone(items["avl_tree::AVLNode::<T>::rebalance"]["todo"], "rebalance must translate")
         text = (port / "port.blood").read_text()
         work = self.tmp / "bloodwork"
         work.mkdir()
         shutil.copy(port / "package.blood", work / "package.blood")
-        body = text + BLOOD_TESTS.replace("ORACLE", str(ORACLE))
+        body = text + BLOOD_TESTS.replace("ORACLE", str(ORACLE)) + REBALANCE_TEST
         (work / "port.blood").write_text(body)
         native = subprocess.run(
             ["blood", "test", "--engine", "native", "--db", work / "native-db", "port.blood"],
             cwd=work, capture_output=True, text=True, env=blood_env(),
         )
         output = native.stdout + native.stderr
-        self.assertIn("executed=3 passed=3", output, output[-1500:])
+        self.assertIn("executed=4 passed=4", output, output[-1500:])
         # The panic case: rotating with an absent opposite child panics in
         # Rust (oracle 777); in blood the empty rows open to None and the
         # unwrap assertion fails the same way.
@@ -260,6 +311,24 @@ class AvlRotate(unittest.TestCase):
         self.assertIsNotNone(
             items["avl_tree::AVLNode::<T>::rotate"]["todo"],
             "wildcard arm must refuse recognition",
+        )
+
+    def test_early_exit_in_borrow_region_refuses(self):
+        # A return between the extraction and the writeback would leave the
+        # owner rows empty while the caller still observes the tree.
+        source = REAL_SOURCE.read_text()
+        broken = source.replace(
+            "if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+            "if subtree.height == usize::MAX { return }\n        if let (Side::Left, 1) | (Side::Right, -1) = (side, subtree.balance_factor()) {",
+        )
+        self.assertNotEqual(broken, source)
+        (self.crate / "src/avl_tree.rs").write_text(broken)
+        port = self.translate()
+        report = json.loads((port / "translation.json").read_text())
+        items = {f["rust"]: f for f in report["functions"]}
+        self.assertIsNotNone(
+            items["avl_tree::AVLNode::<T>::rebalance"]["todo"],
+            "early exit in borrow region must refuse",
         )
 
     def test_non_erased_box_assignment_refuses(self):
