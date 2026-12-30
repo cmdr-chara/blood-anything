@@ -4311,6 +4311,7 @@ fn main() {
         (port / "stream_test.blood").write_text("""namespace baport
 struct Cursor { pos: u32 }
 impl BaTrait_std_iter_Iterator<u32> for Cursor {
+
     fn next(mut arg0: Self) -> Option<u32> {
         if arg0.pos >= 5u32 { return Option<u32>.None }
         let current = arg0.pos
@@ -4667,11 +4668,15 @@ pub fn independent(x: i32) -> i32 { x }
 pub fn collections(v: Vec<i32>, s: String) -> usize { v.len() + s.len() }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertTrue(any("custom Drop for Guard" in d for d in report["diagnostics"]))
-        self.assertIn("Guard", items["guarded"]["todo"])
-        self.assertIn("Outer", items["early"]["todo"])
-        self.assertIn("blocked by guarded", items["caller"]["todo"])
-        self.assertCountEqual(report["symbols"], ["independent", "collections"])
+        port = self.root / "port"
+        self.assertIn("defer Guard_drop(mut _guard)", (port / "port.blood").read_text())
+        self.assertEqual(items["early"]["todo"], "unregistered observable drop")
+        self.assertCountEqual(report["symbols"], ["Guard_drop", "guarded", "caller", "independent", "collections"])
+        (port / "guard_test.blood").write_text("""
+namespace baport
+test "registered drop" { assert caller(7) == 7 }
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
 
     def test_result_items_do_not_fail_the_enclosing_function(self):
         source = self.root / "errors.rs"

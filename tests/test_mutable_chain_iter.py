@@ -62,6 +62,10 @@ def cases(lines, prefix="", wrappers=False):
             for step, value in enumerate(trace):
                 if value == -1:
                     arms = ".Some(_) => assert false, .None => ()"
+                elif mode == 0:
+                    arms = (".None => assert false, .Some(slot) => {\n"
+                            f"assert slot.1 < slot.0.len()\nassert slot.0[slot.1] == {value}u32\n"
+                            f"slot.0[slot.1] = {200 + step}u32\n}}")
                 else:
                     arms = (".None => assert false, .Some(slot) => {\n"
                             f"assert slot.len() == 1\nassert slot[0] == {value}u32\n"

@@ -273,7 +273,7 @@ pub fn append_copy_generic<K: Ord + Copy, V: Copy>(left: &mut BTreeMap<K, V>, ri
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["append_no_clone"]["todo"], "map append requires an inert key snapshot")
             self.assertEqual(items["append_panic_key"]["todo"], "map append key Ord::cmp effects")
-            self.assertEqual(items["append_drop_key"]["todo"], "unsupported item DropKey")
+            self.assertEqual(items["append_drop_key"]["todo"], "map append requires an inert key snapshot")
             self.assertEqual(items["append_overloaded_inner"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_effect_block"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_arithmetic"]["todo"], "map append key Ord::cmp effects")

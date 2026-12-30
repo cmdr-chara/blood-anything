@@ -32,14 +32,14 @@ jobs:
           case "$(uname -s)-$(uname -m)" in
             Linux-x86_64)
               platform=linux-x86_64
-              digest=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
+              digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
             Darwin-arm64)
               platform=macos-arm64
-              digest=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355 ;;
+              digest=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
             *) exit 1 ;;
           esac
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-$platform.tar.gz" -o blood.tgz
+          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$platform.tar.gz" -o blood.tgz
           echo "$digest  blood.tgz" | shasum -a 256 -c -
           mkdir -p blood-tools
           tar xzf blood.tgz -C blood-tools

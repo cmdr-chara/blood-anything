@@ -79,7 +79,7 @@ class IterClonedDispatch(unittest.TestCase):
             for name in ("Stamp_clone", "Token_clone", "cloned_values", "copied_values", "use_stamp", "concrete_stamps"):
                 self.assertIsNone(items[name]["todo"], name)
             generated = (port / "port.blood").read_text()
-            self.assertIn("pub fn cloned_values<T: BaTrait_std_clone_Clone>", generated)
+            self.assertIn("pub fn cloned_values<T: BaTrait_std_clone_Clone + std.Storable>", generated)
             self.assertIn("impl BaTrait_std_clone_Clone for Stamp", generated)
             self.assertIn("impl BaTrait_std_clone_Clone for Token", generated)
             self.assertIn("BaTrait_std_clone_Clone.clone_op(baItem", generated)

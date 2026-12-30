@@ -551,8 +551,7 @@ impl<'tcx> Types<'tcx> {
             for ((name, loan), (_, state)) in [(a, b), (b, a)] {
                 if let ty::Ref(_, target, hir::Mutability::Mut) = *loan.kind()
                     && matches!(target.kind(), ty::Param(_))
-                    && matches!(state.kind(), ty::Param(_))
-                    && state != target
+                    && (state.is_integral() || matches!(state.kind(), ty::Param(_)) && state != target)
                 {
                     return Some((name, loan));
                 }
@@ -1269,6 +1268,18 @@ impl<'tcx> Types<'tcx> {
         let view = self.views.get(&owner.ty_adt_def()?.did())?;
         let nested = view.fields.get(&field.name)?;
         (*nested == Some(payload.ty_adt_def()?.did())).then(|| (ident(field), tail.hir_id))
+    }
+
+    pub(crate) fn cursor_view(&self, ty: Ty<'tcx>) -> Option<String> {
+        let ty::Adt(def, args) = *ty.kind() else { return None };
+        let view = self.views.get(&def.did())?;
+        let [loan, state] = view.params.as_slice() else { return None };
+        let target = args.type_at(*loan);
+        let data = args.type_at(*state);
+        if !target.is_param(0) || !data.is_param(1) {
+            return None;
+        }
+        Some(applied(&view.name, &[format!("[{}]", self.blood(target).ok()?), self.blood(data).ok()?]))
     }
 
     pub fn partial_view_type(&self, payload: Ty<'tcx>) -> Code {
@@ -2202,6 +2213,19 @@ impl<'tcx> Uses<'_, 'tcx> {
             && cursor_predicate(tcx, method)
             && check.node_args(parent.hir_id).type_at(0) == target
             && !self.types.borrowed(check.expr_ty(parent))
+        {
+            return true;
+        }
+        // A buffered reader is lent to one required BufRead method at a time.
+        if let E::MethodCall(_, receiver, _, _) = parent.kind
+            && receiver.hir_id == field.hir_id
+            && mode.is_mut()
+            && matches!(check.expr_ty_adjusted(field).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == target)
+            && let Some(method) = check.type_dependent_def_id(parent.hir_id)
+            && matches!(tcx.def_path_str(method).as_str(),
+                "std::io::BufRead::fill_buf" | "std::io::BufRead::consume")
+            && check.node_args(parent.hir_id).type_at(0) == target
         {
             return true;
         }

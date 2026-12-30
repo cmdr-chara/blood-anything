@@ -1467,6 +1467,8 @@ pub fn json() {
     println!("    else {{ std.Result<Seen, Error>.Ok(Seen {{ kind: kind, bits: bits }}) }}\n}}");
     println!("impl BaTrait_serde_de_Visitor<Seen> for Trace {{");
     println!("    fn expecting(arg0: Self) -> str {{ \"a number\" }}");
+    println!(r#"    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<Seen, Error> {{ .Err(error__Error_custom___str("invalid type: byte array, expected a number")) }}"#);
+    println!(r#"    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<Seen, Error> {{ .Err(error__Error_custom___str("invalid type: byte array, expected a number")) }}"#);
     println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapDeserializer_size_hint(d).unwrap_or(0))}
     fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapRefDeserializer__de__size_hint(d).unwrap_or(0))}
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<Seen, Error> {if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a number" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a number" }, 0, 0)) }}
@@ -1793,6 +1795,8 @@ pub fn json_direct_generic_option_from() {
 }
 
 pub fn print_pixel_methods(pixel: &str, channel: &str) {
+    println!("    fn subpixel_bitxor(move a: {channel}, move b: {channel}) -> {channel} {{ a ^ b }}");
+    println!("    fn subpixel_into_u64(move a: {channel}) -> u64 {{ a.to_u64() }}");
     println!("    fn alpha(p: Self) -> {channel} {{");
     println!("        if BaTrait_traits_Pixel.HAS_ALPHA<{pixel}>() {{");
     println!("            let data = BaTrait_traits_Pixel.channels(p)");
@@ -1812,6 +1816,7 @@ pub fn image() {
     println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample[0] = f(p.sample[0], b.sample[0]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.sample[0] = f(p.sample[0], b.sample[0]); out }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
     println!("    fn channels(p: Self) -> [u8] {{ p.sample[..] }}");

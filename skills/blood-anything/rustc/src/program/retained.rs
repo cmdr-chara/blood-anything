@@ -88,7 +88,7 @@ impl<'tcx> Shape<'tcx> {
         let ty::Adt(record, params) = *output.kind() else {
             return None;
         };
-        if !crate::types::shared_slice(data)
+        if !(crate::types::shared_slice(data) || crate::types::shared_str(data))
             || !record.did().is_local()
             || !record.is_struct()
             || record.has_dtor(tcx)
@@ -166,4 +166,40 @@ impl<'tcx> Shape<'tcx> {
             accessors,
         })
     }
+}
+
+// Logical borrowed string fields must be explicitly qualified in Blood.
+// Keep the owned representation for ordinary snapshots of the Rust type.
+pub(super) fn text_record<'tcx>(
+    types: &Types<'tcx>,
+    result: Ty<'tcx>,
+) -> Result<Option<(DefId, String)>, String> {
+    let Some(payload) = types.option_payload(result) else {
+        return Ok(None);
+    };
+    let ty::Adt(record, args) = *payload.kind() else {
+        return Ok(None);
+    };
+    if !record.is_struct() || !record.all_fields().any(|f| {
+        crate::types::shared_str(f.ty(types.tcx, args).skip_normalization())
+    }) {
+        return Ok(None);
+    }
+    if args.iter().any(|arg| arg.as_region().is_none()) {
+        return Err("generic text record".into());
+    }
+    let name = format!("BaBorrowed_{}", types.blood(payload)?);
+    let mut fields = Vec::new();
+    for field in record.all_fields() {
+        let ty = field.ty(types.tcx, args).skip_normalization();
+        let value = if crate::types::shared_str(ty) {
+            "view str".into()
+        } else {
+            types.blood(ty)?
+        };
+        fields.push(format!("{}: {value}", ident(field.name)));
+    }
+    let declaration = format!("pub struct {name} {{ {} }}", fields.join(", "));
+    types.witness_declarations.borrow_mut().insert(name.clone(), declaration);
+    Ok(Some((record.did(), name)))
 }

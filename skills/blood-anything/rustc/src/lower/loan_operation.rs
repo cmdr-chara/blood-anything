@@ -9,6 +9,9 @@ pub struct VisitorOperation {
     pub site: hir::HirId,
     // Shared operations already have a declaration on the generic callee.
     pub name: Option<String>,
+    pub initial_flag: Option<bool>,
+    // An associated function without a receiver only borrows its input.
+    pub detached: bool,
     pub receiver: String,
     pub bound: String,
 }
@@ -91,6 +94,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.visitor_operations.push(VisitorOperation {
             site: borrow.hir_id,
             name: None,
+            initial_flag: None,
+            detached: false,
             receiver,
             bound,
         });
@@ -122,7 +127,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         loan: &'tcx Expr<'tcx>,
         target: Ty<'tcx>,
-    ) -> Option<&'tcx Expr<'tcx>> {
+    ) -> Option<(&'tcx Expr<'tcx>, Option<bool>)> {
         let E::Call(fun, [arg]) = loan.kind else {
             return None;
         };
@@ -146,36 +151,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let local = id.as_local()?;
         let body = tcx.hir_maybe_body_owned_by(local)?;
-        let [param] = body.params else { return None };
-        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = param.pat.kind else {
-            return None;
-        };
-        let E::Block(block, _) = body.value.kind else {
-            return None;
-        };
-        if !block.stmts.is_empty() {
-            return None;
-        }
-        let value = block.expr?;
-        let E::Struct(_, [field], hir::StructTailExpr::None) = value.kind else {
-            return None;
-        };
-        let E::Path(ref path) = field.expr.kind else {
-            return None;
-        };
-        let check = tcx.typeck(local);
-        if check.qpath_res(path, field.expr.hir_id) != Res::Local(key)
-            || check.expr_adjustments(field.expr).iter().any(|a| {
-                !matches!(
-                    a.kind,
-                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
-                )
-            })
-            || check.expr_ty(value).ty_adt_def()? != self.check.expr_ty(loan).ty_adt_def()?
-        {
-            return None;
-        }
-        Some(arg)
+        let flag = crate::program::loan_initializer(&self.program.types, body, self.check.expr_ty(loan))?;
+        Some((arg, flag.map(|(_, _, value)| value)))
     }
 
     // An explicit reborrow of a mutable field of an exclusive parameter
@@ -212,6 +189,98 @@ impl<'tcx> Lower<'_, 'tcx> {
         let slot = self.parameter_index(base)?;
         let param = &self.program.functions[&self.key].params[slot].0;
         Some((slot, format!("{param}.{}", ident(name))))
+    }
+
+    // T::deserialize(&mut de) selects its implementation from T alone. The
+    // loan and the result are fixed at the call, so they are parameters of
+    // a separate trait, as for a visitor.
+    pub(super) fn detached_operation(
+        &mut self,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<String> {
+        let [loan] = *args else { return None };
+        let tcx = self.tcx;
+        let E::Call(fun, _) = call.kind else { return None };
+        let ty::FnDef(_, site) = *self.check.expr_ty(fun).kind() else { return None };
+        let site = site.skip_binder();
+        let ty::Param(param) = *site.types().next()?.kind() else { return None };
+        let owner = tcx.trait_of_assoc(method)?;
+        let [input] = tcx.generics_of(method).own_params.as_slice() else { return None };
+        let signature = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        let function = &self.program.functions[&self.key];
+        if self.key.args.is_some()
+            || signature.safety().is_unsafe()
+            || signature.c_variadic()
+            || !matches!(signature.inputs(), [data]
+                if matches!(data.kind(), ty::Param(p) if p.index == input.index))
+            || !function.traits.contains(&(owner, param.index))
+        {
+            return None;
+        }
+        let actual = site.get(input.index as usize)?.as_type()?;
+        let ty::Ref(_, target, hir::Mutability::Mut) = *actual.kind() else { return None };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = loan.kind else { return None };
+        let types = &self.program.types;
+        let data = target.ty_adt_def()?;
+        // The loan starts at a local or at a field of an exclusive
+        // parameter: no user deref and no computed index is evaluated.
+        let stable = match place.kind {
+            E::Path(_) => self.expr_local(place).is_some(),
+            E::Field(base, _) => self.parameter_index(base).is_some_and(|slot| {
+                function.effects.mutable.contains(&slot)
+                    && !types.is_partial_view(self.check.expr_ty(base).peel_refs())
+            }) && self.check.expr_adjustments(base).iter()
+                .all(|a| matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin))),
+            _ => false,
+        };
+        if !stable
+            || self.check.expr_ty(place) != target
+            || !self.check.expr_adjustments(place).is_empty()
+            || !builtin_reborrow(self.check.expr_adjustments(loan))
+            || !data.did().is_local()
+            || data.has_dtor(tcx)
+            || types.is_partial_view(target)
+        {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let result = tcx.try_normalize_erasing_regions(
+            env,
+            ty::Unnormalized::new_wip(self.check.expr_ty(call)),
+        ).ok()?;
+        let (value, error) = result_parts(tcx, result)?;
+        if !matches!(value.kind(), ty::Param(p) if p.index == param.index)
+            || error.has_non_region_param()
+            || types.borrowed(error)
+        {
+            return None;
+        }
+        let receiver = type_param_name(param.name, param.index);
+        let name = format!("BaLoan_{}_{}", function.name, tcx.item_name(method));
+        let operation = VisitorOperation {
+            site: call.hir_id,
+            initial_flag: None,
+            detached: true,
+            bound: format!(
+                "{name}<{}, std.Result<{receiver}, {}>>",
+                types.signature_type(target).ok()?,
+                types.signature_type(error).ok()?
+            ),
+            receiver,
+            name: Some(name.clone()),
+        };
+        if self.unique_local(name.clone()) != name
+            || self.visitor_operations.iter().any(|op| op.name == operation.name && *op != operation)
+        {
+            return None;
+        }
+        let receiver_name = operation.receiver.clone();
+        let place = self.expr(place).ok()?;
+        self.visitor_operations.push(operation);
+        let invoke = format!("{name}.invoke<{receiver_name}>(mut {place})");
+        Some(invoke)
     }
 
     pub(super) fn visitor_operation(
@@ -255,6 +324,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
         // Forward a parameter or its checked exclusive projection.
         let actual = site.get(input.index as usize)?.as_type()?;
+        let mut initial_flag = None;
         let (place, target) = match *actual.kind() {
             ty::Ref(_, inner, hir::Mutability::Mut) => {
                 let base = if let E::Field(base, _) = loan.kind {
@@ -269,10 +339,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 (base, inner)
             }
+            ty::Adt(def, args) if let Some(field) = self.program.types.exclusive_loan(actual) => {
+                let field = def.all_fields().find(|f| f.name == field)?;
+                let ty = tcx.type_of(field.did).instantiate(tcx, args).skip_normalization();
+                let ty::Ref(_, target, hir::Mutability::Mut) = *ty.kind() else {
+                    return None;
+                };
+                let (arg, flag) = self.constructed_loan(loan, target)?;
+                initial_flag = Some(flag?);
+                (arg, target)
+            }
             _ => {
                 let target = crate::types::loan_wrapper_inner(tcx, actual)?;
                 let place = if matches!(loan.kind, E::Call(..)) {
-                    self.constructed_loan(loan, target)?
+                    self.constructed_loan(loan, target)?.0
                 } else if let E::Struct(_, [field], hir::StructTailExpr::None) = loan.kind {
                     if !matches!(
                         field.expr.kind,
@@ -353,6 +433,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let operation = VisitorOperation {
             site: call.hir_id,
+            initial_flag,
+            detached: false,
             receiver: type_param_name(param.name, param.index),
             bound: format!(
                 "{name}<{}, std.Result<{}, {}>>",
@@ -371,8 +453,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         self.visitor_operations.push(operation);
+        let flag = initial_flag.map(|value| format!(", {value}")).unwrap_or_default();
         let invoke = format!(
-            "{name}.invoke(move {}, mut {})",
+            "{name}.invoke(move {}, mut {}{flag})",
             function.params[visitor].0, input_place
         );
         if capture {

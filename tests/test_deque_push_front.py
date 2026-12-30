@@ -72,6 +72,8 @@ fn vec_cmp(arg0: Vec<u64>, arg1: Vec<u64>) -> Ext_std__cmp__Ordering {
 }
 
 impl BaTrait_std_iter_Iterator<Vec<u64>> for VecWheel {
+    fn all_G(mut arg0: Self, arg1: (move Vec<u64>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
     fn item_clone(arg0: Vec<u64>) -> Vec<u64> { arg0.clone() }
     fn item_eq(a: Vec<u64>, b: Vec<u64>) -> bool { a == b }

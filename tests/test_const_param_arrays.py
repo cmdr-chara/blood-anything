@@ -729,6 +729,8 @@ impl BaTrait_std_clone_Clone for Tick {
 }
 struct Ticks { index: u64, end: u64 }
 impl BaTrait_std_iter_Iterator<Tick> for Ticks {
+    fn all_G(mut arg0: Self, arg1: (move Tick) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_clone(x: Tick) -> Tick { BaTrait_std_clone_Clone.clone_op(x) }
     fn item_cmp(a: Tick, b: Tick) -> Ext_std__cmp__Ordering {
         if a.value < b.value { .Less } else if a.value == b.value { .Equal } else { .Greater }

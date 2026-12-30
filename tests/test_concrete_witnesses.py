@@ -27,7 +27,7 @@ class ConcreteWitnesses(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "input.rs"
-            source.write_text(r'''
+            source.write_text(r'''#![feature(try_trait_v2)]
 pub struct Cursor(usize);
 impl Iterator for Cursor {
     type Item = u64;
@@ -38,6 +38,14 @@ pub fn measure<I: Iterator>(x: &I) -> (usize, Option<usize>) { x.size_hint() }
 pub fn consume<I: Iterator>(x: I) -> usize { x.count() }
 pub fn direct(x: &Cursor) -> (usize, Option<usize>) { measure(x) }
 pub fn indirect(x: &Cursor) -> (usize, Option<usize>) { direct(x) }
+pub struct Odd(usize);
+impl Iterator for Odd {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn try_fold<B, F, R>(&mut self, init: B, _: F) -> R
+    where F: FnMut(B, u64) -> R, R: std::ops::Try<Output = B> { R::from_output(init) }
+}
+pub fn odd(x: &Odd) -> (usize, Option<usize>) { measure(x) }
 ''')
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
@@ -45,8 +53,21 @@ pub fn indirect(x: &Cursor) -> (usize, Option<usize>) { direct(x) }
             todos = {item["name"]: item["todo"] for item in report["functions"]}
             self.assertIsNone(todos["measure"])
             self.assertIsNone(todos["consume"])
-            self.assertEqual(todos["direct"], "concrete trait witness")
-            self.assertEqual(todos["indirect"], "blocked by direct")
+            self.assertIsNone(todos["direct"])
+            self.assertIsNone(todos["indirect"])
+            self.assertEqual(todos["odd"], "concrete trait witness")
+            (port / "witness_test.blood").write_text('''namespace baport
+test "synthesized rows keep the overridden hint" {
+    let (low, high) = indirect(Cursor { field0: 4 })
+    assert low == 0
+    assert high == Option<u64>.Some(4)
+    assert consume<u64, Cursor>(move Cursor { field0: 4 }) == 0
+}
+''')
+            native = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", root / "native"], cwd=port, text=True,
+            )
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", native)
             checked = subprocess.check_output(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
                 cwd=port, text=True,

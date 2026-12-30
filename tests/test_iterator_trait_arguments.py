@@ -856,12 +856,15 @@ pub fn nested(c: &mut Cursor) -> Option<i32> {
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(
-                [f["name"] for f in report["functions"] if f["todo"]], ["nested"]
-            )
+            self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], [])
             oracle = root / "oracle.rs"
             oracle.write_text(source_text + r"""
 fn main() {
+    for n in [3, 1, 0] {
+        let mut c = Cursor { n };
+        let value = nested(&mut c);
+        println!("nested {} {} {}", n, value.unwrap_or(-1), c.n);
+    }
     for skip in [0, 1, 2, 3, 5] {
         let mut c = Cursor { n: 3 };
         let value = run(&mut c, skip, &Scaler { n: 0 });
@@ -874,12 +877,23 @@ fn main() {
                 check=True,
             )
             rows = subprocess.check_output([root / "oracle"], text=True).splitlines()
+            nested, rows = rows[:3], rows[3:]
             with (port / "port.blood").open("a") as out:
                 out.write(r"""
 impl BaTrait_Convert<i32, i64> for Scaler {
     fn scale_T(move arg0: i32) -> i64 { Scaler_scale(arg0) }
 }
 """)
+                out.write('test "map after a loop break" {\n')
+                for row in nested:
+                    _, start, value, remaining = row.split()
+                    expected = ".None" if value == "-1" else f".Some({value})"
+                    out.write(f"""
+    let n{start} = Cursor {{ n: {start} }}
+    assert nested(mut n{start}) == Option<i32>{expected}
+    assert n{start}.n == {remaining}
+""")
+                out.write("}\n")
                 for label, function in [
                     ("generic", "advance<i32, Cursor, i64, Scaler>"),
                     ("specialized", "advance__Cursor_Scaler"),
@@ -896,7 +910,7 @@ impl BaTrait_Convert<i32, i64> for Scaler {
     assert c{skip}.n == {remaining}
 """)
                     out.write("}\n")
-            self.check_native(root, port, 3)
+            self.check_native(root, port, 4)
 
     def test_cached_item_is_taken_once_before_resuming_iteration(self):
         source_text = r"""

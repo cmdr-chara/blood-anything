@@ -205,5 +205,5 @@ pub fn root() -> u64 {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["convert"]["todo"])
-            self.assertEqual(items["Out_from"]["todo"], "unsupported item D")
-            self.assertEqual(items["root"]["todo"], "unsupported item D")
+            self.assertEqual(items["Out_from"]["todo"], "unregistered observable drop")
+            self.assertEqual(items["root"]["todo"], "observable drop inside a generic call")

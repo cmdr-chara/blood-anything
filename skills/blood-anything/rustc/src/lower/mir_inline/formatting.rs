@@ -2,6 +2,22 @@ use super::*;
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
+    pub(super) fn is_fmt_result_ty(&self, ty: Ty<'tcx>) -> bool {
+        let Some((ok, error)) = crate::types::result_parts(self.tcx(), ty) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(error.kind(), ty::Adt(def, _)
+                if matches!(self.tcx().def_path_str(def.did()).as_str(),
+                    "core::fmt::Error" | "std::fmt::Error"))
+    }
+
+    pub(super) fn empty_piecewise_write(&mut self) -> String {
+        let pieces = self.lower.unique_local("baFmtEmptyPieces".into());
+        format!("{{ let {pieces}: Vec<str> = []; ((\"\").clone(), {pieces}) }}")
+    }
+
+
     // Structural form of an infallible formatting-protocol method, whether it
     // is the trait declaration or the concrete implementation selected by
     // dispatch. Region parameters are erased here; only the value ABI matters.
@@ -379,8 +395,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
         receiver: &MirValue<'tcx>,
     ) -> Result<String, String> {
+        self.eval_write_fmt_mode(id, args, receiver, false)
+    }
+
+    pub(super) fn eval_write_fmt_pieces(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        receiver: &MirValue<'tcx>,
+    ) -> Result<String, String> {
+        self.eval_write_fmt_mode(id, args, receiver, true)
+    }
+
+    fn eval_write_fmt_mode(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        receiver: &MirValue<'tcx>,
+        piecewise: bool,
+    ) -> Result<String, String> {
         let tcx = self.tcx();
-        if id.is_local() {
+        if id.is_local() && !piecewise {
             let key = Key::original(id);
             if let Some(function) = self.lower.program.functions.get(&key)
                 && function.display_fmt
@@ -419,6 +454,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: true,
+            fmt_piecewise: piecewise,
             mutable_view_declarations: Vec::new(),
         };
         let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
@@ -454,7 +490,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let mut gas = 80;
         let mut path = HashSet::new();
         let result = inline.eval_block(mir::BasicBlock::ZERO, env, &mut gas, &mut path)?;
-        if !matches!(result.shape, MirShape::FormattedText) || !result.ty.peel_refs().is_str() {
+        if piecewise {
+            if !matches!(result.shape, MirShape::FormattedTextPieces) {
+                return Err("fmt piecewise write value".into());
+            }
+        } else if !matches!(result.shape, MirShape::FormattedText) || !result.ty.peel_refs().is_str() {
             return Err("fmt write value type".into());
         }
         Ok(result.text)
@@ -465,9 +505,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if !ty.is_adt() || ty.has_non_region_param() || ty.has_escaping_bound_vars() {
             return Err("fmt unproven receiver".into());
         }
+        if ty.ty_adt_def().is_some_and(|def| crate::types::is_io_error(self.tcx(), def.did())) {
+            return Ok(format!("(({}).message).clone()", value.text));
+        }
         let display = self.tcx().get_diagnostic_item(sym::Display).ok_or("Display")?;
         let instance = self.resolve_fmt_instance(display, ty)?;
         self.eval_single_write_fmt(instance, value)
+    }
+
+    pub(super) fn piecewise_single_write(&mut self, text: &str) -> String {
+        let piece = self.lower.unique_local("baFmtWritePiece".into());
+        format!(
+            "{{ let {piece}: str = ({text}).clone(); (({piece}).clone(), [{piece}]) }}"
+        )
+    }
+
+    pub(super) fn piecewise_arguments_write(&mut self, arguments: &str, pieces: &str) -> String {
+        format!("((({arguments}).text).clone(), {pieces})")
+    }
+
+    pub(super) fn adt_display_pieces(&mut self, value: &MirValue<'tcx>) -> Code {
+        let ty = value.ty.peel_refs();
+        if !ty.is_adt() || ty.has_non_region_param() || ty.has_escaping_bound_vars() {
+            return Err("fmt pieces unproven receiver".into());
+        }
+        let display = self.tcx().get_diagnostic_item(sym::Display).ok_or("Display")?;
+        let instance = self.resolve_fmt_instance(display, ty)?;
+        self.eval_write_fmt_pieces(instance.def_id(), instance.args, value)
     }
 
     pub(super) fn display_protocol(&self, object: Ty<'tcx>) -> Result<DefId, String> {
@@ -549,6 +613,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             lines.push(format!("{buf}.push({})", value.text));
             return Ok(());
         }
+        // Cow<str> displays the text held by either variant.
+        if crate::types::cow_str(self.tcx(), ty) {
+            lines.push(format!("{buf}.push(baCowStrRead({}))", value.text));
+            return Ok(());
+        }
         if ty.is_bool() {
             lines.push(format!(
                 "if {} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}",
@@ -582,7 +651,114 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 ));
                 Ok(())
             }
+            // A nested dependency value prints through its own Display body.
+            ty::Adt(def, _) if !matches!(
+                self.tcx().crate_name(def.did().krate).as_str(), "core" | "alloc" | "std"
+            ) => {
+                let text = self.adt_display_text(value)?;
+                lines.push(format!("{buf}.push({text})"));
+                Ok(())
+            }
             _ => Err(format!("mir fmt argument type {ty}")),
+        }
+    }
+
+    fn mir_fmt_piece_line(buf: &str, pieces: &str, value: &str, lines: &mut Vec<String>) {
+        lines.push(format!("{buf}.push({value})"));
+        lines.push(format!("{pieces}.push(({value}).clone())"));
+    }
+
+    // Piecewise variant of mir_fmt_push. The text rendering is duplicated in
+    // a parallel vector whose elements are exactly the write_str calls made
+    // by the supported Display implementation. Nested custom implementations
+    // are interpreted recursively; anything whose write boundaries are not
+    // proven remains an error rather than being concatenated.
+    fn mir_fmt_push_piecewise(
+        &mut self,
+        buf: &str,
+        pieces: &str,
+        value: &MirValue<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let ty = value.ty.peel_refs();
+        if self.lower.program.types.format_arguments(ty) {
+            let MirShape::FormatArgumentsTextPieces(nested_pieces) = &value.shape else {
+                return Err("fmt nested arguments pieces".into());
+            };
+            lines.push(format!("{buf}.push((({}).text).clone())", value.text));
+            let nested = self.lower.unique_local("baFmtNestedPieces".into());
+            let item = self.lower.unique_local("baFmtNestedPiece".into());
+            lines.push(format!("let {nested}: Vec<str> = {nested_pieces}"));
+            lines.push(format!("for {item} in move {nested} {{ {pieces}.push({item}) }}"));
+            return Ok(());
+        }
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _)
+                if self.tcx().is_lang_item(def.did(), LangItem::String))
+        {
+            Self::mir_fmt_piece_line(buf, pieces, &value.text, lines);
+            return Ok(());
+        }
+        if crate::types::cow_str(self.tcx(), ty) {
+            Self::mir_fmt_piece_line(buf, pieces, &format!("baCowStrRead({})", value.text), lines);
+            return Ok(());
+        }
+        if ty.is_bool() {
+            lines.push(format!(
+                "if {} {{ {buf}.push(\"true\")\n{pieces}.push((\"true\").clone()) }} else {{ {buf}.push(\"false\")\n{pieces}.push((\"false\").clone()) }}",
+                value.text
+            ));
+            return Ok(());
+        }
+        match ty.kind() {
+            ty::Uint(kind) if !matches!(kind, ty::UintTy::U128) => {
+                let conv = if matches!(kind, ty::UintTy::U64 | ty::UintTy::Usize) {
+                    value.text.clone()
+                } else {
+                    format!("({}).to_u64()", value.text)
+                };
+                let piece = self.lower.unique_local("baFmtScalarPiece".into());
+                lines.push(format!("let {piece} = \"\".clone()"));
+                lines.push(format!("std.text.push_u64(mut {piece}, {conv})"));
+                Self::mir_fmt_piece_line(buf, pieces, &piece, lines);
+                Ok(())
+            }
+            ty::Int(kind) if !matches!(kind, ty::IntTy::I128) => {
+                let conv = if matches!(kind, ty::IntTy::I64 | ty::IntTy::Isize) {
+                    value.text.clone()
+                } else {
+                    format!("({}).to_i64()", value.text)
+                };
+                let piece = self.lower.unique_local("baFmtScalarPiece".into());
+                lines.push(format!("let {piece} = \"\".clone()"));
+                lines.push(format!(
+                    "if {conv} < 0i64 {{ {buf}.push(\"-\")\n{pieces}.push((\"-\").clone())\nstd.text.push_u64(mut {piece}, ({conv}).unsigned_abs()) }} else {{ std.text.push_i64(mut {piece}, {conv}) }}"
+                ));
+                Self::mir_fmt_piece_line(buf, pieces, &piece, lines);
+                Ok(())
+            }
+            ty::Char => {
+                let piece = self.lower.unique_local("baFmtScalarPiece".into());
+                lines.push(format!("let {piece} = \"\".clone()"));
+                lines.push(format!(
+                    "std.text.push_char(mut {piece}, std.text.Char({}))",
+                    value.text
+                ));
+                Self::mir_fmt_piece_line(buf, pieces, &piece, lines);
+                Ok(())
+            }
+            ty::Adt(def, _) if !matches!(
+                self.tcx().crate_name(def.did().krate).as_str(), "core" | "alloc" | "std"
+            ) => {
+                let evaluated = self.adt_display_pieces(value)?;
+                let nested = self.lower.unique_local("baFmtCustomPieces".into());
+                let item = self.lower.unique_local("baFmtCustomPiece".into());
+                lines.push(format!("let {nested} = {evaluated}"));
+                lines.push(format!("{buf}.push({nested}.0)"));
+                lines.push(format!("for {item} in move {nested}.1 {{ {pieces}.push({item}) }}"));
+                Ok(())
+            }
+            _ => Err(format!("mir fmt piece argument type {ty}")),
         }
     }
 
@@ -619,6 +795,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if matches!(ty.kind(), ty::Float(_)) {
             return Err("mir fmt debug float".into());
         }
+        // Debug and Display of an aggregate are unrelated implementations.
+        if ty.is_adt() {
+            return Err(format!("mir fmt debug type {ty}"));
+        }
         self.mir_fmt_push(buf, value, lines)
     }
 
@@ -648,27 +828,53 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .collect::<String>()
         });
         let buf = self.lower.unique_local(format!("baMirFmt{suffix}"));
+        let piece_buf = self.lower.unique_local(format!("baMirFmtPieceText{suffix}"));
+        let piece_vec = self.lower.unique_local(format!("baMirFmtPieces{suffix}"));
         let mut lines = vec![format!("let {buf} = \"\".clone()")];
-        for token in tokens {
+        let mut piece_lines = vec![
+            format!("let {piece_buf} = \"\".clone()"),
+            format!("let {piece_vec}: Vec<str> = []"),
+        ];
+        let literal_only = tokens.iter().all(|token| matches!(token, FmtToken::Lit(_)));
+        for token in &tokens {
             match token {
                 FmtToken::Lit(piece) => {
                     if !piece.is_empty() {
-                        lines.push(format!("{buf}.push(\"{}\")", Lower::fmt_escape(&piece)));
+                        lines.push(format!("{buf}.push(\"{}\")", Lower::fmt_escape(piece)));
+                        if self.fmt_piecewise && !literal_only {
+                            Self::mir_fmt_piece_line(
+                                &piece_buf,
+                                &piece_vec,
+                                &format!("\"{}\"", Lower::fmt_escape(piece)),
+                                &mut piece_lines,
+                            );
+                        }
                     }
                 }
                 FmtToken::Hole { position, spec } => {
                     if spec.is_some() {
                         return Err("mir fmt spec".into());
                     }
-                    let Some(argument) = constructors.get(position as usize) else {
+                    let Some(argument) = constructors.get(*position as usize) else {
                         return Err("mir fmt hole position".into());
                     };
                     match &argument.shape {
                         MirShape::FormatArgument(value) => {
                             self.mir_fmt_push(&buf, value, &mut lines)?;
+                            if self.fmt_piecewise {
+                                self.mir_fmt_push_piecewise(
+                                    &piece_buf,
+                                    &piece_vec,
+                                    value,
+                                    &mut piece_lines,
+                                )?;
+                            }
                         }
                         MirShape::FormatArgumentDebug(value) => {
                             self.mir_fmt_debug_push(&buf, value, &mut lines)?;
+                            if self.fmt_piecewise {
+                                return Err("mir fmt debug pieces".into());
+                            }
                         }
                         _ => return Err("mir fmt non-display argument".into()),
                     }
@@ -678,13 +884,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.lower.program.types.fmt_arguments_used.set(true);
         lines.push(buf);
         let rendered = block(&lines);
+        if self.fmt_piecewise && literal_only {
+            let text = tokens
+                .iter()
+                .map(|token| match token {
+                    FmtToken::Lit(piece) => piece.as_str(),
+                    FmtToken::Hole { .. } => unreachable!(),
+                })
+                .collect::<String>();
+            Self::mir_fmt_piece_line(
+                &piece_buf,
+                &piece_vec,
+                &format!("\"{}\"", Lower::fmt_escape(&text)),
+                &mut piece_lines,
+            );
+        }
+        piece_lines.push(piece_vec);
+        let pieces_rendered = block(&piece_lines);
         let literal = literal
             .map(|text| format!("Option<str>.Some(\"{}\")", Lower::fmt_escape(&text)))
             .unwrap_or_else(|| "Option<str>.None".into());
         Ok(MirValue {
             text: format!("BaFmtArguments {{ text: {rendered}, literal: {literal} }}"),
             ty: self.local_ty(mir::Local::from_usize(suffix)),
-            shape: MirShape::FormatArgumentsText,
+            shape: if self.fmt_piecewise {
+                MirShape::FormatArgumentsTextPieces(pieces_rendered)
+            } else {
+                MirShape::FormatArgumentsText
+            },
         })
     }
 }

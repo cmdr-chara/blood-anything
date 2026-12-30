@@ -135,7 +135,7 @@ class VecRowFlatMap(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["flatten_filter"]["todo"], "flat_map source")
             self.assertEqual(items["flatten_cell"]["todo"], "owned Vec iteration element")
-            self.assertEqual(items["flatten_drop"]["todo"], "unsupported item DropPayload")
+            self.assertEqual(items["flatten_drop"]["todo"], "owned Vec iteration element")
             self.assertEqual(items["flatten_shared"]["todo"], "flat_map source")
             self.assertEqual(items["flatten_capture"]["todo"], "flat_map source")
 

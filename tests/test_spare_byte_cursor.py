@@ -70,9 +70,10 @@ WITNESS = """
 namespace baport
 struct Input { bytes: Vec<u8>, index: u64 }
 impl BaTrait_read_Read for Input {
+    fn should_early_return_if_failed() -> bool { false }
     fn parse_str_raw(mut r: Input, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn position(r: Input) -> Position {
-        read__SliceRead__a__position(SliceRead { slice: r.bytes, index: r.index })
+        read__SliceRead__a__position(SliceRead { baFull_slice: r.bytes, baLen_slice: r.bytes.len(), index: r.index })
     }
     fn peek_position(r: Input) -> Position { assert false }
     fn byte_offset(r: Input) -> u64 { r.index }
@@ -88,7 +89,7 @@ impl BaTrait_read_Read for Input {
         .Ok(.Some(r.bytes[r.index]))
     }
     fn decode_hex_escape(mut r: Input) -> std.Result<u16, Error> {
-        let s = SliceRead { slice: r.bytes, index: r.index }
+        let s = SliceRead { baFull_slice: r.bytes, baLen_slice: r.bytes.len(), index: r.index }
         let result = try read__SliceRead__a__decode_hex_escape(mut s)
         r.index = s.index
         match result { .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }
@@ -246,7 +247,7 @@ test "code point {point}" {{
                     ("caller", f"decode(mut r, {str(unicode).lower()}, {args})"),
                 ):
                     reader = ("Input { bytes: bytes.to_vec(), index: 1 }" if path == "generic"
-                              else "SliceRead { slice: bytes, index: 1 }")
+                              else "SliceRead { baFull_slice: bytes, baLen_slice: bytes.len(), index: 1 }")
                     tests.append(f"""
 test "{path} escape {i}" {{
     let bytes: [u8] = {[10, *data]}

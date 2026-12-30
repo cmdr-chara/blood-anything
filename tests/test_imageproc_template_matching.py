@@ -283,7 +283,7 @@ class ImageprocFindExtremes(unittest.TestCase):
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["find_extremes"]["todo"], items["find_extremes"]["todo"])
             generated = (port / "port.blood").read_text()
-            self.assertIn("pub fn find_extremes<T: Copy + BaTrait_std_cmp_PartialOrd>", generated)
+            self.assertIn("pub fn find_extremes<T: Copy + BaTrait_std_cmp_PartialOrd + std.Storable>", generated)
             conversion = generated.index("let baTransparent: [T]", generated.index("pub fn find_extremes"))
             copyout = generated.index("baTransparent[0]", conversion)
             self.assertLess(conversion, copyout)

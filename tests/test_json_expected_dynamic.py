@@ -265,10 +265,7 @@ class JsonExpectedDynamic(unittest.TestCase):
                 "value__de__VariantRefDeserializer__de__unit_variant",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
-            self.assertEqual(
-                functions["de__VariantAccess__a__R__unit_variant"]["todo"],
-                "call to serde::de::impls::<impl serde::Deserialize<'de> for ()>::deserialize",
-            )
+            self.assertIsNone(functions["de__VariantAccess__a__R__unit_variant"]["todo"])
             instances = {f["name"]: f for f in report["instances"]}
             for name in [
                 "__de_value__Value_deserialize_bool__value__de__BaProbeBoolVisitor",

@@ -264,16 +264,175 @@ enum Dispatch {
 struct Uses<'a, 'tcx> {
     types: &'a Types<'tcx>,
     check: &'tcx TypeckResults<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
     binding: hir::HirId,
     env: ty::TypingEnv<'tcx>,
     method: Option<(Option<rustc_span::Symbol>, DefId, String)>,
     sites: Vec<hir::HirId>,
+    aliases: HashSet<hir::HirId>,
     transform: Option<GetterTransform<'tcx>>,
     dispatch: Dispatch,
     invalid: bool,
 }
 
 impl<'tcx> Uses<'_, 'tcx> {
+    // `Read::bytes` consumes the mutable reference itself and stores it in
+    // a lazy iterator. When the syntactic chain is exactly the for-loop
+    // source `bytes().skip_while(..).take_while(..)`, the loop lowering
+    // reconstructs the three iterator state machines locally and drives the
+    // object through `read`. Any other chain remains unsupported because
+    // storing the exclusive object inside an opaque iterator value would
+    // escape the borrow discipline.
+    fn separated_ascii_bytes_chain(&self, base: &'tcx hir::Expr<'tcx>) -> Option<hir::HirId> {
+        let tcx = self.types.tcx;
+        let hir::Node::Expr(bytes) = tcx.parent_hir_node(base.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, receiver, [], _) = bytes.kind else {
+            return None;
+        };
+        if receiver.hir_id != base.hir_id {
+            return None;
+        }
+        let object = match *self.check.expr_ty(base).kind() {
+            ty::Ref(_, object, hir::Mutability::Mut) => object,
+            _ => return None,
+        };
+        let principal = crate::types::dynamic(object)?;
+        let method = self.check.type_dependent_def_id(bytes.hir_id)?;
+        if tcx.trait_of_assoc(method) != Some(principal)
+            || tcx.item_name(method).as_str() != "bytes"
+        {
+            return None;
+        }
+        let hir::Node::Expr(skip) = tcx.parent_hir_node(bytes.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, skip_receiver, [_], _) = skip.kind else {
+            return None;
+        };
+        let skip_method = self.check.type_dependent_def_id(skip.hir_id)?;
+        if skip_receiver.hir_id != bytes.hir_id
+            || tcx.trait_of_assoc(skip_method)
+                .is_none_or(|owner| !tcx.is_lang_item(owner, crate::LangItem::Iterator))
+            || tcx.item_name(skip_method).as_str() != "skip_while"
+        {
+            return None;
+        }
+        let hir::Node::Expr(take) = tcx.parent_hir_node(skip.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, take_receiver, [_], _) = take.kind else {
+            return None;
+        };
+        let take_method = self.check.type_dependent_def_id(take.hir_id)?;
+        if take_receiver.hir_id != skip.hir_id
+            || tcx.trait_of_assoc(take_method)
+                .is_none_or(|owner| !tcx.is_lang_item(owner, crate::LangItem::Iterator))
+            || tcx.item_name(take_method).as_str() != "take_while"
+        {
+            return None;
+        }
+        let hir::Node::Expr(into_iter) = tcx.parent_hir_node(take.hir_id) else {
+            return None;
+        };
+        let E::Call(fun, [source]) = into_iter.kind else {
+            return None;
+        };
+        if source.hir_id != take.hir_id {
+            return None;
+        }
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(_, into_id) = self.check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        tcx.is_lang_item(into_id, crate::LangItem::IntoIterIntoIter)
+            .then_some(into_iter.hir_id)
+    }
+
+    // The same transparent-wrapper proof used for a stored
+    // `let mut bytes = reader.bytes()`: Bytes owns only the mutable reader
+    // borrow and has no independent state. It is erasable when every use of
+    // that local is exactly the standard Iterator::next receiver.
+    fn stored_bytes_chain(&self, base: &'tcx hir::Expr<'tcx>) -> Option<Vec<hir::HirId>> {
+        let tcx = self.types.tcx;
+        let hir::Node::Expr(bytes) = tcx.parent_hir_node(base.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, receiver, [], _) = bytes.kind else {
+            return None;
+        };
+        if receiver.hir_id != base.hir_id {
+            return None;
+        }
+        let object = match *self.check.expr_ty(base).kind() {
+            ty::Ref(_, object, hir::Mutability::Mut) => object,
+            _ => return None,
+        };
+        let principal = crate::types::dynamic(object)?;
+        let method = self.check.type_dependent_def_id(bytes.hir_id)?;
+        if tcx.trait_of_assoc(method) != Some(principal)
+            || tcx.item_name(method).as_str() != "bytes"
+        {
+            return None;
+        }
+        let hir::Node::LetStmt(local) = tcx.parent_hir_node(bytes.hir_id) else {
+            return None;
+        };
+        if local.init.map(|init| init.hir_id) != Some(bytes.hir_id) || local.els.is_some() {
+            return None;
+        }
+        let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind else {
+            return None;
+        };
+        struct NextUses<'a, 'tcx> {
+            tcx: ty::TyCtxt<'tcx>,
+            check: &'tcx TypeckResults<'tcx>,
+            key: hir::HirId,
+            sites: Vec<hir::HirId>,
+            invalid: bool,
+            marker: std::marker::PhantomData<&'a ()>,
+        }
+        impl<'tcx> Visitor<'tcx> for NextUses<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+                if let E::Path(ref path) = expr.kind
+                    && self.check.qpath_res(path, expr.hir_id) == Res::Local(self.key)
+                {
+                    let mut valid = false;
+                    if let hir::Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id)
+                        && let E::MethodCall(_, receiver, [], _) = parent.kind
+                        && receiver.hir_id == expr.hir_id
+                        && let Some(method) = self.check.type_dependent_def_id(parent.hir_id)
+                        && self
+                            .tcx
+                            .trait_of_assoc(method)
+                            .is_some_and(|owner| self.tcx.is_lang_item(owner, crate::LangItem::Iterator))
+                        && self.tcx.item_name(method).as_str() == "next"
+                    {
+                        valid = true;
+                        self.sites.push(parent.hir_id);
+                    }
+                    if !valid {
+                        self.invalid = true;
+                    }
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut scan = NextUses {
+            tcx,
+            check: self.check,
+            key,
+            sites: Vec::new(),
+            invalid: false,
+            marker: std::marker::PhantomData,
+        };
+        scan.visit_expr(self.body.value);
+        (!scan.invalid && !scan.sites.is_empty()).then_some(scan.sites)
+    }
+
     fn scalar(&self, ty: Ty<'tcx>) -> Option<String> {
         if ty.is_bool() || ty.is_char() || (ty.is_numeric() && !wide_int(ty)) {
             self.types.blood(ty).ok()
@@ -287,7 +446,124 @@ impl<'tcx> Uses<'_, 'tcx> {
         let hir::Node::Expr(parent) = tcx.parent_hir_node(base.hir_id) else {
             return None;
         };
-        if self.dispatch == Dispatch::MutableWitness && !matches!(parent.kind, E::MethodCall(..)) {
+        if self.dispatch == Dispatch::MutableWitness
+            && let Some(site) = self.separated_ascii_bytes_chain(base)
+        {
+            self.sites.push(site);
+            return Some(());
+        }
+        if self.dispatch == Dispatch::MutableWitness
+            && let Some(sites) = self.stored_bytes_chain(base)
+        {
+            self.sites.extend(sites);
+            return Some(());
+        }
+        // A transparent one-field loan wrapper passes its stored object by
+        // value when the wrapper itself is the input. The field projection is
+        // the identity in Blood, so analyze the call exactly as if the object
+        // path had been passed directly. Whether that move is restorable is
+        // proven later at the owner binding; rejecting it here would hide the
+        // only possible witness use.
+        if self.dispatch == Dispatch::MutableWitness
+            && let E::Field(wrapper, _) = parent.kind
+            && wrapper.hir_id == base.hir_id
+            && crate::types::loan_wrapper_inner(tcx, self.check.expr_ty(wrapper)).is_some()
+            && let hir::Node::Expr(call) = tcx.parent_hir_node(parent.hir_id)
+            && let E::Call(fun, args) = call.kind
+            && let Some(position) = args.iter().position(|arg| arg.hir_id == parent.hir_id)
+            && let ty::FnDef(target, target_args) = *self.check.expr_ty(fun).kind()
+            && target.is_local()
+            && tcx.trait_of_assoc(target).is_none()
+            && let sig = tcx.instantiate_bound_regions_with_erased(
+                tcx.fn_sig(target)
+                    .instantiate(tcx, target_args.skip_binder())
+                    .skip_normalization(),
+            )
+            && let Some(expected) = sig.inputs().get(position)
+            && tcx.erase_and_anonymize_regions(*expected)
+                == tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(parent))
+            && crate::types::dynamic(*expected).is_some()
+            && object_reborrow(self.check.expr_adjustments(parent))
+        {
+            self.sites.push(call.hir_id);
+            return Some(());
+        }
+        let field_receiver = matches!(parent.kind, E::Field(..))
+            && matches!(tcx.parent_hir_node(parent.hir_id), hir::Node::Expr(call)
+                if matches!(call.kind, E::MethodCall(_, receiver, ..) if receiver.hir_id == parent.hir_id));
+        if self.dispatch == Dispatch::MutableWitness
+            && !matches!(parent.kind, E::MethodCall(..))
+            && !field_receiver
+        {
+            // A `&mut dyn Trait` value is already the witness representation
+            // used by a callee with the same erased parameter type. Forwarding
+            // it to a local associated function is therefore just a mutable
+            // generic argument, not a new object coercion. The callee's own
+            // proof determines which operations the witness must supply.
+            if let E::Call(fun, args) = parent.kind
+                && let Some(position) = args.iter().position(|arg| arg.hir_id == base.hir_id)
+                && let ty::FnDef(target, target_args) = *self.check.expr_ty(fun).kind()
+                && let Some(target) = (|| {
+                    if tcx.trait_of_assoc(target).is_none() {
+                        return Some(target);
+                    }
+                    // UFCS through a trait is still a static call here when
+                    // rustc resolves the concrete implementor. Use the impl
+                    // body as the callee; an unresolved/virtual projection is
+                    // not the same object boundary.
+                    let instance = ty::Instance::try_resolve(
+                        tcx,
+                        self.env,
+                        target,
+                        target_args.skip_binder(),
+                    ).ok()??;
+                    matches!(instance.def, ty::InstanceKind::Item(_)).then(|| instance.def_id())
+                })()
+                && target.is_local()
+                && tcx.trait_of_assoc(target).is_none()
+                && let sig = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(target)
+                        .instantiate(tcx, target_args.skip_binder())
+                        .skip_normalization(),
+                )
+                && let Some(expected) = sig.inputs().get(position)
+                && tcx.erase_and_anonymize_regions(*expected)
+                    == tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(base))
+                && crate::types::dynamic(*expected).is_some()
+                && object_reborrow(self.check.expr_adjustments(base))
+            {
+                self.sites.push(parent.hir_id);
+                return Some(());
+            }
+            return None;
+        }
+        if self.dispatch == Dispatch::MutableWitness
+            && let E::MethodCall(_, receiver, args, _) = parent.kind
+            && receiver.hir_id != base.hir_id
+            && let Some(position) = args.iter().position(|arg| arg.hir_id == base.hir_id)
+            && let Some(target) = self.check.type_dependent_def_id(parent.hir_id)
+            && target.is_local()
+            && tcx.trait_of_assoc(target).is_none()
+        {
+            // Passing a mutable object to a local method reborrows the same
+            // witness. This is the method-call form of the local free-function
+            // forwarding case above; the receiver's dispatch is independent of
+            // the object passed in its argument list.
+            let target_args = self.check.node_args(parent.hir_id);
+            let sig = tcx.instantiate_bound_regions_with_erased(
+                tcx.fn_sig(target)
+                    .instantiate(tcx, target_args)
+                    .skip_normalization(),
+            );
+            if let Some(expected) = sig.inputs().get(position + 1)
+                && tcx.erase_and_anonymize_regions(*expected)
+                    == tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(base))
+                && crate::types::dynamic(*expected).is_some()
+                && object_reborrow(self.check.expr_adjustments(base))
+            {
+                self.sites.push(parent.hir_id);
+                return Some(());
+            }
             return None;
         }
         if let E::Call(fun, args) = parent.kind {
@@ -367,6 +643,34 @@ impl<'tcx> Uses<'_, 'tcx> {
             return None;
         };
         let method = self.check.type_dependent_def_id(call.hir_id)?;
+        if (target == object || target == stored) && self.dispatch == Dispatch::MutableWitness {
+            // The verified byteorder-lite writer defaults are extension
+            // methods, not rows of std::io::Write, but their pinned bodies use
+            // the writer only through one write_all call. Accepting the site
+            // here only proves that the object witness may exist; body lowering
+            // still rejects overrides, custom endian types and unverified
+            // dependency sources.
+            if let Some(owner) = tcx.trait_of_assoc(method)
+                && !method.is_local()
+                && tcx.crate_name(method.krate).as_str() == "byteorder_lite"
+                && tcx.item_name(owner).as_str() == "WriteBytesExt"
+                && matches!(tcx.item_name(method).as_str(), "write_u8" | "write_u16")
+                && crate::lower::verified_definition(
+                    tcx,
+                    method,
+                    "BA_VERIFIED_BYTEORDER_LITE",
+                    "md5=fe0941ae95926f567f7cbb38d910d341",
+                    "sha256=09963cd6169270907475bb0fe8615718a1287aa3a8c0b653a77ba5b4acae0281",
+                )
+            {
+                let substitutions = self.check.node_args(call.hir_id);
+                let instance = ty::Instance::try_resolve(tcx, self.env, method, substitutions).ok()??;
+                if instance.def_id() == method {
+                    self.sites.push(call.hir_id);
+                    return Some(());
+                }
+            }
+        }
         if target != object || tcx.trait_of_assoc(method) != Some(principal) {
             return None;
         }
@@ -545,21 +849,78 @@ impl<'tcx> Uses<'_, 'tcx> {
 }
 
 impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
+    fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) {
+        if self.invalid {
+            return;
+        }
+        if self.dispatch == Dispatch::MutableWitness
+            && let hir::StmtKind::Let(local) = stmt.kind
+            && let Some(init) = local.init
+            && crate::types::loan_wrapper_inner(self.types.tcx, self.check.expr_ty(init)).is_some()
+        {
+            let wrapped = match init.kind {
+                E::Struct(_, fields, _) if fields.len() == 1 => Some(fields[0].expr),
+                E::Call(fun, [arg])
+                    if matches!(fun.kind, E::Path(ref path)
+                        if matches!(self.check.qpath_res(path, fun.hir_id),
+                            Res::Def(hir::def::DefKind::Ctor(..), _))) =>
+                {
+                    Some(arg)
+                }
+                _ => None,
+            };
+            if let Some(wrapped) = wrapped
+                && let Some(root) = loan_path_local(self.check, wrapped)
+                && (root == self.binding || self.aliases.contains(&root))
+                && let PatKind::Binding(_, key, _, None) = local.pat.kind
+            {
+                self.aliases.insert(key);
+            }
+        }
+        intravisit::walk_stmt(self, stmt);
+    }
+
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         if self.invalid {
             return;
         }
         match expr.kind {
             E::Closure(closure) => {
-                self.invalid = self
-                    .types
-                    .tcx
-                    .closure_captures(closure.def_id)
-                    .iter()
-                    .any(|capture| capture.get_root_variable() == self.binding);
+                let captures = self.types.tcx.closure_captures(closure.def_id);
+                let captured = |capture: &rustc_middle::ty::CapturedPlace<'tcx>| {
+                    capture.get_root_variable() == self.binding
+                        || self.aliases.contains(&capture.get_root_variable())
+                };
+                if self.dispatch == Dispatch::MutableWitness
+                    && captures.iter().any(|capture| captured(capture) && capture.is_by_ref())
+                {
+                    // A non-move iterator closure is not a real value in the
+                    // inlined Blood control flow. Its mutable reborrow ends at
+                    // the call boundary, so uses of the object inside the body
+                    // are ordinary sequential uses of the outer place. Scan the
+                    // body for the same virtual-method proof; if the closure
+                    // itself cannot be represented exactly, body lowering stays
+                    // TODO rather than silently accepting the object.
+                    self.invalid = captures.iter().any(|capture| captured(capture) && !capture.is_by_ref());
+                    if !self.invalid {
+                        let body = self.types.tcx.hir_body(closure.body);
+                        self.visit_expr(body.value);
+                    }
+                } else {
+                    self.invalid = captures.iter().any(|capture| captured(capture));
+                }
+            }
+            E::Assign(target, ..)
+                if loan_path_local(self.check, target).is_some_and(|root|
+                    root == self.binding || self.aliases.contains(&root)) =>
+            {
+                self.invalid = true;
             }
             E::Path(ref path)
-                if self.check.qpath_res(path, expr.hir_id) == Res::Local(self.binding) =>
+                if match self.check.qpath_res(path, expr.hir_id) {
+                    Res::Local(root) => root == self.binding || self.aliases.contains(&root),
+                    _ => false,
+                } =>
             {
                 self.invalid = self.virtual_call(expr).is_none();
             }
@@ -604,10 +965,12 @@ fn inspect_uses<'a, 'tcx>(
     let mut uses = Uses {
         types,
         check: types.tcx.typeck_body(body.id()),
+        body,
         binding,
         env: ty::TypingEnv::post_analysis(types.tcx, body.value.hir_id.owner.def_id),
         method: None,
         sites: Vec::new(),
+        aliases: HashSet::new(),
         transform: None,
         dispatch,
         invalid: false,
@@ -641,7 +1004,7 @@ pub(crate) fn mutable_object_argument<'tcx>(
     if !check.expr_adjustments(place).is_empty() || !object_reborrow(check.expr_adjustments(arg)) {
         return None;
     }
-    let owner = mutable_object_trait(check.expr_ty_adjusted(arg))?;
+    let owner = mutable_object_trait_direct(check.expr_ty_adjusted(arg))?;
     Some((owner, param, place))
 }
 
@@ -653,15 +1016,30 @@ pub(super) fn mutable_witness<'tcx>(
     index: usize,
     input: Ty<'tcx>,
 ) -> Option<(DefId, Vec<hir::HirId>)> {
-    let owner = mutable_object_trait(input)?;
-    let uses = inspect_uses(types, body, index, Dispatch::MutableWitness)?;
-    Some((owner, uses.sites))
+    let owner = mutable_object_trait(types.tcx, input)?;
+    let uses = inspect_uses(types, body, index, Dispatch::MutableWitness);
+    Some((owner, uses?.sites))
 }
 
-fn mutable_object_trait(input: Ty<'_>) -> Option<DefId> {
+fn mutable_object_trait_direct(input: Ty<'_>) -> Option<DefId> {
     let ty::Ref(_, object, hir::Mutability::Mut) = *input.kind() else {
         return None;
     };
+    dynamic_trait_object(object)
+}
+
+fn mutable_object_trait<'tcx>(tcx: ty::TyCtxt<'tcx>, input: Ty<'tcx>) -> Option<DefId> {
+    if let Some(owner) = mutable_object_trait_direct(input) {
+        return Some(owner);
+    }
+    let object = crate::types::loan_wrapper_inner(tcx, input)?;
+    if !matches!(object.kind(), ty::Dynamic(..)) {
+        return None;
+    }
+    dynamic_trait_object(object)
+}
+
+fn dynamic_trait_object(object: Ty<'_>) -> Option<DefId> {
     let ty::Dynamic(predicates, _) = *object.kind() else {
         return None;
     };
@@ -901,4 +1279,165 @@ fn forwarded_virtual_getter<'tcx>(types: &Types<'tcx>, method: DefId) -> Option<
         }
     }
     None
+}
+
+// Substitute a generic witness for a boxed trait object only when every
+// observation of the field is a call through the corresponding Box impl.
+// A local Box impl can override behavior, so check the selected method,
+// forwarding body and argument order before bypassing that impl.
+pub(super) struct ObjectField {
+    pub input: String,
+    pub principal: DefId,
+    pub sites: Vec<hir::HirId>,
+}
+
+pub(super) fn object_field<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<ObjectField> {
+    let tcx = types.tcx;
+    let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
+        return None;
+    };
+    let ty::Adt(record, params) = *owner.kind() else {
+        return None;
+    };
+    if !record.is_struct()
+        || !record.did().is_local()
+        || record.repr().packed()
+        || record.has_dtor(tcx)
+        || !params.iter().all(|arg| arg.as_region().is_some())
+        || types.borrowed(sig.output())
+        || sig.output().has_non_region_param()
+    {
+        return None;
+    }
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params.first()?.pat.kind
+    else {
+        return None;
+    };
+    if !record
+        .non_enum_variant()
+        .fields
+        .iter()
+        .any(|field| field.ty(tcx, params).skip_normalization().is_box())
+    {
+        return None;
+    }
+    let mut fields = Vec::new();
+    let mut object = None;
+    for field in &record.non_enum_variant().fields {
+        let ty = field.ty(tcx, params).skip_normalization();
+        let name = ident(field.name);
+        if let ty::Adt(def, args) = *ty.kind()
+            && def.is_box()
+            && types.global_allocator(args)
+            && let ty::Dynamic(predicates, _) = *args.type_at(0).kind()
+        {
+            let principal = predicates.principal()?.skip_binder();
+            if object.is_some()
+                || predicates.len() != 1
+                || !principal.args.is_empty()
+                || !principal.def_id.is_local()
+            {
+                return None;
+            }
+            fields.push(format!("{name}: BaObject"));
+            object = Some((ty, principal.def_id));
+        } else {
+            if types.borrowed(ty) || types.is_partial_view(ty) {
+                return None;
+            }
+            fields.push(format!("{name}: {}", types.blood(ty).ok()?));
+        }
+    }
+    let (boxed, principal) = object?;
+    let check = tcx.typeck_body(body.id());
+    let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
+    let allowed = |id| -> Option<Option<hir::HirId>> {
+        let hir::Node::Expr(field) = tcx.parent_hir_node(id) else {
+            return None;
+        };
+        let E::Field(base, _) = field.kind else {
+            return None;
+        };
+        if !matches!(check.expr_adjustments(base), [adj] if matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin)) && adj.target.ty_adt_def() == Some(record))
+        {
+            return None;
+        }
+        if tcx.erase_and_anonymize_regions(check.expr_ty(field))
+            != tcx.erase_and_anonymize_regions(boxed)
+        {
+            return Some(None);
+        }
+        let hir::Node::Expr(call) = tcx.parent_hir_node(field.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, receiver, _, _) = call.kind else {
+            return None;
+        };
+        let method = check.type_dependent_def_id(call.hir_id)?;
+        if receiver.hir_id != field.hir_id
+            || !builtin_reborrow(check.expr_adjustments(receiver))
+            || !matches!(check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, t, _) if *t == check.expr_ty(field))
+            || tcx.trait_of_assoc(method)? != principal
+            || !tcx.generics_of(method).own_params.is_empty()
+        {
+            return None;
+        }
+        let target = ty::Instance::try_resolve(tcx, env, method, check.node_args(call.hir_id))
+            .ok()??
+            .def_id();
+        tcx.impl_of_assoc(target)?;
+        let item = tcx.hir_maybe_body_owned_by(target.as_local()?)?;
+        let signature = normalized_signature(tcx, Key::original(target)).ok()?;
+        boxed_receiver(types, item, signature)?;
+        let inner = direct_tail(item.value)?;
+        let forwarded = tcx.typeck_body(item.id());
+        let E::MethodCall(_, _, args, _) = inner.kind else {
+            return None;
+        };
+        if forwarded.type_dependent_def_id(inner.hir_id)? != method
+            || tcx.fn_sig(method).skip_binder().safety().is_unsafe()
+            || !args
+                .iter()
+                .all(|arg| builtin_reborrow(forwarded.expr_adjustments(arg)))
+            || !forwarded.expr_adjustments(inner).is_empty()
+        {
+            return None;
+        }
+        Some(Some(call.hir_id))
+    };
+    let found = std::cell::RefCell::new(Vec::new());
+    if !only_path_uses(body, root, &|id| match allowed(id) {
+        Some(Some(site)) => {
+            found.borrow_mut().push(site);
+            true
+        }
+        Some(None) => true,
+        None => false,
+    }) {
+        return None;
+    }
+    let sites = found.into_inner();
+    if sites.is_empty() {
+        return None;
+    }
+    let name = format!("BaObjectField_{}", types.external_name(record.did()));
+    let declaration = format!("pub struct {name}<BaObject> {{ {} }}", fields.join(", "));
+    if *types
+        .witness_declarations
+        .borrow_mut()
+        .entry(name.clone())
+        .or_insert_with(|| declaration.clone())
+        != declaration
+    {
+        return None;
+    }
+    Some(ObjectField {
+        input: format!("{name}<BaObject>"),
+        principal,
+        sites,
+    })
 }

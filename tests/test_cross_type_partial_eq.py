@@ -256,7 +256,7 @@ impl BaCrossPartialEq<u64> for Price {
     fn eq(arg0: Self, arg1: u64) -> bool { Price_eq(arg0, arg1) }
 }
 
-pub fn drive_generic<I_Item: BaCrossPartialEq<T>, I: Copy + BaTrait_std_iter_Iterator<I_Item>, T: Copy>(mut p: Pk<I, I_Item>, e1: T, e2: T, e3: T) -> u64 {
+pub fn drive_generic<I_Item: BaCrossPartialEq<T> + std.Storable, I: Copy + BaTrait_std_iter_Iterator<I_Item> + std.Storable, T: Copy + std.Storable>(mut p: Pk<I, I_Item>, e1: T, e2: T, e3: T) -> u64 {
     let s: u64 = 0
     if Pk_I__next_if_eq<I_Item, I, T>(mut p, e1) is .Some(_) {
         s = ((s * 100) + 50)
@@ -323,7 +323,7 @@ test "empty never probes" {
         with tf.TemporaryDirectory() as td:
             root = Path(td)
             (root / "package.blood").write_text(
-                'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.23"\n}\n'
+                'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.28"\n}\n'
             )
             (root / "port.blood").write_text("namespace baport\n")
             (root / "fn_test.blood").write_text(

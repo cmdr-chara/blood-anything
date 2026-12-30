@@ -248,6 +248,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Primitive integer TryFrom/TryInto input to a combinator that
+    // structurally discards every error payload. The unit error is never
+    // observed; coherence fixes the primitive conversion semantics and the
+    // range test is exact.
+    pub(super) fn integer_try_from_discarded_error(
+        &mut self,
+        conversion: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        let Some((value, dest)) = self.integer_conversion(conversion) else {
+            return Ok(None);
+        };
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) {
+            return Ok(None);
+        }
+        let target = self.ty(dest)?;
+        let source_name = self.ty(source)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = self.unique_local(format!("baConvertDisc{}", value.hir_id.local_id.as_u32()));
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        let fits = if checks.is_empty() {
+            "true".to_owned()
+        } else {
+            checks.join(" && ")
+        };
+        let converted = if target == source_name {
+            temp.clone()
+        } else {
+            format!("{temp}.to_{target}()")
+        };
+        let result = format!("std.Result<{target}, ()>");
+        let code = block(&[
+            format!("let {temp}: {source_name} = {}", self.expr(value)?),
+            format!("if {fits} {{ {result}.Ok({converted}) }} else {{ {result}.Err(()) }}"),
+        ]);
+        Ok(Some((code, result)))
+    }
+
     // `try_from`/`try_into` feeding `.ok()` drops the error entirely, so the
     // conversion can lower straight to an Option: no error representation is
     // ever materialized. The input is evaluated exactly once, before the
@@ -587,6 +640,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{x}.to_i32().unsigned_abs().to_{unsigned}()")
             }
             ("abs" | "unsigned_abs" | "reverse_bits" | "swap_bytes", []) => format!("{x}.{name}()"),
+            ("is_negative", []) => format!("({x} < 0{ty})"),
+            ("is_positive", []) => format!("({x} > 0{ty})"),
             ("wrapping_neg", []) => format!("0{ty}.wrapping_sub({x})"),
             ("wrapping_abs", []) if integer.is_signed() => {
                 format!("(if {x} < 0{ty} {{ 0{ty}.wrapping_sub({x}) }} else {{ {x} }})")

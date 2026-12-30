@@ -67,7 +67,9 @@ unsafe extern "C" {
         dst: *mut bool,
         length: usize,
     ) -> bool;
+    fn inspect_locations(mode: u8, x: *const u8, n: usize, start: u64) -> u64;
     fn inspect_retained(direct: bool, x: *const u8, n: usize, start: u64) -> u64;
+    fn inspect_text(direct: bool, x: *const u8, n: usize, start: u64) -> u64;
     fn inspect_match(direct: bool, x: *const u8, n: usize, start: u64) -> u64;
     fn inspect_query(mode: u8, x: *const u8, n: usize, start: u64) -> bool;
 }
@@ -225,6 +227,12 @@ fn main() {
                         bytes.find_at(x, offset)
                     }
                 });
+                OFFSET.store(offset, Relaxed);
+                let observed = unsafe { inspect_text(direct, x.as_ptr(), x.len(), offset as u64) };
+                assert_eq!(unsafe { blood_last_trap_code() } != 0, result.is_err());
+                if let Ok(found) = &result {
+                    assert_eq!(observed, found.map_or(0, |m| 1 + m.start() as u64 * 1024 + m.end() as u64));
+                }
                 let actual = unsafe { inspect_match(direct, x.as_ptr(), x.len(), offset as u64) };
                 let trap = unsafe { blood_last_trap_code() };
                 assert_eq!(
@@ -265,6 +273,23 @@ fn main() {
                     METADATA.load(Relaxed),
                     usize::from(matches!(groups, Ok(Some(_))))
                 );
+                for mode in if direct { 2..3 } else { 0..2 } {
+                    let mut dst = enclosed.capture_locations();
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match mode {
+                            0 => enclosed.captures_read_at(&mut dst, x, offset),
+                            1 => enclosed.read_captures_at(&mut dst, x, offset),
+                            _ => enclosed.captures_read(&mut dst, x),
+                        }
+                    }));
+                    CALLED.store(0, Relaxed);
+                    let read = unsafe { inspect_locations(mode, x.as_ptr(), x.len(), offset as u64) };
+                    assert_eq!(unsafe { blood_last_trap_code() } != 0, result.is_err());
+                    assert_eq!(CALLED.load(Relaxed), usize::from(result.is_ok()));
+                    if let Ok(found) = result {
+                        assert_eq!(read, found.map_or(0, |m| 1 + m.start() as u64 * 1024 + m.end() as u64));
+                    }
+                }
                 if let Ok(captures) = groups {
                     let expected = captures.map_or(0, |c| {
                         let m = c.get(0).unwrap();

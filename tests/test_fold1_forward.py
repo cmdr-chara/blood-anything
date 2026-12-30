@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tests.fold_witness import folded, replayed, streamed
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
@@ -50,7 +51,7 @@ pub fn caller_base() -> u64 {
 
 NEGATIVE = r'''
 pub trait T: Iterator {
-    fn bad<F>(mut self, mut f: F) -> Option<Self::Item>
+    fn moved<F>(mut self, mut f: F) -> Option<Self::Item>
     where F: FnMut(Self::Item, Self::Item) -> Self::Item, Self: Sized {
         self.next().map(move |x| self.fold(x, f))
     }
@@ -62,28 +63,21 @@ pub trait T2: Iterator {
         self.next().map(move |x| self.fold(x, f))
     }
 }
+
+pub trait T3: Iterator {
+    fn reused<F>(mut self, mut f: F) -> Option<(Self::Item, Self::Item)>
+    where F: FnMut(Self::Item, Self::Item) -> Self::Item + Copy, Self: Sized, Self::Item: Copy {
+        let first = self.next()?;
+        let warm = f(first, first);
+        self.next().map(move |x| (self.fold(x, f), warm))
+    }
+}
 '''
 
 WITNESSES = r'''
-impl BaIteratorFold<u64, u64> for Wheel {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        Wheel_fold<u64>(move iter, move init, { (move acc: u64, x: u64) -> u64 => f(move acc, move x) })
-    }
-}
+''' + folded("Wheel", "u64", "Wheel_fold", view=True) + r'''
 
-impl BaIteratorFold<u64, u64> for Base {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        let state = iter
-        let acc = init
-        loop {
-            match Base_next(mut state) {
-                .Some(item) => acc = f(move acc, move item),
-                .None => break,
-            }
-        }
-        acc
-    }
-}
+''' + streamed("Base", "u64", "Base_next") + r'''
 '''
 
 
@@ -143,15 +137,19 @@ class Fold1Forward(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["T::fold1"]["todo"])
             self.assertIsNone(items["<Wheel as std::iter::Iterator>::fold"]["todo"])
-            self.assertEqual(items["caller_wheel"]["todo"], "propagated trait requirement not writable in signature")
-            self.assertEqual(items["caller_base"]["todo"], "propagated trait requirement not writable in signature")
+            # The demand-driven impl emission now covers both callers: Wheel
+            # dispatches to its own translated fold, Base uses the default
+            # next loop, and neither caller is a TODO any more.
+            self.assertIsNone(items["caller_wheel"]["todo"])
+            self.assertIsNone(items["caller_base"]["todo"])
 
             test = port / "fold1_test.blood"
             test.write_text(
                 "namespace baport\n"
-                + WITNESSES
                 + r'''
 test "fold1 direct generic override and default" {
+    assert caller_wheel() == 50u64
+    assert caller_base() == 234u64
     assert fold1<u64, Wheel>(move Wheel { next: 2, end: 5 }, { (move a: u64, move b: u64) -> u64 => a * 10 + b }) == Option<u64>.Some(50)
     assert fold1<u64, Base>(move Base { next: 2, end: 5 }, { (move a: u64, move b: u64) -> u64 => a * 10 + b }) == Option<u64>.Some(234)
     assert fold1<u64, Wheel>(move Wheel { next: 5, end: 5 }, { (move a: u64, move b: u64) -> u64 => a * 10 + b }) == Option<u64>.None
@@ -172,7 +170,12 @@ test "fold1 direct generic override and default" {
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((negative_port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            self.assertEqual(items["T::bad"]["todo"], "owned iterator callback capture")
+            # The callback moves once, so `mut f` changes nothing.
+            self.assertIsNone(items["T::moved"]["todo"])
+            generated = (negative_port / "port.blood").read_text()
+            forward = "baIteratorFold<Self_Item, BaSelf, Self_Item>(move baCapture"
+            self.assertIn(forward, generated[generated.index("pub fn moved<"):])
+            self.assertEqual(items["T3::reused"]["todo"], "owned iterator callback capture")
             self.assertEqual(items["T2::copy_bad"]["todo"], "owned iterator callback capture")
 
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
@@ -193,15 +196,7 @@ test "fold1 direct generic override and default" {
                 "namespace baport\n"
                 + ITERTOOLS_WITNESS
                 + r'''
-impl BaIteratorFold<u64, u64> for Wheel {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        if iter.next >= iter.end {
-            init
-        } else {
-            f(move init, move iter.next * 10)
-        }
-    }
-}
+''' + replayed("Wheel", "u64", "if iter.next < iter.end { items.push(iter.next * 10) }") + r'''
 
 test "itertools fold1 direct generic override" {
     assert fold1<u64, Wheel>(move Wheel { next: 2, end: 5, marks: 0 }, { (move a: u64, move b: u64) -> u64 => a * 10 + b }) == Option<u64>.Some(50)

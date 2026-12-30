@@ -1,6 +1,5 @@
-"""Link Cargo targets and keep the Blood-checked subset of the workspace."""
+"""Link Cargo targets and verify the complete generated workspace."""
 
-from collections import defaultdict, deque
 import json
 from pathlib import Path
 import re
@@ -113,82 +112,56 @@ def assemble_workspace(crates, skipped, pkg):
             require(filename.casefold() not in groups, f"module path collision: {filename}")
             groups[filename.casefold()] = (filename, namespace, blocks)
 
-    check_workspace(pkg, groups.values(), result["diagnostics"])
+    check_workspace(pkg, groups.values())
     for namespace, crate in sorted(crates.items()):
         functions = crate["functions"]
         count = sum(item["todo"] is None for item in functions)
         result["crates"].append(dict(package=crate["package"], namespace=namespace,
                                      translated=count, blocked=len(functions) - count))
+    result["tokens"] = token_estimate(result)
     for kind in ("functions", "derived", "instances"):
         for item in result[kind]:
             del item["code"]
     return result
 
 
-def render(groups):
+def tokens(text):
+    # Counts words, numbers and runs of symbols; long identifiers split.
+    return sum(1 + (len(part) - 1) // 6 if part[0].isalnum() else 1
+               for part in re.findall(r"[A-Za-z]+|[0-9]{1,3}|[^\w\s]{1,3}\n*|_|\n+", text))
+
+
+def token_estimate(result):
+    # The model tokens a hand port of the same functions would read and write.
+    # Blocked functions, generated helpers and specializations do not count.
+    source = {}
+    written = 0
+    for item in result["functions"]:
+        if not item["todo"]:
+            source[item["location"]] = item["source"]
+            written += tokens(item["code"])
+    for kind in ("functions", "derived", "instances"):
+        for item in result.get(kind, []):
+            item.pop("source", None)
+    read = sum(tokens(text) for text in source.values())
+    return dict(estimated_saved=read + written, rust_read=read, blood_written=written,
+                note="estimate: translated functions only, no retries")
+
+
+def check_workspace(pkg, groups):
+    # A refusal is a translator error. Only rustc analysis can classify a
+    # function as unsupported and propagate that decision to its callers.
     files = {}
-    locations = {}
     for filename, namespace, blocks in groups:
-        parts = [f"namespace {namespace}"]
-        line = 3
-        for block in blocks:
-            code = block["code"]
-            parts.append(code)
-            end = line + code.count("\n")
-            if not block.get("todo"):
-                for number in range(line, end + 1):
-                    locations[filename, number] = block
-            line = end + 2
+        parts = [f"namespace {namespace}", *(block["code"] for block in blocks)]
         files[filename] = "\n\n".join(parts) + "\n"
-    return files, locations
-
-
-def check_workspace(pkg, groups, diagnostics):
-    # Blood can reject a declaration, a lowered body, or a cross-crate use
-    # even when rustc accepted the source. Track exact source ranges, including
-    # helpers, and invalidate callers across the whole graph before rechecking.
-    callers = defaultdict(list)
-    for _, _, blocks in groups:
-        for block in blocks:
-            for target in block.get("calls", []):
-                callers[target].append(block)
-
-    while True:
-        files, locations = render(groups)
-        write_package(pkg, files)
-        check = subprocess.run(
-            ["blood", "check", "--json", "--all-errors", "--db", pkg.parent / "db"],
-            cwd=pkg, capture_output=True, timeout=600,
-        )
-        require(check.stdout.strip(), check.stderr.decode(errors="replace").strip()
-                or "blood check produced no JSON")
-        report = json.loads(check.stdout)
-        if check.returncode == 0 and report["ok"]:
-            return
-        rejected = deque()
-        headers = [diagnostic.splitlines()[0] for diagnostic in report["diagnostics"]]
-        # A parse failure hides every other item in its file. Retry before
-        # treating the resulting name resolution errors as independent gaps.
-        syntax = [header for header in headers if "rejected syntax_error:" in header]
-        for header in syntax or headers:
-            # A duplicate binding can mention the first declaration as
-            # "at byte N (file.blood)" before the actual source location.
-            match = re.search(r"(?: at |\(in )([\w./-]+\.blood):(\d+):\d+", header)
-            if not match:
-                continue
-            filename, line = match.groups()
-            block = locations.get((filename, int(line)))
-            if block is not None and not block.get("todo"):
-                diagnostics.append(header)
-                rejected.append((block, "blood check " + header.split(":", 1)[0]))
-        # Never publish a package on an unrecognized diagnostic or tool error.
-        require(rejected, f"workspace check failed: {report['diagnostics'][:3]}")
-        while rejected:
-            block, reason = rejected.popleft()
-            if block.get("todo"):
-                continue
-            name = block.get("name", "declaration")
-            block.update(todo=reason, code=f"// TODO {name}: {reason}")
-            if "name" in block:
-                block["verifiable"] = False
-                rejected.extend((caller, f"blocked by {name}") for caller in callers[name])
+    write_package(pkg, files)
+    check = subprocess.run(
+        ["blood", "check", "--json", "--all-errors", "--db", pkg.parent / "db"],
+        cwd=pkg, capture_output=True, timeout=600,
+    )
+    require(check.stdout.strip(), check.stderr.decode(errors="replace").strip()
+            or "blood check produced no JSON")
+    report = json.loads(check.stdout)
+    require(check.returncode == 0 and report["ok"] and not report["diagnostics"],
+            f"workspace check failed: {report['diagnostics'][:3]}")

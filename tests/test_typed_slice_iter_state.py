@@ -572,7 +572,7 @@ class TypedSliceIterState(unittest.TestCase):
             self.assertIsNotNone(items["capture_alias_conditional_probe"]["todo"])
             self.assertIsNotNone(items["capture_alias_loop_probe"]["todo"])
             self.assertIsNotNone(items["two_mutable_probe"]["todo"])
-            self.assertEqual(items["drop_iter"]["todo"], "unsupported item DropCell")
+            self.assertEqual(items["drop_iter"]["todo"], "slice iterator element DropCell")
             self.assertEqual(items["wide_iter"]["todo"], "slice iterator element u128")
             self.assertEqual(
                 items["cell_iter"]["todo"],

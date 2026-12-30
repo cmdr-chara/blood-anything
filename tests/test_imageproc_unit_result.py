@@ -545,6 +545,10 @@ impl BaTrait_image_GenericImage<Ext_image__Luma<u8>> for Tiny {
 }
 
 impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for Tiny {
+    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool { x < BaTrait_image_GenericImageView.width(p) && y < BaTrait_image_GenericImageView.height(p) }
+    fn pixels(p: Self) -> Ext_image__Pixels<Tiny> {
+        Ext_image__Pixels<Tiny> { image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }
+    }
     fn dimensions(src: Tiny) -> (u32, u32) { (src.width, src.height) }
     fn get_pixel(src: Tiny, move x: u32, move y: u32) -> Ext_image__Luma<u8> {
         assert x < src.width && y < src.height
@@ -905,10 +909,10 @@ class ImageprocUnitResult(unittest.TestCase):
 
             # Concrete callers must share the generic blanket impl.
             source = (port / "port.blood").read_text()
+            self.assertIn("impl BaTrait_drawing_canvas_Canvas<Ext_image__Luma<u8>> for Tiny {", source)
             canvas_impls = re.findall(
                 r"^impl.* BaTrait_drawing_canvas_Canvas<.*> for Ext_image__ImageBuffer<", source, re.M
             )
-            self.assertIn("impl BaTrait_drawing_canvas_Canvas<Ext_image__Luma<u8>> for Tiny {", source)
             self.assertEqual(len(canvas_impls), 1)
             self.assertTrue(canvas_impls[0].startswith("impl<"))
             for name in ("draw_polygon__Tiny", "draw_polygon_with__Tiny_L", "draw_antialiased_polygon__Tiny_B",
@@ -1109,19 +1113,24 @@ test "reject overflow" {{
             # different bounds check in the same function would also fail.
             lines = (port / "port.blood").read_text().splitlines()
             overflow_traps = re.findall(r"integer_overflow in [^ ]*?\.(\w+)(?:#[^ ]+)? at port.blood:(\d+)", output)
-            self.assertEqual([name for name, _ in overflow_traps], ["draw_polygon_with_mut"] * 4)
-            self.assertEqual(overflow_traps[0][1], overflow_traps[1][1])
+            self.assertCountEqual([name for name, _ in overflow_traps],
+                                  ["draw_polygon_with_mut"] * 4
+                                  + ["drawing__line__BresenhamLineIter_next"] * 3)
+            polygon = [line for name, line in overflow_traps if name == "draw_polygon_with_mut"]
+            self.assertEqual(polygon[0], polygon[1])
+            steps = {line for name, line in overflow_traps if name != "draw_polygon_with_mut"}
+            self.assertEqual([lines[int(line) - 1].strip() for line in steps], ["this.x += baOperand43"])
+            for name in ("draw_cubic_bezier_curve__Tiny", "draw_filled_circle__Tiny", "draw_line_segment__Tiny"):
+                self.assertRegex(output, r"BresenhamLineIter_next \(\w+\)\n\s+#1 \S*\." + name + " ")
             traps = re.findall(r"assertion_failed in [^ ]*?\.(\w+)(?:#[^ ]+)? at port.blood:(\d+)", output)
             self.assertCountEqual([name for name, _ in traps],
                                   ["BaTrait_drawing_canvas_Canvas_for_Ext_image__ImageBuffer_I_Pixel_Vec"] * 6
                                   + ["plot_wu_line", "draw_antialiased_polygon", "draw_antialiased_polygon__Tiny_B"]
                                   + ["draw_antialiased_line_segment__Tiny_B"] * 3
-                                  + ["BaTrait_drawing_canvas_Canvas_Ext_image__Luma_u8_for_Tiny"] * 3
+                                  + ["Tiny_put_pixel"] * 3
                                   + ["draw_antialiased_line_segment_mut"] * 4
                                   + ["checked_copy"] * 2 + ["checked_copy__Tiny"] * 2 + ["draw_cross__Tiny", "draw_hollow_circle__Tiny",
-                                   "draw_filled_circle__Tiny", "draw_line_segment__Tiny",
                                    "draw_hollow_ellipse__Tiny", "draw_filled_ellipse__Tiny",
-                                   "draw_cubic_bezier_curve__Tiny",
                                    "draw_hollow_polygon", "draw_hollow_polygon__Tiny",
                                    "window_copy", "window_copy__Tiny",
                                    "draw_haar_feature", "draw_haar_feature__Tiny",

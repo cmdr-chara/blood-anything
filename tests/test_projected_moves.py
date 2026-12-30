@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.fold_witness import folded, replayed, streamed
 
 
 SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
@@ -334,6 +335,11 @@ LOAN_DIRECT = """
 namespace baport
 struct Tracked { calls: u32, data: Vec<u32> }
 impl BaTrait_std_borrow_BorrowMut for Tracked {
+    fn borrow_mut__u32__get(arg0: Self, at: u64) -> u32 { arg0.data[at + 1] }
+    fn borrow_mut__u32__len(arg0: Self) -> u64 { arg0.data.len() - 1 }
+    fn borrow_mut__u32__put(mut arg0: Self, at: u64, move value: u32) -> () {
+        arg0.data[at + 1] = value
+    }
     fn borrow_mut__u32_(mut arg0: Tracked) -> [u32] {
         arg0.calls += 1
         arg0.data[1..]
@@ -964,11 +970,6 @@ fn main() {
 
 FORWARD_FOLD_DIRECT = """
 namespace baport
-impl BaIteratorFold<Token, Token> for Feed {
-    fn fold(move iter: Feed, move init: Token, f: (move Token, move Token) -> Token) -> Token {
-        Feed_fold<Token>(move iter, move init, f)
-    }
-}
 fn step(move a: Token, move b: Token) -> Token { Token { n: a.n * 10 + b.n } }
 test "dispatch to fold" {
     let x = Slot<Token, Feed> { iter: Feed { n: 4 } }
@@ -1106,25 +1107,11 @@ TUPLE_FOLD_DIRECT = """
 namespace baport
 
 impl BaTrait_std_default_Default for Vec<u32> { fn default() -> Vec<u32> { [] } }
-impl BaTrait_std_default_Default for Vec<u64> { fn default() -> Vec<u64> { [] } }
 impl BaExtendOnce<u32> for Vec<u32> {
     fn extend(mut v: Vec<u32>, move a: u32) { v.push(a) }
 }
-impl BaExtendOnce<u64> for Vec<u64> {
-    fn extend(mut v: Vec<u64>, move a: u64) { v.push(a) }
-}
-impl BaIteratorFold<(u32, u64), ()> for Span {
-    fn fold(move src: Span, move init: (), f: (move (), move (u32, u64)) -> ()) -> () {
-        while true {
-            match Span_next(mut src) { .Some(row) => f(move (), move row), .None => break }
-        }
-    }
-}
-impl BaIteratorFold<(u32, u64), ()> for Override {
-    fn fold(move src: Override, move init: (), f: (move (), move (u32, u64)) -> ()) -> () {
-        Override_fold<()>(src, move init, { (move acc: (), row: (u32, u64)) -> () => { f(move acc, move row) } })
-    }
-}
+""" + streamed("Span", "(u32, u64)", "Span_next") + """
+""" + folded("Override", "(u32, u64)", "Override_fold", view=True, receiver="") + """
 fn verify(pair: (Vec<u32>, Vec<u64>)) {
     assert pair.0.len() == 3
     assert pair.1.len() == 3
@@ -1154,12 +1141,7 @@ impl BaExtendOnce<Token> for Bag {
 }
 struct Pairs { seed: u32 }
 impl BaTrait_std_iter_Iterator<(Token, Token)> for Pairs {}
-impl BaIteratorFold<(Token, Token), ()> for Pairs {
-    fn fold(move src: Pairs, move init: (), f: (move (), move (Token, Token)) -> ()) -> () {
-        f(move init, move (Token { n: src.seed }, Token { n: 2 }))
-        f(move (), move (Token { n: 3 }, Token { n: 4 }))
-    }
-}
+""" + replayed("Pairs", "(Token, Token)", "items.push((Token { n: iter.seed }, Token { n: 2 }))\n items.push((Token { n: 3 }, Token { n: 4 }))") + """
 test "owned fields and extension order" {
     let out = reversed<Pairs, Token, Bag>(move Pairs { seed: 1 })
     assert out.field0.n == 52143
@@ -1208,7 +1190,7 @@ class ProjectedMoves(unittest.TestCase):
         self.assertIn("A: BaTrait_Apply<S_Item, A_Out>", generated)
         self.assertIn("BaTrait_Apply.apply_T(mut a, move BaTrait_Supply.take(mut s))", generated)
         self.assertRegex(generated, r"// TODO nested .*unsupported type")
-        self.assertRegex(generated, r"// TODO rejected .*Resource")
+        self.assertRegex(generated, r"pub fn rejected\(move x: Resource\) -> Resource \{\s*pass<Resource>\(move x\)")
 
     def test_shared_read_before_mutation_and_consumption(self):
         generated = self.compare(BORROWS, BORROW_ORACLE, BORROW_DIRECT, 1)
@@ -1223,7 +1205,7 @@ class ProjectedMoves(unittest.TestCase):
     def test_partial_receiver_selects_the_generic_method(self):
         generated = self.compare(PARTIAL, PARTIAL_ORACLE, PARTIAL_DIRECT, 1)
         self.assertIn("std__vec__Vec_u32__choose<F_Item, F>(this.picks, mut this.src)", generated)
-        self.assertRegex(generated, r"// TODO reject .*Resource")
+        self.assertRegex(generated, r"pub fn reject\(mut st: State<Resource, Vec<u32>>\) -> u32 \{\s*run<u32, Resource>\(mut st\)")
 
     def test_snapshot_receiver_partial_instance_keeps_visitor_generic(self):
         generated = self.compare(
@@ -1233,11 +1215,11 @@ class ProjectedMoves(unittest.TestCase):
             1,
         )
         self.assertIn(
-            "pub fn Parser_R__finish__SliceReader_____V<V_Out, V: BaTrait_Visit<V_Out>>",
+            "pub fn Parser_R__finish__SliceReader_____V<V_Out: std.Storable, V: BaTrait_Visit<V_Out>>",
             generated,
         )
         self.assertIn(
-            "pub fn Parser_R__finish<R: Copy + BaTrait_Position, V_Out, V: Copy + BaTrait_Visit<V_Out>>",
+            "pub fn Parser_R__finish<R: Copy + BaTrait_Position + std.Storable, V_Out: std.Storable, V: Copy + BaTrait_Visit<V_Out> + std.Storable>",
             generated,
         )
         self.assertIn("Parser_R__finish__SliceReader_____V(mut parser, move visitor)", generated)
@@ -1255,7 +1237,7 @@ class ProjectedMoves(unittest.TestCase):
         self.assertIn("move Vec<I_Item>", generated)
         self.assertRegex(generated, r"// TODO reject .*borrowed iterator override")
         self.assertRegex(generated, r"// TODO shortcut .*borrowed iterator override")
-        self.assertRegex(generated, r"// TODO drops .*Guard")
+        self.assertRegex(generated, r"// TODO drops .*observable drop")
 
     def test_reborrow_projected_iterator_yielding_its_owner(self):
         generated = self.compare(
@@ -1269,13 +1251,13 @@ class ProjectedMoves(unittest.TestCase):
         generated = self.compare(PROJECTED_FROM, PROJECTED_FROM_ORACLE, PROJECTED_FROM_DIRECT, 1)
         self.assertIn("fn state_from_Input(move arg0: Input) -> Self_State", generated)
         self.assertRegex(generated, r"// TODO other .*generic trait operation argument")
-        self.assertRegex(generated, r"// TODO drop_input .*Guard")
+        self.assertRegex(generated, r"// TODO drop_input .*concrete trait witness")
 
     def test_forward_fold_keeps_the_override_and_mutable_callback(self):
         generated = self.compare(FORWARD_FOLD, FORWARD_FOLD_ORACLE, FORWARD_FOLD_DIRECT, 1)
-        self.assertIn("BaIteratorFold.fold<T_Iter>(move x.iter, move init, f)", generated)
-        self.assertRegex(generated, r"// TODO opaque .*propagated trait requirement")
-        self.assertRegex(generated, r"// TODO drops .*Guard")
+        self.assertIn("move x.iter, move init, f)", generated)
+        self.assertRegex(generated, r"// TODO opaque .*concrete trait witness")
+        self.assertRegex(generated, r"// TODO drops .*observable drop")
 
     def test_option_and_once_extensions_dispatch_separately(self):
         rust = """
@@ -1363,10 +1345,10 @@ test "singleton dispatch and forwarding" {
 
     def test_tuple_fold_moves_fields_and_dispatches_singleton_extensions(self):
         generated = self.compare(TUPLE_FOLD, TUPLE_FOLD_ORACLE, TUPLE_FOLD_DIRECT, 3)
-        for name in ("fake", "discarded", "moved", "overridden", "resource"):
+        for name in ("fake", "discarded", "moved", "overridden"):
             self.assertIn(f"// TODO {name} ", generated)
         self.assertRegex(generated, r"// TODO overridden .*blocked by transfer__Override")
-        self.assertRegex(generated, r"// TODO resource .*Guard")
+        self.assertIn("transfer<I, Guard, u64, Vec<Guard>, Vec<u64>>(move src)", generated)
 
     def test_borrow_mut_dispatches_once_and_keeps_the_subslice(self):
         generated = self.compare(LOANS, LOAN_ORACLE, LOAN_DIRECT, 1)

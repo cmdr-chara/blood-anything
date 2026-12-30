@@ -281,7 +281,7 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
             }
             blood = (port / "port.blood").read_text()
             self.assertIn("pub fn pass(move x: Ext_dep__Owned<u32>)", blood)
-            self.assertIn("pub fn swap<T: Copy>(move x: Ext_dep__Pair<T>)", blood)
+            self.assertIn("pub fn swap<T: Copy + std.Storable>(move x: Ext_dep__Pair<T>)", blood)
             (port / "external_test.blood").write_text("""namespace baport
 
 test "noncopy external values move" {
@@ -432,7 +432,7 @@ fn main() {
             self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__LifetimeExtra<T>", blood)
             self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__ProjectionSized<T>", blood)
             self.assertIn("pub fn useneg(move x:", blood)
-            self.assertIn("pub fn usemulti_generic<T: Copy>(move x:", blood)
+            self.assertIn("pub fn usemulti_generic<T: Copy + std.Storable>(move x:", blood)
             self.assertIn("pub fn useli(x:", blood)
             self.assertIn("pub fn usemulti(x:", blood)
             self.assertIn("pub fn useproj(x:", blood)

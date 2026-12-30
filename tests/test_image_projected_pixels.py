@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 from test_image_field_slice_views import FROM_FN_LUMA_WITNESS, FROM_FN_RGB_IMPLS, NATIVE
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 from test_image_row_counts import GRAY_PIXEL
@@ -881,6 +883,8 @@ impl BaTrait_traits_Pixel<{ty}> for {name}<{ty}> {{
     fn from_slice(data: [{ty}]) -> Self {{ assert false }}
     fn pixels_from_channels(data: [{ty}]) -> [Self] {{ assert false }}
     fn subpixel_DEFAULT_MAX_VALUE() -> {ty} {{ assert false }}
+    fn subpixel_bitxor(move a: {ty}, move b: {ty}) -> {ty} {{ assert false }}
+    fn subpixel_into_u64(move a: {ty}) -> u64 {{ assert false }}
     fn subpixel_zero() -> {ty} {{ assert false }}
     fn to_luma_alpha(p: Self) -> LumaA<{ty}> {{ assert false }}
 }}"""
@@ -1634,7 +1638,7 @@ test "pixels {mode} {i}" {{
     {setters}
 }}""")
             test = port / "pixels_test.blood"
-            test.write_text("\n".join(lines) + "\n")
+            test.write_text(complete((port / "port.blood").read_text(), "\n".join(lines) + "\n"))
             subprocess.run(["blood", "check", "--db", root / "check.db"],
                            env=env, cwd=port, check=True)
             run = subprocess.run(["blood", "test", "--engine", "native", "--db",
@@ -1648,13 +1652,13 @@ test "pixels {mode} {i}" {{
                 "srcView.inner.samples[0] = 9u8\n        assert view.inner.layout == layout",
                 1,
             )
-            test.write_text(conflict)
+            test.write_text(complete((port / "port.blood").read_text(), conflict))
             invalid = subprocess.run(["blood", "test", "--engine", "native", "--db",
                                       root / "conflict.db", test.name], cwd=port, env=env,
                                      capture_output=True, text=True)
             self.assertNotEqual(invalid.returncode, 0)
             self.assertIn("live_view", invalid.stdout + invalid.stderr)
-            test.write_text("\n".join(traps) + "\n")
+            test.write_text(complete((port / "port.blood").read_text(), "\n".join(traps) + "\n"))
             panic = subprocess.run(["blood", "test", "--engine", "native", "--db",
                                     root / "panic.db", test.name], cwd=port, env=env,
                                    capture_output=True, text=True)
@@ -1723,7 +1727,7 @@ test "order {mode} {before}" {{
     assert s.data == finalData
 }}""")
             test = port / "order_test.blood"
-            test.write_text("\n".join(lines) + "\n")
+            test.write_text(complete((port / "port.blood").read_text(), "\n".join(lines) + "\n"))
             subprocess.run(["blood", "check", "--db", root / "check.db"],
                            env=env, cwd=port, check=True)
             run = subprocess.run(["blood", "test", "--engine", "native", "--db",

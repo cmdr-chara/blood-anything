@@ -213,24 +213,24 @@ class WorkspaceTranslation(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
             report = json.loads((port / "translation.json").read_text())
-            self.assertIn('toolchain: "0.0.23"', (port / "package.blood").read_text())
+            self.assertIn('toolchain: "0.0.28"', (port / "package.blood").read_text())
             self.assertEqual(len(report["crates"]), 4)
             functions = {item["name"]: item for item in report["functions"]}
             self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")
-            self.assertIn("ba_low.mk", functions["ba_mid.answer"]["calls"])
-            self.assertIn("ba_low.text", functions["ba_mid.borrowed"]["calls"])
-            self.assertIn("ba_low.text", functions["ba_mid.owned"]["calls"])
-            self.assertIn("ba_low.geom__Fault_new", functions["ba_mid.fault"]["calls"])
-            self.assertIn("ba_mid.selected", functions["ba_top.report"]["calls"])
+            self.assertIsNone(functions["ba_mid.answer"]["todo"])
+            self.assertIsNone(functions["ba_mid.borrowed"]["todo"])
+            self.assertIsNone(functions["ba_mid.owned"]["todo"])
+            self.assertIsNone(functions["ba_mid.fault"]["todo"])
+            self.assertIsNone(functions["ba_top.report"]["todo"])
             for name in ("ba_low.either", "ba_low.nested_return", "ba_low.recurse",
                          "ba_low.retained", "ba_low.drops", "ba_mid.wrong_variant",
                          "ba_mid.bad_witness", "ba_mid.hidden_input", "ba_mid.discard",
                          "ba_top.wrong_variant"):
                 self.assertTrue(functions[name]["todo"], name)
-            self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
-            self.assertIn("ba_mid.bump", functions["ba_top.again"]["calls"])
-            self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.bump"]["calls"])
-            self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.nested"]["calls"])
+            self.assertIsNone(functions["ba_top.double"]["todo"])
+            self.assertIsNone(functions["ba_top.again"]["todo"])
+            self.assertIsNone(functions["ba_mid.bump"]["todo"])
+            self.assertIsNone(functions["ba_mid.nested"]["todo"])
             for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked",
                          "ba_mid.hidden", "ba_mid.consume", "ba_mid.nested_hidden", "ba_mid.custom"):
                 self.assertTrue(functions[name]["todo"])
@@ -260,7 +260,7 @@ layer CounterLayer: ba_low.{service} {{
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("blood trap: assertion_failed", result.stdout + result.stderr)
 
-    def test_rejected_body_blocks_callers(self):
+    def test_rejected_body_fails_verification_without_rewriting_the_port(self):
         sys.path.insert(0, str(SCRIPTS))
         try:
             import cargo_workspace
@@ -274,10 +274,17 @@ layer CounterLayer: ba_low.{service} {{
         groups = [("a/mod.blood", "a", [good, bad, duplicate]), ("b/mod.blood", "b", [caller, valid])]
         with tempfile.TemporaryDirectory() as tmp:
             port = Path(tmp) / "out"
-            cargo_workspace.check_workspace(port, groups, [])
-            self.assertIn("type_mismatch", bad["todo"])
-            self.assertIn("syntax_error", duplicate["todo"])
-            self.assertEqual(caller["todo"], "blocked by a.bad")
-            self.assertNotIn("todo", valid)
-            self.assertIn(good["code"], (port / "a/mod.blood").read_text())
+            before = [block.copy() for _, _, blocks in groups for block in blocks]
+            with self.assertRaisesRegex(ValueError, "syntax_error"):
+                cargo_workspace.check_workspace(port, groups)
+            self.assertEqual(before, [block for _, _, blocks in groups for block in blocks])
+            groups[0][2].remove(duplicate)
+            with self.assertRaisesRegex(ValueError, "type_mismatch"):
+                cargo_workspace.check_workspace(port, groups)
+            self.assertIn(bad["code"], (port / "a/mod.blood").read_text())
+            self.assertIn(caller["code"], (port / "b/mod.blood").read_text())
+            self.assertNotIn("todo", bad)
+            self.assertNotIn("todo", caller)
+            bad["code"] = "pub fn bad() -> i32 { 2 }"
+            cargo_workspace.check_workspace(port, groups)
             subprocess.run(["blood", "check"], cwd=port, check=True)

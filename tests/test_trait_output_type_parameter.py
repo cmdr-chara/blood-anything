@@ -87,7 +87,7 @@ num-traits = "0.2.19"
             self.assertIsNone(implementation["todo"], implementation["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("pub trait BaTrait_num_traits_AsPrimitive<T>", blood)
-            self.assertIn("pub fn asp<T: Copy + BaTrait_num_traits_AsPrimitive<F>, F: Copy>", blood)
+            self.assertIn("pub fn asp<T: Copy + BaTrait_num_traits_AsPrimitive<F> + std.Storable, F: Copy + std.Storable>", blood)
 
             # Blood 0.0.23 considers two impls on the same receiver
             # overlapping. Exercise both outputs in independent builds.
@@ -513,9 +513,9 @@ edition = "2021"
             self.assertIsNotNone(functions["consume_const_four"]["todo"])
 
             blood = (port / "port.blood").read_text()
-            self.assertIn("pub fn consume_into<T, I: BaTrait_std_convert_Into<Out<T>>>", blood)
-            self.assertIn("pub fn consume_custom<T, I: BaTrait_Consume<Vec<T>>>", blood)
-            self.assertIn("pub fn consume_vec<T, I: BaTrait_std_convert_Into<Vec<T>>>", blood)
+            self.assertIn("pub fn consume_into<T: std.Storable, I: BaTrait_std_convert_Into<Out<T>>>", blood)
+            self.assertIn("pub fn consume_custom<T: std.Storable, I: BaTrait_Consume<Vec<T>>>", blood)
+            self.assertIn("pub fn consume_vec<T: std.Storable, I: BaTrait_std_convert_Into<Vec<T>>>", blood)
             self.assertIn("impl BaTrait_std_convert_Into<Out<u8>> for u8", blood)
             (port / "nested_trait_test.blood").write_text(CUSTOM_WITNESS + oracle.stdout)
 

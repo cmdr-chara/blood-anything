@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.fold_witness import streamed
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -305,6 +307,8 @@ impl BaTrait_std_iter_DoubleEndedIterator<u64> for Wheel {
     }
 }
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering { Ext_std__cmp__Ordering.Equal }
@@ -490,7 +494,7 @@ test "positions end {end}" {{
     def test_override_rejected(self):
         # Concrete callers cannot instantiate the FnMut witness at all
         # (closures and function items alike): the orthogonal concrete
-        # callback witness limitation rejects them before the try_fold
+        # callback limitation rejects them before the try_fold
         # obligation is even reached. The generic body must still carry
         # the exact witness signature, and the overriding-try_fold
         # fixture must not translate any further than the plain one.
@@ -501,8 +505,9 @@ test "positions end {end}" {{
         report = json.loads((out / "translation.json").read_text())
         items = {f["rust"]: f for f in report["functions"]}
         self.assertIsNone(items["Pos::<I, F>::next_pos"]["todo"])
-        self.assertEqual(items["step_pos"]["todo"], "concrete callback witness")
-        self.assertEqual(items["jump_pos"]["todo"], "concrete callback witness")
+        self.assertEqual(items["drive_pos"]["todo"], "callable generic argument")
+        self.assertEqual(items["step_pos"]["todo"], "blocked by drive_pos")
+        self.assertEqual(items["jump_pos"]["todo"], "blocked by drive_pos")
         port = (out / "port.blood").read_text()
         signature = next(
             line for line in port.splitlines() if "fn Pos_I__F__next_pos" in line
@@ -553,7 +558,7 @@ test "{method} after {start} reads" {{
     assert {method}(move frame) == {expected}u64
 }}
 """)
-        self.compare(out, "\n".join(cases), 20)
+        self.compare(out, streamed("Step", "u32") + "\n".join(cases), 20)
 
     def test_reverse_reductions(self):
         lines = self.rust_oracle(REVERSE, REVERSE_ORACLE).splitlines()
@@ -689,4 +694,4 @@ test "{method} len for {end}" {{
             self.assertIsNone(items[key]["todo"])
             self.assertIsNone(items["<adaptors::Positions<I, F> as std::iter::Iterator>::fold"]["todo"])
 
-            self.compare(port, WITNESS_WHEEL + STATEFUL + positions_cases(observations), 15)
+            self.compare(port, WITNESS_WHEEL + streamed("Wheel", "u64") + STATEFUL + positions_cases(observations), 15)

@@ -84,8 +84,12 @@ def oracle(root):
     variant.de.scratch.push({len(data)});
     let unit = UnitVariantAccess::new(&mut d);
     unit.de.remaining_depth -= unit.de.scratch[0];
-    std::println!("{{}} {{}}", d.remaining_depth, d.scratch[0]);
-    let mut a = {access} {{ de: &mut d, first: {first} }};
+    let mut a = {access}::new(&mut d);
+    let initial = a.first;
+    a.first = {first};
+    a.de.remaining_depth -= 1;
+    a.de.scratch.push(a.de.remaining_depth);
+    std::println!("{{}} {{}} {{}} {{}}", initial, a.first, a.de.remaining_depth, a.de.scratch[0]);
     let result = a.{method}(Seed({consume})){wrap};
     show(result, a.first, a.de.read.byte_offset());
 """)
@@ -124,6 +128,7 @@ fn at(r: Input, limit: u64) -> Position {
     pos
 }
 impl BaTrait_read_Read for Input {
+    fn should_early_return_if_failed() -> bool { false }
     fn parse_str_raw(mut r: Input, mut scratch: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn position(r: Input) -> Position { at(r, r.index) }
     fn peek_position(r: Input) -> Position { at(r, r.index + 1) }
@@ -192,7 +197,7 @@ class JsonAccess(unittest.TestCase):
             tests = list(witnesses((port / "port.blood").read_text()))
             rows = zip(cases(), expected[::2], expected[1::2], strict=True)
             for i, ((access, method, first, data), state, line) in enumerate(rows):
-                depth, scratch = state.split()
+                initial, ready, depth, scratch = state.split()
                 pos, flag, outcome = line.split(" ", 2)
                 if outcome == "none":
                     check = "assert match result { .Ok(.None) => true, _ => false }"
@@ -213,11 +218,19 @@ test "access {i}" {{
     variant[0].scratch.push({len(data)})
     let unit = de__UnitVariantAccess__a__R__new<Input>(mut owner)
     unit[0].remaining_depth -= unit[0].scratch[0]
+    let cursor = de__{access}__a__R__new<Input>(mut owner)
+    assert cursor.first == {initial}
+    cursor.first = {first}
+    cursor.de[0].remaining_depth -= 1
+    let depth = cursor.de[0].remaining_depth
+    cursor.de[0].scratch.push(depth)
+    assert cursor.first == {ready}
     assert owner[0].remaining_depth == {depth}
+    assert owner[0].scratch.len() == 2 && owner[0].scratch[1] == {depth}
     assert owner[0].scratch[0] == {scratch}
     let empty = de__Deserializer_R__new<Input>(move Input {{ bytes: [], index: 0 }})
     let reader = std.mem.replace(mut owner[0], move empty)
-    let a = {access}View<Input> {{ de: reader, first: {first} }}
+    let a = {access}View<Input> {{ de: reader, first: {ready} }}
     let result = try de__{access}__a__R__{method}<Input, u32, Seed>(mut a, move Seed {{}})
     assert a.de.read.index == {pos}
     assert a.first == {flag}

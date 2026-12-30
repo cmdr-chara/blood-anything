@@ -116,8 +116,8 @@ fn main() {
             self.assertIsNotNone(items["chunks"]["todo"])
             self.assertIsNotNone(items["free_pub"]["todo"])
             text = (port / "port.blood").read_text()
-            self.assertIn("fn swizzle<BaSelf: Copy + BaTrait_Sw>", text)
-            self.assertIn("fn free_generic<T: Copy>", text)
+            self.assertIn("fn swizzle<BaSelf: Copy + BaTrait_Sw + std.Storable>", text)
+            self.assertIn("fn free_generic<T: Copy + std.Storable>", text)
 
             def blood_array(name, suffix):
                 return "[" + ", ".join(x.strip() + suffix for x in oracle[name].strip("[]").split(",")) + "]"

@@ -111,10 +111,10 @@ pub fn use_enter(x: u32) -> u32 { enter::<u32>(x) }
             # The requirement propagates through the call chain and the SCC:
             # every generic level re-declares it, or Blood could not resolve
             # the witness when the caller itself is instantiated.
-            self.assertIn("pub fn top<T: Copy + BaTrait_Conv<T>>", port)
-            self.assertIn("fn scc_a<T: Copy + BaTrait_Conv<T>>", port)
-            self.assertIn("fn scc_b<T: Copy + BaTrait_Conv<T>>", port)
-            self.assertIn("pub fn enter<T: Copy + BaTrait_Conv<T>>", port)
+            self.assertIn("pub fn top<T: Copy + BaTrait_Conv<T> + std.Storable>", port)
+            self.assertIn("fn scc_a<T: Copy + BaTrait_Conv<T> + std.Storable>", port)
+            self.assertIn("fn scc_b<T: Copy + BaTrait_Conv<T> + std.Storable>", port)
+            self.assertIn("pub fn enter<T: Copy + BaTrait_Conv<T> + std.Storable>", port)
             check = subprocess.run(
                 ["blood", "check"], cwd=output, capture_output=True, text=True
             )

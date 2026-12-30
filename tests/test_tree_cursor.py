@@ -1,171 +1,183 @@
-"""Compare pointer identities and the full iterator stack at every step."""
+"""Descend mutably through ordered maps and compare the whole tree with Rust."""
 
-import ast
 import json
-import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 
 from test_branch_insert import native, translate_and_run
-from test_recursive_branch_argument import CHECKOUT
-from test_tree_lookup import LINK_UPDATES, graph, source
-from test_typed import CLI, installed
+from test_typed import installed
 
+SOURCE = r"""
+#![allow(dead_code, unused_assignments)]
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
-WRAPPERS = """
-type Tree = RBTree<i32, u32>;
-type Cursor<'a> = RBTreeIterator<'a, i32, u32>;
-type Node = RBNode<i32, u32>;
-pub fn start(tree: &Tree) -> Cursor<'_> { tree.iter() }
-pub fn begin(tree: &Tree) -> Cursor<'_> { start(tree) }
-pub fn step<'a>(iter: &mut Cursor<'a>) -> Option<&'a Node> { iter.next() }
-pub fn advance<'a>(iter: &mut Cursor<'a>) -> Option<&'a Node> { step(iter) }
+#[derive(Debug, Default)]
+pub struct Dir { trie: BTreeMap<PathBuf, Dir> }
+#[derive(Default)]
+pub struct Node { next: BTreeMap<u32, Node>, end: bool, hits: u32 }
+
+pub fn insert(root: &mut Dir, path: &Path) {
+    let mut cur = root;
+    for part in path.iter() {
+        cur = cur.trie.entry(PathBuf::from(part)).or_insert_with(Dir::default);
+    }
+}
+pub fn whole(root: &mut Dir, path: &str) {
+    let mut cur = root;
+    cur = cur.trie.entry(PathBuf::from(path)).or_default();
+}
+pub fn add(root: &mut Node, word: &[u32], stop: u32) -> u32 {
+    let mut cur = root;
+    let mut depth = 0;
+    for &c in word {
+        if c == stop { return depth; }
+        cur = cur.next.entry(c).or_insert_with(|| { depth += 100; Node::default() });
+        cur.hits += 1;
+        depth += 1;
+    }
+    cur.end = true;
+    depth + cur.hits
+}
+pub fn eager(root: &mut Node, trace: &mut u32) {
+    let mut cur = root;
+    cur = cur.next.entry({ *trace = *trace * 10 + 1; 7 })
+        .or_insert({ *trace = *trace * 10 + 2; Node { next: BTreeMap::new(), end: true, hits: 5 } });
+    cur.hits += 1;
+}
 """
-
-DRIVER = """
-fn emit(tree: &Tree) {
-    // Number by depth-first traversal, independently of Iterator::next.
-    let mut nodes = Vec::new();
-    let mut todo = vec![tree.root];
-    while let Some(ptr) = todo.pop() {
-        if ptr.is_null() { continue; }
-        let node = unsafe { &*ptr };
-        todo.extend([node.left, node.right]);
-        nodes.push(node);
+NEGATIVE = r"""
+pub fn escape(root: &mut Node) -> &mut Node {
+    let mut cur = root;
+    cur = cur.next.entry(1).or_default();
+    cur
+}
+pub fn kept(root: &mut Node) -> u32 {
+    let mut cur = root;
+    let old = &mut cur.hits;
+    cur = cur.next.entry(1).or_default();
+    *old += 1;
+    cur.hits
+}
+pub fn seen(root: &mut Node) -> u32 {
+    let mut cur = root;
+    let old = &cur.hits;
+    cur = cur.next.entry(1).or_default();
+    cur.hits + *old
+}
+pub fn reuse(root: &mut Node) {
+    let mut cur = &mut *root;
+    cur = cur.next.entry(1).or_default();
+    cur.end = true;
+    root.hits += 1;
+}
+#[derive(Default)]
+pub struct Loud { next: BTreeMap<u32, Loud> }
+impl Drop for Loud { fn drop(&mut self) { println!("drop"); } }
+pub fn loud(root: &mut Loud) {
+    let mut cur = root;
+    cur = cur.next.entry(1).or_default();
+}
+"""
+PATHS = ["", "a/b/c", "a//b/./d", "./a/b", "/etc/x", "/", "../x", "a-b/c", "a/z", "b", "é/ì"]
+WHOLE = ["a/b", "a-b", "a//b/", "a", "/a", ".", "..", "./a", "a/./b", "", "a.b", "a/b/c"]
+WORDS = [([], 0), ([3, 1, 2], 0), ([3, 1], 0), ([3, 1, 9, 4], 9), ([2], 0), ([3, 1, 2], 0)]
+RUN = r"""
+fn dir(d: &Dir) {
+    print!("{} ", d.trie.len());
+    for (k, v) in &d.trie {
+        let b = std::os::unix::ffi::OsStrExt::as_bytes(k.as_os_str());
+        print!("{} ", b.len());
+        for x in b { print!("{} ", x); }
+        dir(v);
     }
-    nodes.reverse();
-    let id = |p: *const Node| {
-        if p.is_null() { return 0; }
-        1 + nodes.iter().position(|&v| std::ptr::eq(v,p)).unwrap()
-    };
-    let data = nodes.iter().map(|n| (n.key, n.value, matches!(n.color, Color::Red) as u8,
-                                   id(n.parent), id(n.left), id(n.right))).collect::<Vec<_>>();
-    let mut cursor = begin(tree);
-    let stack = |c: &Cursor| c.stack.iter().map(|&p| id(p)).collect::<Vec<_>>();
-    let mut trace = vec![(0, stack(&cursor))];
-    for _ in 0..nodes.len() + 2 {
-        let item = advance(&mut cursor).map(|n| id(n)).unwrap_or(0);
-        trace.push((item, stack(&cursor)));
-    }
-    println!("({}, {data:?}, {trace:?})", id(tree.root));
+}
+fn node(n: &Node) {
+    print!("{} {} {} ", n.end as u32, n.hits, n.next.len());
+    for (k, v) in &n.next { print!("{} ", k); node(v); }
 }
 fn main() {
-    let mut tree = Tree::new();
-    emit(&tree);
-    for k in [7, 3, -1, 2, 0, 6, 5, 4, 8, i32::MIN, i32::MAX, 3] {
-        tree.insert(k, 42);
-        emit(&tree);
-    }
+    let mut d = Dir::default();
+    for p in PATHS { insert(&mut d, Path::new(p)); }
+    dir(&d); println!();
+    let mut d = Dir::default();
+    for p in WHOLE { whole(&mut d, p); }
+    dir(&d); println!();
+    let mut n = Node::default();
+    let mut out = vec![];
+    for (w, s) in WORDS { out.push(add(&mut n, w, *s)); }
+    for o in &out { print!("{} ", o); } println!();
+    node(&n); println!();
+    let mut n = Node::default(); let mut t = 0;
+    eager(&mut n, &mut t); eager(&mut n, &mut t);
+    println!("{}", t); node(&n); println!();
 }
 """
 
-NEGATIVE = """
-pub fn local() -> Cursor<'static> { Tree::new().iter() }
-pub fn alias(t: &Tree) -> Cursor<'_> { let a = t; a.iter() }
-pub fn changed(t: &mut Tree) -> Cursor<'_> { t.insert(1, 2); t.iter() }
-pub fn affine(t: &RBTree<i32, String>) -> RBTreeIterator<'_, i32, String> { t.iter() }
-pub fn twice<'a>(it: &mut Cursor<'a>) -> Option<&'a Node> { it.next(); it.next() }
-pub fn overlap<'a>(it: &mut Cursor<'a>) -> (Option<&'a Node>, Option<&'a Node>) {
-    (it.next(), it.next())
-}
-pub fn callback<'a>(it: &mut Cursor<'a>) -> Option<&'a Node> {
-    it.next().map(|n| { println!("node"); n })
-}
-pub fn escape<'a>(it: &mut Cursor<'a>) -> Option<&'a i32> { it.next().map(|n| &n.key) }
-pub fn pointer<'a>(it: &mut Cursor<'a>) -> *mut Node { it.next().unwrap().left }
-pub fn edit<'a>(it: &mut Cursor<'a>) -> Option<&'a Node> { it.stack.clear(); it.next() }
-"""
+
+def dir_checks(row):
+    values, checks = iter(map(int, row.split())), []
+
+    def walk(place):
+        count = next(values)
+        checks.append(f"assert {place}.trie.len() == {count}u64")
+        for i in range(count):
+            size = next(values)
+            checks.append(f"assert {place}.trie[{i}].0.encoded.len() == {size}u64")
+            checks.extend(f"assert {place}.trie[{i}].0.encoded[{j}] == {next(values)}u8" for j in range(size))
+            walk(f"{place}.trie[{i}].1")
+
+    walk("root")
+    assert next(values, None) is None
+    return "\n".join(checks)
 
 
-def cases(rows, prefix=""):
-    start = prefix + "RBTree_K__V__iter"
-    step = prefix + "RBTreeIterator__a__K__V__next"
-    calls = [(start + "<i32, u32>", step + "<i32, u32>")]
-    if not prefix:
-        calls.extend([(start + "__i32_u32", step + "__i32_u32"), ("start", "step"), ("begin", "advance")])
-    tests = []
-    for line in rows:
-        root, nodes, trace = ast.literal_eval(line)
-        assert len(trace) == len(nodes) + 3
-        for begin, advance in calls:
-            body = [graph(root, nodes), f"let state = {begin}(tree)", f"assert state.0.len() == {len(nodes)}u64"]
-            for i, (item, stack) in enumerate(trace):
-                if i:
-                    want = f"Option<u64>.Some({item}u64)" if item else "Option<u64>.None"
-                    body.append(f"assert {advance}(mut state) == {want}")
-                body.append(f"assert state.1.len() == {len(stack)}u64")
-                for j, index in enumerate(stack):
-                    body.append(f"assert state.1[{j}] == {index}u64")
-                if item:
-                    key, value = nodes[item - 1][:2]
-                    body.append(f"assert state.0[{item-1}].key == {key}i32")
-                    body.append(f"assert state.0[{item-1}].value == {value}u32")
-            tests.append('test "cursor %d" {\n    %s\n}' % (len(tests), "\n    ".join(body)))
-    return tests
+def node_checks(row):
+    values, checks = iter(map(int, row.split())), []
+
+    def walk(place):
+        end, hits, count = next(values), next(values), next(values)
+        checks.extend([f"assert {place}.end == {'true' if end else 'false'}", f"assert {place}.hits == {hits}u32",
+                       f"assert {place}.next.len() == {count}u64"])
+        for i in range(count):
+            checks.append(f"assert {place}.next[{i}].0 == {next(values)}u32")
+            walk(f"{place}.next[{i}].1")
+
+    walk("root")
+    return "\n".join(checks)
 
 
-@unittest.skipUnless(installed() and (CHECKOUT / "Cargo.toml").exists(), "requires pinned Rust")
+@unittest.skipUnless(installed(), "requires installed tools")
 class TreeCursor(unittest.TestCase):
-    def test_cursor(self):
+    def test_descent(self):
+        run = "const PATHS: &[&str] = &%s;\nconst WHOLE: &[&str] = &%s;\nconst WORDS: &[(&[u32], u32)] = &[%s];\n" % (
+            json.dumps(PATHS, ensure_ascii=False), json.dumps(WHOLE), ", ".join(f"(&{w}, {s})" for w, s in WORDS))
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            port, rows = translate_and_run(root, source() + WRAPPERS + NEGATIVE, DRIVER)
-            self.assertEqual(len(rows), 13)
-            meta = json.loads((port / "translation.json").read_text())
-            free = {f["rust"]: f["todo"] for f in meta["functions"] if "::" not in f["rust"]}
-            self.assertEqual({f for f in free if not free[f]},
-                             LINK_UPDATES | {"start", "begin", "step", "advance"})
-            for name in ("local", "alias", "changed", "affine", "twice", "overlap", "callback", "escape", "pointer", "edit"):
-                self.assertTrue(free[name])
-            native(root, port, cases(rows))
-            with (port / "port.blood").open("a") as module:
-                for i, stack in enumerate(("0u64", "2u64, 1u64")):
-                    module.write(f"""
-test "bad stack {i}" {{
-    {graph(1, [(5, 1, 0, 0, 0, 0)])}
-    let ids: Vec<u64> = [{stack}]
-    let state = (tree.1.clone(), ids)
-    let _ = advance(mut state)
-}}
-""")
-            for i in range(2):
-                result = subprocess.run(
-                    ["blood", "test", f"baport.bad stack {i}", "--engine", "native",
-                     "--db", root / f"trap{i}"], cwd=port, capture_output=True, text=True,
-                    env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
-                )
-                output = result.stdout + result.stderr
-                self.assertIn("executed=1 passed=0 failed=1 skipped=0 refused=0", output)
-                self.assertIn("blood trap:", output)
-
-    def test_reversed_links(self):
-        mirrored = source().replace("node = (*node).left;", "node = (*node).right;")
-        mirrored = mirrored.replace("let mut next = node.right;", "let mut next = node.left;")
-        mirrored = mirrored.replace("next = (*next).left;", "next = (*next).right;")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            port, rows = translate_and_run(root, mirrored + WRAPPERS, DRIVER)
-            self.assertEqual(len(rows), 13)
-            native(root, port, cases(rows))
-
-    def test_unproved_stack_operations(self):
-        for old, new, blocked in (
-            ("iterator.stack.push(&*node);", "iterator.stack.push(&*node.add(0));", ("iter", "start", "begin")),
-            ("iterator.stack.push(&*node);", "println!(\"init\"); iterator.stack.push(&*node);", ("iter", "start", "begin")),
-            ("next = (*next).left;", "next = { (*next).color = Color::Black; (*next).left };", ("next", "step", "advance")),
-            ("self.stack.push(&*next);", "self.stack.push(node);", ("next", "step", "advance")),
-        ):
-            with self.subTest(new=new), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                path = root / "input.rs"
-                path.write_text(source().replace(old, new, 1) + WRAPPERS)
-                subprocess.run([*CLI, path, root / "port"], check=True, stdout=subprocess.DEVNULL)
-                meta = json.loads((root / "port/translation.json").read_text())
-                rows = [r for r in meta["functions"] if r["rust"].split("::")[-1] in blocked]
-                self.assertEqual(len(rows), 3)
-                self.assertTrue(all(r["todo"] for r in rows), rows)
+            port, rows = translate_and_run(root, SOURCE + NEGATIVE, run + RUN)
+            todos = {row["name"]: row["todo"] for row in
+                     json.loads((port / "translation.json").read_text())["functions"]}
+            for name in ("escape", "kept", "seen", "reuse", "loud"):
+                self.assertIsNotNone(todos[name], name)
+            for name in ("insert", "whole", "add", "eager"):
+                self.assertIsNone(todos[name], name)
+            encoded = lambda p: "{ let t: [u8] = %s\n t.to_vec() }" % json.dumps(p, ensure_ascii=False)
+            new = "Node { next: [], end: false, hits: 0 }"
+            adds = "\n".join(
+                f"assert add(mut root, [{', '.join(f'{c}u32' for c in w)}], {s}u32) == {got}u32" if w else
+                f"let none: Vec<u32> = []\nassert add(mut root, none[..], {s}u32) == {got}u32"
+                for (w, s), got in zip(WORDS, rows[2].split(), strict=True))
+            native(root, port, [
+                'test "components" {\nlet root = Dir { trie: [] }\n' + "\n".join(
+                    f"insert(mut root, Ext_std__path__Path {{ encoded: {encoded(p)} }})" for p in PATHS)
+                + "\n" + dir_checks(rows[0]) + "\n}",
+                'test "path order" {\nlet root = Dir { trie: [] }\n' + "\n".join(
+                    f"whole(mut root, {json.dumps(p)})" for p in WHOLE) + "\n" + dir_checks(rows[1]) + "\n}",
+                f'test "words" {{\nlet root = {new}\n{adds}\n{node_checks(rows[3])}\n}}',
+                f'test "eager value" {{\nlet root = {new}\nlet trace = 0u32\neager(mut root, mut trace)\n'
+                f'eager(mut root, mut trace)\nassert trace == {rows[4]}u32\n{node_checks(rows[5])}\n}}',
+            ])
 
 
 if __name__ == "__main__":

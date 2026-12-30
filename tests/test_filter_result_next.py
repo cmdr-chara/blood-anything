@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.fold_witness import streamed
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -501,9 +503,9 @@ fn main() {
             self.assertIn("custom filter", output.stderr)
             port, report = self.translate(root, source)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("custom", "overridden", "map_custom"):
-                self.assertEqual(items[name]["todo"], "concrete trait witness", name)
-            self.assertEqual(items["indirect"]["todo"], "blocked by custom")
+            for name in ("custom", "indirect", "map_custom"):
+                self.assertIsNone(items[name]["todo"], name)
+            self.assertEqual(items["overridden"]["todo"], "concrete trait witness")
             self.assertEqual(items["fused_override"]["todo"], "concrete trait witness")
             self.assertEqual(items["map_trap"]["todo"], "blocked by reduce_map__CustomFilter")
             self.assertEqual(items["trap"]["todo"], "blocked by forward__CustomFilter")
@@ -549,6 +551,9 @@ test "filtered reductions check both the constructor and the reduction" {
     assert map_empty() == 7
     assert call() == 713
     assert back() == 731
+    assert custom() == 78
+    assert indirect() == 78
+    assert map_custom() == 79
 }
 """)
             native, check = run_native_and_check(port, test)
@@ -799,6 +804,8 @@ test "filter result next keeps mutable callback state and owned payloads" {
 @derive(Copy)
 pub struct ScalarStream { index: u32 }
 impl BaTrait_std_iter_Iterator<std.Result<u32, u32>> for ScalarStream {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<u32, u32>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn next(mut this: ScalarStream) -> Option<std.Result<u32, u32>> {
         let out: Option<std.Result<u32, u32>> = match this.index {
             0 => Option<std.Result<u32, u32>>.Some(std.Result<u32, u32>.Err(9)),
@@ -823,6 +830,8 @@ impl BaTrait_std_iter_Iterator<std.Result<u32, u32>> for ScalarStream {
 }
 pub struct VecStream { index: u32 }
 impl BaTrait_std_iter_Iterator<std.Result<Vec<u8>, u32>> for VecStream {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<Vec<u8>, u32>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn next(mut this: VecStream) -> Option<std.Result<Vec<u8>, u32>> {
         let out: Option<std.Result<Vec<u8>, u32>> = match this.index {
             0 => Option<std.Result<Vec<u8>, u32>>.Some(std.Result<Vec<u8>, u32>.Err(9)),
@@ -845,6 +854,7 @@ impl BaTrait_std_iter_Iterator<std.Result<Vec<u8>, u32>> for VecStream {
     fn nth(mut this: VecStream, move at: u64) -> Option<std.Result<Vec<u8>, u32>> { assert false }
     fn size_hint(this: VecStream) -> (u64, Option<u64>) { (0u64, Option<u64>.None) }
 }
+''' + streamed("ScalarStream", "std.Result<u32, u32>") + streamed("VecStream", "std.Result<Vec<u8>, u32>") + r'''
 impl BaTrait_std_iter_DoubleEndedIterator<std.Result<Vec<u8>, u32>> for VecStream {
     fn next_back(mut this: VecStream) -> Option<std.Result<Vec<u8>, u32>> {
         let out: Option<std.Result<Vec<u8>, u32>> = match this.index {

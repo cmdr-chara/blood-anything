@@ -1,0 +1,57 @@
+priv fn properties(utf8: bool) -> Ext_regex_syntax__hir__Properties {
+    let empty = Ext_regex_syntax__hir__LookSet { bits: 0 }
+    Ext_regex_syntax__hir__Properties { field0: std.Box.new(Ext_regex_syntax__hir__PropertiesI {
+        minimum_len: .None, maximum_len: .None, look_set: empty, look_set_prefix: empty,
+        look_set_suffix: empty, look_set_prefix_any: empty, look_set_suffix_any: empty,
+        utf8: utf8, explicit_captures_len: 0, static_explicit_captures_len: .None,
+        literal: false, alternation_literal: false
+    }) }
+}
+
+priv fn engine(config: Ext_regex_automata__meta__ConfigView, options: Ext_regex_automata__util__syntax__Config, count: u64) -> Ext_regex_automata__meta__RegexView from {} {
+    assert config.utf8_empty == Option<bool>.Some(options.utf8)
+    let props: Vec<Ext_regex_syntax__hir__Properties> = []
+    for i in 0u64..count { props.push(properties(options.utf8)) }
+    let info = Ext_regex_automata__meta__regex__RegexInfoIView {
+        config: config.clone(), props: move props, props_union: properties(options.utf8)
+    }
+    let wrapper = Ext_regex_automata__meta__regex__RegexInfoView { field0: move info }
+    let inner = Ext_regex_automata__meta__regex__RegexIView { info: move wrapper }
+    Ext_regex_automata__meta__RegexView { imp: move inner }
+}
+
+priv fn unclosed(id: u32) -> Ext_regex_automata__meta__BuildError {
+    syntax_error(id, .Parse { field0: Ext_regex_syntax__ast__Error {
+        kind: .GroupUnclosed, pattern: "(", span: Ext_regex_syntax__ast__Span {
+            start: Ext_regex_syntax__ast__Position { offset: 0, line: 1, column: 1 },
+            end: Ext_regex_syntax__ast__Position { offset: 1, line: 1, column: 2 }
+        }
+    } })
+}
+
+priv layer One: BaBuild_Ext_regex_automata__meta__Builder__new__configure__syntax__build {
+    fn invoke(config: Ext_regex_automata__meta__ConfigView, options: Ext_regex_automata__util__syntax__Config, patterns: str) -> std.Result<Ext_regex_automata__meta__RegexView, Ext_regex_automata__meta__BuildError> {
+        assert match config.match_kind { .Some(.LeftmostFirst) => true, _ => false }
+        if patterns == "(" { return .Err(unclosed(0)) }
+        if config.nfa_size_limit == Option<Option<u64> >.Some(Option<u64>.Some(1)) {
+            assert patterns == "é+"
+            assert options.case_insensitive
+            return .Err(nfa_error(.ExceededSizeLimit { limit: 1 }))
+        }
+        assert patterns == "é"
+        .Ok(engine(config, options, 1))
+    }
+}
+
+priv layer Many: BaBuild_Ext_regex_automata__meta__Builder__new__configure__syntax__build_many {
+    fn invoke(config: Ext_regex_automata__meta__ConfigView, options: Ext_regex_automata__util__syntax__Config, patterns: [str]) -> std.Result<Ext_regex_automata__meta__RegexView, Ext_regex_automata__meta__BuildError> {
+        assert match config.match_kind { .Some(.All) => true, _ => false }
+        assert match config.which_captures { .Some(.None) => true, _ => false }
+        if patterns.len() > 0 {
+            assert patterns[0] == "é"
+            if patterns[1] == "(" { return .Err(unclosed(1)) }
+            assert patterns.len() == 3 && patterns[1] == "b" && patterns[2] == "é"
+        }
+        .Ok(engine(config, options, patterns.len()))
+    }
+}

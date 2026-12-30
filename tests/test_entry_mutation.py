@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -96,6 +97,52 @@ pub fn char_counter(seed: u64) -> u64 {
     let a = res.get(&'a').copied().unwrap_or(0);
     (a + res.len()) as u64
 }
+
+pub fn discard_order(seed: u64) -> u64 {
+    let mut log = 0u64;
+    let mut seen: HashMap<i64, i64> = HashMap::new();
+    let mut i = 0u64;
+    while i < 6 {
+        let n = genval(seed, i) % 3;
+        seen.entry({ log = (log * 10 + 1) % 100000; n })
+            .or_insert({ log = (log * 10 + 2) % 100000; 40 });
+        i += 1;
+    }
+    let first = seen.get(&0).copied().unwrap_or(99) as u64;
+    (log % 1000000) + first * 1000000 + (seen.len() as u64) * 100000000
+}
+
+pub fn generic_entry<Node: std::hash::Hash + Eq + Copy>(x: Node, y: Node) -> u64 {
+    let mut counts: HashMap<Node, usize> = HashMap::default();
+    counts.entry(x).or_insert(0);
+    *counts.entry(y).or_insert(0) += 1;
+    counts.len() as u64 + if x == y { 10 } else { 20 }
+}
+
+pub fn generic_entry_u64(seed: u64) -> u64 {
+    generic_entry(seed % 3, (seed / 2) % 3)
+}
+
+pub fn generic_vec_entry<Node: std::hash::Hash + Eq + Copy>(x: Node, y: Node) -> u64 {
+    let mut groups: HashMap<Node, Vec<u64>> = HashMap::default();
+    groups.entry(x).or_default().push(1);
+    groups.entry(y).or_default().push(2);
+    let xl = groups.get(&x).map(|v| v.len()).unwrap_or(0) as u64;
+    let yl = groups.get(&y).map(|v| v.len()).unwrap_or(0) as u64;
+    groups.len() as u64 + xl * 10 + yl * 100
+}
+
+pub fn generic_vec_entry_u64(seed: u64) -> u64 {
+    generic_vec_entry(seed % 3, (seed / 2) % 3)
+}
+
+pub fn vec_deque_default(seed: u64) -> u64 {
+    let mut queue = std::collections::VecDeque::default();
+    queue.push_back(seed % 10);
+    queue.push_front(seed % 7);
+    queue.push_back(seed % 5);
+    queue.pop_back().unwrap_or(90) + queue.pop_front().unwrap_or(90) * 10 + (queue.len() as u64) * 100
+}
 '''
 
 NEGATIVE = '''use std::collections::HashMap;
@@ -140,10 +187,40 @@ class EntryMutationTest(unittest.TestCase):
             "push_order",
             "default_counter",
             "char_counter",
+            "discard_order",
+            "generic_entry_u64",
+            "generic_vec_entry_u64",
+            "vec_deque_default",
         ]:
             self.assertIsNone(items[name].get("todo"), f"{name}: {items[name].get('todo')}")
             self.assertIn(name, verified, f"{name} not verified against rust")
         self.assertGreaterEqual(report.get("verified_samples", 0), 40)
+
+        test = out / "entry_generic_test.blood"
+        test.write_text('namespace baport\n\ntest "direct generic entry statements" {\n    assert generic_entry<u64>(1u64, 1u64) == 11u64\n    assert generic_entry<u64>(1u64, 2u64) == 22u64\n    assert generic_entry<i32>(1i32, 1i32) == 11u64\n    assert generic_entry<i32>(1i32, 2i32) == 22u64\n    assert generic_vec_entry<u64>(1u64, 1u64) == 221u64\n    assert generic_vec_entry<u64>(1u64, 2u64) == 112u64\n    assert generic_vec_entry<i32>(1i32, 1i32) == 221u64\n    assert generic_vec_entry<i32>(1i32, 2i32) == 112u64\n}\n')
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        check = subprocess.run(
+            ["blood", "--db", out / "entry-check-db", "check", "--json", "--all-errors"],
+            cwd=out,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+        native = subprocess.run(
+            ["blood", "test", "entry_generic_test.blood", "--engine", "native", "--db", out / "entry-native.db"],
+            cwd=out,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        output = native.stdout + native.stderr
+        self.assertEqual(native.returncode, 0, output)
+        self.assertIn(
+            "ok listed=0 picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0",
+            output,
+        )
 
     def test_negative_shapes_stay_todo(self):
         result, out = self.translate(NEGATIVE, verify=False)

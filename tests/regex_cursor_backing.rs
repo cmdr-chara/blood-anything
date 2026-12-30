@@ -33,7 +33,7 @@ fn main() {
     unsafe {
         blood_thread_enter();
     }
-    for mode in 0..=2 * kinds + 1 {
+    for mode in 0..=2 * kinds + 2 {
         for s in [
             "",
             "a",
@@ -51,7 +51,10 @@ fn main() {
             for &a in &points {
                 for &b in &points {
                     // A dependency item can only hold a valid range.
-                    if mode == 2 * kinds + 1 && (a > b || b > n) {
+                    if mode > 2 * kinds && (a > b || b > n) {
+                        continue;
+                    }
+                    if mode == 2 * kinds + 2 && text.get(a..b).is_none() {
                         continue;
                     }
                     let span = regex_automata::Span { start: a, end: b };

@@ -158,7 +158,7 @@ image = { path = "%s", default-features = false }
             for method in methods:
                 self.assertIsNone(items[f"images::dynimage::DynamicImage::{method}"]["todo"], method)
             for method in ("rotate90", "rotate180", "rotate270", "flip_horizontal", "flip_vertical"):
-                self.assertIsNotNone(items[f"imageops::affine::{method}"]["todo"], method)
+                self.assertIsNone(items[f"imageops::affine::{method}"]["todo"], method)
             cases = [blood_case(*variant, expected) for variant in VARIANTS]
             (port / "transforms_oracle.blood").write_text(
                 "namespace baport\n\n" + "\n\n".join(cases) + "\n"

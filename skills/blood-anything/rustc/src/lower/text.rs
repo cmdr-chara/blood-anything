@@ -245,6 +245,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(key, CharCursor::Utf16 { units, index });
             return Ok(true);
         }
+        if self.str_method(id, "chars") && self.scalar_reads_only(key) {
+            let input = self.expr(receiver)?;
+            let text = self.unique_local(format!("baCursorText{n}"));
+            let index = self.unique_local(format!("baCursor{n}"));
+            lines.push(format!("let {text}: str = ({input})[0..].clone()"));
+            lines.push(format!("let {index}: u64 = 0"));
+            self.char_cursors
+                .insert(key, CharCursor::Chars { text, index });
+            return Ok(true);
+        }
         if name.as_str() != "peekable"
             || !tcx
                 .trait_of_assoc(id)
@@ -278,12 +288,86 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(true)
     }
 
+    // Every use of a `chars()` local steps it, steps a fresh clone, or reads
+    // the remaining text, so a byte offset into the text is the whole state.
+    // A cursor that only steps already has its own representation.
+    fn scalar_reads_only(&self, key: hir::HirId) -> bool {
+        struct Uses<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            exact: bool,
+            steps_only: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses<'_, '_, 'tcx> {
+            type NestedFilter = rustc_middle::hir::nested_filter::OnlyBodies;
+            fn maybe_tcx(&mut self) -> TyCtxt<'tcx> {
+                self.lower.tcx
+            }
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Path(hir::QPath::Resolved(None, path)) = expr.kind
+                    && path.res == Res::Local(self.key)
+                {
+                    let step = self.lower.scalar_read(expr);
+                    self.exact &= step.is_some();
+                    self.steps_only &= step == Some(true);
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = Uses { lower: self, key, exact: true, steps_only: true };
+        let body = self.tcx.hir_body_owned_by(self.tcx.hir_enclosing_body_owner(key));
+        hir::intravisit::Visitor::visit_expr(&mut uses, body.value);
+        uses.exact && !uses.steps_only
+    }
+
+    // Some(true) for a plain step.
+    fn scalar_read(&self, expr: &Expr<'tcx>) -> Option<bool> {
+        let tcx = self.tcx;
+        let hir::Node::Expr(call) = tcx.parent_hir_node(expr.hir_id) else {
+            return None;
+        };
+        let E::MethodCall(_, receiver, [], _) = call.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(call.hir_id)?;
+        if receiver.hir_id != expr.hir_id {
+            return None;
+        }
+        let next = |id: DefId| {
+            tcx.item_name(id).as_str() == "next"
+                && tcx.trait_of_assoc(id)
+                    .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
+        };
+        match tcx.trait_of_assoc(id) {
+            None => (tcx.crate_name(id.krate).as_str() == "core" && tcx.item_name(id).as_str() == "as_str").then_some(false),
+            Some(tr) if tcx.is_lang_item(tr, crate::LangItem::Clone) => {
+                matches!(tcx.parent_hir_node(call.hir_id), hir::Node::Expr(outer)
+                    if matches!(outer.kind, E::MethodCall(_, inner, [], _) if inner.hir_id == call.hir_id)
+                        && self.check.type_dependent_def_id(outer.hir_id).is_some_and(next))
+                .then_some(false)
+            }
+            Some(_) => next(id).then_some(true),
+        }
+    }
+
     pub(super) fn char_cursor_read(
         &self,
         receiver: &Expr<'tcx>,
         id: DefId,
         name: &str,
     ) -> Result<Option<String>, String> {
+        // Reading a fresh clone leaves the original cursor where it is.
+        let (receiver, cloned) = match receiver.kind {
+            E::MethodCall(_, inner, [], _)
+                if self.check.expr_ty(inner) == self.check.expr_ty(receiver)
+                    && self.check.type_dependent_def_id(receiver.hir_id)
+                        .and_then(|method| self.tcx.trait_of_assoc(method))
+                        .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Clone)) =>
+            {
+                (inner, true)
+            }
+            _ => (receiver, false),
+        };
         let E::Path(ref path) = receiver.kind else {
             return Ok(None);
         };
@@ -298,7 +382,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator));
+        if cloned && !(next && matches!(cursor, CharCursor::Chars { .. } | CharCursor::CharIndices { .. })) {
+            return Ok(None);
+        }
         match cursor {
+            CharCursor::Chars { text, index }
+                if name == "as_str"
+                    && tcx.crate_name(id.krate).as_str() == "core"
+                    && tcx.trait_of_assoc(id).is_none() =>
+            {
+                Ok(Some(format!("{text}[{index}..].clone()")))
+            }
             CharCursor::Case { scalars, index } if next => {
                 self.helper("baReadCase");
                 Ok(Some(format!("baReadCase({scalars}, mut {index})")))
@@ -326,7 +420,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && tcx.trait_of_assoc(id).is_none()) =>
             {
                 self.helper("baReadChar");
-                let read = format!("baReadChar({text}, mut {index}, {next})");
+                let read = format!("baReadChar({text}, mut {index}, {})", next && !cloned);
                 if matches!(cursor, CharCursor::CharIndices { .. }) {
                     return Ok(Some(read));
                 }

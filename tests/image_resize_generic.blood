@@ -1,0 +1,37 @@
+namespace baport
+
+// One grayscale channel per pixel lets the generic Pixel implementation
+// borrow the exact input range without allocating converted elements.
+impl BaTrait_traits_Pixel<u8> for u8 {
+    fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn HAS_ALPHA() -> bool { true }
+    fn alpha(arg0: u8) -> u8 { arg0 }
+    fn apply(mut arg0: u8, arg1: (u8) -> u8) -> () { arg0 = arg1(arg0) }
+    fn apply2(mut arg0: u8, arg1: u8, arg2: (u8, u8) -> u8) -> () { arg0 = arg2(arg0, arg1) }
+    fn apply_with_alpha(mut arg0: u8, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () { arg0 = arg1(arg0) }
+    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut arg0: u8, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> () { arg0 = arg1(arg0) }
+    fn broadcast(move arg0: u8) -> u8 { arg0 }
+    fn channels(arg0: u8) -> [u8] { if arg0 == 7u8 { let b: [u8] = "\u{7}"; b } else { assert arg0 == 9u8; let b: [u8] = "\u{9}"; b } }
+    fn from_slice(arg0: [u8]) -> u8 { arg0[0] }
+    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(arg0: u8, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> u8 { arg1(arg0) }
+    fn pixels_from_channels(arg0: [u8]) -> [u8] { arg0 }
+    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn to_luma_alpha(arg0: u8) -> LumaA<u8> { LumaA<u8> { field0: [arg0,255u8] } }
+}
+@derive(Copy)
+pub struct Store { data: [u8; 6] }
+impl BaTrait_std_ops_Deref<[u8]> for Store { fn deref(p: Self) -> [u8] { p.data[..] } }
+impl BaTrait_std_clone_Clone for Store {
+    fn clone_from(mut dst: Self, src: Self) -> () { dst = src }
+    fn clone_op(src: Self) -> Self { src }
+}
+test "generic alpha" {
+    let srgb = CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }
+    let img = ImageBuffer<u8, Store> { width: 2, height: 3, _phantom: (), color: srgb, data: Store { data: [7u8,7u8,7u8,7u8,7u8,7u8] } }
+    assert has_constant_alpha_integer<u8, u8, Store>(img)
+    img.data.data[5] = 9u8
+    assert !has_constant_alpha_integer<u8, u8, Store>(img)
+}

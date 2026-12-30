@@ -185,6 +185,220 @@ pub(super) fn mutable_pack_width<'tcx>(
         .then_some(group.layout.width)
 }
 
+// A scalar transparent view requires a checked full row. Resolve the
+// standard assertion and both slice methods on the very same parameter.
+fn checked_mutable_row<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: Key<'tcx>,
+    wrapper: Ty<'tcx>,
+) -> Option<TransparentArray<'tcx>> {
+    let layout = transparent_array(tcx, wrapper)?;
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let check = tcx.typeck_body(body.id());
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, input, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let [stmt] = block.stmts else { return None };
+    let hir::StmtKind::Semi(assertion) = stmt.kind else {
+        return None;
+    };
+    let assertion = strip_trivial_hir(assertion);
+    let E::Match(head, [arm], _) = assertion.kind else {
+        return None;
+    };
+    // A formatted failure message may evaluate arbitrary user code.
+    let E::If(_, failure, None) = strip_trivial_hir(arm.body).kind else {
+        return None;
+    };
+    let E::Block(failure, _) = failure.kind else {
+        return None;
+    };
+    let hir::StmtKind::Semi(panic) = failure.stmts.last()?.kind else {
+        return None;
+    };
+    let E::Call(_, [_, _, _, message]) = panic.kind else {
+        return None;
+    };
+    let E::Path(ref path) = message.kind else {
+        return None;
+    };
+    if !matches!(check.qpath_res(path, message.hir_id),
+        hir::def::Res::Def(hir::def::DefKind::Ctor(..), ctor)
+            if tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionNone))
+    {
+        return None;
+    }
+    let E::Tup([left, right]) = head.kind else {
+        return None;
+    };
+    let E::AddrOf(_, Mutability::Not, len) = left.kind else {
+        return None;
+    };
+    let E::AddrOf(_, Mutability::Not, width) = right.kind else {
+        return None;
+    };
+    let E::Lit(lit) = width.kind else { return None };
+    let rustc_ast::LitKind::Int(n, _) = lit.node else {
+        return None;
+    };
+    let E::MethodCall(_, receiver, [], _) = len.kind else {
+        return None;
+    };
+    let tail = strip_trivial_hir(block.expr?);
+    let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, place) = tail.kind else {
+        return None;
+    };
+    let E::Unary(UnOp::Deref, cast) = place.kind else {
+        return None;
+    };
+    let E::Cast(pointer, _) = cast.kind else {
+        return None;
+    };
+    let E::MethodCall(_, source, [], _) = pointer.kind else {
+        return None;
+    };
+    let assertion_macro = assertion.span.macro_backtrace().next()?.macro_def_id?;
+    if !tcx.is_diagnostic_item(
+        rustc_span::Symbol::intern("assert_eq_macro"),
+        assertion_macro,
+    ) || n.get() != u128::from(layout.width)
+        || local_path_binding(check, receiver)? != input
+        || local_path_binding(check, source)? != input
+        || !inherent_slice_method(tcx, check.type_dependent_def_id(len.hir_id)?, &["len"])
+        || !inherent_slice_method(
+            tcx,
+            check.type_dependent_def_id(pointer.hir_id)?,
+            &["as_mut_ptr"],
+        )
+        || !matches!(*check.expr_ty(cast).kind(), ty::RawPtr(t, Mutability::Mut) if t == wrapper)
+    {
+        return None;
+    }
+    Some(layout)
+}
+
+// Keep the actual lender in its original element type. Blood has no
+// mutable slice reinterpretation, so reads and writes translate an index
+// through the proved transparent layout. Never expose an incomplete row.
+pub(crate) fn mutable_regroup<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    f: &mut crate::program::Function<'tcx>,
+) -> Option<String> {
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(input_region, input, Mutability::Mut) = *input.kind() else {
+        return None;
+    };
+    let ty::Ref(output_region, output, Mutability::Mut) = *sig.output().kind() else {
+        return None;
+    };
+    let ty::Slice(src) = *input.kind() else {
+        return None;
+    };
+    let tcx = types.tcx;
+    if input_region != output_region
+        || sig.safety().is_unsafe()
+        || key.args.is_some()
+        || tcx.generics_of(key.id).count() != 1
+    {
+        return None;
+    }
+    let env = ty::TypingEnv::post_analysis(tcx, key.id);
+    let (layout, pack, dst, single) = match *output.kind() {
+        ty::Slice(dst) => {
+            let group = array_regroup(tcx, key, env, Mutability::Mut)?;
+            (group.layout, group.pack, dst, false)
+        }
+        ty::Adt(..)
+            if tcx.type_is_copy_modulo_regions(env, src)
+                && tcx.type_is_copy_modulo_regions(env, output) =>
+        {
+            (checked_mutable_row(tcx, key, output)?, true, output, true)
+        }
+        _ => return None,
+    };
+    let ty::Adt(def, args) = *layout.wrapper.kind() else {
+        return None;
+    };
+    if !def.did().is_local()
+        || args.len() != 1
+        || args[0].as_type()? != layout.element
+        || !layout.element.is_param(0)
+        || (src, dst)
+            != if pack {
+                (layout.element, layout.wrapper)
+            } else {
+                (layout.wrapper, layout.element)
+            }
+    {
+        return None;
+    }
+    let element = types.blood(layout.element).ok()?;
+    let source = types.blood(src).ok()?;
+    let target = types.blood(dst).ok()?;
+    let width = layout.width;
+    let field = ident(layout.field);
+    let name = &f.name;
+    let view = format!("BaRegroup_{name}");
+    let bound = format!("{element}: Copy");
+    let result = format!("{view}<{element}>");
+    let (length, read, write) = if pack {
+        let at = |j| format!("xs.data[i * {width} + {j}]");
+        let values = (0..width).map(at).collect::<Vec<_>>().join(", ");
+        let writes = (0..width)
+            .map(|j| format!("{} = value.{field}[{j}]", at(j)))
+            .collect::<Vec<_>>()
+            .join("\n    ");
+        (
+            format!("slice.len() / {width}"),
+            format!("{target} {{ {field}: [{values}] }}"),
+            writes,
+        )
+    } else {
+        let at = format!("xs.data[i / {width}].{field}[i % {width}]");
+        (
+            format!("slice.len() * {width}"),
+            at.clone(),
+            format!("{at} = value"),
+        )
+    };
+    let declaration = format!(
+        "pub struct {result} {{ data: [{source}], length: u64 }}
+
+pub fn baGet_{name}<{bound}>(xs: {result}, i: u64) -> {target} {{
+    assert i < xs.length
+    {read}
+}}
+
+pub fn baSet_{name}<{bound}>(mut xs: {result}, i: u64, value: {target}) {{
+    assert i < xs.length
+    {write}
+}}"
+    );
+    types
+        .witness_declarations
+        .borrow_mut()
+        .insert(view, declaration);
+    f.params.push(("slice".into(), format!("[{source}]")));
+    f.generics.push(bound);
+    f.effects.mutable.insert(0);
+    f.shared_view_input = Some(0);
+    f.output = result.clone();
+    let check = if single {
+        format!("    assert slice.len() == {width}\n")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{{\n{check}    let n = {length}\n    {result} {{ data: slice, length: n }}\n}}"
+    ))
+}
+
 pub(crate) struct VirtualSliceConversion<'tcx> {
     pub call: hir::HirId,
     pub element: Ty<'tcx>,

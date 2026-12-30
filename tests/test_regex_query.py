@@ -33,8 +33,11 @@ def render(records, dfa):
             f"let single = {table(single)}",
             f"let many = {table(many)}",
         ])
-        if not utf8:
-            lines.append(f"let exact = {table(exact)}")
+        lines.append(f"let exact = {table(exact)}")
+        if utf8:
+            lines.append("let locations = CaptureLocations_2 { field0: new_locations(exact).field0 }")
+        else:
+            lines.append("let locations = new_locations(exact)")
         for offset, hit, end, any_hit, flags, initial, written, span in rows:
             for method in ("matches_read_at", "read_matches_at"):
                 dest = f"dst{method}{offset}"
@@ -49,27 +52,45 @@ def render(records, dfa):
             if offset == 0:
                 variants.append(("", ""))
             for suffix, start in variants:
-                if not utf8:
-                    caps = f"regex__bytes__Regex_captures{suffix}<Dfa>(exact, {arg}{start})"
+                methods = ("captures_read_at", "read_captures_at") if suffix else ("captures_read",)
+                for method in methods:
+                    read = f"regex__{mode}__Regex_{method}<Dfa>(exact, mut locations, {arg}{start})"
                     if span is None:
-                        lines.append(f"assert {caps}.is_none()")
+                        lines.append(f"assert {read}.is_none()")
                     else:
                         lo, hi = span
-                        lines.append(f"match {caps} {{ .Some(v) => {{")
-                        lines.append("assert v.haystack == source && v.static_captures_len == Option<u64>.Some(2)")
+                        lines.append(f"assert match {read} {{ .Some(m) => m.start == {lo} && m.end == {hi}, _ => false }}")
+                    lines.append(f"assert regex__{mode}__CaptureLocations_len(locations) == 2")
+                    for group in range(3):
+                        get = f"regex__{mode}__CaptureLocations_get(locations, {group})"
+                        if span is None or group == 2:
+                            lines.append(f"assert {get}.is_none()")
+                        else:
+                            lines.append(f"assert match {get} {{ .Some(p) => p.0 == {lo} && p.1 == {hi}, _ => false }}")
+                caps = f"regex__{mode}__Regex_captures{suffix}<Dfa>(exact, {arg}{start})"
+                if span is None:
+                    lines.append(f"assert {caps}.is_none()")
+                else:
+                    lo, hi = span
+                    lines.append(f"match {caps} {{ .Some(v) => {{")
+                    lines.append("assert v.haystack == source && v.static_captures_len == Option<u64>.Some(2)")
+                    if utf8:
+                        for i, slot in enumerate([lo, hi, lo, hi]):
+                            lines.append(f"assert match v.caps.slots[{i}] {{ .Some(n) => n.field0 == {slot+1}, _ => false }}")
+                    else:
                         lines.append("assert regex__bytes__Captures__h__len(v) == 2")
                         for group in (0, 1):
                             get = f"regex__bytes__Captures__h__get(v, {group})"
                             lines.append(f"assert match {get} {{ .Some(m) => m.start == {lo} && m.end == {hi}, _ => false }}")
                         lines.append("assert regex__bytes__Captures__h__get(v, 2).is_none()")
-                        lines.append("}, _ => { assert false } }")
-                    find = f"regex__bytes__Regex_find{suffix}<Dfa>(exact, {arg}{start})"
-                    if span is None:
-                        lines.append(f"assert {find}.is_none()")
-                    else:
-                        lo, hi = span
-                        lines.append(f"assert match {find} {{ .Some(m) => m.start == {lo} && m.end == {hi} "
-                                     f"&& m.haystack.len() == {len(data)}, _ => false }}")
+                    lines.append("}, _ => { assert false } }")
+                find = f"regex__{mode}__Regex_find{suffix}<Dfa>(exact, {arg}{start})"
+                if span is None:
+                    lines.append(f"assert {find}.is_none()")
+                else:
+                    lo, hi = span
+                    lines.append(f"assert match {find} {{ .Some(m) => m.start == {lo} && m.end == {hi} "
+                                 f"&& m.haystack.len() == {len(data)}, _ => false }}")
                 search = f"regex__{mode}__Regex_is_match{suffix}<Dfa>(single, {arg}{start})"
                 shortest = f"regex__{mode}__Regex_shortest_match{suffix}<Dfa>(single, {arg}{start})"
                 multiple = f"regexset__{mode}__RegexSet_is_match{suffix}<Dfa>(many, {arg}{start})"
@@ -111,11 +132,14 @@ def instrument(code):
         r"BaQuery_\w+__which_overlapping_matches_\w+\.capacity\(this\)",
         "trace_size<BaQuery>(this)", code,
     )
-    assert annotations == 24 and sites == 6 and fills == sizes == 4
+    assert annotations == 34 and sites == 6 and fills == sizes == 4
     for original, trace in (("allocate", "trace_allocate"), ("metadata", "trace_metadata"), ("invoke", "trace_retained")):
         args = "haystack, this" if original == "invoke" else "this"
         code, count = re.subn(rf"BaQuery_\w+__Regex__captures_\w+\.{original}\(this", f"{trace}<BaQuery>({args}", code)
         assert count == 1
+    code, count = re.subn(r"BaQuery_\w+__Regex__search_captures_Ext_regex_automata__Input\.invoke\(this,",
+                          "trace_in_place<BaQuery>(haystack, this,", code)
+    assert count == 2
     return code
 
 
@@ -325,6 +349,26 @@ impl {name} {{
     fn retain<'a>(&self, text: &'a [u8], offset: usize) -> Option<{result}<'a>> {{ {expr} }}
 }}
 """
+    source += "struct Storage(Captures, Captures);"
+    store = """
+        let req = Input::new(text).span(offset..text.len());
+        self.engine.search_captures(&req, &mut dst.0);
+        dst.0.get_match().map(|m| Window::wrap(text, m.start(), m.end()))
+    """
+    for name, expr in {
+        "Store": store,
+        "OtherRead": store.replace("dst.0.get_match()", "dst.1.get_match()"),
+        "OtherWrite": store.replace("&mut dst.0", "&mut dst.1"),
+        "ReplacedInput": store.replace("&req,", "&Input::new(text),"),
+        "StoreEffect": "assert!(offset == 0);" + store,
+        "ReplacedText": store.replace("wrap(text,", "wrap(&text[1..],"),
+    }.items():
+        source += f"""
+struct {name} {{ engine: meta::Regex }}
+impl {name} {{
+    fn query<'a>(&self, dst: &mut Storage, text: &'a [u8], offset: usize) -> Option<Window<'a>> {{ {expr} }}
+}}
+"""
     return source, cases
 
 
@@ -356,21 +400,22 @@ class RegexQuery(unittest.TestCase):
             subprocess.run([*CLI, source / "Cargo.toml", port], check=True, env=env, stdout=subprocess.PIPE)
             translated = port / "port.blood"
             code = translated.read_text()
-            self.assertEqual(len(re.findall("^pub fn .*<BaQuery:", code, re.M)), 24)
+            self.assertEqual(len(re.findall("^pub fn .*<BaQuery:", code, re.M)), 34)
             self.assertEqual(sum(len(row[4]) + 1 for row in records if not row[0]), 88)
             finders = [f for f in code.split("\n\n") if re.match(
-                r"pub fn regex__bytes__Regex_(find(_at)?|captures(_at)?)<BaQuery:", f)]
-            self.assertEqual(len(finders), 4)
+                r"pub fn regex__(bytes|string)__Regex_(find(_at)?|captures(_at)?)<BaQuery:", f)]
+            self.assertEqual(len(finders), 8)
             for method in ("captures_read", "captures_read_at", "read_captures_at"):
-                self.assertIn(f"// TODO regex::bytes::Regex::{method} ", code)
-            self.assertNotIn("BaQuery_Ext_regex_automata__meta__Regex__search_captures_", code)
+                self.assertIn(f"pub fn regex__bytes__Regex_{method}<BaQuery:", code)
+            self.assertIn("BaQuery_Ext_regex_automata__meta__Regex__search_captures_", code)
             for finder in finders:
                 self.assertIn("from { haystack }", finder)
                 self.assertNotIn("Match__h__new", finder)
                 self.assertNotIn("(haystack).clone()", finder)
             cases = port / "dfa.blood"
             witness, = re.findall(r"^pub trait (BaQuery_\w+__Regex__captures_\w+) ", code, re.M)
-            dfa = fixture("dfa.blood").replace("RetainedQuery", witness)
+            text_witness, = re.findall(r"^pub trait (BaQuery_\w+__Regex__search_captures_\w+__Input_\w+) ", code, re.M)
+            dfa = fixture("dfa.blood").replace("RetainedQuery", witness).replace("TextQuery", text_witness)
             cases.write_text(render(records, dfa))
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "fresh.db"],
@@ -407,7 +452,7 @@ pub fn conflict(provider: Dfa) -> u8 {{
             (port / "observe.blood").write_text(fixture("backing.blood").replace("RetainedQuery", witness))
             package = port / "package.blood"
             package.write_text(package.read_text().replace(
-                "\n}", '\n    ffi: Ffi { symbols: ["inspect_query", "compare", "sizing", "inspect_flags", "inspect_match", "inspect_retained", "metadata_seen", "same"] }\n}'))
+                "\n}", '\n    ffi: Ffi { symbols: ["inspect_query", "inspect_text", "compare", "sizing", "inspect_flags", "inspect_match", "inspect_retained", "inspect_locations", "metadata_seen", "same"] }\n}'))
             subprocess.run(["blood", "build", "baport", "--db", root / "backing.db", "--release",
                             "--emit", "staticlib", "-o", root / "libquery.a"],
                            check=True, cwd=port, env=env)
@@ -425,6 +470,9 @@ pub fn conflict(provider: Dfa) -> u8 {{
             out = root / "negative"
             subprocess.run([*CLI, manifest, out], check=True, env=env, stdout=subprocess.PIPE)
             code = (out / "port.blood").read_text()
+            self.assertIn("fn Store_query<BaQuery:", code)
+            for name in ("OtherRead", "OtherWrite", "ReplacedInput", "StoreEffect", "ReplacedText"):
+                self.assertIn(f"// TODO {name}::query ", code)
             self.assertIn("fn Fresh_retain<BaQuery:", code)
             for name in allocations.keys() - {"Fresh"}:
                 self.assertIn(f"// TODO {name}::retain ", code)

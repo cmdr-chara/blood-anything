@@ -203,7 +203,7 @@ class JsonReaders(unittest.TestCase):
                 expected = json.loads(buffer)
                 tests.append(f"""
 test "parse {i}" {{
-    let r = SliceRead {{ slice: {list(data)}, index: 0 }}
+    let r = SliceRead {{ baFull_slice: {list(data)}, baLen_slice: {len(data)}, index: 0 }}
     let scratch: Vec<u8> = {prefix}
     let calls = 0u32
     let result = try read__SliceRead__a__parse_str_bytes<u8>(
@@ -234,7 +234,7 @@ test "parse {i}" {{
             # Delegate trait operations to the translated reader and
             # copy its cursor back on both success and failure.
             for reader in ("SliceRead", "StrRead"):
-                view = "SliceRead { slice: r.data, index: r.index }"
+                view = "SliceRead { baFull_slice: r.data, baLen_slice: r.data.len(), index: r.index }"
                 position = "view.index"
                 if reader == "StrRead":
                     view = f"StrRead {{ delegate: {view} }}"
@@ -259,6 +259,7 @@ test "parse {i}" {{
 priv struct Owned{reader} {{ priv data: Vec<u8>, priv index: u64 }}
 impl BaTrait_read_private_Sealed for Owned{reader} {{}}
 impl BaTrait_read_Read for Owned{reader} {{
+    fn should_early_return_if_failed() -> bool {{ false }}
     fn byte_offset(r: Self) -> u64 {{ assert false }}
     fn ignore_str(mut r: Self) -> std.Result<(), Error> {{ assert false }}
     fn peek_position(r: Self) -> Position {{ assert false }}
@@ -277,7 +278,7 @@ impl BaTrait_read_Read for Owned{reader} {{
                 tag, index = status.split()
                 expected = json.loads(buffer)
                 text = json.loads(content)
-                initial = f"SliceRead {{ slice: {list(data)}, index: 0 }}"
+                initial = f"SliceRead {{ baFull_slice: {list(data)}, baLen_slice: {len(data)}, index: 0 }}"
                 cursor = "r.index"
                 if reader == "StrRead":
                     initial = f"StrRead {{ delegate: {initial} }}"
@@ -335,14 +336,14 @@ priv fn checkText(actual: [u8], expected: [u8]) {
                 }.get(method, "()")
                 for generic in (False, True):
                     if generic:
-                        reader = "OwnedSliceRead { data"
+                        reader, length = "OwnedSliceRead { data", ""
                         call = "error<OwnedSliceRead, u8>" if method == "error" else f"{method}<OwnedSliceRead>"
                     else:
-                        reader = "SliceRead { slice"
+                        reader, length = "SliceRead { baFull_slice", f", baLen_slice: {len(data)}"
                         call = "error__read__SliceRead_____T<u8>" if method == "error" else f"{method}__read__SliceRead____"
                     tests.append(f"""
 test "helper {call} {i}" {{
-    let r = {reader}: {list(data)}, index: {start} }}
+    let r = {reader}: {list(data)}{length}, index: {start} }}
     let scratch: Vec<u8> = [17]
     let result = try {call}({args})
     match result {{
@@ -356,7 +357,7 @@ test "helper {call} {i}" {{
             for i, (data, start, control) in enumerate(SKIPS):
                 tests.append(f"""
 test "scan {i}" {{
-    let r = SliceRead {{ slice: {list(data)}, index: {start} }}
+    let r = SliceRead {{ baFull_slice: {list(data)}, baLen_slice: {len(data)}, index: {start} }}
     read__SliceRead__a__skip_to_escape(mut r, {str(control).lower()})
     assert r.index == {next(results)}
 }}
@@ -365,7 +366,7 @@ test "scan {i}" {{
                 for method, inputs in (("ignore_str", STRINGS), ("decode_hex_escape", HEX)):
                     for i, data in enumerate(inputs):
                         expected, position = next(results).split()
-                        value = f"SliceRead {{ slice: {list(data)}, index: 0 }}"
+                        value = f"SliceRead {{ baFull_slice: {list(data)}, baLen_slice: {len(data)}, index: 0 }}"
                         field = "r.index"
                         if reader == "StrRead":
                             value = f"StrRead {{ delegate: {value} }}"

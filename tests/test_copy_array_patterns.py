@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.fold_witness import streamed
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
@@ -61,6 +62,8 @@ UPTO_BLOOD = r'''
 pub struct UpTo { next: u64, end: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for UpTo {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 {
         if arg0.next >= arg0.end { 0 } else { arg0.end - arg0.next }
     }
@@ -111,18 +114,7 @@ impl BaTrait_std_iter_Iterator<u64> for UpTo {
 impl BaTrait_Itertools<u64> for UpTo {
 }
 
-impl BaIteratorFold<u64, u64> for UpTo {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        let state = iter
-        let acc = init
-        while state.next < state.end {
-            let item = state.next
-            state.next += 1
-            acc = f(move acc, move item)
-        }
-        acc
-    }
-}
+''' + streamed("UpTo", "u64") + r'''
 '''
 
 

@@ -760,12 +760,12 @@ pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
         self.assertIn("scalar elements", todos["mapped_text"])
-        self.assertIn("Guard", todos["mapped_drop"])
+        self.assertIn("scalar elements", todos["mapped_drop"])
         self.assertIn("iterator source", todos["mapped_effect"])
         for name in ("owned_effect", "by_ref", "take_view"):
             self.assertIsNotNone(todos[name], name)
         self.assertIn("scalar elements", todos["partial_owned"])
-        self.assertIn("Guard", todos["partial_drop"])
+        self.assertIn("scalar elements", todos["partial_drop"])
         self.assertIn("iterator source", todos["drain_text"])
         self.assertIn("Vec::drain requires owned data", todos["collect_borrowed"])
         self.assertIn("by-value binding", todos["alias_drain"])

@@ -126,6 +126,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            fmt_piecewise: false,
             mutable_view_declarations: Vec::new(),
         };
         let rendered = machine.lower.ty(payload)?;

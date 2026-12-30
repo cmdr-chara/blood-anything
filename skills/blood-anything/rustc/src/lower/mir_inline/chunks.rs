@@ -16,6 +16,27 @@ struct Conversion<'tcx> {
     output: Ty<'tcx>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum GridRole {
+    Grid,
+    GridRef,
+    Cursor,
+    CursorRef,
+    Item,
+    Tag,
+    Part(usize),
+    Callback,
+    Pair,
+    Value,
+}
+
+struct GridFill<'tcx> {
+    allocate: (DefId, ty::GenericArgsRef<'tcx>),
+    enumerate: (DefId, ty::GenericArgsRef<'tcx>),
+    iterator: Ty<'tcx>,
+    target: Ty<'tcx>,
+}
+
 enum Step<'tcx> {
     Assign(mir::Local, &'tcx Rvalue<'tcx>),
     Call(
@@ -56,6 +77,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             has_bounds_check: false,
             enum_constraints: Vec::new(),
             fmt_tail: false,
+            fmt_piecewise: false,
             mutable_view_declarations: Vec::new(),
         })
     }
@@ -295,7 +317,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .iter()
                         .map(|arg| self.eval_operand(arg, &env))
                         .collect::<Result<Vec<_>, _>>()?;
-                    let value = if dest == cursor && self.lower.inherent_slice_method(id, &["chunks_exact"])
+                    let value = if dest == cursor && {
+                        let parallel_chunks = self.lower.rayon_trait_method(id, "ParallelSlice", "par_chunks_exact");
+                        self.lower.inherent_slice_method(id, &["chunks_exact"]) || parallel_chunks
+                    }
                         && let [base, width] = inputs.as_slice()
                         && matches!(base.ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
                         && width.ty == tcx.types.usize
@@ -305,7 +330,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         setup.push(format!("let {size}: u64 = {}", width.text));
                         setup.push(format!("assert {size} > 0"));
                         MirValue { text: size, ty: dest, shape: MirShape::Tuple(inputs) }
-                    } else if dest == cursor && self.lower.inherent_slice_method(id, &["chunks_exact_mut"])
+                    } else if dest == cursor && {
+                        // rayon's parallel chunking of a mutable slice yields the
+                        // same disjoint chunks in the same order as the
+                        // sequential chunks_exact_mut; only the execution
+                        // schedule differs, which the purity gate covers.
+                        let parallel_chunks = self.lower.rayon_trait_method(id, "ParallelSliceMut", "par_chunks_exact_mut");
+                        self.lower.inherent_slice_method(id, &["chunks_exact_mut"]) || parallel_chunks
+                    }
                         && let [base, width] = inputs.as_slice()
                         && matches!(base.ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
                         && matches!(base.shape, MirShape::MutablePlace | MirShape::MutSliceAddress { .. })
@@ -536,8 +568,55 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(Conversion { method, site, element, target, output })
     }
 
+    // A concrete transparent wrapper needs no witness: its conversion only
+    // reinterprets one chunk, so reads and writes address the elements.
+    fn transparent_chunk_item(&mut self, cursor: Ty<'tcx>, target: Ty<'tcx>) -> Result<Option<(String, u64)>, String> {
+        let tcx = self.tcx();
+        if target.has_non_region_param() {
+            return Ok(None);
+        }
+        let Conversion { method, site, element, target: converted, output } = self.chunk_mapping(cursor)?;
+        let Some(layout) = super::super::transparent::transparent_array(tcx, target)
+            .filter(|layout| converted == target && layout.element == element)
+            .filter(|layout| self.lower.program.types.is_copy(layout.wrapper))
+        else {
+            return Ok(None);
+        };
+        let align = self.mutable_element_alignment(element)?;
+        let slice = Ty::new_mut_ref(tcx, tcx.lifetimes.re_erased, Ty::new_slice(tcx, element));
+        let input = MirValue {
+            text: "baChunkData".into(),
+            ty: slice,
+            shape: MirShape::MutSliceAddress {
+                element,
+                projection: None,
+                align,
+                start: "0u64".into(),
+                end: format!("{}u64", layout.width),
+                setup: None,
+            },
+        };
+        let view = self.machine_call(method, site, vec![input], output)?;
+        let whole = format!("((0u64), ((0u64 + {}u64)))\n}}", layout.width);
+        if view.text != "baChunkData"
+            || !matches!(&view.shape, MirShape::MutSliceAddress { element: item, projection: None, start, setup, .. }
+                if *item == element && match setup {
+                    Some(setup) => setup.ends_with(&whole),
+                    None => start == "0u64",
+                })
+        {
+            return Err("concrete chunk conversion".into());
+        }
+        Ok(Some((ident(layout.field), layout.width)))
+    }
+
     fn mutable_chunk_item(&mut self, cursor: Ty<'tcx>) -> Result<(String, Ty<'tcx>), String> {
-        let Conversion { method, site, element, target, .. } = self.chunk_mapping(cursor)?;
+        let conversion = self.chunk_mapping(cursor)?;
+        self.mutable_chunk_witness(conversion)
+    }
+
+    fn mutable_chunk_witness(&mut self, conversion: Conversion<'tcx>) -> Result<(String, Ty<'tcx>), String> {
+        let Conversion { method, site, element, target, .. } = conversion;
         let tcx = self.tcx();
         let Some(owner) = tcx.trait_of_assoc(method) else {
             return Err("mutable chunk map owner".into());
@@ -778,6 +857,7 @@ struct EnumeratedMutableProjection {
     x_value: String,
     y_value: String,
     direct_slice: bool,
+    layout: Option<(String, u64)>,
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
@@ -1234,6 +1314,194 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // Evaluate a four-field row-major cursor factory. Exactly one field is
     // the nested chunk cursor; the other three scalar fields are returned in
     // struct-field order and their roles are established by the `next` proof.
+    // Follow the only normal path: allocate, borrow, enumerate, then for each
+    // item call the callback once on its coordinates and store the result.
+    fn grid_fill(&mut self) -> Option<GridFill<'tcx>> {
+        let tcx = self.tcx();
+        let argument = mir::Local::from_usize;
+        if self.body.arg_count != 3 {
+            return None;
+        }
+        let mut roles = HashMap::<mir::Local, GridRole>::new();
+        let mut allocate = None;
+        let mut enumerate = None;
+        let mut iterator = None;
+        let mut target = None;
+        let mut head = None;
+        let mut stored = false;
+        let mut finish = None;
+        let mut bb = mir::START_BLOCK;
+        for _ in 0..self.body.basic_blocks.len() * 2 {
+            let role = |operand: &Operand<'tcx>, roles: &HashMap<mir::Local, GridRole>| {
+                direct_local(operand).and_then(|local| roles.get(&local).copied())
+            };
+            let block = &self.body.basic_blocks[bb];
+            for statement in &block.statements {
+                let (place, value) = match &statement.kind {
+                    StatementKind::StorageLive(_) | StatementKind::StorageDead(_) | StatementKind::Nop => continue,
+                    StatementKind::Assign(pair) => (pair.0, &pair.1),
+                    _ => return None,
+                };
+                let Some(local) = place.as_local() else {
+                    let Rvalue::Use(value, _) = value else {
+                        return None;
+                    };
+                    if stored
+                        || !matches!(place.projection.as_slice(), [PlaceElem::Deref])
+                        || roles.get(&place.local) != Some(&GridRole::Part(2))
+                        || role(value, &roles) != Some(GridRole::Value)
+                    {
+                        return None;
+                    }
+                    stored = true;
+                    continue;
+                };
+                let next = match value {
+                    Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, source) => {
+                        let source = source.as_local()?;
+                        if source == argument(3) {
+                            GridRole::Callback
+                        } else {
+                            match roles.get(&source)? {
+                                GridRole::Grid if enumerate.is_none() => GridRole::GridRef,
+                                GridRole::Cursor => GridRole::CursorRef,
+                                _ => return None,
+                            }
+                        }
+                    }
+                    Rvalue::Discriminant(source)
+                        if roles.get(&source.as_local()?) == Some(&GridRole::Item) =>
+                    {
+                        GridRole::Tag
+                    }
+                    Rvalue::Aggregate(kind, operands) if matches!(**kind, mir::AggregateKind::Tuple) => {
+                        let parts: Vec<_> = operands.iter().map(|operand| role(operand, &roles)).collect();
+                        if parts != [Some(GridRole::Part(0)), Some(GridRole::Part(1))] {
+                            return None;
+                        }
+                        GridRole::Pair
+                    }
+                    Rvalue::Use(Operand::Copy(source) | Operand::Move(source), _) => {
+                        if let Some(source) = source.as_local() {
+                            match roles.get(&source)? {
+                                GridRole::Grid if local == mir::RETURN_PLACE && finish.is_some() => GridRole::Grid,
+                                role @ (GridRole::Cursor | GridRole::Part(_) | GridRole::Value) => *role,
+                                _ => return None,
+                            }
+                        } else {
+                            let [PlaceElem::Downcast(_, variant), PlaceElem::Field(payload, _), PlaceElem::Field(part, _)] =
+                                source.projection.as_slice()
+                            else {
+                                return None;
+                            };
+                            if roles.get(&source.local) != Some(&GridRole::Item)
+                                || variant.as_usize() != 1
+                                || payload.as_usize() != 0
+                            {
+                                return None;
+                            }
+                            GridRole::Part(part.as_usize())
+                        }
+                    }
+                    _ => return None,
+                };
+                if self.assignments(local) != 1 {
+                    return None;
+                }
+                if next == GridRole::Part(2) {
+                    let ty::Ref(_, item, hir::Mutability::Mut) = *self.local_ty(local).kind() else {
+                        return None;
+                    };
+                    target = Some(item);
+                }
+                roles.insert(local, next);
+            }
+            bb = match &block.terminator().kind {
+                TerminatorKind::Goto { target } => *target,
+                TerminatorKind::Drop { place, target, .. }
+                    if place.as_local() == Some(argument(3)) && finish.is_some() =>
+                {
+                    *target
+                }
+                TerminatorKind::Return => {
+                    if !stored || roles.get(&mir::RETURN_PLACE) != Some(&GridRole::Grid) {
+                        return None;
+                    }
+                    return Some(GridFill {
+                        allocate: allocate?,
+                        enumerate: enumerate?,
+                        iterator: iterator?,
+                        target: target?,
+                    });
+                }
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    if role(discr, &roles) != Some(GridRole::Tag) || finish.is_some() {
+                        return None;
+                    }
+                    finish = Some(targets.target_for_value(0));
+                    targets.target_for_value(1)
+                }
+                TerminatorKind::Call { func, args, destination, target: Some(next), .. } => {
+                    let ty::FnDef(id, site) = *self.place_ty_of(func).kind() else {
+                        return None;
+                    };
+                    let site = site.skip_binder();
+                    let local = destination.as_local()?;
+                    if self.assignments(local) != 1 {
+                        return None;
+                    }
+                    let inputs: Vec<_> = args.iter().map(|arg| role(&arg.node, &roles)).collect();
+                    let owner = tcx.trait_of_assoc(id);
+                    let role = if allocate.is_none() {
+                        if !matches!(args.as_ref(), [a, b]
+                            if direct_local(&a.node) == Some(argument(1)) && direct_local(&b.node) == Some(argument(2)))
+                            || self.assignments(argument(1)) + self.assignments(argument(2)) != 2
+                            || self.local_ty(local) != self.local_ty(mir::RETURN_PLACE)
+                        {
+                            return None;
+                        }
+                        allocate = Some((id, site));
+                        GridRole::Grid
+                    } else if inputs == [Some(GridRole::GridRef)] && enumerate.is_none() && owner.is_none() {
+                        enumerate = Some((id, site));
+                        iterator = Some(self.local_ty(local));
+                        GridRole::Cursor
+                    } else if inputs == [Some(GridRole::Cursor)]
+                        && owner.is_some_and(|owner| tcx.is_diagnostic_item(sym::IntoIterator, owner))
+                        && !self.lower.resolved(id, site).0.is_local()
+                        && tcx.crate_name(self.lower.resolved(id, site).0.krate).as_str() == "core"
+                        && Some(self.local_ty(local)) == iterator
+                    {
+                        GridRole::Cursor
+                    } else if inputs == [Some(GridRole::CursorRef)]
+                        && tcx.is_lang_item(id, LangItem::IteratorNext)
+                        && head.is_none()
+                    {
+                        head = Some(bb);
+                        GridRole::Item
+                    } else if inputs == [Some(GridRole::Callback), Some(GridRole::Pair)]
+                        && owner.is_some_and(|owner| tcx.is_lang_item(owner, LangItem::FnMut))
+                        && !roles.values().any(|role| *role == GridRole::Value)
+                    {
+                        GridRole::Value
+                    } else {
+                        return None;
+                    };
+                    roles.insert(local, role);
+                    *next
+                }
+                _ => return None,
+            };
+            if Some(bb) == head {
+                if !stored {
+                    return None;
+                }
+                bb = finish?;
+            }
+        }
+        None
+    }
+
     fn enumerate_source(
         &mut self,
         input: MirValue<'tcx>,
@@ -1350,6 +1618,46 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 }
 
 
+// Shape disjunction shared by the projection applicability check: exactly
+// the requested field count with the cursor/scalar split the proof expects.
+fn mutable_projection_shape<'b, 'tcx>(
+    lower: &Lower<'b, 'tcx>,
+    source: &'tcx Expr<'tcx>,
+    expected: usize,
+) -> bool {
+    if expected != 2 {
+        return false;
+    }
+    let E::MethodCall(_, owner, [], _) = source.kind else {
+        return false;
+    };
+    let iterator = lower.check.expr_ty(source);
+    let ty::Adt(def, args) = *iterator.kind() else {
+        return false;
+    };
+    if !def.is_struct() || def.has_dtor(lower.tcx) {
+        return false;
+    }
+    let fields = &def.non_enum_variant().fields;
+    if fields.len() != expected {
+        return false;
+    }
+    let mut cursors = 0;
+    let mut scalars = 0;
+    for field in fields {
+        let field_ty = field.ty(lower.tcx, args).skip_normalization();
+        if matches!(field_ty.kind(), ty::Adt(cursor_def, _) if cursor_def.is_struct() && !cursor_def.has_dtor(lower.tcx)) {
+            cursors += 1;
+        } else if matches!(field_ty.kind(), ty::Int(_) | ty::Uint(_)) && !wide_int(field_ty) {
+            scalars += 1;
+        }
+    }
+    cursors == 1 && scalars == 1
+        && matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+        && lower.check.expr_ty(owner).peel_refs() == lower.check.expr_ty_adjusted(owner).peel_refs()
+        && matches!(lower.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+}
+
 fn direct_local(arg: &Operand<'_>) -> Option<mir::Local> {
     match arg {
         Operand::Move(place) | Operand::Copy(place) => place.as_local(),
@@ -1447,7 +1755,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                     format!("let baChunks = {call}"),
                     format!("BaProjectedChunks<{channel}, {target}> {{ \
                         data: BaSliceProjection<{channel}, {target}> {{ \
-                            data: baChunks.data.data[..], len: baChunks.data.len, tag: .None }}, \
+                            data: baChunks.data.data, len: baChunks.data.len, tag: .None }}, \
                         width: baChunks.width, front: baChunks.front, back: baChunks.back }}"),
                 ]);
                 ("BaProjectedChunks<T, P>".to_string(), value)
@@ -1498,8 +1806,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             let ty::Slice(target) = *slice.peel_refs().kind() else {
                 return Err("projected slice target".into());
             };
-            lines.push(format!("BaSliceProjection<{}, {}> {{ data: {}[{start}..{end}], len: {}, tag: .None }}",
-                lower.ty(*element)?, lower.ty(target)?, base.text, len.text));
+            let data = if let Some(rest) = base.text.strip_prefix(&format!("({}).", function.params[0].0)) {
+                format!("{}.{rest}", function.params[0].0)
+            } else {
+                base.text.clone()
+            };
+            lines.push(format!("BaSliceProjection<{}, {}> {{ data: {data}[{start}..{end}], len: {}, tag: .None }}",
+                lower.ty(*element)?, lower.ty(target)?, len.text));
             Ok(block(&lines))
         })
     }
@@ -1659,7 +1972,319 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if !self.mutable_projection_source_applicable(source) {
             return Ok(None);
         }
-        self.with_projection_witnesses(|lower| lower.mutable_projected_for_each_inner(source, callback))
+        self.with_projection_witnesses(|lower| lower.mutable_projected_for_each_inner(source, callback, None))
+    }
+
+    // Parallel pixel iteration yields the same items in the same indexed
+    // order as the sequential projection; the purity gate runs before this
+    // entry point. The conversion witness cannot come from a `next` method
+    // because parallel iterators pull through drive/consumer instead, so the
+    // for_each method identity is threaded down to analyze the drive bodies.
+    pub(in crate::lower) fn mutable_projected_for_each_parallel(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+        method: DefId,
+    ) -> Result<Option<String>, String> {
+        // Parallel enumerated pixel iterators carry two fields (the pixel
+        // cursor plus the row width) instead of one or four; every other
+        // shape rule is shared with the sequential projection.
+        let two_field_parallel = mutable_projection_shape(self, source, 2)
+            && !self.mutable_projection_source_applicable(source);
+        if !self.mutable_projection_source_applicable(source) && !two_field_parallel {
+            return Ok(None);
+        }
+        self.with_projection_witnesses(|lower| {
+            lower.mutable_projected_for_each_inner(source, callback, Some(method))
+        })
+    }
+
+    // Find the chunk-to-pixel conversion inside the parallel iterator's own
+    // drive methods: rayon iterators reborrow their chunks through a closure
+    // like `|v| Pixel::from_slice_mut(v)`, and that closure body has exactly
+    // the shape chunk_conversion proves for the sequential next.
+    fn parallel_chunk_witness(
+        &mut self,
+        iterator: Ty<'tcx>,
+        for_each_method: DefId,
+    ) -> Result<(String, Ty<'tcx>), String> {
+        let tcx = self.tcx;
+        let Some(trait_id) = tcx.trait_of_assoc(for_each_method) else {
+            return Err("parallel chunk conversion owner".into());
+        };
+        let mut last_error = "parallel chunk conversion".to_owned();
+        let ty::Adt(iterator_def, _) = *iterator.kind() else {
+            return Err("parallel chunk conversion iterator".into());
+        };
+        // The drive methods are generic over their consumer, so trait
+        // resolution cannot instantiate them. Match the impl structurally
+        // instead: the parallel iterator is a plain struct with exactly one
+        // positive final impl of the pull trait in the crate graph.
+        let mut methods = Vec::new();
+        for imp in tcx.all_impls(trait_id) {
+            if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                || !tcx.defaultness(imp).is_final()
+            {
+                continue;
+            }
+            let self_ty = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().self_ty();
+            let matches_impl = matches!(self_ty.kind(), ty::Adt(def, _) if *def == iterator_def);
+            if !matches_impl {
+                continue;
+            }
+            for item in tcx.associated_items(imp).in_definition_order() {
+                if matches!(item.name().as_str(), "drive" | "drive_unindexed")
+                    && matches!(item.kind, ty::AssocKind::Fn { .. })
+                {
+                    methods.push((item.def_id, imp));
+                }
+            }
+        }
+        methods.sort_by_key(|(id, _)| id.index);
+        methods.dedup();
+        if methods.is_empty() {
+            return Err("parallel chunk conversion impl".into());
+        }
+        for (target_method, imp) in methods {
+            // Instantiate the impl parameters with the outer types by
+            // positional unification against the impl self type, so the
+            // conversion analysis observes the same pixel type as the
+            // caller. Impl parameter indices are the prefix of the method's
+            // flattened index space. Method-own generics (the consumer)
+            // never reach the conversion closure; any well-formed type
+            // serves there.
+            let impl_self = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().self_ty();
+            let mut subst: HashMap<u32, ty::GenericArg<'tcx>> = HashMap::new();
+            fn unify<'tcx>(
+                pattern: Ty<'tcx>,
+                actual: Ty<'tcx>,
+                out: &mut HashMap<u32, ty::GenericArg<'tcx>>,
+            ) {
+                match (pattern.kind(), actual.kind()) {
+                    (ty::Param(param), _) => {
+                        out.entry(param.index).or_insert_with(|| actual.into());
+                    }
+                    (ty::Adt(_, pa), ty::Adt(_, aa)) if pa.len() == aa.len() => {
+                        for (p, a) in pa.iter().zip(aa.iter()) {
+                            if let (Some(pt), Some(at)) = (p.as_type(), a.as_type()) {
+                                unify(pt, at, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            unify(impl_self, iterator, &mut subst);
+            // Impl parameter indices are the flattened prefix of the
+            // method's index space, in the same order.
+            let method_generics = tcx.generics_of(target_method);
+            let impl_generics = tcx.generics_of(imp);
+            let total = method_generics.parent_count + method_generics.own_params.len();
+            let mut args: Vec<ty::GenericArg<'tcx>> = vec![iterator.into(); total];
+            for (position, param) in impl_generics.own_params.iter().enumerate() {
+                let value = match param.kind {
+                    ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. } => {
+                        subst.get(&(param.index)).copied().unwrap_or_else(|| iterator.into())
+                    }
+                };
+                args[position] = value;
+            }
+            for param in &method_generics.own_params {
+                let value = match param.kind {
+                    ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
+                    _ => args[param.index as usize],
+                };
+                args[param.index as usize] = value;
+            }
+            let site = tcx.mk_args(&args);
+            let Ok(body) = MirInline::chunk_body(self, target_method, site, 0) else {
+                continue;
+            };
+            let mut closures = Vec::new();
+            for block in body.body.basic_blocks.iter() {
+                for statement in &block.statements {
+                    if let StatementKind::Assign(pair) = &statement.kind {
+                        match &pair.1 {
+                            Rvalue::Aggregate(kind, _)
+                                if let mir::AggregateKind::Closure(closure_def, closure_args) = **kind =>
+                            {
+                                closures.push((closure_def, closure_args));
+                            }
+                            Rvalue::Use(operand, _) => {
+                                let ty = operand.ty(body.body, tcx);
+                                if let ty::Closure(closure_def, closure_args) = *ty.kind() {
+                                    closures.push((closure_def, closure_args));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let mir::TerminatorKind::Call { args, .. } = &block.terminator().kind {
+                    for arg in args {
+                        let ty = arg.node.ty(body.body, tcx);
+                        if let ty::Closure(closure_def, closure_args) = *ty.kind() {
+                            closures.push((closure_def, closure_args));
+                        }
+                    }
+                }
+            }
+            for (closure_def, closure_args) in closures {
+                if !closure_args.as_closure().upvar_tys().is_empty() {
+                    continue;
+                }
+                // Capture-free closure bodies refer to the parent method's
+                // generic parameters in the parent's flattened index space,
+                // so they instantiate with the method arguments, not the
+                // closure's own upvar arguments.
+                let Ok(mut closure_body) = MirInline::chunk_body(self, closure_def, site, 1) else {
+                    continue;
+                };
+                let outcome = closure_body
+                    .chunk_conversion()
+                    .and_then(|conv| closure_body.mutable_chunk_witness(conv));
+                match outcome {
+                    Ok(pair) => return Ok(pair),
+                    Err(error) => last_error = error,
+                }
+            }
+        }
+        Err(last_error)
+    }
+
+    // Read-side counterpart of parallel_chunk_witness: the conversion
+    // closure inside the parallel drive is validated with the shared
+    // convert_chunk proof (exactly one read conversion, no captures, no
+    // effects) and rendered against the emitted chunk local.
+    fn parallel_chunk_read_conversion(
+        &mut self,
+        iterator: Ty<'tcx>,
+        adapt_method: DefId,
+        chunk: &str,
+    ) -> Result<String, String> {
+        let tcx = self.tcx;
+        let Some(trait_id) = tcx.trait_of_assoc(adapt_method) else {
+            return Err("parallel read conversion owner".into());
+        };
+        let mut last_error = "parallel read conversion".to_owned();
+        let ty::Adt(iterator_def, _) = *iterator.kind() else {
+            return Err("parallel read conversion iterator".into());
+        };
+        let mut methods = Vec::new();
+        for imp in tcx.all_impls(trait_id) {
+            if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                || !tcx.defaultness(imp).is_final()
+            {
+                continue;
+            }
+            let self_ty = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().self_ty();
+            if !matches!(self_ty.kind(), ty::Adt(def, _) if *def == iterator_def) {
+                continue;
+            }
+            for item in tcx.associated_items(imp).in_definition_order() {
+                if matches!(item.name().as_str(), "drive" | "drive_unindexed")
+                    && matches!(item.kind, ty::AssocKind::Fn { .. })
+                {
+                    methods.push((item.def_id, imp));
+                }
+            }
+        }
+        methods.sort_by_key(|(id, _)| id.index);
+        methods.dedup();
+        if methods.is_empty() {
+            return Err("parallel read conversion impl".into());
+        }
+        for (target_method, imp) in methods {
+            let impl_self = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().self_ty();
+            let mut subst: HashMap<u32, ty::GenericArg<'tcx>> = HashMap::new();
+            fn unify<'tcx>(
+                pattern: Ty<'tcx>,
+                actual: Ty<'tcx>,
+                out: &mut HashMap<u32, ty::GenericArg<'tcx>>,
+            ) {
+                match (pattern.kind(), actual.kind()) {
+                    (ty::Param(param), _) => {
+                        out.entry(param.index).or_insert_with(|| actual.into());
+                    }
+                    (ty::Adt(_, pa), ty::Adt(_, aa)) if pa.len() == aa.len() => {
+                        for (p, a) in pa.iter().zip(aa.iter()) {
+                            if let (Some(pt), Some(at)) = (p.as_type(), a.as_type()) {
+                                unify(pt, at, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            unify(impl_self, iterator, &mut subst);
+            let method_generics = tcx.generics_of(target_method);
+            let impl_generics = tcx.generics_of(imp);
+            let total = method_generics.parent_count + method_generics.own_params.len();
+            let mut args: Vec<ty::GenericArg<'tcx>> = vec![iterator.into(); total];
+            for (position, param) in impl_generics.own_params.iter().enumerate() {
+                let value = match param.kind {
+                    ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. } => {
+                        subst.get(&(param.index)).copied().unwrap_or_else(|| iterator.into())
+                    }
+                };
+                args[position] = value;
+            }
+            for param in &method_generics.own_params {
+                let value = match param.kind {
+                    ty::GenericParamDefKind::Lifetime => tcx.lifetimes.re_erased.into(),
+                    _ => args[param.index as usize],
+                };
+                args[param.index as usize] = value;
+            }
+            let site = tcx.mk_args(&args);
+            let Ok(body) = MirInline::chunk_body(self, target_method, site, 0) else {
+                continue;
+            };
+            let mut closures = Vec::new();
+            for block in body.body.basic_blocks.iter() {
+                for statement in &block.statements {
+                    if let StatementKind::Assign(pair) = &statement.kind {
+                        match &pair.1 {
+                            Rvalue::Aggregate(kind, _)
+                                if let mir::AggregateKind::Closure(closure_def, closure_args) = **kind =>
+                            {
+                                closures.push((closure_def, closure_args));
+                            }
+                            Rvalue::Use(operand, _) => {
+                                let ty = operand.ty(body.body, tcx);
+                                if let ty::Closure(closure_def, closure_args) = *ty.kind() {
+                                    closures.push((closure_def, closure_args));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if let mir::TerminatorKind::Call { args, .. } = &block.terminator().kind {
+                    for arg in args {
+                        let ty = arg.node.ty(body.body, tcx);
+                        if let ty::Closure(closure_def, closure_args) = *ty.kind() {
+                            closures.push((closure_def, closure_args));
+                        }
+                    }
+                }
+            }
+            for (closure_def, closure_args) in closures {
+                if !closure_args.as_closure().upvar_tys().is_empty() {
+                    continue;
+                }
+                let Ok(mut closure_body) = MirInline::chunk_body(self, closure_def, site, 1) else {
+                    continue;
+                };
+                match closure_body.convert_chunk(chunk) {
+                    Ok(mapped) => return Ok(mapped),
+                    Err(error) => last_error = error,
+                }
+            }
+        }
+        Err(last_error)
     }
 
     fn mutable_projection_assignment_rhs(
@@ -1770,6 +2395,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         &mut self,
         source: &'tcx Expr<'tcx>,
         callback: &'tcx Expr<'tcx>,
+        parallel_method: Option<DefId>,
     ) -> Result<Option<String>, String> {
         let E::MethodCall(_, owner, [], _) = source.kind else {
             return Ok(None);
@@ -1781,7 +2407,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         };
         if !def.is_struct()
             || def.has_dtor(tcx)
-            || !matches!(def.non_enum_variant().fields.len(), 1 | 4)
+            || !matches!(def.non_enum_variant().fields.len(), 1 | 2 | 4)
             || !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
             || self.check.expr_ty(owner).peel_refs() != self.check.expr_ty_adjusted(owner).peel_refs()
             || !matches!(self.check.expr_ty_adjusted(owner).kind(), ty::Ref(_, _, hir::Mutability::Mut))
@@ -1855,6 +2481,16 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 .mutable_enumerated_projected_for_each(source, closure, param.pat, target)
                 .map(Some);
         }
+        if def.non_enum_variant().fields.len() == 2
+            && let Some(method) = parallel_method
+        {
+            if !tuple_callback {
+                return Err("parallel enumerated mutable projection callback".into());
+            }
+            return self
+                .mutable_parallel_enumerated_for_each(source, closure, param.pat, target, method)
+                .map(Some);
+        }
         if tuple_callback {
             return Err("mutable projection callback tuple".into());
         }
@@ -1899,8 +2535,17 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             .get(LangItem::IteratorNext)
             .ok_or("iterator next")?;
         let (next_impl, next_site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
-        let mut next_body = MirInline::chunk_body(self, next_impl, next_site, 0)?;
-        let (witness, witness_target) = next_body.mutable_chunk_item(cursor)?;
+        let sequential = MirInline::chunk_body(self, next_impl, next_site, 0)
+            .and_then(|mut next_body| next_body.mutable_chunk_item(cursor));
+        let (witness, witness_target) = match sequential {
+            Ok(pair) => pair,
+            Err(error) => {
+                let Some(method) = parallel_method else {
+                    return Err(error);
+                };
+                self.parallel_chunk_witness(iterator, method)?
+            }
+        };
         if witness_target != target {
             return Err("mutable projection target mismatch".into());
         }
@@ -1945,8 +2590,23 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let E::MethodCall(_, owner, [], _) = source.kind else {
             return Err("enumerated mutable projection method".into());
         };
+        let method = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .ok_or("enumerated mutable projection factory")?;
+        let factory = self.resolved(method, self.check.node_args(source.hir_id));
+        let receiver = self.expr(owner)?;
+        self.mutable_grid_projection(self.check.expr_ty(source), factory, receiver, target)
+    }
+
+    fn mutable_grid_projection(
+        &mut self,
+        iterator: Ty<'tcx>,
+        (factory_method, site): (DefId, ty::GenericArgsRef<'tcx>),
+        receiver: String,
+        target: Ty<'tcx>,
+    ) -> Result<EnumeratedMutableProjection, String> {
         let tcx = self.tcx;
-        let iterator = self.check.expr_ty(source);
         let ty::Adt(def, args) = *iterator.kind() else {
             return Err("enumerated mutable projection iterator".into());
         };
@@ -2000,12 +2660,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         } else {
             cursor_ty
         };
-        let method = self
-            .check
-            .type_dependent_def_id(source.hir_id)
-            .ok_or("enumerated mutable projection factory")?;
-        let (factory_method, site) = self.resolved(method, self.check.node_args(source.hir_id));
-        let receiver = self.expr(owner)?;
         let mut factory = MirInline::chunk_body(self, factory_method, site, 0)?;
         let cursor_ty = factory.normalize_ty(cursor_ty);
         let inner_cursor = factory.normalize_ty(inner_cursor);
@@ -2077,8 +2731,15 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let (next_impl, next_site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
         let mut outer_next = MirInline::chunk_body(self, next_impl, next_site, 0)?;
         let roles = outer_next.grid_roles(cursor_field, &scalar_fields)?;
+        let mut layout = None;
         let witness = if let Some(witness) = slice_witness {
             witness
+        } else if let Some(found) = {
+            let (inner_impl, inner_site) = self.resolved(next, tcx.mk_args(&[cursor_ty.into()]));
+            MirInline::chunk_body(self, inner_impl, inner_site, 0)?.transparent_chunk_item(inner_cursor, target)?
+        } {
+            layout = Some(found);
+            String::new()
         } else {
             let (inner_impl, inner_site) = self.resolved(next, tcx.mk_args(&[cursor_ty.into()]));
             let mut inner_next = MirInline::chunk_body(self, inner_impl, inner_site, 0)?;
@@ -2141,6 +2802,78 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             x_value,
             y_value,
             direct_slice,
+            layout,
+        })
+    }
+
+    // An external constructor that allocates a grid from two dimensions and
+    // fills every element from a callback on its coordinates. The callee MIR
+    // proves the order of the allocation, the callback, and the writes.
+    pub(in crate::lower) fn grid_constructor(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let [width, height, callback] = args else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let side = self.check.expr_ty(width);
+        if id.is_local()
+            || !side.is_integral()
+            || side != self.check.expr_ty(height)
+            || !self.check.expr_ty(e).is_adt()
+            || !tcx.is_mir_available(id)
+        {
+            return Ok(None);
+        }
+        let mut body = MirInline::chunk_body(self, id, site, 0)?;
+        let Some(proof) = body.grid_fill() else {
+            return Ok(None);
+        };
+        if self.check.expr_ty(callback).needs_drop(tcx, ty::TypingEnv::post_analysis(tcx, self.id)) {
+            return Err("grid constructor callback drop".into());
+        }
+        self.with_projection_witnesses(|lower| {
+            let side_ty = lower.ty(side)?;
+            let output = lower.check.expr_ty(e);
+            let grid = lower.chunk_local("baGrid");
+            let mut setup = Vec::new();
+            let mut dimensions = Vec::new();
+            for (name, arg) in [("baGridWidth", width), ("baGridHeight", height)] {
+                let name = lower.chunk_local(name);
+                setup.push(format!("let {name}: {side_ty} = {}", lower.expr(arg)?));
+                dimensions.push(name);
+            }
+            let mut body = MirInline::chunk_body(lower, id, site, 0)?;
+            let inputs = dimensions.iter().map(|name| body.value(name.clone(), side)).collect();
+            let made = body.machine_call(proof.allocate.0, proof.allocate.1, inputs, output)?;
+            if !matches!(made.shape, MirShape::Plain) {
+                return Err("grid constructor allocation".into());
+            }
+            let made = made.text;
+            let grid_ty = lower.ty(output)?;
+            let mut projection = lower.mutable_grid_projection(
+                proof.iterator,
+                lower.resolved(proof.enumerate.0, proof.enumerate.1),
+                grid.clone(),
+                proof.target,
+            )?;
+            let (x, y) = (projection.x_value.clone(), projection.y_value.clone());
+            let current = projection.current.clone();
+            let value = lower.iterator_callback(callback, &[x.as_str(), y.as_str()], &mut setup)?;
+            // The callback may name an element of a captured slice. Writing it
+            // back keeps the value, so the Rust copy has to be stated.
+            let copy = match proof.target.kind() {
+                ty::Param(_) => ".clone()",
+                _ => "",
+            };
+            setup.push(format!("let {grid}: {grid_ty} = {made}"));
+            setup.append(&mut projection.setup);
+            let fill = Self::enumerated_mutable_projection_code(projection, vec![format!("{current} = {value}{copy}")]);
+            Ok(Some(block(&[setup.join("\n"), fill, grid])))
         })
     }
 
@@ -2168,6 +2901,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             x_value,
             y_value,
             direct_slice,
+            layout,
         } = projection;
         let zero = format!("0{coordinate_type}");
         let one = format!("1{coordinate_type}");
@@ -2191,6 +2925,10 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         }
         if direct_slice {
             lines.push(format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end}, {ordinal})"));
+        } else if let Some((field, count)) = &layout {
+            lines.push(format!("assert {width} == {count}u64"));
+            let items: Vec<_> = (0..*count).map(|at| format!("({backing})[{start} + {at}u64]")).collect();
+            lines.push(format!("let {current}: {target_ty} = {target_ty} {{ {field}: [{}] }}", items.join(", ")));
         } else {
             lines.push(format!("{witness}.prepare(mut {backing}, {start}, {end}, Option<{target_ty}>.None)"));
             lines.push(format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"));
@@ -2198,6 +2936,10 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         lines.extend(actions);
         if direct_slice {
             lines.push(format!("{witness}.put(mut {backing}, {start}, {end}, {ordinal}, move {current})"));
+        } else if let Some((field, count)) = &layout {
+            for at in 0..*count {
+                lines.push(format!("{backing}[{start} + {at}u64] = {current}.{field}[{at}]"));
+            }
         } else {
             lines.push(format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"));
         }
@@ -2207,6 +2949,604 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             "if {x_state} >= {width_state} {{\n{x_state} = {zero}\n{y_state} = {y_state} + {one}\n}}\n{x_state} = {x_state} + {one}"
         ));
         block(&setup)
+    }
+
+    // Parallel vec extension through flat_map_iter. For an indexed parallel
+    // pixel source par_extend preserves the iteration order, and a capture
+    // disciplined closure makes the per-item work order invisible, so the
+    // sequential emission is one valid schedule. The pixel read proof is the
+    // same disjoint chunk projection as the sequential pixel loop.
+    pub(in crate::lower) fn parallel_flat_extend(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let E::MethodCall(_, inner, [mapper], _) = source.kind else {
+            return Err("parallel flat extend chain".into());
+        };
+        if !self.rayon_method(source, "flat_map_iter", "ParallelIterator") {
+            return Err("parallel flat extend chain".into());
+        }
+        let E::MethodCall(_, owner, [], _) = inner.kind else {
+            return Err("parallel flat extend source".into());
+        };
+        if !matches!(owner.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_))) {
+            return Err("parallel flat extend owner".into());
+        }
+        let vec_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+        let Some(element) = self.program.types.vec_element(vec_ty) else {
+            return Err("parallel flat extend receiver".into());
+        };
+        let E::Path(ref vec_path) = receiver.kind else {
+            return Err("parallel flat extend receiver".into());
+        };
+        if !matches!(self.check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            return Err("parallel flat extend receiver".into());
+        }
+        let vec_place = self.path(receiver, vec_path)?;
+        let blood_element = self.ty(element)?;
+
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(inner);
+        let ty::Adt(def, args) = *iterator.kind() else {
+            return Err("parallel flat extend iterator".into());
+        };
+        let field_count = def.non_enum_variant().fields.len();
+        if !def.is_struct()
+            || def.did().is_local()
+            || def.has_dtor(tcx)
+            || !matches!(field_count, 1 | 2)
+        {
+            return Err("parallel flat extend shape".into());
+        }
+        if field_count == 2 {
+            return self.parallel_enumerated_flat_extend(inner, source, mapper, &vec_place, element, &blood_element);
+        }
+        let cursor = def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+            .ty(tcx, args)
+            .skip_normalization();
+        let method = self
+            .check
+            .type_dependent_def_id(inner.hir_id)
+            .ok_or("parallel flat extend factory")?;
+        let (factory_method, site) = self.resolved(method, self.check.node_args(inner.hir_id));
+        let image = self.expr(owner)?;
+        let mut setup = Vec::new();
+        let value = {
+            let mut factory = MirInline::chunk_body(self, factory_method, site, 0)?;
+            let cursor = factory.normalize_ty(cursor);
+            let input = factory.value(image, factory.local_ty(mir::Local::from_usize(1)));
+            factory.chunk_source(input, &mut setup, cursor)?
+        };
+        let MirShape::Tuple(values) = value.shape else {
+            return Err("parallel flat extend storage".into());
+        };
+        let [base, _] = values.as_slice() else {
+            return Err("parallel flat extend pair".into());
+        };
+        let backing = base.text.clone();
+        let width = value.text.clone();
+
+        let adapt_method = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .ok_or("parallel flat extend adapt")?;
+        let chunk = self.chunk_local("baChunk");
+        let pixel = self.chunk_local("baMappedPixel");
+        let mapped = self.parallel_chunk_read_conversion(iterator, adapt_method, &chunk)?;
+
+        let at = self.chunk_local("baFlatAt");
+        let start = format!("{at} * {width}");
+        let mut closure_setup = Vec::new();
+        let body = self.iterator_callback(mapper, &[&pixel], &mut closure_setup)?;
+        let flat = self.chunk_local("baFlatVec");
+        let index = self.chunk_local("baFlatIndex");
+        let mut loop_lines = vec![
+            format!("let {chunk} = ({backing})[{start}..{start} + {width}]"),
+            format!("let {pixel} = {mapped}"),
+        ];
+        loop_lines.extend(closure_setup);
+        loop_lines.push(format!("let {flat}: Vec<{blood_element}> = {body}"));
+        loop_lines.push(format!(
+            "for {index} in 0..{flat}.len() {{ {vec_place}.push(move {flat}[{index}].clone()) }}"
+        ));
+        let loop_body = block(&loop_lines);
+        setup.push(format!("for {at} in 0u64..(({backing}).len() / {width}) {loop_body}"));
+        setup.push("()".to_owned());
+        Ok(block(&setup))
+    }
+
+    // Enumerated read-side flat extension: the two-field parallel source
+    // carries the row width instead of coordinate state; x/y derive from the
+    // ordinal exactly as the sequential cursor transition in row-major order.
+    fn parallel_enumerated_flat_extend(
+        &mut self,
+        inner: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        mapper: &'tcx Expr<'tcx>,
+        vec_place: &str,
+        element: Ty<'tcx>,
+        blood_element: &str,
+    ) -> Code {
+        let E::MethodCall(_, owner, [], _) = inner.kind else {
+            return Err("parallel enumerated flat source".into());
+        };
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(inner);
+        let ty::Adt(def, args) = *iterator.kind() else {
+            return Err("parallel enumerated flat iterator".into());
+        };
+        let fields = &def.non_enum_variant().fields;
+        let mut cursor_field = None;
+        let mut scalar_field = None;
+        for (index, field) in fields.iter_enumerated() {
+            let field_ty = field.ty(tcx, args).skip_normalization();
+            if matches!(field_ty.kind(), ty::Adt(cursor_def, _)
+                if cursor_def.is_struct() && !cursor_def.has_dtor(tcx))
+            {
+                if cursor_field.replace(index.as_usize()).is_some() {
+                    return Err("parallel enumerated flat cursor count".into());
+                }
+            } else if field_ty.is_integral() && !wide_int(field_ty) {
+                if scalar_field.replace(index.as_usize()).is_some() {
+                    return Err("parallel enumerated flat scalar count".into());
+                }
+            } else {
+                return Err("parallel enumerated flat field".into());
+            }
+        }
+        let Some(cursor_field) = cursor_field else {
+            return Err("parallel enumerated flat cursor missing".into());
+        };
+        let Some(scalar_field) = scalar_field else {
+            return Err("parallel enumerated flat scalar missing".into());
+        };
+        let coordinate_ty_pre = fields[rustc_abi::FieldIdx::from_usize(scalar_field)]
+            .ty(tcx, args)
+            .skip_normalization();
+        let pixel_iterator = fields[rustc_abi::FieldIdx::from_usize(cursor_field)]
+            .ty(tcx, args)
+            .skip_normalization();
+        let ty::Adt(pixel_def, pixel_args) = *pixel_iterator.kind() else {
+            return Err("parallel enumerated flat pixel iterator".into());
+        };
+        if pixel_def.non_enum_variant().fields.len() != 1 {
+            return Err("parallel enumerated flat pixel fields".into());
+        }
+        let chunk_cursor = pixel_def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+            .ty(tcx, pixel_args)
+            .skip_normalization();
+
+        let method = self
+            .check
+            .type_dependent_def_id(inner.hir_id)
+            .ok_or("parallel enumerated flat factory")?;
+        let (factory_method, site) = self.resolved(method, self.check.node_args(inner.hir_id));
+        let receiver_image = self.expr(owner)?;
+        let erase = |value: Ty<'tcx>| tcx.erase_and_anonymize_regions(value);
+        let outer_ty = iterator;
+        let mut setup = Vec::new();
+        let mut pixel_value = None;
+        let mut width_value = None;
+        let result;
+        let coordinate_ty;
+        {
+            let mut factory = MirInline::chunk_body(self, factory_method, site, 0)?;
+            let pixel_iterator_n = factory.normalize_ty(pixel_iterator);
+            let chunk_cursor_n = factory.normalize_ty(chunk_cursor);
+            let coordinate_n = factory.normalize_ty(coordinate_ty_pre);
+            let outer_n = factory.normalize_ty(outer_ty);
+            let input = factory.value(receiver_image, factory.local_ty(mir::Local::from_usize(1)));
+            let mut env = HashMap::from([(mir::Local::from_usize(1), input)]);
+            for step in factory.steps()? {
+                let (local, value) = match step {
+                    Step::Assign(local, rv) => {
+                        let dest = factory.local_ty(local);
+                        let value = match rv {
+                            Rvalue::Use(..)
+                            | Rvalue::CopyForDeref(..)
+                            | Rvalue::Ref(_, mir::BorrowKind::Shared, _)
+                            | Rvalue::Cast(mir::CastKind::IntToInt, ..) => {
+                                factory.eval_rvalue(rv, dest, &env)?
+                            }
+                            Rvalue::Aggregate(kind, operands)
+                                if erase(dest) == erase(outer_n) && operands.len() == 2 =>
+                            {
+                                let mir::AggregateKind::Adt(..) = **kind else {
+                                    return Err("parallel enumerated flat aggregate".into());
+                                };
+                                let mut values = Vec::new();
+                                for operand in operands {
+                                    values.push(factory.eval_operand(operand, &env)?);
+                                }
+                                MirValue { text: String::new(), ty: dest, shape: MirShape::Tuple(values) }
+                            }
+                            _ => return Err("parallel enumerated flat assignment".into()),
+                        };
+                        (local, value)
+                    }
+                    Step::Call(local, id, site, args) => {
+                        let dest = factory.local_ty(local);
+                        let mut inputs = Vec::new();
+                        for arg in args {
+                            inputs.push(factory.eval_operand(arg, &env)?);
+                        }
+                        let value = if erase(dest) == erase(pixel_iterator_n) {
+                            if pixel_value.is_some() {
+                                return Err("parallel enumerated flat cursor repeat".into());
+                            }
+                            let [base] = inputs.as_slice() else {
+                                return Err("parallel enumerated flat cursor input".into());
+                            };
+                            let (method, types) = factory.lower.resolved(id, site);
+                            let mut nested = MirInline::chunk_body(factory.lower, method, types, 1)?;
+                            let value = nested.chunk_source(base.clone(), &mut setup, chunk_cursor_n)?;
+                            pixel_value = Some(local);
+                            value
+                        } else if dest.is_integral() {
+                            if width_value.is_some() {
+                                return Err("parallel enumerated flat width repeat".into());
+                            }
+                            let value = factory.machine_call(id, site, inputs, dest)?;
+                            let name = factory.lower.chunk_local("baEnumerateWidth");
+                            setup.push(format!("let {name}: {} = {}", factory.lower.ty(dest)?, value.text));
+                            width_value = Some(local);
+                            factory.value(name, dest)
+                        } else {
+                            return Err("parallel enumerated flat dependency".into());
+                        };
+                        (local, value)
+                    }
+                };
+                env.insert(local, value);
+            }
+            result = env.remove(&mir::RETURN_PLACE).ok_or("parallel enumerated flat result")?;
+            coordinate_ty = coordinate_n;
+        }
+        let MirShape::Tuple(values) = result.shape else {
+            return Err("parallel enumerated flat storage".into());
+        };
+        if values.len() != 2 {
+            return Err("parallel enumerated flat storage fields".into());
+        }
+        if pixel_value.is_none() || width_value.is_none() {
+            return Err("parallel enumerated flat missing".into());
+        }
+        let cursor_value = &values[cursor_field];
+        let width_final = &values[scalar_field];
+        let MirShape::Tuple(chunk_values) = cursor_value.shape.clone() else {
+            return Err("parallel enumerated flat chunks".into());
+        };
+        let [base, _] = chunk_values.as_slice() else {
+            return Err("parallel enumerated flat chunk pair".into());
+        };
+        let backing = base.text.clone();
+        let width = cursor_value.text.clone();
+        let width_pixels = width_final.text.clone();
+
+        let adapt_method = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .ok_or("parallel enumerated flat adapt")?;
+        let chunk = self.chunk_local("baChunk");
+        let pixel = self.chunk_local("baMappedPixel");
+        let mapped = self.parallel_chunk_read_conversion(pixel_iterator, adapt_method, &chunk)?;
+
+        let coordinate_blood = self.ty(coordinate_ty)?;
+        let at = self.chunk_local("baFlatAt");
+        let x_value = self.chunk_local("baFlatX");
+        let y_value = self.chunk_local("baFlatY");
+        let width64 = self.chunk_local("baFlatWidth");
+        let flat = self.chunk_local("baFlatVec");
+        let index = self.chunk_local("baFlatIndex");
+        let mut closure_setup = Vec::new();
+        let hir::Node::Expr(closure_expr) = tcx.hir_node(mapper.hir_id) else {
+            return Err("parallel enumerated flat closure".into());
+        };
+        let E::Closure(closure) = closure_expr.kind else {
+            return Err("parallel enumerated flat closure".into());
+        };
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return Err("parallel enumerated flat params".into());
+        };
+        let PatKind::Tuple([x_pat, y_pat, pixel_pat], _) = param.pat.kind else {
+            return Err("parallel enumerated flat tuple".into());
+        };
+        let callback_code = self.inline_iterator_closure(
+            closure,
+            [
+                (x_pat, x_value.as_str()),
+                (y_pat, y_value.as_str()),
+                (pixel_pat, pixel.as_str()),
+            ],
+            &mut closure_setup,
+        )?;
+        let width_cast = if coordinate_ty == tcx.types.u64 {
+            width_pixels.clone()
+        } else {
+            format!("({width_pixels}).to_u64()")
+        };
+        let x_text = if coordinate_ty == tcx.types.u64 {
+            format!("{at} % {width64}")
+        } else {
+            format!("({at} % {width64}).to_{coordinate_blood}()")
+        };
+        let y_text = if coordinate_ty == tcx.types.u64 {
+            format!("{at} / {width64}")
+        } else {
+            format!("({at} / {width64}).to_{coordinate_blood}()")
+        };
+        let start = format!("{at} * {width}");
+        let mut loop_lines = vec![
+            format!("let {chunk} = ({backing})[{start}..{start} + {width}]"),
+            format!("let {pixel} = {mapped}"),
+            format!("let {x_value}: {coordinate_blood} = {x_text}"),
+            format!("let {y_value}: {coordinate_blood} = {y_text}"),
+        ];
+        loop_lines.extend(closure_setup);
+        loop_lines.push(format!("let {flat}: Vec<{blood_element}> = {callback_code}"));
+        loop_lines.push(format!(
+            "for {index} in 0..{flat}.len() {{ {vec_place}.push(move {flat}[{index}].clone()) }}"
+        ));
+        let loop_body = block(&loop_lines);
+        setup.push(format!("let {width64}: u64 = {width_cast}"));
+        setup.push(format!("for {at} in 0u64..(({backing}).len() / {width}) {loop_body}"));
+        setup.push("()".to_owned());
+        let _ = element;
+        Ok(block(&setup))
+    }
+
+    // Parallel enumerated pixel iteration. The parallel struct carries no
+    // coordinate state: each item computes x = ordinal % width and
+    // y = ordinal / width from its own index. Row-major order makes that
+    // arithmetic exactly the incremental coordinate transition of the
+    // sequential cursor, and the pixel storage proof is the same disjoint
+    // chunk projection as the non-enumerated parallel path.
+    fn mutable_parallel_enumerated_for_each(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        closure: &'tcx hir::Closure<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        target: Ty<'tcx>,
+        parallel_method: DefId,
+    ) -> Result<String, String> {
+        let E::MethodCall(_, owner, [], _) = source.kind else {
+            return Err("parallel enumerated projection method".into());
+        };
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, args) = *iterator.kind() else {
+            return Err("parallel enumerated projection iterator".into());
+        };
+        let fields = &def.non_enum_variant().fields;
+        let mut cursor_field = None;
+        let mut scalar_field = None;
+        for (index, field) in fields.iter_enumerated() {
+            let field_ty = field.ty(tcx, args).skip_normalization();
+            if matches!(field_ty.kind(), ty::Adt(cursor_def, _)
+                if cursor_def.is_struct() && !cursor_def.has_dtor(tcx))
+            {
+                if cursor_field.replace(index.as_usize()).is_some() {
+                    return Err("parallel enumerated cursor count".into());
+                }
+            } else if field_ty.is_integral() && !wide_int(field_ty) {
+                if scalar_field.replace(index.as_usize()).is_some() {
+                    return Err("parallel enumerated scalar count".into());
+                }
+            } else {
+                return Err("parallel enumerated field".into());
+            }
+        }
+        let Some(cursor_field) = cursor_field else {
+            return Err("parallel enumerated cursor missing".into());
+        };
+        let Some(scalar_field) = scalar_field else {
+            return Err("parallel enumerated scalar missing".into());
+        };
+        let coordinate_ty = fields[rustc_abi::FieldIdx::from_usize(scalar_field)]
+            .ty(tcx, args)
+            .skip_normalization();
+        let pixel_iterator = fields[rustc_abi::FieldIdx::from_usize(cursor_field)]
+            .ty(tcx, args)
+            .skip_normalization();
+        let ty::Adt(pixel_def, pixel_args) = *pixel_iterator.kind() else {
+            return Err("parallel enumerated pixel iterator".into());
+        };
+        if pixel_def.non_enum_variant().fields.len() != 1 {
+            return Err("parallel enumerated pixel fields".into());
+        }
+        let chunk_cursor = pixel_def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
+            .ty(tcx, pixel_args)
+            .skip_normalization();
+
+        let method = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .ok_or("parallel enumerated factory")?;
+        let (factory_method, site) = self.resolved(method, self.check.node_args(source.hir_id));
+        let receiver = self.expr(owner)?;
+        let mut factory = MirInline::chunk_body(self, factory_method, site, 0)?;
+        let pixel_iterator = factory.normalize_ty(pixel_iterator);
+        let chunk_cursor = factory.normalize_ty(chunk_cursor);
+        let coordinate_ty = factory.normalize_ty(coordinate_ty);
+        let outer_ty = factory.normalize_ty(iterator);
+        let mut input = factory.value(receiver, factory.local_ty(mir::Local::from_usize(1)));
+        input.shape = MirShape::MutablePlace;
+        let mut setup = Vec::new();
+
+        // Walk the factory: exactly one nested pixel-iterator construction
+        // and one integral width computation, fused in a two-field aggregate.
+        let mut env = HashMap::from([(mir::Local::from_usize(1), input)]);
+        let mut pixel_value = None;
+        let mut width_value = None;
+        let erase = |value: Ty<'tcx>| {
+            tcx.erase_and_anonymize_regions(value)
+        };
+        for step in factory.steps()? {
+            let (local, value) = match step {
+                Step::Assign(local, rv) => {
+                    let dest = factory.local_ty(local);
+                    let value = match rv {
+                        Rvalue::Use(..)
+                        | Rvalue::CopyForDeref(..)
+                        | Rvalue::Ref(_, mir::BorrowKind::Shared, _)
+                        | Rvalue::Cast(mir::CastKind::IntToInt, ..) => {
+                            factory.eval_rvalue(rv, dest, &env)?
+                        }
+                        Rvalue::Aggregate(kind, operands)
+                            if erase(dest) == erase(outer_ty) && operands.len() == 2 =>
+                        {
+                            let mir::AggregateKind::Adt(..) = **kind else {
+                                return Err("parallel enumerated aggregate".into());
+                            };
+                            let mut values = Vec::new();
+                            for operand in operands {
+                                values.push(factory.eval_operand(operand, &env)?);
+                            }
+                            MirValue { text: String::new(), ty: dest, shape: MirShape::Tuple(values) }
+                        }
+                        _ => return Err("parallel enumerated assignment".into()),
+                    };
+                    (local, value)
+                }
+                Step::Call(local, id, site, args) => {
+                    let dest = factory.local_ty(local);
+                    let mut inputs = Vec::new();
+                    for arg in args {
+                        inputs.push(factory.eval_operand(arg, &env)?);
+                    }
+                    let value = if erase(dest) == erase(pixel_iterator) {
+                        if pixel_value.is_some() {
+                            return Err("parallel enumerated cursor repeat".into());
+                        }
+                        let [base] = inputs.as_slice() else {
+                            return Err("parallel enumerated cursor input".into());
+                        };
+                        let (method, types) = factory.lower.resolved(id, site);
+                        let mut nested = MirInline::chunk_body(factory.lower, method, types, 1)?;
+                        let value = nested.chunk_source(base.clone(), &mut setup, chunk_cursor)?;
+                        pixel_value = Some(local);
+                        value
+                    } else if dest.is_integral() {
+                        if width_value.is_some() {
+                            return Err("parallel enumerated width repeat".into());
+                        }
+                        let value = factory.machine_call(id, site, inputs, dest)?;
+                        let name = factory.lower.chunk_local("baEnumerateWidth");
+                        setup.push(format!("let {name}: {} = {}", factory.lower.ty(dest)?, value.text));
+                        width_value = Some(local);
+                        factory.value(name, dest)
+                    } else {
+                        return Err("parallel enumerated dependency".into());
+                    };
+                    (local, value)
+                }
+            };
+            env.insert(local, value);
+        }
+        let result = env.remove(&mir::RETURN_PLACE).ok_or("parallel enumerated result")?;
+        let MirShape::Tuple(values) = result.shape else {
+            return Err("parallel enumerated storage".into());
+        };
+        if values.len() != 2 {
+            return Err("parallel enumerated storage fields".into());
+        }
+        let Some(pixel_local) = pixel_value else {
+            return Err("parallel enumerated cursor missing".into());
+        };
+        let Some(width_local) = width_value else {
+            return Err("parallel enumerated width missing".into());
+        };
+        let cursor_value = &values[cursor_field];
+        let width_final = &values[scalar_field];
+        let _ = (pixel_local, width_local);
+
+        let MirShape::Tuple(chunk_values) = cursor_value.shape.clone() else {
+            return Err("parallel enumerated chunks".into());
+        };
+        let [base, _] = chunk_values.as_slice() else {
+            return Err("parallel enumerated chunk pair".into());
+        };
+        let width = cursor_value.text.clone();
+        let (backing, start_base, end_base) = match &base.shape {
+            MirShape::MutablePlace => (
+                base.text.clone(),
+                "0u64".to_owned(),
+                format!("{}.len()", base.text),
+            ),
+            MirShape::MutSliceAddress { start, end, projection: None, setup: view_setup, .. } => {
+                if let Some(view_setup) = view_setup {
+                    setup.push(view_setup.clone());
+                }
+                (base.text.clone(), start.clone(), end.clone())
+            }
+            _ => return Err("parallel enumerated provenance".into()),
+        };
+        let width_pixels = width_final.text.clone();
+        let (witness, witness_target) = self.parallel_chunk_witness(pixel_iterator, parallel_method)?;
+        if witness_target != target {
+            return Err("parallel enumerated target mismatch".into());
+        }
+
+        let target_ty = self.ty(target)?;
+        let coordinate_blood = self.ty(coordinate_ty)?;
+        let total = self.chunk_local("baMutProjectionLen");
+        let ordinal = self.chunk_local("baMutProjectionAt");
+        let start = self.chunk_local("baMutProjectionStart");
+        let end = self.chunk_local("baMutProjectionEnd");
+        let current = self.chunk_local("baMutProjectionCurrent");
+        let x_value = self.chunk_local("baMutProjectionX");
+        let y_value = self.chunk_local("baMutProjectionY");
+        let width64 = self.chunk_local("baMutProjectionWidth");
+        setup.push(format!("let {total}: u64 = (({end_base}) - ({start_base})) / {width}"));
+        let mut callback_setup = Vec::new();
+        let PatKind::Tuple([x_pat, y_pat, pixel_pat], _) = pattern.kind else {
+            return Err("parallel enumerated tuple".into());
+        };
+        let callback_code = self.inline_iterator_closure(
+            closure,
+            [
+                (x_pat, x_value.as_str()),
+                (y_pat, y_value.as_str()),
+                (pixel_pat, current.as_str()),
+            ],
+            &mut callback_setup,
+        )?;
+        setup.extend(callback_setup);
+        let add_base = if start_base == "0u64" {
+            format!("{ordinal} * {width}")
+        } else {
+            format!("({start_base}) + {ordinal} * {width}")
+        };
+        let width_cast = if coordinate_ty == tcx.types.u64 {
+            width_pixels.clone()
+        } else {
+            format!("({width_pixels}).to_u64()")
+        };
+        let x_text = if coordinate_ty == tcx.types.u64 {
+            format!("{ordinal} % {width64}")
+        } else {
+            format!("({ordinal} % {width64}).to_{coordinate_blood}()")
+        };
+        let y_text = if coordinate_ty == tcx.types.u64 {
+            format!("{ordinal} / {width64}")
+        } else {
+            format!("({ordinal} / {width64}).to_{coordinate_blood}()")
+        };
+        let body = block(&[
+            format!("let {start}: u64 = {add_base}"),
+            format!("let {end}: u64 = {start} + {width}"),
+            format!("{witness}.prepare(mut {backing}, {start}, {end}, Option<{target_ty}>.None)"),
+            format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"),
+            format!("let {x_value}: {coordinate_blood} = {x_text}"),
+            format!("let {y_value}: {coordinate_blood} = {y_text}"),
+            callback_code,
+            format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"),
+        ]);
+        setup.push(format!("let {width64}: u64 = {width_cast}"));
+        setup.push(format!("for {ordinal} in 0u64..{total} {body}"));
+        Ok(block(&setup))
     }
 
     fn mutable_enumerated_projected_for_each(

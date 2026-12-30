@@ -22,11 +22,24 @@ impl SliceScope {
 struct Uses {
     keys: HashSet<hir::HirId>,
     escape: bool,
+    mutations: usize,
 }
 
 impl<'tcx> Visitor<'tcx> for Uses {
     fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+        // The control flow a `for` desugars to stays inside the statement.
+        if let E::Match(head, [outer], MatchSource::ForLoopDesugar) = expr.kind
+            && let E::Loop(body, None, LoopSource::ForLoop, _) = outer.body.kind
+            && let Ok((_, some)) = Lower::for_loop_step(body)
+        {
+            self.visit_expr(head);
+            self.visit_expr(some.body);
+            return;
+        }
         match expr.kind {
+            E::Assign(..) | E::AssignOp(..) | E::AddrOf(_, hir::Mutability::Mut, _) => {
+                self.mutations += 1;
+            }
             E::Path(hir::QPath::Resolved(_, path)) => {
                 if let Res::Local(id) = path.res {
                     self.keys.insert(id);
@@ -474,8 +487,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{name}.get({source}, {at})"),
             )
         };
-        if nested_read {
-            let args = tcx.mk_args(&[source.into(), element.into()]);
+        if nested_read || self.key.args.is_none() {
+            if rhs.is_some() {
+                let storage = tcx.mk_args(&[source.into()]);
+                self.method_witnesses.push((rustc_span::Symbol::intern("std.Storable"), storage));
+            }
+            let args = tcx.mk_args(&[source.into(), actual.into()]);
             self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
         } else {
             self.owned_slice_bounds.insert((parameter, format!("{name}<{rendered}>")));
@@ -485,6 +502,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("pub trait {name}<T> {{ {operation} }}"),
         );
         Ok(Some(code))
+    }
+
+    fn range_slice_writes(&self, expr: &'tcx Expr<'tcx>, key: hir::HirId) -> bool {
+        let expr = match expr.kind { E::DropTemps(inner) => inner, _ => expr };
+        let E::Match(head, [outer], MatchSource::ForLoopDesugar) = expr.kind else { return false };
+        let E::Call(_, [range]) = head.kind else { return false };
+        let E::Loop(body, None, LoopSource::ForLoop, _) = outer.body.kind else { return false };
+        let Ok((_, some)) = Self::for_loop_step(body) else { return false };
+        let E::Block(body, None) = some.body.kind else { return false };
+        let mut uses = Uses::default();
+        uses.visit_expr(range);
+        !uses.keys.contains(&key)
+            && self.check.expr_ty(range).ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Range))
+            && body.expr.is_none()
+            && !body.stmts.is_empty()
+            && body.stmts.iter().all(|stmt| {
+                let StmtKind::Semi(assign) = stmt.kind else { return false };
+                let E::Assign(place, _, _) = assign.kind else { return false };
+                let E::Index(base, at, _) = place.kind else { return false };
+                self.expr_local(base) == Some(key) && self.builtin_index(base, at)
+            })
     }
 
     pub(super) fn projected_slice_scope(
@@ -504,12 +543,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Slice(element) = *slice.kind() else {
             return Ok(None);
         };
-        let Some((projection, root)) = NestedProjection::from_type(element) else {
-            return Ok(None);
-        };
-        if projection.prefix.is_some() {
-            return Ok(None);
-        }
         let ty::Alias(_, item) = element.kind() else {
             return Ok(None);
         };
@@ -529,10 +562,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Res::Local(local) = path.res else {
             return Ok(None);
         };
+        let external = !owner.is_local();
+        let local_projection = if external {
+            None
+        } else {
+            let Some((projection, root)) = NestedProjection::from_type(element) else {
+                return Ok(None);
+            };
+            if projection.prefix.is_some() {
+                return Ok(None);
+            }
+            Some((projection, root))
+        };
+        if external
+            && (self.key.args.is_some()
+                || !self.trait_bound_proven(owner, self.check.raw.expr_ty(receiver))
+                || tcx.fn_sig(method).skip_binder().safety().is_unsafe())
+        {
+            return Ok(None);
+        }
         if tcx.trait_of_assoc(method) != Some(owner)
-            || !owner.is_local()
             || tcx.generics_of(method).count() != 1
-            || associated_types(tcx, owner) != [def_id]
+            || !external && associated_types(tcx, owner) != [def_id]
             || item.args.type_at(0) != self.check.raw.expr_ty(receiver)
             || !matches!(self.check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, inner, hir::Mutability::Mut) if *inner == actual)
             || self.origins.contains_key(&local)
@@ -601,6 +652,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if let E::Assign(lhs, _, _) = expr.kind
                         && let E::Index(base, _, _) = lhs.kind
                         && self.place_root(base) == Some(key) => {}
+                StmtKind::Semi(expr) | StmtKind::Expr(expr)
+                    if self.range_slice_writes(expr, key) => {
+                    let E::Match(_, [outer], _) = (match expr.kind {
+                        E::DropTemps(inner) => inner.kind,
+                        kind => kind,
+                    }) else { unreachable!() };
+                    let E::Loop(body, ..) = outer.body.kind else { unreachable!() };
+                    let (_, some) = Self::for_loop_step(body)?;
+                    let E::Block(body, _) = some.body.kind else { unreachable!() };
+                    if uses.mutations != body.stmts.len() {
+                        return Err("projected slice capture".into());
+                    }
+                }
                 _ => return Err("unsupported projected slice use".into()),
             }
         }
@@ -612,12 +676,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unproven specialized slice operation".into());
             }
         }
+        let parameter = self.ty(self.check.instantiate(element))?;
+        let Some((projection, root)) = local_projection else {
+            let name = format!(
+                "BaScope_{}_{}", crate::types::trait_name(tcx, owner), ident(tcx.item_name(method))
+            );
+            let source = self.check.raw.expr_ty(receiver);
+            let args = tcx.mk_args(&[source.into(), element.into()]);
+            self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                name.clone(),
+                format!("pub trait {name}<T> {{ fn with_slice(mut arg0: Self, action: (mut [T]) -> ()) -> () }}"),
+            );
+            self.guard_effects += 1;
+            let slot = self.local_name(key);
+            let value = self.expr(receiver)?;
+            let call = format!("{name}.with_slice(mut {value}, {{ (mut {slot}: [{parameter}]) -> () => ");
+            return Ok(Some(SliceScope { end, start, call }));
+        };
         let witness = NestedWitness {
             path: projection,
             index: root,
             slice: Some(method),
         };
-        let parameter = self.ty(self.check.instantiate(element))?;
         let name = "with_slice".to_owned();
         let field = projection_name(tcx, "Self", def_id);
         let declaration = format!("fn {name}(mut arg0: Self, action: (mut [{field}]) -> ()) -> ()");
@@ -640,7 +721,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             witness: None,
             byte_buffer_args: Vec::new(),
             nested_witness: Some(witness),

@@ -586,7 +586,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Some(block(&[
                 format!("if {name}.1 == 0 {{ return .None }}"),
                 format!("{name}.1 -= 1"),
-                format!(".Some({name}.0[{name}.1..{name}.1 + 1])"),
+                if self.check.expr_ty(body.value).has_non_region_param() {
+                    format!(".Some(({name}.0, {name}.1))")
+                } else {
+                    format!(".Some({name}.0[{name}.1..{name}.1 + 1])")
+                },
             ]));
         }
         Some(block(&[format!("(try {name}.pop()).ok()")]))

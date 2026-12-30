@@ -64,6 +64,8 @@ pub struct RightIt { tag: u64, done: bool }
 impl BaDefaultZipSource for LeftIn {}
 
 impl BaTrait_std_iter_Iterator<u64> for LeftIt {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { if arg0.done { 0 } else { 1 } }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
@@ -93,6 +95,8 @@ impl BaTrait_std_iter_Iterator<u64> for LeftIt {
 }
 
 impl BaTrait_std_iter_Iterator<u64> for RightIt {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { if arg0.done { 0 } else { 1 } }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {

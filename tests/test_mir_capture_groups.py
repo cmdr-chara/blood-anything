@@ -209,5 +209,5 @@ class CaptureGroupTest(unittest.TestCase):
             )
             self.assertEqual(run.returncode, 1, run.stdout)
             self.assertIn("picked=10 executed=10 passed=7 failed=3 skipped=0 refused=0", run.stdout)
-            for name in ("text__2 at", "raw#", "text#"):
+            for name in ("text__2 at", "raw at", "text at"):
                 self.assertIn(f"blood trap: assertion_failed in baport:baport.{name}", run.stdout)

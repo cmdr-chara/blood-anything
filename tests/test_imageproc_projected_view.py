@@ -250,9 +250,12 @@ impl BaTrait_image_Pixel<u32> for {output} {{
     fn blend(mut dst: Self, src: Self) -> () {{ assert false }}
     fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {{ assert false }}
     fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u32, move u32) -> u32) -> Self {{ assert false }}
+    fn subpixel_as__P_Subpixel(move x: f32) -> u32 {{ assert false }}
     fn subpixel_clamp_f32(move x: f32) -> u32 {{ assert false }}
     fn subpixel_from_P_Subpixel(move x: u32) -> f32 {{ assert false }}
     fn subpixel_into_f32(move x: u32) -> f32 {{ assert false }}
+    fn subpixel_into_f64(move x: u32) -> f64 {{ x.to_f64() }}
+    fn subpixel_max_value() -> u32 {{ 4294967295u32 }}
     fn to_luma(p: Self) -> Ext_image__Luma<u32> {{ assert false }}
 }}
 """ + mutable_view(output, channels, "u32")
@@ -858,6 +861,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgba<u8> {
     fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
         Ext_image__Rgba<u8> { field0: [f(move p.field0[0]), f(move p.field0[1]), f(move p.field0[2]), p.field0[3]] }
     }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
     fn subpixel_clamp_f32(move x: f32) -> u8 {
         if x < 255.0f32 {
             if x > 0.0f32 { x.to_u8() } else { 0u8 }
@@ -867,6 +871,8 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgba<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> {
         let r: u32 = p.field0[0].to_u32()
         let g: u32 = p.field0[1].to_u32()
@@ -898,7 +904,7 @@ class ImageprocStretchContrast(unittest.TestCase):
             self.assertIsNone(items["stretch_contrast"]["todo"], items["stretch_contrast"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn(
-                "pub fn stretch_contrast_mut<P: Copy + BaTrait_image_Pixel<u8> + BaView_BaTrait_image_Pixel_from_slice_mut<u8>>",
+                "pub fn stretch_contrast_mut<P: Copy + BaTrait_image_Pixel<u8> + BaView_BaTrait_image_Pixel_from_slice_mut<u8> + std.Storable>",
                 generated,
             )
 

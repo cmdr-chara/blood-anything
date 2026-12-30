@@ -92,6 +92,8 @@ pub struct CowProbeVisitor { }
 impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
     fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<u64, Error> { .Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 0, 0)) }
     fn expecting(arg0: Self) -> str { "a JSON map key" }
+    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a JSON map key")) }
+    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a JSON map key")) }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(if arg1 { 71 } else { 70 })
     }

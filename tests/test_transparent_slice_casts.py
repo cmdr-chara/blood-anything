@@ -777,7 +777,7 @@ class VirtualSliceConversion(unittest.TestCase):
             self.assertIn("BaTrait_std_marker_Copy.copy_value", generated)
             self.assertIn("impl BaTrait_SliceConvert for u8", generated)
             self.assertNotIn("impl BaTrait_SliceConvert for Wrap", generated)
-            self.assertIn("pub fn caller<T: Copy + BaTrait_SliceConvert + BaTrait_std_marker_Copy>(slice: [u8]) -> Vec<T>", generated)
+            self.assertIn("pub fn caller<T: Copy + BaTrait_SliceConvert + BaTrait_std_marker_Copy + std.Storable>(slice: [u8]) -> Vec<T>", generated)
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
@@ -904,8 +904,8 @@ class SealedProjectionSliceConversion(unittest.TestCase):
             for name in ["pixels", "caller", "outer", "open_pixels", "direct_pixels"]:
                 self.assertIsNone(todos[name])
             generated = (port / "port.blood").read_text()
-            self.assertIn("pub fn pixels<P_Subpixel: BaTrait_ClosedScalar, P: Copy + BaTrait_PixelLike<P_Subpixel> + BaTrait_std_marker_Copy>(slice: [P_Subpixel]) -> Vec<P>", generated)
-            self.assertIn("pub fn open_pixels<P_Subpixel: BaTrait_OpenScalar, P: Copy + BaTrait_OpenPixel<P_Subpixel>>(slice: [P_Subpixel]) -> [P] from { slice }", generated)
+            self.assertIn("pub fn pixels<P_Subpixel: BaTrait_ClosedScalar + std.Storable, P: Copy + BaTrait_PixelLike<P_Subpixel> + BaTrait_std_marker_Copy + std.Storable>(slice: [P_Subpixel]) -> Vec<P>", generated)
+            self.assertIn("pub fn open_pixels<P_Subpixel: BaTrait_OpenScalar + std.Storable, P: Copy + BaTrait_OpenPixel<P_Subpixel> + std.Storable>(slice: [P_Subpixel]) -> [P] from { slice }", generated)
             open_body = generated.split("pub fn open_pixels", 1)[1].split("\npub fn", 1)[0]
             self.assertNotIn("copy_value", open_body)
 

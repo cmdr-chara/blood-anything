@@ -647,12 +647,12 @@ pub fn cursor(data: &std::collections::HashSet<u8>) -> Iter<'_, u8> { data.iter(
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["<std::vec::IntoIter<T> as peeking_take_while::PeekingNext>::peeking_next"]["todo"])
             text = (port / "port.blood").read_text()
-            self.assertIn("pub fn std__vec__IntoIter_T__peeking_next<T: Copy>", text)
+            self.assertIn("pub fn std__vec__IntoIter_T__peeking_next<T: Copy + std.Storable>", text)
             tests = ["namespace baport"]
             for offset in range(0, len(rows), 9):
                 kind, start, end, _, _, _, _, data = rows[offset].split(maxsplit=7)
                 peek = f"std__{kind}__Iter__a__T__peeking_next"
-                self.assertIn(f"pub fn {peek}<T: Copy + BaTrait_std_marker_Copy>", text)
+                self.assertIn(f"pub fn {peek}<T: Copy + BaTrait_std_marker_Copy + std.Storable>", text)
                 tests.extend([
                     f'test "{kind} cursor {start} to {end}" {{',
                     f"    let it: (Vec<u64>, (u64, u64)) = ({data}, ({start}u64, {end}u64))",

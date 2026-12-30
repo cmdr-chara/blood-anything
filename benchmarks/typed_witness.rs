@@ -352,6 +352,8 @@ fn seq_probe_ref(mode: u8, mut seq: SeqRefDeserializer) -> std.Result<u64, Error
 pub struct SeqProbe { mode: u8 }
 impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
     fn expecting(arg0: Self) -> str { "a sequence probe" }
+    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a sequence probe")) }
+    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a sequence probe")) }
     fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected enum")) }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<u64, Error> { if arg1 { .Err(seq_probe_error("invalid type: boolean `true`, expected a sequence probe")) } else { .Err(seq_probe_error("invalid type: boolean `false`, expected a sequence probe")) } }
     fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<u64, Error> { seq_probe_owned(arg0.mode, mut arg1) }
@@ -382,6 +384,8 @@ impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
     fn expecting(arg0: Self) -> str { "a probe" }
+    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a probe")) }
+    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<u64, Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a probe")) }
     fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<u64, Error> {
         .Ok(4000 + baCowStrRead(arg1.value).len())
     }
@@ -1008,6 +1012,11 @@ const IMAGE: &str = r#"
 pub struct WitnessTape { data: Vec<u8>, at: u64, calls: u32, fail_at: u32 }
 fn tape_failure(mut t: WitnessTape) -> bool { t.calls += 1; t.calls == t.fail_at }
 impl BaTrait_std_io_Write for WitnessTape {
+    fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError> {
+        if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        for b in arg1 { arg0.data.push(b) }
+        .Ok(arg1.len())
+    }
     fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         for b in arg1 { arg0.data.push(b) }

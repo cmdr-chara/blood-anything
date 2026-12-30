@@ -93,6 +93,8 @@ WITNESS = """
 pub struct ArrCur { data: [u64; 16], len: u64, pos: u64 }
 
 impl baport.BaTrait_std_iter_Iterator<u64> for ArrCur {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 {
         arg0.len - arg0.pos
     }

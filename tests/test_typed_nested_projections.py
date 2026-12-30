@@ -510,8 +510,9 @@ impl BaTrait_Edit<u16> for A {{
         arg0.value += (arg1 + arg2.to_u32()).to_u8()
     }}
 }}
+priv fn whole<T>(mut nodes: [T]) -> [T] from {{ nodes }} {{ nodes }}
 priv fn lend(mut nodes: Vec<A>) -> Wrapper<[A]> from {{ nodes }} {{
-    Wrapper<[A]> {{ inner: nodes[..1], offset: 3u32 }}
+    Wrapper<[A]> {{ inner: whole(mut nodes[..1]), offset: 3u32 }}
 }}
 test "mutable deref writes through the same target" {{
     let nodes: Vec<A> = [A {{ value: 1u8 }}]
@@ -528,7 +529,7 @@ test "mutable deref writes through the same target" {{
 
     def test_shared_receiver_keeps_reference_impl_distinct(self):
         self.check_native(RECEIVER, RECEIVER_ORACLE, 3, blocked={
-            "Buffer_T__change", "Buffer_T__by_reference", "call_ref",
+            "Buffer_T__by_reference", "call_ref",
         })
 
     def check_native(self, rust, oracle, count, blocked=()):

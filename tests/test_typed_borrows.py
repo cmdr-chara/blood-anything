@@ -240,7 +240,7 @@ pub fn free(n: i32) -> i32 { n }
         self.assertEqual(report["symbols"], ["Wrapper_deref", "free"])
         self.assertIsNone(items["Wrapper_deref"]["todo"])
         diagnostics = "\n".join(report["diagnostics"])
-        self.assertIn("borrowed field MutableBytes.haystack", diagnostics)
+        self.assertIn("struct MutableBytes { haystack: [u8] }", (self.root / "port/port.blood").read_text())
         self.assertNotIn("borrowed field NestedText.pair", diagnostics)
 
     def test_inlining_requires_exact_start_end_range_method(self):
@@ -316,7 +316,7 @@ impl<'a> Reader<'a> {
         self.assertIsNone(items["byte_sum"]["todo"])
         self.assertIsNone(items["byte_at"]["todo"])
         self.assertIsNone(items["tail_mut"]["todo"])
-        self.assertEqual(items["Reader__a__truncate"]["todo"], "borrowed place alias")
+        self.assertIsNone(items["Reader__a__truncate"]["todo"])
 
     def test_copy_text_struct_snapshots(self):
         source = self.root / "copy_text.rs"
@@ -508,10 +508,20 @@ fn store<'a>(slot: &mut Option<&'a [u32]>, x: Option<&'a [u32]>) {
 pub fn baseline(n: u32) -> u32 { n }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertEqual(report["blocked"], 11)
-        for name in [
-            "manual", "nested", "fake", "explicit", "generic_default", "mutable", "escaping", "store",
-        ]:
+        self.assertEqual(report["blocked"], 10)
+        self.assertIsNone(items["manual"]["todo"])
+        port = self.root / "port"
+        (port / "default_test.blood").write_text("""
+namespace baport
+test "custom Default is used only for None" {
+    assert manual(move Option<Custom>.None).field0 == "handwritten"
+    assert manual(move Option<Custom>.Some(Custom { field0: "given" })).field0 == "given"
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
+        for name in ["nested", "fake", "explicit"]:
+            self.assertIn("::default", items[name]["todo"], name)
+        for name in ["generic_default", "mutable", "escaping", "store"]:
             self.assertIn("Option::unwrap_or_default", items[name]["todo"], name)
         for name in ["manual_deref", "manual_static", "interior"]:
             self.assertIn("Option::as_deref", items[name]["todo"], name)

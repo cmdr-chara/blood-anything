@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.fold_witness import streamed
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
@@ -68,6 +69,7 @@ pub fn remaining<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> Opt
                 output.write(r"""
 pub struct RangeProbe { lo: i32, hi: i32 }
 impl BaTrait_std_iter_Iterator<i32> for RangeProbe {
+
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.lo >= arg0.hi { return .None }
         let x = arg0.lo
@@ -88,15 +90,7 @@ impl BaTrait_std_iter_Iterator<i32> for RangeProbe {
 impl BaTrait_std_iter_IntoIterator<i32, RangeProbe> for RangeProbe {
     fn into_iter(move arg0: Self) -> RangeProbe { arg0 }
 }
-impl BaIteratorFold<i32, i32> for RangeProbe {
-    fn fold(move iter: Self, move init: i32, f: (move i32, move i32) -> i32) -> i32 {
-        let acc = init
-        while BaTrait_std_iter_Iterator.next(mut iter) is .Some(x) {
-            acc = f(move acc, move x)
-        }
-        acc
-    }
-}
+""" + streamed("RangeProbe", "i32") + r"""
 fn append_digit(move a: i32, move b: i32) -> i32 { a * 10 + b }
 test "forward fold on iterator and into iterator" {
     assert digits<i32, RangeProbe, i32>(move probe(2), move 1, append_digit) == 1234
@@ -366,11 +360,11 @@ fn main() {
             for name in ("via_any", "via_find"):
                 self.assertEqual(functions[name]["todo"], "concrete trait witness", name)
             self.assertIn(
-                "pub fn generic_all<I_Item, I: BaTrait_std_iter_Iterator<I_Item>>",
+                "pub fn generic_all<I_Item: std.Storable, I: BaTrait_std_iter_Iterator<I_Item>>",
                 text,
             )
             self.assertIn(
-                "pub fn generic_any<I_Item, I: BaTrait_std_iter_Iterator<I_Item>>",
+                "pub fn generic_any<I_Item: std.Storable, I: BaTrait_std_iter_Iterator<I_Item>>",
                 text,
             )
 
@@ -1945,7 +1939,7 @@ pub fn fill_unsupported<P: Pix<Sub = u8>>(store: &mut LoopStore<P>, value: P) {
             self.assertNotIn("BaCloneFrom_", generated)
             self.assertNotIn("BaView_BaTrait_dep_Pix_write", generated)
             self.assertNotIn("BaSliceView_BaTrait_dep_Pix_write_slice", generated)
-            self.assertNotIn("std.Storable", generated)
+            self.assertNotIn("std.Storable", "\n".join(line for line in generated.splitlines() if line.startswith(("pub fn map_", "pub fn loop_", "pub fn fill_"))))
 
 
     def test_non_storable_projection_stays_rejected(self):

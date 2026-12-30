@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from tests.fold_witness import streamed
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -679,10 +681,9 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             todo = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
             for name in ("pair", "pair__Custom_u32", "pair_with", "simple", "custom", "run",
-                         "last_value", "last_value__Custom_u32", "overridden", "direct"):
+                         "last_value", "last_value__Custom_u32", "overridden", "direct", "run_override"):
                 self.assertIsNone(todo[name], name)
-            for name in ("borrowed", "run_override"):
-                self.assertTrue(todo[name], name)
+            self.assertTrue(todo["borrowed"])
             test = port / "tuple_test.blood"
             code = "namespace baport\n"
             for n, row in enumerate(rows[:-1]):
@@ -700,6 +701,7 @@ test "tuple accumulation {n}" {{
             code += f"""
 test "custom fold dispatch" {{
     assert custom() == {pair}
+    assert run_override() == (72, 5)
     assert pair__Custom_u32(move Custom {{}}, 11, 12) == {pair}
     assert overridden() == {last}u32
     assert last_value__Custom_u32(move Custom {{}}, 7) == {last}u32
@@ -822,10 +824,10 @@ test "coalesce and resume up to {end}" {{
             test = port / "coalesce_clone_test.blood"
             test.write_text(
                 "namespace baport\n"
-                + NUMS_WITNESS
+                + NUMS_WITNESS + streamed("Nums", "u64")
                 + NUMS_DEBUG
                 + COALESCE_WITNESS
-                + PRODUCT_WITNESS
+                + PRODUCT_WITNESS + streamed("Row", "u64")
                 + "".join(products)
                 + "".join(polls)
                 + "".join(folds)

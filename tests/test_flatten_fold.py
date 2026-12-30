@@ -8,6 +8,7 @@ import unittest
 from test_cursor_loan import ITERTOOLS
 from test_structural_clone import check_and_native
 from test_typed import CLI, ROOT, TOOLCHAIN, installed
+from tests.fold_witness import streamed
 
 
 ORACLE = """
@@ -36,6 +37,8 @@ fn main() {
 WITNESS = """
 pub struct Rows { data: Vec<std.Result<RangeProbe, i32>> }
 impl BaTrait_std_iter_Iterator<std.Result<RangeProbe, i32>> for Rows {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<RangeProbe, i32>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn next(mut it: Self) -> Option<std.Result<RangeProbe, i32>> {
         match (try it.data.remove(0)) { .Ok(row) => .Some(row), .Err(_) => .None }
     }
@@ -139,17 +142,8 @@ fn main() {
             self.assertIsNone(todo["wrap"])
             self.assertIsNone(todo["specialized"])
             self.assertTrue(todo["extra"])
-            self.assertTrue(todo["concrete"])
-            tests = """
-impl BaTrait_std_iter_IntoIterator<u32, Source> for Source {
-    fn into_iter(move arg0: Self) -> Source { arg0 }
-}
-impl BaIteratorFold<u32, u32> for Source {
-    fn fold(move it: Self, move init: u32, f: (move u32, move u32) -> u32) -> u32 {
-        Source_fold<u32>(move it, move init, { (move a: u32, v: u32) -> u32 => f(move a, move v) })
-    }
-}
-"""
+            self.assertIsNone(todo["concrete"])
+            tests = ""
             for row in rows:
                 n, result = row.split()
                 tests += f"""
@@ -158,6 +152,7 @@ test "custom reduction from {n}" {{
         {{ (move a: u32, move v: std.Result<u32, u32>) -> u32 => append(a, v) }}) == {result}
     assert via__Source(move Source {{}}, {n}) == {result}
     assert specialized({n}) == {result}
+    assert concrete({n}) == {result}
 }}
 """
             self.native(root, tests, 4)
@@ -186,6 +181,9 @@ test "custom reduction from {n}" {{
             ):
                 self.assertIsNone(todo[prefix + method])
                 for cursor, item in (("Rows", "std.Result<RangeProbe, i32>"), ("RangeProbe", "i32")):
+                    if method == "fold":
+                        tests += streamed(cursor, item)
+                        continue
                     tests += f"""
 impl {witness}<{item}, i64> for {cursor} {{
     fn {method}(move it: Self, move init: i64, f: (move i64, move {item}) -> i64) -> i64 {{

@@ -146,4 +146,4 @@ pub fn custom_drop(v: &mut Vec<Drops>) -> usize {
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["borrowed"]["todo"], "Vec::drain requires owned data")
             self.assertEqual(functions["partial"]["todo"], "iterator source std::vec::Drain<'_, u64>")
-            self.assertEqual(functions["custom_drop"]["todo"], "unsupported item Drops")
+            self.assertEqual(functions["custom_drop"]["todo"], "unregistered observable drop")

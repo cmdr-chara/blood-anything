@@ -158,16 +158,6 @@ fn main() {
 }
 '''
 
-STANDALONE_WITNESS = r'''
-impl BaTrait_std_iter_Iterator<Vec<u8>> for VecWheel {
-    fn next(mut arg0: Self) -> Option<Vec<u8>> { VecWheel_next(mut arg0) }
-    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
-        let n = arg0.end - arg0.next
-        (n, Option<u64>.Some(n))
-    }
-}
-'''
-
 REAL_ORACLE = r'''
 use itertools::Itertools;
 #[derive(Debug)]
@@ -279,6 +269,8 @@ fn wheel_step(mut arg0: Wheel) -> Option<u64> {
 }
 
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
@@ -459,7 +451,6 @@ test "cached reduction {end}" {{
             test = port / "peekable_test.blood"
             test.write_text(
                 "namespace baport\n"
-                + STANDALONE_WITNESS
                 + "".join(cached)
                 + r'''
 test "peekable direct generic fused" {

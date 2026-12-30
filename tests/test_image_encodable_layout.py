@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 from test_image_field_slice_views import NATIVE
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, installed
 
@@ -117,7 +119,7 @@ image = {{ path = {json.dumps(str(crate))}, default-features = false }}
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
             luma = NATIVE.split("priv fn lendImage", 1)[0].replace("u8", "u16")
             luma = luma.replace("1u16 }", "1u8 }").replace("CHANNEL_COUNT() -> u16", "CHANNEL_COUNT() -> u8")
-            (port / "encodable_layout_test.blood").write_text(luma.replace("255u16", "65535u16") + oracle.stdout)
+            (port / "encodable_layout_test.blood").write_text(complete((port / "port.blood").read_text(), luma.replace("255u16", "65535u16") + oracle.stdout))
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],
                 cwd=port, env=env, capture_output=True, text=True,

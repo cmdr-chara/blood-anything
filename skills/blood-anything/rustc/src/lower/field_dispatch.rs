@@ -20,6 +20,7 @@ pub(crate) struct FieldDispatch {
     field: DefId,
     method: DefId,
     exclusive: bool,
+    io_result: bool,
     arguments: Vec<usize>,
     forward: Option<(DefId, hir::HirId)>,
 }
@@ -49,6 +50,26 @@ fn plain<'tcx>(types: &Types<'tcx>, value: Ty<'tcx>, depth: usize) -> bool {
     }
 }
 
+// Forward writes into the caller's storage. No handle for a buffer may
+// escape the method or substitute for a second parameter.
+fn buffer<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Ref(region, inner, hir::Mutability::Mut) = *ty.kind() else {
+        return false;
+    };
+    !region.is_static()
+        && match *inner.kind() {
+            ty::Slice(item) => item == types.tcx.types.u8,
+            ty::Adt(def, args) => {
+                types.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || (types
+                        .vec_element(inner)
+                        .is_some_and(|item| item == types.tcx.types.u8)
+                        && types.global_allocator(args))
+            }
+            _ => false,
+        }
+}
+
 impl FieldDispatch {
     pub(crate) fn prove<'tcx>(
         types: &Types<'tcx>,
@@ -63,12 +84,21 @@ impl FieldDispatch {
         let ty::Adt(def, params) = *owner.kind() else {
             return None;
         };
+        let io_result = result_parts(tcx, result).is_some_and(|(ok, err)| {
+            plain(types, ok, 0)
+                && err
+                    .ty_adt_def()
+                    .is_some_and(|adt| crate::types::is_io_error(tcx, adt.did()))
+        });
+        // Only pass complete, copyable values (e.g. positioning enums)
+        // alongside a buffer. Keep the original scalar-only ABI elsewhere.
+        let value = |t| scalar(t) || (io_result && plain(types, t, 0) && types.is_copy(t));
         if !def.is_struct()
             || !def.did().is_local()
             || params.types().next().is_some()
             || params.consts().next().is_some()
             || result.has_non_region_param()
-            || !plain(types, result, 0)
+            || (!io_result && !plain(types, result, 0))
         {
             return None;
         }
@@ -84,11 +114,16 @@ impl FieldDispatch {
             if erase(check.pat_ty(first.pat)) != erase(receiver) {
                 return None;
             }
+            let mut buffers = Vec::new();
             let mut loans = Vec::new();
             let mut opaque = false;
             for (offset, param) in rest.iter().enumerate() {
                 let t = check.pat_ty(param.pat);
-                if scalar(t)
+                if io_result && buffer(types, t) {
+                    buffers.push(offset + 1);
+                    continue;
+                }
+                if value(t)
                     || (matches!(t.kind(), ty::Param(_)) && tcx.type_is_copy_modulo_regions(env, t))
                 {
                     continue;
@@ -123,6 +158,9 @@ impl FieldDispatch {
                 return None;
             }
             if let E::Call(callee, [base, other @ ..]) = call.kind {
+                if io_result {
+                    return None;
+                }
                 let E::Path(ref path) = callee.kind else {
                     return None;
                 };
@@ -158,6 +196,9 @@ impl FieldDispatch {
             let method = check.type_dependent_def_id(call.hir_id)?;
             let principal = tcx.trait_of_assoc(method);
             let args = check.node_args(call.hir_id);
+            if io_result && (method.is_local() || !borrowed.is_empty()) {
+                return None;
+            }
             if parameter(body, base) != Some(0)
                 || erase(check.expr_ty_adjusted(base)) != erase(owner)
                 || !builtin_reborrow(check.expr_adjustments(base))
@@ -167,6 +208,15 @@ impl FieldDispatch {
                 return None;
             }
             let slot = &def.non_enum_variant().fields[check.field_index(field.hir_id)];
+            if (io_result || principal.is_some())
+                && (types.names.contains_key(&def.did())
+                    || types
+                        .views
+                        .get(&def.did())
+                        .is_some_and(|v| v.fields.contains_key(&slot.name)))
+            {
+                return None;
+            }
             let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
             let target = check.expr_ty(field).peel_refs();
             if let Some(tr) = principal {
@@ -174,11 +224,6 @@ impl FieldDispatch {
                     || !tcx.visibility(tr).is_public()
                     || args.len() != 1
                     || args.type_at(0) != target
-                    || types.names.contains_key(&def.did())
-                    || types
-                        .views
-                        .get(&def.did())
-                        .is_some_and(|view| view.fields.contains_key(&slot.name))
                 {
                     return None;
                 }
@@ -194,12 +239,18 @@ impl FieldDispatch {
             } else {
                 // A partial snapshot cannot supply an opaque argument. Keep
                 // every borrowed record live for this synchronous invocation.
-                if !opaque
-                    || !args.is_empty()
+                let owner = tcx.impl_of_assoc(method)?;
+                if !(opaque || io_result)
+                    || (!io_result && !args.is_empty())
+                    || tcx.generics_of(owner).count() != args.len()
                     || !tcx.visibility(method).is_public()
                     || !matches!(instance.def,ty::InstanceKind::Item(id) if id == method)
-                    || !matches!(target.kind(),ty::Adt(adt, a) if adt.is_struct() && a.is_empty())
-                    || tcx.type_of(tcx.impl_of_assoc(method)?).skip_binder() != target
+                    || !matches!(target.kind(),ty::Adt(adt, a) if adt.is_struct() && (io_result || a.is_empty()))
+                    || erase(
+                        tcx.type_of(owner)
+                            .instantiate(tcx, args)
+                            .skip_normalization(),
+                    ) != erase(target)
                 {
                     return None;
                 }
@@ -214,6 +265,7 @@ impl FieldDispatch {
                 return None;
             };
             if region.is_static()
+                || (io_result && !mode.is_mut())
                 || object != target
                 || erase(*this) != erase(check.expr_ty_adjusted(field))
                 || sig.safety().is_unsafe()
@@ -232,18 +284,21 @@ impl FieldDispatch {
                 if let ty::Ref(region, _, _) = *input.kind() {
                     if region.is_static()
                         || arguments.contains(&index)
-                        || !borrowed.iter().any(|loan| loan.index == index)
+                        || (!buffers.contains(&index)
+                            && !borrowed.iter().any(|loan| loan.index == index))
                         || !builtin_reborrow(check.expr_adjustments(operand))
                         || erase(check.expr_ty_adjusted(operand)) != erase(input)
                     {
                         return None;
                     }
-                } else if !scalar(input) || !check.expr_adjustments(operand).is_empty() {
+                } else if !value(input) || !check.expr_adjustments(operand).is_empty() {
                     return None;
                 }
                 arguments.push(index);
             }
-            if borrowed.iter().any(|loan| !arguments.contains(&loan.index)) {
+            if borrowed.iter().any(|loan| !arguments.contains(&loan.index))
+                || buffers.iter().any(|index| !arguments.contains(index))
+            {
                 return None;
             }
             return Some(Self {
@@ -251,6 +306,7 @@ impl FieldDispatch {
                 owner: def.did(),
                 field: slot.did,
                 method,
+                io_result,
                 exclusive: mode == hir::Mutability::Mut,
                 arguments,
                 forward,
@@ -349,9 +405,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A single concrete field can implement multiple traits. Keep the
         // original projection for its first lease, and give other traits
         // distinct projections returning their own linear ticket types.
+        // Qualify I/O projections up front so adding an earlier method
+        // cannot rename an existing projection.
         if let Some(principal) = self.tcx.trait_of_assoc(proof.method)
-            && let Some(existing) = self.program.types.witness_declarations.borrow().get(&project)
-            && *existing != projection(&project)
+            && (proof.io_result
+                || self
+                    .program
+                    .types
+                    .witness_declarations
+                    .borrow()
+                    .get(&project)
+                    .is_some_and(|existing| *existing != projection(&project)))
         {
             project.push_str(&format!("Via{}", identity(principal)));
         }

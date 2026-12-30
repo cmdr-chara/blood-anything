@@ -181,6 +181,7 @@ impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for TinyImage {
     fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }
     fn pixel_blend(mut arg0: Luma<u8>, arg1: Luma<u8>) -> () { () }
     fn pixel_invert(mut arg0: Luma<u8>) -> () { () }
+    fn pixels(arg0: TinyImage) -> Pixels<TinyImage> { assert false }
     fn width(arg0: TinyImage) -> u32 { arg0.w }
 }
 '''

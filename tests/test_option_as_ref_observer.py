@@ -104,6 +104,8 @@ pub struct HintOuter { inner: HintInner }
 pub struct HintOuterResults { remaining: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for HintInner {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering {
@@ -163,6 +165,8 @@ impl BaTrait_std_iter_IntoIterator<u64, HintInner> for HintOuter {
 }
 
 impl BaTrait_std_iter_Iterator<std.Result<HintOuter, u64>> for HintOuterResults {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<HintOuter, u64>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.remaining }
     fn item_clone(arg0: std.Result<HintOuter, u64>) -> std.Result<HintOuter, u64> { assert false }
     fn item_cmp(arg0: std.Result<HintOuter, u64>, arg1: std.Result<HintOuter, u64>) -> Ext_std__cmp__Ordering { assert false }
@@ -272,6 +276,7 @@ class OptionAsRefObserver(unittest.TestCase):
 pub struct Steps { remaining: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for Steps {
+
     fn size_hint(arg0: Self) -> (u64, Option<u64>) {
         (arg0.remaining, Option<u64>.Some(arg0.remaining + 2))
     }

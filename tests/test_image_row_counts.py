@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 
 
@@ -27,6 +29,8 @@ impl BaTrait_traits_Pixel<u8> for u8 {
     fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(arg0: u8, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> u8 { arg1(arg0) }
     fn pixels_from_channels(arg0: [u8]) -> [u8] { arg0 }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(arg0: u8) -> LumaA<u8> { LumaA<u8> { field0: [arg0,255u8] } }
 }
@@ -207,7 +211,7 @@ fn main() {
             let mut data = vec![99u8; 3 * pixels];
             println!("test \"owned bmp {bits} bits {pixels} slots\" {{");
             println!("    let palette = [[13u8, 21u8, 34u8], [55u8, 89u8, 144u8]]");
-            println!("    let c = Ext_std__slice__ChunksExactMut<u8> {{ data: [{}], width: 3, front: 0 }}",
+            println!("    let owner: Vec<u8> = [{}]\n    let c = baCursor(mut owner[..], 3u64)",
                      vec!["99u8"; data.len()].join(", "));
             let mut c = data.chunks_exact_mut(3);
             let input = indices.iter().map(|i| format!("{i}u8")).collect::<Vec<_>>().join(", ");
@@ -338,8 +342,8 @@ def row_case(line, expected):
             visits.append(f"""
     match {call} {{
         .Some(row) => {{
-            assert row.len() == {width}u64
-            row[0].field0[0] = {index + 1}u8
+            assert row.1.1 - row.1.0 == {width}u64
+            row.0[row.1.0].field0[0] = {index + 1}u8
         }},
         .None => {{ assert false }},
     }}""")
@@ -366,10 +370,10 @@ test "remaining rows {width} by {height} after {step}" {{
         mut backing[..], {width}u32, {height}u32
     )
     assert writable.pixels.width == {max(1, width)}u64
-    let cursor = Ext_std__slice__ChunksExactMut<Luma<u8>> {{
-        data: data[..{pixels}].to_vec(), width: {max(1, width)}, front: 0
-    }}
-    let owned = RowsMut<Luma<u8>> {{ pixels: move cursor }}
+    let storage = data[..{pixels}].to_vec()
+    let owned = images__buffer__RowsMut__a__P__with_image<Luma<u8>>(
+        mut storage[..], {width}u32, {height}u32
+    )
 {chr(10).join(visits).replace("mut writable", "mut owned")}
     assert images__buffer__RowsMut__a__P__len<Luma<u8>>(owned) == {length}u64
 {last_visit.replace("mut writable", "mut owned")}
@@ -446,8 +450,8 @@ def numbered_case(line, painted):
             x, y, value = values[offset:offset + 3]
             checks.extend([
                 f"        match {next_pixel} {{ .None => {{ assert false }}, .Some((x, y, p)) => {{",
-                f"            assert x == {x}u32 && y == {y}u32 && p[0].field0[0] == {value}u8",
-                "            p[0].field0[0] += 17u8",
+                f"            assert x == {x}u32 && y == {y}u32 && p.0[p.1].field0[0] == {value}u8",
+                "            p.0[p.1].field0[0] += 17u8",
                 "        } }",
             ])
         checks.extend([
@@ -559,8 +563,8 @@ def pixel_case(line, painted):
             checks.extend([
                 f"    match {call} {{ .None => {{ assert false }}, .Some((x, y, p)) => {{",
                 f"        assert x == {x}u32 && y == {y}u32",
-                f"        assert p.len() == 1u64 && p[0].field0[0] == {value}u8",
-                "        p[0].field0[0] += 31u8",
+                f"        assert p.1 < p.0.len() && p.0[p.1].field0[0] == {value}u8",
+                "        p.0[p.1].field0[0] += 31u8",
                 "    } }",
             ])
         for item in (f"cloned{index}", f"item{index}"):
@@ -675,7 +679,7 @@ test "order width {size}" {{
     assert groups.data[2].field0 == [13u8,17u8]
 }}""")
             fixture = port / "groups_test.blood"
-            fixture.write_text("\n".join(tests))
+            fixture.write_text(complete((port / "port.blood").read_text(), "\n".join(tests)))
             subprocess.run(["blood", "check", "--db", root / "check.db"], cwd=port, env=env, check=True)
             result = subprocess.run(
                 ["blood", "test", fixture.name, "--engine", "native", "--db", root / "test.db"],
@@ -732,13 +736,14 @@ rayon = "1.12"
             for name in ("drive", "drive_unindexed", "with_producer"):
                 self.assertTrue(methods["images__buffer_par__EnumeratePixelsMutPar__a__P__" + name])
             fixture = port / "rows_test.blood"
-            fixture.write_text("""namespace baport
+            fixture.write_text(complete((port / "port.blood").read_text(), """namespace baport
 """ + GRAY_PIXEL + """
+fn baCursor(mut owner: [u8], width: u64) -> Ext_std__slice__ChunksExactMut<u8> from { owner } { Ext_std__slice__ChunksExactMut<u8> { data: owner, width: width, front: 0 } }
 fn parallel_pixels<P>(mut raw: [P], width: u32) -> EnumeratePixelsMutPar<P> from { raw } {
-    EnumeratePixelsMutPar<P> { pixels: Ext_rayon__slice__IterMut<P> { slice: raw[..] }, width: width }
+    EnumeratePixelsMutPar<P> { pixels: Ext_rayon__slice__IterMut<P> { slice: raw }, width: width }
 }
 fn writable_pixels<P>(mut raw: [P], width: u32) -> EnumeratePixelsMut<P> from { raw } {
-    EnumeratePixelsMut<P> { pixels: (raw[..], (0u64, raw.len())), width: width, x: 0, y: 0 }
+    EnumeratePixelsMut<P> { pixels: (raw, (0u64, raw.len())), width: width, x: 0, y: 0 }
 }
 impl BaTrait_std_marker_Copy for Luma<u8> {
     fn copy_value(value: Luma<u8>) -> Luma<u8> { value }
@@ -758,7 +763,7 @@ impl BaTrait_std_fmt_Debug for Rgba<u16> {
                 + "".join(map(constructor_case, lines[:4]))
                 + "".join(writable_rows)
                 + "".join(map(numbered_case, lines[25::2], numbered))
-                + "".join(map(pixel_case, lines[26::2], painted)))
+                + "".join(map(pixel_case, lines[26::2], painted))))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--all-errors", "--json", "--db", root / "check.db"],

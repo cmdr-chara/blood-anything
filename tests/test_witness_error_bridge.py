@@ -153,6 +153,14 @@ pub fn nested<W: Write>(mut out: Out<Out<W>>, data: Packet) -> io::Result<()> {
 namespace baport
 priv struct Sink { calls: u64, stop: u64 }
 impl BaTrait_std_io_Write for Sink {
+    fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError> {
+        assert arg1.len() == 2 && arg1[0] == 7 && arg1[1] == 12
+        arg0.calls = arg0.calls + 1u64
+        if arg0.calls == arg0.stop {
+            return .Err(BaIoError { kind: .BrokenPipe, message: "pipe" })
+        }
+        .Ok(arg1.len())
+    }
     fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError> {
         assert arg1.len() == 2 && arg1[0] == 7 && arg1[1] == 12
         arg0.calls = arg0.calls + 1u64
@@ -391,6 +399,10 @@ test "deserialize option through witness" {
 namespace baport
 pub struct FailWriter { calls: u64, fail: bool }
 impl BaTrait_std_io_Write for FailWriter {
+    fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError> {
+        arg0.calls = arg0.calls + 1
+        if arg0.fail { .Err(BaIoError { kind: .BrokenPipe, message: "pipe" }) } else { .Ok(arg1.len()) }
+    }
     fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError> {
         arg0.calls = arg0.calls + 1
         if arg0.fail { .Err(BaIoError { kind: .BrokenPipe, message: "pipe" }) } else { .Ok(()) }

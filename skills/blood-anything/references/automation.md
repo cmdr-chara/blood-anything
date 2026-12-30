@@ -10,7 +10,9 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries on Linux x86-64 it emitted 3,708 of 6,692 active function bodies (55.41%) and left 2,984 TODOs (44.59%). All ten partial packages passed `blood check` and the main fixtures passed 1,967 native tests. `regex` has the lowest share, with 41 of 311 bodies. All ten still require manual work.
+On Linux x86-64 with Blood 0.0.28, the experimental `translate --rustc` driver generated 6,171 of 6,692 active function bodies (92.21%) across ten Rust libraries. The other 521 bodies have TODOs. All ten packages passed `blood check` and the main fixtures passed 2,603 native tests. See the [per-library inventory](../../../docs/status.md#typed-library-inventory).
+
+The `tokens` estimate sums Rust input tokens and Blood output tokens for translated functions. It counts shared Rust source locations once and excludes TODOs, generated helpers, extra specializations and retries. It uses a local heuristic. Actual model tokenization varies.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -27,7 +29,7 @@ python3 "$BA" translate ../my-workspace/Cargo.toml linked-port --rustc --workspa
 
 Use `--workspace` with a trusted Cargo manifest to analyze default-feature library and binary targets in dependency order. Each target gets a namespace and each Rust module gets a file under the target directory. Declarations and helpers live in the target's root module. The report lists qualified names, calls, files, counts by target, skipped packages and feature-disabled targets. Build scripts and procedural macros run as Cargo inputs. Duplicate target namespaces or multiple build configurations of one library stop translation.
 
-Workspace translation requires Blood 0.0.23. The driver links supported sibling calls and types by compiler identity, including renamed dependencies. Calls needing crate-local witnesses, services or loan projections still use the existing fallback. The translator runs `blood check` on the linked package, records rejected declarations and bodies, blocks their callers and checks again before publishing. Use `blood test` with a separate Rust oracle to compare behavior.
+Workspace translation requires Blood 0.0.28. The driver links supported sibling calls and types by compiler identity, including renamed dependencies. Calls needing crate-local witnesses, services or loan projections still use the existing fallback. Rust analysis marks unsupported functions and dependent callers before rendering. The translator runs `blood check` on the linked package. Any diagnostic stops publication and reports the error. Use `blood test` with a separate Rust oracle to compare behavior.
 
 Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a package manifest with a library target. Cargo selects the package's edition and default features. The driver analyzes one target after expansion and type checking. It follows module imports and resolves local trait implementations. Generated names flatten Rust modules and distinguish collisions. The input must compile with the pinned nightly.
 
@@ -95,7 +97,7 @@ Array repeats evaluate the element once, including for zero-length arrays. Eager
 
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.
 
-The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `vec![value; length]`, the driver evaluates the value once before the length, including for zero-length vectors. It supports primitive values and vectors or options of primitives. Custom clone behavior requires manual work. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
+For supported owned locals with a direct `Drop` implementation, the driver schedules destruction with `defer` on normal exits and early returns. It blocks unhandled observable drops. Blood traps skip unwinding. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `vec![value; length]`, the driver evaluates the value once before the length, including for zero-length vectors. It supports primitive values and vectors or options of primitives. Custom clone behavior requires manual work. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
 
 For a shared `&Rc<RefCell<T>>` or a shared reference to a single-field wrapper, follow the generated parameter type.
 

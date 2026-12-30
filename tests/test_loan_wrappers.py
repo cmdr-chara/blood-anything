@@ -299,9 +299,11 @@ pub fn computed(pair: &mut [Acc; 2], i: usize) {
 test "direct, specialized and in-place loans share one owner" {
     let owner: [Acc; 1] = [Acc { v: 1 }]
     let a = borrow<Acc>(mut owner)
-    Lease_____T__touch<Acc>(mut a[0], 6)
+    assert a[0].v == 1
+    Lease_____T__touch<Acc>(mut owner[0], 6)
     let b = loan<Acc>(mut owner)
-    through<Acc>(mut b[0])
+    assert b[0].v == owner[0].v
+    through<Acc>(mut owner[0])
     let c = borrow__Acc(mut owner)
     Lease_____T__touch__Acc(mut c[0], 7)
     assert owner[0].v == 16837
@@ -311,9 +313,11 @@ test "direct, specialized and in-place loans share one owner" {
     assert owner[0].v == 168377
     let state: [Container<u32>; 1] = [Container<u32> { value: 4, count: 1 }]
     let first = lend<u32>(mut state)
-    first[0].count += 7
+    assert first[0].count == 1
+    state[0].count += 7
     let second = lend<u32>(mut state)
-    second[0].value += second[0].count
+    assert second[0].count == 8
+    state[0].value += state[0].count
     assert state[0].value == wrapped(4)
     assert state[0].count == 8
 }
@@ -489,11 +493,26 @@ test "tri map_err propagation converts once on the failure path" {
             self.assertIsNone(items["probe"]["todo"], items["probe"]["todo"])
             self.assertGreaterEqual(report.get("verified_samples", 0), 40)
 
-    def test_returned_or_stored_wrappers_stay_todo(self):
+    def test_returned_reborrows_and_stored_wrappers(self):
         with tempfile.TemporaryDirectory() as root:
             report, items, out = translate(NEGATIVES, root)
-            self.assertEqual(items["returned"]["todo"], "loan wrapper return")
-            self.assertEqual(items["returned_tup"]["todo"], "loan wrapper return")
+            self.assertIsNone(items["returned"]["todo"])
+            self.assertIsNone(items["returned_tup"]["todo"])
+            (out / "returned_test.blood").write_text("""namespace baport
+test "both constructors retain the lender" {
+    let owner = [Inner { v: 7 }]
+    let named = returned(mut owner)
+    named[0].v += 9
+    let tuple = returned_tup(mut owner)
+    tuple[0].v *= 3
+    assert owner[0].v == 48
+}
+""")
+            result = subprocess.check_output(
+                ["blood", "test", "--engine", "native", "--db", Path(root) / "native.db"],
+                cwd=out, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), text=True,
+            )
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
             self.assertEqual(items["stored"]["todo"], "stored loan wrapper")
             self.assertIsNone(items["ok_use"]["todo"], items["ok_use"]["todo"])
             # A single-field carrier of a mutable slice borrow is not a sized

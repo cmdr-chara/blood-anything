@@ -142,7 +142,7 @@ class FixedArrayChunkNestedZip(unittest.TestCase):
             for name in ["sum", "nested_core", "rebind", "p_nested", "p_replace",
                          "p_rebind", "p_lanes", "p_direct"]:
                 self.assertIsNone(todos[name], todos[name])
-            self.assertEqual(todos["lanes_cn"], "method core::slice::<impl [T]>::iter_mut")
+            self.assertIsNone(todos["lanes_cn"])
             instances = {f["name"]: f["todo"] for f in report["instances"]}
             self.assertIsNone(instances["lanes_cn__3"], instances["lanes_cn__3"])
             self.assertEqual(report["verified_symbols"],

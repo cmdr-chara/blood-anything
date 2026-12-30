@@ -17,6 +17,7 @@ use std::{env, fs};
 struct Export {
     name: String,
     into_string: Option<u32>,
+    path_view: Option<(u32, String)>,
     variant_output: Option<String>,
     // DefIndex in the receiver ADT's crate, including through re-exports.
     box_field: Option<(u32, String)>,
@@ -28,10 +29,13 @@ struct Export {
     effects: Effects,
     error: Option<String>,
     error_value: bool,
+    display_fmt: bool,
+    quiet_fmt: bool,
 }
 
 #[derive(Default, Serialize, Deserialize)]
 struct Interface {
+    cow: Option<String>,
     types: BTreeMap<u32, String>,
     views: BTreeMap<u32, ExportedView>,
     functions: BTreeMap<u32, Export>,
@@ -92,6 +96,13 @@ impl Workspace {
                 continue;
             }
             let api: Interface = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            // Two unrelated declarations of the shared Cow would not unify.
+            if api.cow.is_some() && types.imported_cow.is_some() && api.cow != types.imported_cow {
+                continue;
+            }
+            if api.cow.is_some() {
+                types.imported_cow = api.cow;
+            }
             types.imported_crates.insert(krate);
             let definition = |index| DefId {
                 krate,
@@ -146,6 +157,7 @@ impl Workspace {
                         variant_output: export.variant_output.as_ref().map(|_| Default::default()),
                         output: export.variant_output.unwrap_or_default(),
                         imported_into_string: export.into_string,
+                        imported_path_view: export.path_view,
                         imported_thread_ticket: export.thread_ticket,
                         owned: export.owned,
                         copies: export.copies,
@@ -154,6 +166,8 @@ impl Workspace {
                         effects: export.effects,
                         error: export.error,
                         error_value: export.error_value,
+                        display_fmt: export.display_fmt,
+                        quiet_fmt: export.quiet_fmt,
                         ..Function::default()
                     },
                 );
@@ -181,6 +195,8 @@ impl Workspace {
             .iter()
             .filter_map(Value::as_str)
             .collect();
+        api.cow = program.types.imported_cow.clone()
+            .or_else(|| program.types.cow_param_used.get().then(|| qualify("BaCow")));
         for (&id, view) in &program.types.views {
             if id.is_local()
                 && let Some(view) = view.export(&self.namespace, &emitted)
@@ -194,7 +210,7 @@ impl Workspace {
                 || !tcx.visibility(key.id).is_public()
                 || f.todo.is_some()
                 || clone_needing.contains(&key)
-                || !portable(tcx, f)
+                || !portable(tcx, key.id, f)
             {
                 continue;
             }
@@ -268,6 +284,8 @@ impl Workspace {
                 Export {
                     name: qualify(&f.name),
                     into_string: into_string_param(tcx, f),
+                    path_view: path_view_param(tcx, key.id, f)
+                        .map(|(index, name)| (index, qualify(&name))),
                     variant_output,
                     box_field,
                     thread_ticket,
@@ -278,6 +296,11 @@ impl Workspace {
                     effects,
                     error: f.error.as_deref().map(qualify),
                     error_value: f.error_value,
+                    display_fmt: f.display_fmt,
+                    quiet_fmt: f.display_fmt
+                        && tcx.generics_of(key.id).own_counts().types == 0
+                        && tcx.fn_sig(key.id).skip_binder().skip_binder().inputs().first()
+                            .is_some_and(|ty| crate::program::quiet::quiet_display(tcx, *ty)),
                 },
             );
         }
@@ -293,7 +316,7 @@ impl Workspace {
 
 // These conventions depend on the defining crate's local witnesses, loan
 // projections or helper types. Keep existing MIR fallback for those calls.
-fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
+fn portable<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, f: &Function<'tcx>) -> bool {
     f.loan_projection.is_none()
         && f.output_constructor.is_none()
         && f.cell_setter.is_none()
@@ -301,14 +324,14 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.static_object.is_none()
         && !f.thread_owner.as_ref().is_some_and(|owner| owner.exchanges())
         && (!f.erased_borrows || f.box_dispatch.is_some())
-        && !f.display_fmt
-        && f.fmt_param.is_none()
+        && (f.display_fmt || f.fmt_param.is_none())
         && f.callables.is_empty()
         && f.streams.is_empty()
         && f.readers.is_empty()
         && f.text_queries.is_empty()
         && f.projections.is_empty()
         && (into_string_param(tcx, f).is_some()
+            || path_view_param(tcx, id, f).is_some()
             || f.traits.is_empty()
                 && f.generics
                     .iter()
@@ -322,6 +345,50 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
                     .iter()
                     .any(|helper| ty.contains(helper))
             })
+}
+
+// A by-value AsRef<Path> argument with no other bound can only be viewed as
+// a path or dropped. The caller passes the bytes as the defining crate's own
+// Path snapshot, whose identity witness that crate supplies.
+pub(super) fn path_view_param<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, f: &Function<'tcx>) -> Option<(u32, String)> {
+    let ([(owner, index)], [generic]) = (f.traits.as_slice(), f.generics.as_slice()) else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::AsRef, *owner)
+        || !generic.ends_with(&format!(": {}", crate::types::trait_name(tcx, *owner)))
+        || !tcx.sess.target.options.families.iter().any(|family| family == "unix")
+    {
+        return None;
+    }
+    let mut target = None;
+    for clause in tcx.param_env(id).caller_bounds() {
+        let bound = clause.as_trait_clause()?;
+        let bound = bound.skip_binder();
+        if tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized)
+            || tcx.is_lang_item(bound.def_id(), crate::LangItem::MetaSized)
+        {
+            continue;
+        }
+        let def = bound.trait_ref.args.types().nth(1)?.ty_adt_def()?;
+        if bound.def_id() != *owner
+            || !matches!(bound.self_ty().kind(), ty::Param(param) if param.index == *index)
+            || !crate::types::is_std_path(tcx, def.did())
+            || target.replace(def.did()).is_some()
+        {
+            return None;
+        }
+    }
+    let sig = tcx.fn_sig(id).skip_binder().skip_binder();
+    let mentions = |ty: ty::Ty<'tcx>| ty.walk().filter_map(|part| part.as_type())
+        .any(|part| matches!(part.kind(), ty::Param(param) if param.index == *index));
+    if mentions(sig.output())
+        || sig.inputs().iter().any(|ty| !matches!(ty.kind(), ty::Param(_)) && mentions(*ty))
+    {
+        return None;
+    }
+    let name = tcx.def_path_str(target?).chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>();
+    Some((*index, format!("Ext_{name}")))
 }
 
 // Only the defining crate declares this trait. Keep the parameter index

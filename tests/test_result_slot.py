@@ -127,6 +127,8 @@ fn at(i: u64, folding: bool) -> std.Result<i32, i32> {
 }
 
 impl BaTrait_std_iter_Iterator<std.Result<i32, i32>> for Batch {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<i32, i32>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn next(mut it: Self) -> Option<std.Result<i32, i32>> {
         if it.lo == it.hi { .None } else {
             let i = it.lo

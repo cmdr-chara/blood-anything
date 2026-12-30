@@ -204,7 +204,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let read = format!("{edges}[{index}].get_view({item})");
         if matches!(operation, Operation::Lookup(_)) {
             return Ok(format!(
-                "{index} = match {read} {{ .Some({found}) => {found}.to_owned(), .None => {{ return Option<{value_ty}>.None }} }}"
+                "{index} = match {read} {{ .Some({found}) => {found}, .None => {{ return Option<{value_ty}>.None }} }}"
             ));
         }
         let key_ty = self.ty(key)?;
@@ -216,7 +216,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]);
         Ok(block(&[
             format!(
-                "let {next} = match {read} {{ .Some({found}) => {found}.to_owned(), .None => {edges}.len() }}"
+                "let {next} = match {read} {{ .Some({found}) => {found}, .None => {edges}.len() }}"
             ),
             format!("if {next} == {edges}.len() {insert}"),
             format!("{index} = {next}"),

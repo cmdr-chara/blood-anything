@@ -204,8 +204,11 @@ pub fn reversed(a: &mut [std::cmp::Reverse<u8>]) { stable(a); }
         todos = {f["rust"]: f["todo"] for f in report["functions"]}
         for name in ("stable", "caller", "bytes", "array", "part"):
             self.assertIsNone(todos[name], name)
-        for name in ("wide", "reversed"):
-            self.assertIn("unsupported ordering", todos[name])
+        self.assertEqual(todos["wide"], "blocked by caller__i128")
+        instances = {f["name"]: f["todo"] for f in report["instances"]}
+        self.assertEqual(instances["caller__i128"], "blocked by stable__i128")
+        self.assertIn("sort of a non-scalar element", instances["stable__i128"])
+        self.assertIn("unsupported ordering", todos["reversed"])
         test = port / "ordered_test.blood"
         test.write_text("""namespace baport
 test "generic slice and specialized callers" {

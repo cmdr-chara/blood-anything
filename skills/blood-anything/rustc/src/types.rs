@@ -8,6 +8,43 @@ pub(crate) fn rand_0_10_5_biased_configured() -> bool {
     std::env::var_os("BA_RAND_0_10_5_BIASED").is_some()
 }
 
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NumBigIntKind {
+    Uint,
+    Int,
+}
+
+fn verified_num_bigint_file(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> bool {
+    let file = tcx
+        .sess
+        .source_map()
+        .lookup_source_file(tcx.def_span(id).lo());
+    matches!(
+        file.src_hash.to_string().as_str(),
+        "md5=0f470c2d987f743100a79af8cb048a29"
+            | "sha256=b2a37538d35c0e7683ce3d311109a7dd59cf498635855598c42b2267c0ce5384"
+            | "md5=c648e406b0381d98b6a2e762ea5ad858"
+            | "sha256=bbed782925af8f9a3c15a02f94154548df92f37aee6b8593597d192533f25c13"
+    )
+}
+
+pub(crate) fn num_bigint_kind(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<NumBigIntKind> {
+    std::env::var_os("BA_VERIFIED_NUM_BIGINT")?;
+    let ty::Adt(def, _) = ty.peel_refs().kind() else {
+        return None;
+    };
+    let id = def.did();
+    if tcx.crate_name(id.krate).as_str() != "num_bigint" || !verified_num_bigint_file(tcx, id) {
+        return None;
+    }
+    match tcx.item_name(id).as_str() {
+        "BigUint" => Some(NumBigIntKind::Uint),
+        "BigInt" => Some(NumBigIntKind::Int),
+        _ => None,
+    }
+}
+
 pub(crate) mod views;
 pub(crate) mod owned_chain;
 mod vector_tree;
@@ -138,6 +175,30 @@ pub fn parallel_slice_cursor(tcx: TyCtxt<'_>, id: DefId) -> Option<hir::Mutabili
 
 pub fn parallel_slice_loan(tcx: TyCtxt<'_>, id: DefId) -> bool {
     parallel_slice_cursor(tcx, id) == Some(hir::Mutability::Mut)
+}
+
+// A local record around one mutable slice. Blood stores the live view in the
+// field; every other field is plain Copy data, so moving the record moves
+// exactly one loan.
+pub fn mutable_slice_record(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if !id.is_local() || !matches!(tcx.def_kind(id), hir::def::DefKind::Struct) {
+        return false;
+    }
+    let def = tcx.adt_def(id);
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    let mut views = 0;
+    !def.has_dtor(tcx)
+        && def.all_fields().all(|field| {
+            let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+            if mutable_slice(ty) {
+                views += 1;
+                return true;
+            }
+            !ty.has_non_region_param()
+                && !ty.walk().any(|part| part.as_type().is_some_and(|part| part.is_ref()))
+                && tcx.type_is_copy_modulo_regions(env, ty)
+        })
+        && views == 1
 }
 
 pub fn is_chunks_exact_mut(tcx: TyCtxt<'_>, id: DefId) -> bool {
@@ -1179,8 +1240,19 @@ pub fn projection_copy(tcx: TyCtxt<'_>, id: DefId) -> bool {
             let (clause, _) = clause.skip_norm_wip();
             clause
                 .as_trait_clause()
-                .is_some_and(|bound| copy_bound(tcx, bound.skip_binder().def_id()))
+                .is_some_and(|bound| trait_copy_closed(tcx, bound.skip_binder().def_id(), 0))
         })
+}
+
+// A trait bound carries Copy when Copy appears anywhere in its supertrait
+// closure: the implementor must then be Copy regardless of which intermediate
+// trait named the requirement.
+fn trait_copy_closed(tcx: TyCtxt<'_>, id: DefId, depth: u32) -> bool {
+    depth <= 8
+        && (copy_bound(tcx, id)
+            || tcx
+                .supertrait_def_ids(id)
+                .any(|parent| trait_copy_closed(tcx, parent, depth + 1)))
 }
 
 pub fn cow_str<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -1189,6 +1261,49 @@ pub fn cow_str<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     };
     tcx.is_diagnostic_item(sym::Cow, def.did())
         && args.types().next().is_some_and(|inner| inner.is_str())
+}
+
+// Cow over an open type parameter. With no local ToOwned impl every Sized
+// instance owns its own type, and str keeps the same text in both variants.
+pub fn cow_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    let inner = args.types().next()?;
+    let owner = tcx.get_diagnostic_item(rustc_span::Symbol::intern("ToOwned"))?;
+    (tcx.is_diagnostic_item(sym::Cow, def.did())
+        && matches!(inner.kind(), ty::Param(_))
+        && !tcx.all_impls(owner).any(|imp| imp.is_local()))
+    .then_some(inner)
+}
+
+// The writer of a formatting function: a Formatter, or the dyn fmt::Write it
+// unsizes to. Both only append text, and callers own the buffer.
+pub fn fmt_sink(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    let id = match ty.kind() {
+        ty::Adt(def, _) => def.did(),
+        ty::Dynamic(..) => match dynamic(ty) {
+            Some(id) => id,
+            None => return false,
+        },
+        _ => return false,
+    };
+    matches!(
+        tcx.def_path_str(id).as_str(),
+        "core::fmt::Formatter" | "std::fmt::Formatter" | "core::fmt::Write" | "std::fmt::Write"
+    )
+}
+
+pub fn fmt_sink_signature<'tcx>(tcx: TyCtxt<'tcx>, sig: ty::FnSig<'tcx>) -> bool {
+    sig.inputs().len() == 2
+        && matches!(sig.inputs()[0].kind(), ty::Ref(_, _, hir::Mutability::Not))
+        && matches!(sig.inputs()[1].kind(), ty::Ref(_, sink, hir::Mutability::Mut) if fmt_sink(tcx, *sink))
+        && matches!(
+            result_parts(tcx, sig.output()),
+            Some((value, error)) if value.is_unit()
+                && matches!(error.kind(), ty::Adt(def, _)
+                    if matches!(tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error"))
+        )
 }
 
 pub fn cow_byte_slice<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
@@ -1263,6 +1378,9 @@ pub struct Types<'tcx> {
     pub mutable_chunk_sources: HashMap<DefId, ChunkSource>,
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
     pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
+    pub narrowed_slices: HashSet<(DefId, rustc_span::Symbol)>,
+    pub variant_slots: HashMap<rustc_span::def_id::DefId, crate::program::variant_slot::SlotMethod<'tcx>>,
+    pub map_entries: HashMap<(Ty<'tcx>, Ty<'tcx>), crate::program::map_entry::SlotOwner<'tcx>>,
     pub owned_table_records: HashSet<DefId>,
     pub visit_set: Option<String>,
     pub map_trees: HashMap<DefId, MapTree>,
@@ -1275,14 +1393,18 @@ pub struct Types<'tcx> {
     pub initial_records: HashMap<DefId, String>,
     pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
+    pub imported_cow: Option<String>,
     pub imported_boxes: HashMap<DefId, crate::lower::BoxReceiver>,
     pub imported_variants: HashMap<DefId, String>,
     pub opaque_error_payloads: RefCell<Option<BTreeMap<String, String>>>,
+    pub cow_param_used: std::cell::Cell<bool>,
     pub io_error_used: std::cell::Cell<bool>,
+    pub any_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
     pub fmt_radix_used: std::cell::Cell<bool>,
     pub fmt_arguments_used: std::cell::Cell<bool>,
+    pub io_fmt_arguments_used: std::cell::Cell<bool>,
     pub panic_location_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
@@ -1293,7 +1415,14 @@ pub struct Types<'tcx> {
     // Exact associated-type equalities in the current Rust caller, printed
     // using the projection because operation witnesses use that namespace.
     pub projection_substitutions: RefCell<Vec<(String, String)>>,
+    // Synthetic implementor parameters for erased mutable trait objects in
+    // the function currently being lowered, keyed by the object's principal.
+    pub object_names: RefCell<HashMap<DefId, String>>,
+    pub mutable_loan_args: std::cell::Cell<bool>,
     pub typing_env: RefCell<Option<ty::TypingEnv<'tcx>>>,
+    // Normalization-only environment: never cleared by copy relaxation,
+    // since projection equality is independent of assumed Copy.
+    pub norm_env: RefCell<Option<ty::TypingEnv<'tcx>>>,
     pub external_definitions: RefCell<HashMap<DefId, String>>,
     pub external_validating: RefCell<HashSet<DefId>>,
     pub tcx: TyCtxt<'tcx>,
@@ -1881,10 +2010,19 @@ impl<'tcx> Types<'tcx> {
     // Only slice iterators can additionally snapshot full records. Keep this
     // out of shared_handle_slice_element, which cloneable_data itself queries.
     pub fn slice_snapshot_element(&self, ty: Ty<'tcx>) -> bool {
+        // A provably Copy element is frozen even when a type parameter keeps
+        // the freeze query from proving it: interior mutability types are
+        // never Copy in safe Rust, and the copy itself is always trivial,
+        // so snapshotting one is observationally exact.
+        let copy = {
+            let copy_env = (*self.typing_env.borrow())
+                .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+            self.tcx.type_is_copy_modulo_regions(copy_env, ty)
+        };
         self.inert_snapshot_element(ty)
             || (matches!(ty.kind(), ty::Adt(def, _) if def.did().is_local())
-                && !ty.has_non_region_param()
-                && self.shared_element_freeze(ty)
+                && (!ty.has_non_region_param() || copy)
+                && (self.shared_element_freeze(ty) || copy)
                 && self.snapshot_cloneable_data(ty)
                 && !self.handwritten_clone_in_tree(ty, 0, &mut HashSet::new()))
     }
@@ -1934,7 +2072,14 @@ impl<'tcx> Types<'tcx> {
     // included: Blood clone copies their plain fields, and Rust shared
     // references cannot observe later writes through them.
     pub fn cloneable_data(&self, ty: Ty<'tcx>) -> bool {
-        self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut false)
+        self.cloneable_data_impl(ty, 0, &mut Vec::new(), &mut false, false)
+    }
+
+    // The external-MIR machine represents io::Error structurally. Treat that
+    // representation as duplicable only inside the machine, without changing
+    // the ownership rules used for ordinary HIR lowering.
+    pub fn machine_cloneable_data(&self, ty: Ty<'tcx>) -> bool {
+        self.cloneable_data_impl(ty, 0, &mut Vec::new(), &mut false, true)
     }
 
     // Snapshotting a recursive shared-reference graph could copy a cyclic or
@@ -1942,15 +2087,16 @@ impl<'tcx> Types<'tcx> {
     // type on a path containing a shared reference does not.
     pub(crate) fn snapshot_cloneable_data(&self, ty: Ty<'tcx>) -> bool {
         let mut shared_cycle = false;
-        self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut shared_cycle) && !shared_cycle
+        self.cloneable_data_impl(ty, 0, &mut Vec::new(), &mut shared_cycle, false) && !shared_cycle
     }
 
-    fn cloneable_data_at(
+    fn cloneable_data_impl(
         &self,
         ty: Ty<'tcx>,
         depth: u32,
         visiting: &mut Vec<Ty<'tcx>>,
         shared_cycle: &mut bool,
+        machine_io: bool,
     ) -> bool {
         if depth > 64 {
             return false;
@@ -1974,9 +2120,19 @@ impl<'tcx> Types<'tcx> {
             return true;
         }
         visiting.push(ty);
-        let result = self.cloneable_data_inner(ty, depth, visiting, shared_cycle);
+        let result = self.cloneable_data_inner(ty, depth, visiting, shared_cycle, machine_io);
         visiting.pop();
         result
+    }
+
+    fn cloneable_data_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+        shared_cycle: &mut bool,
+    ) -> bool {
+        self.cloneable_data_impl(ty, depth, visiting, shared_cycle, false)
     }
 
     fn cloneable_data_inner(
@@ -1985,12 +2141,13 @@ impl<'tcx> Types<'tcx> {
         depth: u32,
         visiting: &mut Vec<Ty<'tcx>>,
         shared_cycle: &mut bool,
+        machine_io: bool,
     ) -> bool {
         // Equality bounds such as `C: Deref<Target = [T]>` determine an
         // associated projection inside the caller. Use that normal form before
         // deciding whether the snapshot carries cloneable data.
         if let Some(normal) = self.normalized_alias(ty) {
-            return self.cloneable_data_at(normal, depth, visiting, shared_cycle);
+            return self.cloneable_data_impl(normal, depth, visiting, shared_cycle, machine_io);
         }
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
@@ -2008,12 +2165,12 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Tuple(fields) => fields
                 .iter()
-                .all(|field| self.cloneable_data_at(field, depth + 1, visiting, shared_cycle)),
+                .all(|field| self.cloneable_data_impl(field, depth + 1, visiting, shared_cycle, machine_io)),
             ty::Array(inner, _) | ty::Slice(inner) => {
-                self.cloneable_data_at(*inner, depth + 1, visiting, shared_cycle)
+                self.cloneable_data_impl(*inner, depth + 1, visiting, shared_cycle, machine_io)
             }
             ty::Ref(_, inner, hir::Mutability::Not) => {
-                self.cloneable_data_at(*inner, depth + 1, visiting, shared_cycle)
+                self.cloneable_data_impl(*inner, depth + 1, visiting, shared_cycle, machine_io)
             }
             ty::Ref(..) => false,
             _ if cow_str(self.tcx, ty)
@@ -2022,29 +2179,34 @@ impl<'tcx> Types<'tcx> {
             {
                 true
             }
+            ty::Adt(def, _) if machine_io && is_io_error(self.tcx, def.did()) => true,
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
-                self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
+                self.cloneable_data_impl(args.type_at(0), depth + 1, visiting, shared_cycle, machine_io)
             }
             ty::Adt(_, _) if self.shared_handle_slice(ty) => true,
             ty::Adt(_, _) if self.shared_handle_data_at(ty, depth, visiting, shared_cycle) => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if num_bigint_kind(tcx, ty).is_some() {
+                    return true;
+                }
                 if let Some(element) = self.slice_iter_element(ty) {
                     return self.inert_snapshot_element(element);
                 }
                 if let Some(inner) = self.enumerate_inner(ty) {
-                    return self.cloneable_data_at(inner, depth + 1, visiting, shared_cycle);
+                    return self.cloneable_data_impl(inner, depth + 1, visiting, shared_cycle, machine_io);
                 }
                 if def.is_phantom_data() {
                     return true;
                 }
                 if tcx.is_lang_item(id, crate::LangItem::Option) {
-                    return self.cloneable_data_at(
+                    return self.cloneable_data_impl(
                         args.type_at(0),
                         depth + 1,
                         visiting,
                         shared_cycle,
+                        machine_io,
                     );
                 }
                 if tcx.is_lang_item(id, crate::LangItem::String)
@@ -2057,48 +2219,54 @@ impl<'tcx> Types<'tcx> {
                     return true;
                 }
                 if tcx.is_diagnostic_item(sym::Vec, id) {
-                    return self.cloneable_data_at(
+                    return self.cloneable_data_impl(
                         args.type_at(0),
                         depth + 1,
                         visiting,
                         shared_cycle,
+                        machine_io,
                     );
                 }
                 if self.tree_map(ty) {
-                    return self.cloneable_data_at(
+                    return self.cloneable_data_impl(
                         args.type_at(0),
                         depth + 1,
                         visiting,
                         shared_cycle,
-                    ) && self.cloneable_data_at(
+                        machine_io,
+                    ) && self.cloneable_data_impl(
                         args.type_at(1),
                         depth + 1,
                         visiting,
                         shared_cycle,
+                        machine_io,
                     );
                 }
                 if let Some(element) = self.tree_set_parts(ty) {
-                    return self.cloneable_data_at(element, depth + 1, visiting, shared_cycle);
+                    return self.cloneable_data_impl(element, depth + 1, visiting, shared_cycle, machine_io);
                 }
                 if self.hash_map(ty) {
-                    return self.cloneable_data_at(
+                    return self.cloneable_data_impl(
                         args.type_at(0),
                         depth + 1,
                         visiting,
                         shared_cycle,
-                    ) && self.cloneable_data_at(
+                        machine_io,
+                    ) && self.cloneable_data_impl(
                         args.type_at(1),
                         depth + 1,
                         visiting,
                         shared_cycle,
+                        machine_io,
                     );
                 }
                 if self.hash_set(ty) {
-                    return self.cloneable_data_at(
+                    return self.cloneable_data_impl(
                         args.type_at(0),
                         depth + 1,
                         visiting,
                         shared_cycle,
+                        machine_io,
                     );
                 }
                 let structural = id.is_local() || self.external_type(id).is_ok();
@@ -2127,7 +2295,7 @@ impl<'tcx> Types<'tcx> {
                             .type_of(field.did)
                             .instantiate(tcx, args)
                             .skip_normalization();
-                        self.cloneable_data_at(field_ty, depth + 1, visiting, shared_cycle)
+                        self.cloneable_data_impl(field_ty, depth + 1, visiting, shared_cycle, machine_io)
                     })
             }
             // Blood generic declarations constrain type parameters to Copy
@@ -2782,7 +2950,8 @@ impl<'tcx> Types<'tcx> {
         let tcx = self.tcx;
         let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
         let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [ty]);
-        let env = (*self.typing_env.borrow())
+        let env = (*self.norm_env.borrow())
+            .or(*self.typing_env.borrow())
             .or_else(|| (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized))?;
         let item = tcx
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
@@ -2793,6 +2962,23 @@ impl<'tcx> Types<'tcx> {
             })
         }))
         .then_some(item)
+    }
+
+    // An exclusive tree cursor lends the rows of its map. It keeps the whole
+    // view and moves two bounds, since Blood cannot narrow a stored view.
+    pub fn row_cursor(&self, ty: Ty<'tcx>) -> Option<[Ty<'tcx>; 2]> {
+        let ty::Adt(def, args) = ty.kind() else { return None };
+        let path = self.tcx.def_path_str(def.did());
+        (self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+            && ["IterMut", "ValuesMut"].iter().any(|name| {
+                path.ends_with(&format!("collections::btree_map::{name}"))
+                    || path.ends_with(&format!("collections::btree::map::{name}"))
+            }))
+        .then(|| {
+            let mut parts = args.types();
+            Some([parts.next()?, parts.next()?])
+        })
+        .flatten()
     }
 
     pub fn shared_table_cursor(&self, ty: Ty<'tcx>) -> bool {
@@ -2924,12 +3110,30 @@ impl<'tcx> Types<'tcx> {
             self.cow_str_used.set(true);
             return Ok("BaCowStr".into());
         }
+        if let Some(inner) = cow_param(tcx, ty) {
+            self.cow_param_used.set(true);
+            return Ok(format!("BaCow<{}>", self.blood(inner)?));
+        }
         if cow_byte_slice(tcx, ty) {
             self.cow_bytes_used.set(true);
             return Ok("BaCowBytes".into());
         }
         if let Some((_, name)) = self.nested_projections.borrow().get(&ty) {
             return Ok(name.clone());
+        }
+        if let Some(slot) = self.map_slot_type(ty) {
+            return slot;
+        }
+        if let Some([key, value]) = self.row_cursor(ty) {
+            let row = format!("({}, {})", self.blood(key)?, self.blood(value)?);
+            self.witness_declarations.borrow_mut().insert("BaRowCursor".into(), ROW_CURSOR.into());
+            return Ok(format!("BaRowCursor<{row}>"));
+        }
+        if ty.ty_adt_def().is_some_and(|def| is_std_env_args(tcx, def.did())) {
+            self.witness_declarations
+                .borrow_mut()
+                .insert("BaArgs".into(), "pub struct BaArgs { at: u64 }".into());
+            return Ok("BaArgs".into());
         }
         if let Some(item) = self.sequence_cursor_item(ty) {
             let item = self.blood(item)?;
@@ -3022,7 +3226,7 @@ impl<'tcx> Types<'tcx> {
                 // premature assume_init traps rather than inventing a zero.
                 if matches!(
                     inner.kind(),
-                    ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
+                    ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..) | ty::Param(_)
                 ) {
                     return Ok(format!("Option<{}>", self.blood(inner)?));
                 }
@@ -3052,7 +3256,7 @@ impl<'tcx> Types<'tcx> {
                     }
                     return Ok("BaDuration".into());
                 }
-                if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
+                if tcx.is_diagnostic_item(sym::Cell, id) {
                     return self.blood(args.type_at(0));
                 }
                 // Use the MIR representation for HIR as well. The offset
@@ -3170,9 +3374,61 @@ impl<'tcx> Types<'tcx> {
                     }
                     return Ok(format!("Set<{}>", self.blood(key)?));
                 }
+                if let Some(kind) = num_bigint_kind(tcx, ty) {
+                    // num-bigint's BigUint/BigInt are opaque mathematical
+                    // integers. Blood's arbitrary-precision BigInt is the
+                    // same value domain for the operations lowered here;
+                    // unsigned-only behavior is guarded at each subtraction.
+                    if kind == NumBigIntKind::Int {
+                        return Ok("std.bigint.BigInt".into());
+                    }
+                    // Keep the external BigUint type name used by earlier
+                    // ports. Its layout is private in Rust, so a one-field
+                    // mathematical wrapper is representationally exact while
+                    // preserving existing signatures and struct declarations.
+                    let name = self.external_name(id);
+                    if !self.external_definitions.borrow().contains_key(&id) {
+                        self.external_definitions.borrow_mut().insert(
+                            id,
+                            format!("pub struct {name} {{ priv raw: std.bigint.BigInt }}"),
+                        );
+                    }
+                    return Ok(name);
+                }
                 // io::Error and ErrorKind get a structural representation:
                 // the kind, its equality and the Display text are all a
                 // program can observe, and the generated pair preserves them.
+                let source = line_source(tcx, ty);
+                if let Some(inner) = buffered_param(tcx, ty) {
+                    let inner = self.blood(inner)?;
+                    self.io_error_used.set(true);
+                    self.witness_declarations.borrow_mut().insert(
+                        "BaBufReader".into(),
+                        "pub struct BaBufReader<R> { inner: R, held: Vec<u8>, at: u64 }".into(),
+                    );
+                    return Ok(format!("BaBufReader<{inner}>"));
+                }
+                if source.is_some() || is_std_file(tcx, ty) {
+                    let (name, field) = if source == Some(LineSource::Stdin) {
+                        ("BaStdinLock", "held: bool")
+                    } else {
+                        ("BaOpenFile", "id: u64")
+                    };
+                    self.witness_declarations.borrow_mut()
+                        .insert(name.into(), format!("pub struct {name} {{ {field} }}"));
+                    return Ok(name.into());
+                }
+                if let Some(name) = file_status(tcx, id) {
+                    self.witness_declarations.borrow_mut().insert(
+                        name.into(),
+                        format!("@derive(Copy)\npub struct {name} {{ mode: u32, len: u64 }}"),
+                    );
+                    return Ok(name.into());
+                }
+                if is_any_error(tcx, id) {
+                    self.any_error_used.set(true);
+                    return Ok("BaAnyError".into());
+                }
                 if is_io_error(tcx, id) {
                     self.io_error_used.set(true);
                     return Ok("BaIoError".into());
@@ -3194,6 +3450,34 @@ impl<'tcx> Types<'tcx> {
                             continue;
                         }
                         let Some(arg) = arg.as_type() else { continue };
+                        if let ty::Ref(_, inner, hir::Mutability::Mut) = arg.kind() {
+                            if let Some(principal) = dynamic(*inner)
+                                && let Some(name) = self.object_names.borrow().get(&principal)
+                            {
+                                params.push(name.clone());
+                                continue;
+                            }
+                            // A stored mutable loan is represented by moving the
+                            // lender into the owner and restoring it with a defer.
+                            // This representation exists only inside a function body;
+                            // signatures cannot transfer ownership of somebody else's
+                            // object across the public boundary.
+                            let owner_field = id.is_local()
+                                && def.is_struct()
+                                && def.non_enum_variant().fields.iter().any(|field| {
+                                    let field_ty = tcx
+                                        .type_of(field.did)
+                                        .instantiate(tcx, args)
+                                        .skip_normalization();
+                                    tcx.erase_and_anonymize_regions(field_ty)
+                                        == tcx.erase_and_anonymize_regions(arg)
+                                });
+                            if !self.mutable_loan_args.get() || !owner_field {
+                                return Err(format!("borrowed generic argument {arg}"));
+                            }
+                            params.push(self.blood(*inner)?);
+                            continue;
+                        }
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
                             if self.slice_iter_element(arg).is_some() {
                                 params.push(self.blood(arg)?);
@@ -3261,8 +3545,7 @@ impl<'tcx> Types<'tcx> {
                         let unsized_snapshot = arg.is_str() && self.cloneable_data(arg);
                         if (regionful || unsized_borrow)
                             && !unsized_snapshot
-                            && !(self.cloneable_data(arg)
-                                && self.immutable_iterator_item(arg).is_some())
+                            && self.immutable_iterator_item(arg).is_none()
                         {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
@@ -3302,7 +3585,13 @@ impl<'tcx> Types<'tcx> {
                 }
                 Ok(name)
             }
-            ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
+            ty::Dynamic(..) => {
+                let principal = dynamic(ty).ok_or("auto trait object")?;
+                if let Some(name) = self.object_names.borrow().get(&principal) {
+                    return Ok(name.clone());
+                }
+                self.name(principal)
+            },
             ty::Alias(..) if opaque_trait_return(tcx, ty) => Err("opaque trait method return".into()),
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id } = alias.kind
@@ -3363,6 +3652,14 @@ impl<'tcx> Types<'tcx> {
                     Ok(format!("fn({}) -> {output}", params.join(", ")))
                 }
             }
+            // Projections on concrete self types (for example the Item of a
+            // slice iterator over a parametric element) normalize inside the
+            // current typing environment even when the element is generic:
+            // the impl fixes the associated type unconditionally.
+            ty::Alias(..) => match self.normalized_alias(ty) {
+                Some(normal) => self.blood(normal),
+                None => Err(format!("unsupported type {ty}")),
+            },
             _ => Err(format!("unsupported type {ty}")),
         }
     }
@@ -3485,6 +3782,12 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, seen),
             ty::Adt(def, args) => {
+                if num_bigint_kind(self.tcx, value).is_some() {
+                    // Clone for num-bigint is an effect-free deep copy of
+                    // the mathematical integer. The pinned representation
+                    // has no shared or interior-mutable state.
+                    return false;
+                }
                 // The hash container checks already require the standard
                 // hasher and allocator. Only keys and values enter Blood.
                 if self.hash_map(value) || self.hash_set(value) {
@@ -3574,7 +3877,9 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) => {
                 // Only ordinary owned allocations have an inert release.
                 // Shared handles can run callbacks or expose a count change.
-                if tcx.is_lang_item(def.did(), crate::LangItem::String) {
+                // An anyhow error only holds values whose drop was checked
+                // when they were converted into it.
+                if tcx.is_lang_item(def.did(), crate::LangItem::String) || is_any_error(tcx, def.did()) {
                     return false;
                 }
                 if def.is_box() || tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
@@ -4039,7 +4344,8 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return false;
         };
-        if !def.did().is_local() || !def.is_struct() || !args.is_empty() || def.has_dtor(self.tcx) {
+        let fieldless = def.is_enum() && !def.variants().is_empty() && def.all_fields().next().is_none();
+        if !(def.did().is_local() && def.is_struct() || fieldless) || !args.is_empty() || def.has_dtor(self.tcx) {
             return false;
         }
         let Some(eq) = self.tcx.get_diagnostic_item(sym::Eq) else {
@@ -4589,6 +4895,59 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Moving a dependency error can preserve an I/O variant without
+    // treating std::io::Error as cloneable. Require the complete enum. Every
+    // reachable field must be owned data without a destructor of its own.
+    pub(crate) fn io_error_enum(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return false;
+        };
+        let mut io = false;
+        !def.did().is_local()
+            && def.is_enum()
+            && args.is_empty()
+            && !self.is_partial_view(ty)
+            && self.owned_error_fields(ty, &mut Vec::new(), &mut io)
+            && io
+            && self.external_type(def.did()).is_ok()
+    }
+
+    fn owned_error_fields(&self, ty: Ty<'tcx>, open: &mut Vec<DefId>, io: &mut bool) -> bool {
+        let tcx = self.tcx;
+        match *ty.kind() {
+            ty::Adt(def, _) if is_io_error(tcx, def.did()) => {
+                *io = true;
+                true
+            }
+            ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String) => true,
+            ty::Adt(def, args) if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                || self.vec_element(ty).is_some() =>
+            {
+                self.owned_error_fields(args.type_at(0), open, io)
+            }
+            _ if self.opaque_error_box(ty) => true,
+            ty::Adt(def, args) => {
+                if def.did().is_local()
+                    || def.is_union()
+                    || !args.is_empty()
+                    || def.has_dtor(tcx)
+                    || self.is_partial_view(ty)
+                    || open.contains(&def.did())
+                {
+                    return false;
+                }
+                open.push(def.did());
+                let owned = def.all_fields().all(|field| {
+                    self.owned_error_fields(field.ty(tcx, args).skip_normalization(), open, io)
+                });
+                open.pop();
+                owned
+            }
+            ty::Array(element, _) => element.is_primitive(),
+            _ => ty.is_primitive(),
+        }
+    }
+
     // Only store complete, owned values. Neither a borrowed field nor
     // a projected subset of the error is a substitute for the boxed payload.
     // The standard conversion consumes the payload, so Copy is unnecessary.
@@ -4597,9 +4956,17 @@ impl<'tcx> Types<'tcx> {
         if self.boxed_error_text(ty) {
             return Some("str".into());
         }
+        // Box<E> implements Error itself, so From boxes the box again.
+        if let Some(inner) = self.boxed_value(ty) {
+            if self.boxed_error_text(inner) || self.boxed_value(inner).is_some() {
+                return None;
+            }
+            return Some(format!("std.Box<{}>", self.opaque_error_payload(inner)?));
+        }
         let ty::Adt(def, args) = *ty.kind() else { return None };
         if !args.is_empty()
-            || self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+            || (self.structural_snapshot_data(ty, 0, &mut Vec::new()) != Some(false)
+                && !self.io_error_enum(ty))
             || (!self.is_copy(ty) && self.handwritten_clone_data(ty))
         {
             return None;
@@ -4614,7 +4981,10 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn register_opaque_error(&self, name: String) -> String {
-        let variant = format!("As{}", name.trim_start_matches("r#"));
+        let variant = match name.strip_prefix("std.Box<").and_then(|n| n.strip_suffix('>')) {
+            Some(inner) => format!("AsBox_{}", inner.trim_start_matches("r#")),
+            None => format!("As{}", name.trim_start_matches("r#")),
+        };
         self.opaque_error_payloads
             .borrow_mut()
             .get_or_insert_default()
@@ -4660,6 +5030,62 @@ impl<'tcx> Types<'tcx> {
         self.mutable_chunk_sources.values().any(|source| source.wrapper == id)
     }
 
+    // `Option<&'static [T]>` in a record holds a copy of the constant data:
+    // a Blood view cannot be stored past the statement that made it.
+    pub fn static_slice_field(&self, id: DefId, field: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(option, args) = *field.kind() else { return None };
+        if !id.is_local() || !self.tcx.adt_def(id).is_struct()
+            || !self.tcx.is_lang_item(option.did(), crate::LangItem::Option)
+        {
+            return None;
+        }
+        let ty::Ref(region, inner, hir::Mutability::Not) = *args.type_at(0).kind() else { return None };
+        match *inner.kind() {
+            ty::Slice(element) if region == self.tcx.lifetimes.re_static
+                && (element.is_integral() || element.is_bool()) && !wide_int(element) => Some(element),
+            _ => None,
+        }
+    }
+
+    // A field `&'a mut W` of a larger record owns W while the record lives:
+    // the exclusive loan hides W from everyone else for exactly that long.
+    pub fn ceded_loan(&self, id: DefId, field: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let ty::Ref(_, inner, hir::Mutability::Mut) = *field.kind() else { return None };
+        let def = tcx.adt_def(id);
+        let shared = |tr: Option<DefId>| tr.is_some_and(|tr| {
+            tcx.non_blanket_impls_for_ty(tr, tcx.type_of(id).instantiate_identity().skip_normalization())
+                .next().is_some()
+        });
+        // Records of callbacks pass their fields one by one and keep the loan.
+        let callbacks = tcx.param_env(id).caller_bounds().any(|clause| {
+            clause.as_trait_clause()
+                .is_some_and(|bound| tcx.fn_trait_kind_from_def_id(bound.def_id()).is_some())
+        });
+        (id.is_local()
+            && matches!(inner.kind(), ty::Param(_))
+            && def.is_struct()
+            && def.non_enum_variant().fields.len() > 2
+            && !def.has_dtor(tcx)
+            && !shared(tcx.lang_items().clone_trait())
+            && !callbacks)
+        .then_some(inner)
+    }
+
+    // A parameter lent into the ceded field of the returned record.
+    pub fn ceded_input(&self, input: Ty<'tcx>, output: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Ref(region, inner, hir::Mutability::Mut) = *input.kind() else { return None };
+        let ty::Adt(def, args) = *output.kind() else { return None };
+        if !self.names.contains_key(&def.did()) || !def.is_struct() { return None; }
+        def.non_enum_variant().fields.iter().any(|field| {
+            let raw = self.tcx.type_of(field.did).instantiate_identity().skip_normalization();
+            self.ceded_loan(def.did(), raw).is_some() && {
+                let ty = self.tcx.type_of(field.did).instantiate(self.tcx, args).skip_normalization();
+                matches!(*ty.kind(), ty::Ref(r, t, _) if r == region && t == inner)
+            }
+        }).then_some(inner)
+    }
+
     pub fn declaration(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let name = if id.is_local() {
@@ -4667,6 +5093,9 @@ impl<'tcx> Types<'tcx> {
         } else {
             self.external_name(id)
         };
+        if let Some(entry) = self.map_entry_declaration(id, &name) {
+            return entry;
+        }
         // Keep the backing slice fixed. Blood can borrow the returned chunk
         // after advancing the offsets without rewriting a live view.
         if is_chunks_exact(tcx, id) {
@@ -4678,7 +5107,7 @@ impl<'tcx> Types<'tcx> {
             // Count complete chunks consumed at each end. Forward-only
             // callers can keep constructing the cursor with just front.
             return Ok(format!(
-                "pub struct {name}<T> {{ data: Vec<T>, width: u64, front: u64, back: u64 = 0 }}"
+                "pub struct {name}<T> {{ data: [T], width: u64, front: u64, back: u64 = 0 }}"
             ));
         }
         if let Some(impls) = self.implementations.get(&id) {
@@ -4737,8 +5166,33 @@ impl<'tcx> Types<'tcx> {
         }
         // Implicit destructor calls are outside the source-level call graph.
         // A proved chain drain is subsumed by dropping its flat storage.
+        // Values with user Drop are representable as their fields only when
+        // every non-parametric field has inert release glue. Their destructor is not implicit
+        // in Blood; function lowering must prove and register every observable
+        // drop site explicitly. The validation lives in lower::drop_glue.
         if def.has_dtor(tcx) && !self.owned_chains.contains_key(&id) {
-            return Err(format!("custom Drop for {name}"));
+            if !id.is_local() {
+                return Err(format!("custom Drop for {name}"));
+            }
+            let ty = tcx.type_of(id).instantiate_identity().skip_normalization();
+            let env = ty::TypingEnv::post_analysis(tcx, id);
+            let inert_fields = if let ty::Adt(_, args) = ty.kind() {
+                def.all_fields().all(|field| {
+                    let field_ty = field.ty(tcx, args).skip_normalization();
+                    // Bare type parameters are erased in Blood's generic
+                    // storage. Concrete drops inside an instantiated owner
+                    // are rejected when a drop site is lowered; non-parametric
+                    // field glue has to be inert before the owner can be
+                    // represented at all.
+                    matches!(field_ty.kind(), ty::Param(_))
+                        || !self.has_observable_drop(field_ty, env)
+                })
+            } else {
+                false
+            };
+            if !inert_fields {
+                return Err(format!("custom Drop for {name}"));
+            }
         }
         let projection_fields = self.adt_projection_fields(id);
         let _projection_scope = self.projection_scope(projection_fields.clone());
@@ -4794,6 +5248,10 @@ impl<'tcx> Types<'tcx> {
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
         let parallel_loan = parallel_slice_loan(tcx, id);
         let copy = (self.is_copy(declared) || self.conditional_copy_impl(def))
+            && !def.all_fields().any(|field| {
+                let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+                self.contains_static_text(tcx.erase_and_anonymize_regions(ty))
+            })
             && !text_snapshot
             && !self.contains_static_text(declared);
         let mut derives = Vec::new();
@@ -4831,7 +5289,9 @@ impl<'tcx> Types<'tcx> {
                 }
                 // A named field can own a snapshot of immutable text. Blood
                 // cannot derive Copy on a struct containing an owned string.
-                if !parallel_loan && ty
+                let record_view = mutable_slice(ty) && mutable_slice_record(tcx, id);
+                let ceded = self.ceded_loan(id, ty);
+                if !parallel_loan && !record_view && ceded.is_none() && ty
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
@@ -4841,7 +5301,11 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if parallel_loan {
+                let storage = if let Some(inner) = ceded {
+                    self.blood(inner)?
+                } else if let Some(element) = self.static_slice_field(id, ty) {
+                    format!("Option<Vec<{}>>", self.blood(element)?)
+                } else if parallel_loan || record_view {
                     self.mutable_view_type(ty)?
                 } else if self.key_tables.contains(&(id, field.name))
                     && let ty::Adt(_, args) = ty.kind()
@@ -4871,13 +5335,12 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("copy array stored as vector {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {storage}", ident(field.name)));
-                // Keep raw cursors owned. A proven single-field wrapper also
-                // carries the original slice when built from a mutable input.
-                if self.chunk_wrapper(id) && let ty::Adt(_, args) = ty.kind() {
-                    let element = self.blood(args.types().next().ok_or("chunk view element")?)?;
-                    fields.push(format!("baChunkView: Option<[{element}]> = .None"));
+                if self.narrowed_slices.contains(&(id, field.name)) {
+                    let (full, len) = crate::lower::narrowed::narrowed_names(field.name);
+                    fields.push(format!("{full}: {storage}, {len}: u64"));
+                    continue;
                 }
+                fields.push(format!("{}: {storage}", ident(field.name)));
             }
             let fields = fields.join(", ");
             if def.is_struct() {
@@ -4919,10 +5382,12 @@ pub fn loan_wrapper_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'t
     let ty::Ref(_, inner, hir::Mutability::Mut) = field_ty.kind() else {
         return None;
     };
-    // The referent must be a plain sized value: a slice or text borrow has
-    // no single owned representation to pass onward, and nested references
-    // would reborrow through the wrapper in ways Blood cannot write back.
-    if inner.is_ref() || inner.is_slice() || inner.is_str() || matches!(inner.kind(), ty::Dynamic(..)) {
+    // The referent must be a plain value or trait object: a slice or text
+    // borrow has no single owned representation to pass onward, and nested
+    // references would reborrow through the wrapper in ways Blood cannot
+    // write back. Dynamic trait objects are only usable after the mutable
+    // witness proof; without it their type remains unsupported.
+    if inner.is_ref() || inner.is_slice() || inner.is_str() {
         return None;
     }
     Some(*inner)
@@ -4968,6 +5433,12 @@ pub fn is_std_path_buf(tcx: TyCtxt<'_>, id: DefId) -> bool {
         && tcx.def_path_str(id) == "std::path::PathBuf"
 }
 
+pub fn is_std_env_args(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.item_name(id).as_str() == "Args"
+        && tcx.def_path_str(id) == "std::env::Args"
+}
+
 fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
     !id.is_local()
         && matches!(tcx.crate_name(id.krate).as_str(), "std" | "core" | "alloc")
@@ -4980,6 +5451,85 @@ fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
 }
 
 /// `std::io::Error`, never a same-named type of the program or a dependency.
+#[derive(Clone, Copy, PartialEq)]
+pub enum LineSource {
+    Stdin,
+    File,
+}
+
+impl LineSource {
+    pub fn service(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Stdin => ("BaStdinLines", "pub service BaStdinLines {\n    fn next_line() -> Option<std.Result<str, BaIoError>>;\n}"),
+            Self::File => ("BaFileLines", "pub service BaFileLines {\n    fn open(path: [u8]) -> std.Result<BaOpenFile, BaIoError>;\n    fn next_line(file: BaOpenFile) -> Option<std.Result<str, BaIoError>>;\n}"),
+        }
+    }
+}
+
+// A `BufReader` over a reader the caller supplies.
+pub fn buffered_param<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else { return None };
+    (!def.did().is_local()
+        && tcx.def_path_str(def.did()) == "std::io::BufReader"
+        && matches!(args.type_at(0).kind(), ty::Param(_)))
+    .then(|| args.type_at(0))
+}
+
+// Concrete std readers whose buffer belongs to the provider.
+pub fn line_source<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<LineSource> {
+    let ty::Adt(def, args) = ty.kind() else { return None };
+    if tcx.is_lang_item(def.did(), crate::LangItem::String) || def.did().is_local() {
+        return None;
+    }
+    match tcx.def_path_str(def.did()).as_str() {
+        "std::io::StdinLock" => Some(LineSource::Stdin),
+        "std::io::BufReader" => is_std_file(tcx, args.type_at(0)).then_some(LineSource::File),
+        _ => None,
+    }
+}
+
+pub fn is_std_file(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    ty.ty_adt_def().is_some_and(|def| {
+        !def.did().is_local() && tcx.def_path_str(def.did()) == "std::fs::File"
+    })
+}
+
+// Unix keeps the kind and the permissions of a file in one st_mode word.
+pub fn file_status(tcx: TyCtxt<'_>, id: DefId) -> Option<&'static str> {
+    if id.is_local()
+        || tcx.crate_name(id.krate).as_str() != "std"
+        || !tcx.sess.target.options.families.iter().any(|family| family == "unix")
+    {
+        return None;
+    }
+    match tcx.def_path_str(id).as_str() {
+        "std::fs::Metadata" => Some("BaFileMetadata"),
+        "std::fs::FileType" => Some("BaFileType"),
+        "std::fs::Permissions" => Some("BaFilePermissions"),
+        _ => None,
+    }
+}
+
+/// `anyhow::Error` of a release whose sources were verified.
+pub fn is_any_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    use std::sync::OnceLock;
+    static SOURCE: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    if id.is_local() || tcx.item_name(id).as_str() != "Error" || tcx.crate_name(id.krate).as_str() != "anyhow" {
+        return false;
+    }
+    let Some(source) = SOURCE.get_or_init(|| {
+        std::env::var_os("BA_VERIFIED_ANYHOW").and_then(|path| std::fs::canonicalize(path).ok())
+    }) else {
+        return false;
+    };
+    let file = tcx.sess.source_map().lookup_char_pos(tcx.def_span(id).lo()).file;
+    file.name.clone().into_local_path().and_then(|path| std::fs::canonicalize(path).ok()).as_ref() == Some(source)
+}
+
+pub fn any_error(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    ty.ty_adt_def().is_some_and(|def| is_any_error(tcx, def.did()))
+}
+
 pub fn is_io_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
     in_std_io(tcx, id, "Error")
 }
@@ -5006,3 +5556,5 @@ pub fn unique_blanket_trait(tcx: TyCtxt<'_>, tr: DefId) -> bool {
 pub fn is_io_error_kind(tcx: TyCtxt<'_>, id: DefId) -> bool {
     in_std_io(tcx, id, "ErrorKind")
 }
+
+const ROW_CURSOR: &str = "pub struct BaRowCursor<T> { rows: [T], front: u64, back: u64 }";

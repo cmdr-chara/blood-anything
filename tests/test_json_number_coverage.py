@@ -269,7 +269,8 @@ fn main() {
 let v: Value = {source}
 let score: u64 = match str_index_into_mut("{key}", mut v) {{
     .None => 0u64,
-    .Some(pair) => {{
+    .Some(lent) => {{
+        let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
         assert pair.len() == 2
         assert match pair[1] {{ .Object {{ field0: obj }} => obj.map.len() == {owner}u64, _ => false }}
         match pair[0] {{
@@ -318,7 +319,8 @@ fn main() {
 let v: Value = {input}
 let score: u64 = match usize_index_into_mut({index}u64, mut v) {{
     .None => 0u64,
-    .Some(pair) => {{
+    .Some(lent) => {{
+        let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
         assert pair.len() == 2
         let original: u64 = match pair[1] {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
         assert original == {owner}u64
@@ -374,7 +376,8 @@ fn main() {
         }
         let body = format!(r#"
 let v: Value = {source}
-let pair: Vec<Value> = str_index_or_insert("{key}", mut v)
+let lent = str_index_or_insert("{key}", mut v)
+let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
 assert pair.len() == 2
 let score: u64 = match pair[0] {{
     .Bool {{ field0: bit }} => if bit {{ 2u64 }} else {{ 1u64 }},
@@ -396,7 +399,8 @@ match pair[1] {{
     })).is_err());
     let body = r#"
 let v: Value = Value.Bool(false)
-let pair: Vec<Value> = str_index_or_insert("x", mut v)
+let lent = str_index_or_insert("x", mut v)
+let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
 let _: u64 = pair.len()
 "#;
     rows.push(json!({"symbol": "str_index_or_insert", "kind": "panic", "body": body}));
@@ -425,7 +429,8 @@ fn main() {
         let owner = if let Value::Array(items) = value { items.len() } else { 7 };
         let body = format!(r#"
 let v: Value = {input}
-let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+let lent = usize_index_or_insert({index}u64, mut v)
+let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
 assert pair.len() == 2u64
 let original: u64 = match pair[1] {{ .Array {{ field0: items }} => items.len(), _ => 7u64 }}
 assert original == {owner}u64
@@ -449,7 +454,8 @@ assert score == {selected}u64
         })).is_err());
         let body = format!(r#"
 let v: Value = {input}
-let pair: Vec<Value> = usize_index_or_insert({index}u64, mut v)
+let lent = usize_index_or_insert({index}u64, mut v)
+let pair: Vec<Value> = [lent.value.clone(), (v).clone()]
 let _: u64 = pair.len()
 "#);
         rows.push(json!({"symbol": "usize_index_or_insert", "kind": "panic", "body": body}));

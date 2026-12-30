@@ -23,7 +23,13 @@
 
 CI targets Linux and macOS with Blood and Windows with Python-only tests. Check individual job results before claiming support. Use the example script to exercise the real compiler. A passing gate covers recorded cases and sampled challenges.
 
-Blood 0.0.25 passed 52 tooling tests and matched 0.0.23 on 32 recorded inputs and six boundary cases, including shuffled calls. On the generated libraries, 2,311 native tests passed across TheAlgorithms, imageproc, itoa, ryu, regex, log, json and libm. All 1,358 pz-rs tests passed. The checker rejected two mutable borrows in itertools and reported nine immutable borrows and four escaping views in image. The inventory below uses Blood 0.0.23.
+Blood 0.0.25 passed 52 tooling tests and matched 0.0.23 on 32 recorded inputs and six boundary cases, including shuffled calls. On the generated libraries, 2,311 native tests passed across TheAlgorithms, imageproc, itoa, ryu, regex, log, json and libm. All 1,358 pz-rs tests passed. The checker rejected two mutable borrows in itertools and reported nine immutable borrows and four escaping views in image. The current ten-library inventory uses Blood 0.0.28.
+
+## Rust CLI comparisons
+
+On Linux x86-64 with Blood 0.0.28, the driver translated all 11 application functions in as-tree 0.12.0, including `main`. The test workspace included sources for lscolors, ansi_term and atty. A hand-written Blood host supplied stdin, files and terminal services and called the exported entry point. Rust and Blood agreed in 3,948 comparisons of stdout, stderr and exit status after normalizing the executable path in errors. Inputs included invalid UTF-8, CRLF, missing files, symlinks, permission bits, colors and invalid arguments.
+
+The hexyl 0.16.0 workspace translated 45 of 52 functions. The printer matched Rust in 20,000 cases including partial reads and failing writes. The ripgrep 14.1.1 workspace translated 1,289 of 2,064 functions. These counts exclude external dependencies. Both applications still need work before they can run end to end.
 
 ## Cargo workspace translation
 
@@ -325,25 +331,25 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 86.78% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 885 bodies (13.22%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 92.21% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in four libraries, `itoa`, `ryu`, `log` and `libm`.** It left 521 bodies (7.79%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. Separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
+All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The main generated fixtures passed 2,603 native Blood tests with Clang 19. In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,264 | 73 | 94.54% | 486 |
-| imageproc | 504 | 416 | 88 | 82.54% | 93 |
-| itertools | 914 | 761 | 153 | 83.26% | 63 |
+| Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
+| imageproc | 504 | 460 | 44 | 91.27% | 93 |
+| itertools | 914 | 801 | 113 | 87.64% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
-| regex | 311 | 259 | 52 | 83.28% | 73 |
+| regex | 311 | 305 | 6 | 98.07% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 939 | 70 | 93.06% | 621 |
-| image | 1,441 | 992 | 449 | 68.84% | 229 |
+| json | 1,009 | 995 | 14 | 98.61% | 621 |
+| image | 1,441 | 1,147 | 294 | 79.60% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **5,807** | **885** | **86.78%** | **2,603** |
+| **Total** | **6,692** | **6,171** | **521** | **92.21%** | **2,603** |
 
-Compared with `339c8abd`, the driver generates 323 more bodies and preserves all 7,119 previous function signatures and 1,142 implementation declarations. The two graph implementations gain methods for inserting nodes and restoring borrowed maps. The 11 revised bodies cover six binary search tree methods, four BMP decoders and `draw_cross`. Four `Enumerate` implementations, nine scalar `BaCrossPartialEq` implementations and one `Canvas` implementation bring the total to 1,156. Sequential translation took 89.05 seconds. Rust oracle generation and native testing took 62.03 seconds.
+Regenerate callers when migrating to Blood 0.0.28. Many generic functions now require `std.Storable`. Mutable cursors can return a slice with an index or bounds. Nested JSON edits use an owned value with a path for writeback. The translated callers perform the writeback. Hand-written callers need to apply the returned update to the original value.
 
 The [tree update tests](../tests/test_tree_write.py) compare the root, links and colors after rotations, replacement and rebalancing. The caller supplies a mutable table with stable indices. The translated operations modify links and colors in place. [Insertion](../tests/test_tree_insert.py) appends a row for a new allocation. [Deletion](../tests/test_tree_delete.py) takes a separate vector of live flags. It checks the root and every link before searching and after a removal. It clears the released row's links and marks the row inactive. Both operations require exclusive ownership and copyable keys and values.
 

@@ -18,6 +18,25 @@ IMAGE_ENV = os.environ.get("BA_IMAGE_CHECKOUT")
 IMAGE = Path(IMAGE_ENV) if IMAGE_ENV else None
 
 
+SUBPIXEL_WITNESSES = '''
+impl BaTryReserveExact for u16 {
+    fn exact(mut source: Vec<u16>, additional: u64) -> std.Result<(), Ext_std__collections__TryReserveError> {
+        assert source.len() == 0 && source.cap() == 0
+        let items = std.buf.filled<u16>(additional, 0u16)
+        items.truncate(0)
+        source = std.Vec<u16> { items: items }
+        .Ok(())
+    }
+}
+impl BaTrait_color_FromPrimitive<u8> for u16 {
+    fn from_primitive_Component(move x: u8) -> Self { u16_from_primitive_2(x) }
+}
+impl BaTrait_color_FromPrimitive<u16> for u8 {
+    fn from_primitive_Component(move x: u16) -> Self { u8_from_primitive_2(x) }
+}
+'''
+
+
 def installed():
     return (
         IMAGE is not None
@@ -53,6 +72,28 @@ class ImageCicpSubpixelCast(unittest.TestCase):
                 "subpixel_cast_luma_alpha_to_luma",
             ]:
                 text = text.replace(f"    fn {name}<", f"    pub fn {name}<", 1)
+            # Expose only the oracle in the temporary Rust checkout. Compare
+            # capacity as well as contents on both success and fallback.
+            text += r"""
+pub fn probe_layouts() {
+    use crate::traits::private::LayoutWithColor::*;
+    let layouts = [Rgb, Rgba, Luma, LumaAlpha];
+    let color = Cicp::SRGB.into_rgb();
+    for from in layouts {
+        for into in layouts {
+            for pixels in [0, 1, 5] {
+                let input: Vec<u8> = (0..pixels * from.channels()).map(|n| (n * 47) as u8).collect();
+                let result = color.cast_pixels_from_subpixels::<u8, u16>(&input, from, into);
+                let (variant, output) = match result {
+                    Ok(v) => ("Ok", v),
+                    Err(v) => ("Err", v),
+                };
+                println!("cast={from:?} {into:?} {variant} {} {input:?}|{output:?}", output.capacity());
+            }
+        }
+    }
+}
+"""
             cicp.write_text(text)
 
             oracle = root / "oracle"
@@ -71,6 +112,7 @@ image = { path = "%s", default-features = false }
             (oracle / "src/main.rs").write_text(
                 """use image::metadata::cicp::CicpRgb;
 fn main() {
+    image::metadata::cicp::probe_layouts();
     let mut rgb = Vec::<u16>::new();
     CicpRgb::subpixel_cast_rgb_to_rgba::<u8, u16>(&mut rgb, &[1,2,3,4,5,6,7]);
     println!("rgb={:?}", rgb);
@@ -89,9 +131,27 @@ fn main() {
             run = subprocess.run(["cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             oracle_values = {}
+            layouts = []
             for line in run.stdout.splitlines():
                 name, data = line.split("=", 1)
-                oracle_values[name] = data.strip()
+                if name == "cast":
+                    header, expected = data.split("|")
+                    source, target, variant, cap, values = header.split(maxsplit=4)
+                    layouts.append(f"""
+test "layout {source} {target} {len(layouts)}" {{
+    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+    let input: Vec<u8> = {values}
+    let expected: Vec<u16> = {expected}
+    let result = metadata__cicp__CicpRgb_cast_pixels_from_subpixels<u8, u16>(color, input[..], .{source}, .{target})
+    assert match result {{
+        .{variant}(v) => v.cap() == {cap} && v == expected,
+        _ => false
+    }}
+}}
+""")
+                else:
+                    oracle_values[name] = data.strip()
+            self.assertEqual(len(layouts), 48)
 
             port = root / "port"
             result = subprocess.run([*CLI, IMAGE / "Cargo.toml", port], capture_output=True, text=True)
@@ -99,6 +159,8 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             for rust in [
+                "utils::vec_try_with_capacity",
+                "metadata::cicp::CicpRgb::cast_pixels_from_subpixels",
                 "metadata::cicp::CicpRgb::subpixel_cast_rgb_to_rgba",
                 "metadata::cicp::CicpRgb::subpixel_cast_rgba_to_rgb",
                 "metadata::cicp::CicpRgb::subpixel_cast_luma_to_luma_alpha",
@@ -109,14 +171,7 @@ fn main() {
             text = (port / "port.blood").read_text()
             self.assertIn("pub fn u16_from_primitive_2", text)
             self.assertIn("pub fn u8_from_primitive_2", text)
-            text += '''
-impl BaTrait_color_FromPrimitive<u8> for u16 {
-    fn from_primitive_Component(move x: u8) -> Self { u16_from_primitive_2(x) }
-}
-impl BaTrait_color_FromPrimitive<u16> for u8 {
-    fn from_primitive_Component(move x: u16) -> Self { u8_from_primitive_2(x) }
-}
-'''
+            text += SUBPIXEL_WITNESSES
             (port / "port.blood").write_text(text)
 
             def blood_array(name, suffix):
@@ -139,7 +194,7 @@ test "CICP fixed chunk subpixel casts" {{
     metadata__cicp__CicpRgb_subpixel_cast_luma_to_luma_alpha<u8, u16>(mut expanded, [1u8,2u8,255u8])
     assert expanded == {blood_array("expanded", "u16")}
 }}
-'''
+''' + ''.join(layouts)
             )
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
@@ -159,7 +214,7 @@ test "CICP fixed chunk subpixel casts" {{
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=49 passed=49 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
 
 
 if __name__ == "__main__":

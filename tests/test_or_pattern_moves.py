@@ -185,7 +185,7 @@ test "or pattern moves" {{
             port = self.translate(NEGATIVE, root, "negative.rs")
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            self.assertEqual(items["drop_or"]["todo"], "unsupported item LoudDrop")
+            self.assertEqual(items["drop_or"]["todo"], "partial observable drop")
             self.assertEqual(items["array_or"]["todo"], "pattern")
             self.assertEqual(items["mut_or"]["todo"], "mutable alternative pattern binding")
 

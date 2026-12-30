@@ -17,6 +17,7 @@ pub struct FieldSlice<'tcx> {
 
 pub enum ViewResult {
     Mutation,
+    ForwardWrite,
     OwnedPrefix,
     Read,
     Strided {
@@ -67,6 +68,10 @@ pub enum ViewResult {
 }
 
 impl<'tcx> FieldSlice<'tcx> {
+    pub fn forwards_write(&self) -> bool {
+        matches!(self.result, ViewResult::ForwardWrite)
+    }
+
     pub fn owned_prefix(&self) -> bool {
         matches!(self.result, ViewResult::OwnedPrefix)
     }
@@ -970,6 +975,76 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .or_else(|| strided_slices(types, key))
         .or_else(|| projected_iteration(types, key))
         .or_else(|| owned_prefix_call(types, key))
+        .or_else(|| forward_write(types, key))
+}
+
+// Carry a writer's Vec substitution through a generic caller whose buffer
+// stores an associated type of the source. The ordinary lowering still checks
+// the body and propagates the writer's method witnesses.
+fn forward_write<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    use hir::intravisit::{self, Visitor};
+    let tcx = types.tcx;
+    if !key.is_original() || !key.id.is_local() || tcx.generics_of(key.id).count() != 2 {
+        return None;
+    }
+    let sig = normalized_signature(tcx, key).ok()?;
+    let [source, dest] = sig.inputs() else { return None };
+    let ty::Ref(_, input, hir::Mutability::Not) = *source.kind() else { return None };
+    let ty::Ref(_, buffer, hir::Mutability::Mut) = *dest.kind() else { return None };
+    let ty::Adt(def, params) = *buffer.kind() else { return None };
+    if !input.is_param(0) || !def.did().is_local() || params.len() != 2 || params.types().count() != 2
+        || !params.type_at(1).is_param(1)
+        || !matches!(params.type_at(0).kind(), ty::Alias(_, alias)
+            if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+            && alias.args.len() == 1 && alias.args.type_at(0) == input)
+    {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[1].pat.kind else {
+        return None;
+    };
+    struct Calls<'a, 'tcx> {
+        check: &'a TypeckResults<'tcx>,
+        root: hir::HirId,
+        sites: Vec<hir::HirId>,
+    }
+    impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::MethodCall(_, receiver, _, _) = expr.kind
+                && loan_path_local(self.check, receiver) == Some(self.root)
+                && builtin_reborrow(self.check.expr_adjustments(receiver))
+            {
+                self.sites.push(expr.hir_id);
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let check = tcx.typeck_body(body.id());
+    let mut calls = Calls { check, root, sites: Vec::new() };
+    calls.visit_expr(body.value);
+    for site in calls.sites {
+        if check.node_args(site) != params {
+            continue;
+        }
+        let target = check.type_dependent_def_id(site)?;
+        let Some(writer) = projected_call(types, Key::original(target))
+            .or_else(|| prove_mutation(types, Key::original(target)))
+            .filter(|view| view.projected_write() && !view.unchecked_write()
+                && view.container == 1 && view.element.has_aliases())
+        else { continue };
+        let env = ty::TypingEnv::post_analysis(tcx, key.id);
+        let element = tcx.try_normalize_erasing_regions(env,
+            ty::EarlyBinder::bind(tcx, writer.element).instantiate(tcx, params)).ok()?;
+        let args = tcx.mk_args(&[input.into(), standard_vec(tcx, element)?.into()]);
+        if element.has_non_region_param() && valid_substitution(tcx, key.id, args) {
+            return Some(FieldSlice {
+                args, container: 1, element, result: ViewResult::ForwardWrite,
+                borrow: site, getter: None,
+            });
+        }
+    }
+    None
 }
 
 // A function consuming or constructing a record can lend a slice of its

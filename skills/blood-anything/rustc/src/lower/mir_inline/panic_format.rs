@@ -51,6 +51,32 @@ impl<'tcx> MirInline<'_, '_, 'tcx> {
         }
     }
 
+    // Building a format argument only stores a function pointer; the panic
+    // entry calls it later, so a user implementation must be proven pure here.
+    pub(super) fn inert_format_argument(&self, func: Ty<'tcx>) -> bool {
+        let tcx = self.tcx();
+        let ty::FnDef(id, args) = *func.kind() else { return false };
+        let args = args.skip_binder();
+        let output = tcx.fn_sig(id).instantiate(tcx, args).skip_normalization().skip_binder().output();
+        if !output
+            .ty_adt_def()
+            .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::FormatArgument))
+        {
+            return true;
+        }
+        args.types().all(|ty| {
+            let inner = ty.peel_refs();
+            inner.is_primitive()
+                || inner.is_str()
+                || inner
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+                || tcx.item_name(id).as_str() == "new_debug"
+                    && (self.inert_debug(ty).is_some()
+                        || crate::program::inert_debug_format(tcx, self.lower.id, inner).is_some())
+        })
+    }
+
     fn inert_debug(&self, ty: Ty<'tcx>) -> Option<()> {
         // The core Debug implementations for scalars and tuples only write
         // their representation to the formatter. They cannot mutate outside

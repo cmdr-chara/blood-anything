@@ -157,9 +157,8 @@ fn main() {
 
 RESERVE_PROVIDER = r'''
 namespace baport
-layer Reserve: BaVecReserve_u32 {
-    fn exact(mut source: Vec<u32>, size: u64, align: u64, additional: u64) -> std.Result<(), Ext_std__collections__TryReserveError> {
-        assert size == 4 && align == 4
+impl BaTryReserveExact for u32 {
+    fn exact(mut source: Vec<u32>, additional: u64) -> std.Result<(), Ext_std__collections__TryReserveError> {
         assert source.len() == 0 && source.cap() == 0
         if additional > 2305843009213693951u64 {
             return .Err(Ext_std__collections__TryReserveError { kind: .CapacityOverflow })
@@ -168,6 +167,12 @@ layer Reserve: BaVecReserve_u32 {
         items.truncate(0)
         source = std.Vec<u32> { items: items }
         .Ok(())
+    }
+}
+layer Reserve: BaVecReserve_u32 {
+    fn exact(mut source: Vec<u32>, size: u64, align: u64, additional: u64) -> std.Result<(), Ext_std__collections__TryReserveError> {
+        assert size == 4 && align == 4
+        BaTryReserveExact.exact(mut source, additional)
     }
 }
 '''
@@ -254,6 +259,47 @@ def blood_run(arguments, cwd, env):
 
 @unittest.skipUnless(installed(), "requires Blood, cargo and the pinned rustc-dev nightly")
 class VecReserve(unittest.TestCase):
+    def test_consumed_vec_keeps_spare_capacity_in_both_channels(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fixture.rs"
+            source.write_text("""
+fn increment(values: &mut [u8], n: u8) {
+    for value in values { *value += n; }
+}
+pub fn edit(mut source: Vec<u8>, n: u8) -> Result<Vec<u8>, Vec<u8>> {
+    increment(source.as_mut_slice(), n);
+    let moved = source;
+    if n == 0 { return Err(moved); }
+    Ok(moved)
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, set())
+            (port / "payload_test.blood").write_text("""namespace baport
+
+test "move spare capacity into Ok and Err" {
+    for n in 0u8..2u8 {
+        let storage = std.buf.filled<u8>(43u64, 4u8)
+        storage.truncate(3u64)
+        let source = std.Vec<u8> { items: storage }
+        assert match (try edit(move source, n)) {
+            .Ok(v) => n == 1u8 && v.cap() == 43u64 && v.len() == 3u64 && v[2] == 5u8,
+            .Err(e) => n == 0u8 && e.value.cap() == 43u64 && e.value.len() == 3u64 && e.value[0] == 4u8
+        }
+    }
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "payload.db", "payload_test.blood"],
+                cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+
     def test_fallible_reservation_transfers_storage_and_propagates_overflow(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -272,11 +318,11 @@ class VecReserve(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, capture_output=True)
             report = json.loads((port / "translation.json").read_text())
             blocked = {item["rust"] for item in report["functions"] if item["todo"]}
-            self.assertEqual(blocked, {"allocate", "stale", "non_scalar", "ignored"})
+            self.assertEqual(blocked, {"stale", "non_scalar", "ignored"})
             tests = [RESERVE_PROVIDER]
             for row in rows:
                 n, calls, cap = row.split()
-                for func in ("allocate__u32", "words", "indirect"):
+                for func in ("allocate<u32>", "allocate__u32", "words", "indirect"):
                     tests.append(f'''
 test "reserve {func} {n}" {{
     provide {{ Reserve }} {{
@@ -298,7 +344,7 @@ test "reserve {func} {n}" {{
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
             native = blood_run(["test", "--engine", "native", "--db", str(root / "test")], port, env)
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("listed=0 picked=18 executed=18 passed=18 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
+            self.assertIn("listed=0 picked=24 executed=24 passed=24 failed=0 skipped=0 refused=0", native.stdout + native.stderr)
 
     def test_reserve_methods_match_rust_and_evaluate_effects_once(self):
         with tempfile.TemporaryDirectory() as temporary:

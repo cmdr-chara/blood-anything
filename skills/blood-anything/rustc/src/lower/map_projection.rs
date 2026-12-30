@@ -202,7 +202,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             witness: Some(Witness::MapExchange(fields)),
             nested_witness: None,
             byte_buffer_args: Vec::new(),

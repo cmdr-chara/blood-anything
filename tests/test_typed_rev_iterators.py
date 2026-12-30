@@ -213,11 +213,11 @@ pub fn mapped_before(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "limit_port", "--verify")
-        self.assertEqual(report["translated"], 2)
-        self.assertEqual(report["blocked"], 2)
-        self.assertCountEqual(report["verified_symbols"], ["mutable", "mapped_before"])
+        self.assertEqual(report["translated"], 3)
+        self.assertEqual(report["blocked"], 1)
+        self.assertCountEqual(report["verified_symbols"], ["mutable", "mapped_before", "strings"])
         self.assertIn("rev source", items["enumerate_before"]["todo"])
-        self.assertIn("rev item", items["strings"]["todo"])
+        self.assertIsNone(items["strings"]["todo"])
         self.assertIsNone(items["mapped_before"]["todo"])
 
 

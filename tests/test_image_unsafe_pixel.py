@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 
 
@@ -114,6 +116,8 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "        Luma<u8> { field0: [arg0[0]] } }",
                 "    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(arg0: Luma<u8>, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> Luma<u8> { Luma<u8> { field0: [arg1(arg0.field0[0])] } }",
                 "    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }",
+                "    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }",
+                "    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }",
                 "    fn subpixel_zero() -> u8 { 0u8 }",
                 "    fn to_luma_alpha(arg0: Luma<u8>) -> LumaA<u8> { LumaA<u8> { field0: [arg0.field0[0], 255u8] } }",
                 "}",
@@ -148,7 +152,7 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 f"    assert {lookup}(empty, 0, 0).is_some() == {str(bool(values[15])).lower()}",
                 "}",
             ])
-            (port / "unsafe_pixel_test.blood").write_text("\n".join(lines) + "\n")
+            (port / "unsafe_pixel_test.blood").write_text(complete((port / "port.blood").read_text(), "\n".join(lines) + "\n"))
 
             default_lines = [
                 "namespace baport",
@@ -181,7 +185,7 @@ image = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 f"    assert image.data[3] == {values[8]}u8",
                 "}",
             ]
-            (port / "default_unsafe_pixel_test.blood").write_text("\n".join(default_lines) + "\n")
+            (port / "default_unsafe_pixel_test.blood").write_text(complete((port / "port.blood").read_text(), "\n".join(default_lines) + "\n"))
 
             env = dict(os.environ)
             env["BLOOD_NO_VERDICT_CACHE"] = "1"

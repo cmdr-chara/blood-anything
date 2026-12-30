@@ -33,7 +33,7 @@ EXT = set(
 )
 
 
-BLOOD_VERSION = "0.0.23"
+BLOOD_VERSION = "0.0.28"
 
 
 def package_manifest(name, fields=""):

@@ -189,7 +189,7 @@ pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
             self.assertEqual(items["mut_root"]["todo"], "loan wrapper return")
             self.assertEqual(items["manual_root"]["todo"], "borrowed generic argument ManualRef<'_>")
             self.assertEqual(items["cyclic_root"]["todo"], "whole use of partial struct Cycle")
-            self.assertEqual(items["phantom_root"]["todo"], "unsupported item Dropish")
+            self.assertIsNone(items["phantom_root"]["todo"])
             self.assertEqual(items["projected_root"]["todo"], "borrowed generic argument ProjectedReader<'_, I>")
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -197,6 +197,7 @@ pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
 test "structural snapshot literals" {
     assert root(0) == 1
     assert root(4) == 8
+    assert phantom_root(7u32).reader.value == 7u32
 }
 """)
             runtime = subprocess.run(

@@ -284,7 +284,7 @@ pub fn vec_eq_affine<T: PartialEq>(left: &Vec<T>, right: &Vec<T>) -> bool { left
             self.assertNotIn("baVecEqEL", value_eq)
             self.assertNotIn(".clone()", value_eq)
             self.assertIn(
-                "BaTrait_std_cmp_PartialEq.eq(baVecEqL",
+                "BaTrait_std_cmp_PartialEq.ne(baVecEqL",
                 generated,
             )
             (port / "generic_test.blood").write_text(r"""namespace baport
@@ -347,10 +347,10 @@ pub fn compare_dropper(left: &RecDrop, right: &RecDrop) -> bool { left == right 
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(items["compare_effect"]["todo"], "blocked by RecEffect_eq_derived")
-            self.assertEqual(items["compare_dropper"]["todo"], "whole use of partial enum RecDrop")
+            self.assertEqual(items["compare_dropper"]["todo"], "blocked by RecDrop_eq_derived")
             derived = {item["name"]: item for item in report["derived"]}
             self.assertEqual(derived["RecEffect_eq_derived"]["todo"], "vector equality element is not clone-inert")
-            self.assertEqual(derived["RecDrop_eq_derived"]["todo"], "whole use of partial enum RecDrop")
+            self.assertEqual(derived["RecDrop_eq_derived"]["todo"], "vector equality element is not clone-inert")
 
     @unittest.skipUnless(SERDE_JSON.exists(), "requires the pinned serde_json clone")
     def test_real_serde_json_map_eq(self):

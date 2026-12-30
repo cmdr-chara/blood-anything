@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from tests.fold_witness import replayed, streamed
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
@@ -102,6 +103,8 @@ pub struct Wheel { next: u64, end: u64 }
 pub struct Base { next: u64, end: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
     fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
@@ -148,6 +151,8 @@ impl BaTrait_std_iter_Iterator<u64> for Wheel {
 }
 
 impl BaTrait_std_iter_Iterator<u64> for Base {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(arg0: u64, arg1: u64) -> bool { arg0 == arg1 }
     fn item_ne(arg0: u64, arg1: u64) -> bool { arg0 != arg1 }
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.next }
@@ -193,28 +198,9 @@ impl BaTrait_std_iter_Iterator<u64> for Base {
     }
 }
 
-impl BaIteratorFold<u64, u64> for Wheel {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        if iter.next >= iter.end {
-            init
-        } else {
-            f(move init, iter.next * 100)
-        }
-    }
-}
+''' + replayed("Wheel", "u64", "if iter.next < iter.end { items.push(iter.next * 100) }") + r'''
 
-impl BaIteratorFold<u64, u64> for Base {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move u64) -> u64) -> u64 {
-        let state = iter
-        let acc = init
-        while state.next < state.end {
-            let item = state.next
-            state.next += 1
-            acc = f(move acc, move item)
-        }
-        acc
-    }
-}
+''' + streamed("Base", "u64") + r'''
 
 fn wheel_case() -> u64 {
     let p = PeekNth<Wheel, u64> { iter: Ext_std__iter__Fuse<Wheel> { iter: Option<Wheel>.Some(Wheel { next: 3, end: 5 }) }, buf: [2u64] }

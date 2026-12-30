@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -49,6 +51,8 @@ impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
     fn broadcast(move x: u8) -> Self { color__LumaA_T__broadcast<u8>(move x) }
     fn from_slice(data: [u8]) -> Self { color__LumaA_T__from_slice<u8>(data) }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(p: Self) -> LumaA<u8> { LumaA<u8> { field0: [p.field0[0], p.field0[1]] } }
 }
@@ -71,6 +75,8 @@ impl BaTrait_traits_Pixel<u8> for Rgba<u8> {
     fn broadcast(move x: u8) -> Self { color__Rgba_T__broadcast<u8>(move x) }
     fn from_slice(data: [u8]) -> Self { color__Rgba_T__from_slice<u8>(data) }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(p: Self) -> LumaA<u8> {
         let luma: u32 = (p.field0[0].to_u32() * 3566837u32 + p.field0[1].to_u32() * 11999065u32 + p.field0[2].to_u32() * 1211315u32 + 8388608u32) >> 24u32
@@ -288,7 +294,7 @@ fn main() {
             self.assertIsNone(items["apply_without_alpha"]["todo"])
             self.assertIsNone(items["map_without_alpha"]["todo"])
 
-            (port / "alpha_test.blood").write_text(ALPHA_TEST)
+            (port / "alpha_test.blood").write_text(complete((port / "port.blood").read_text(), ALPHA_TEST))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors"],

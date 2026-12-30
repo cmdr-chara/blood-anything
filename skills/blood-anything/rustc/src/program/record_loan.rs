@@ -59,7 +59,7 @@ impl<'tcx> Constructor<'_, 'tcx> {
             if self.loan.take()? != binding {
                 return None;
             }
-            return Some(format!("{}[..1]", self.arguments.get(&binding)?));
+            return self.arguments.get(&binding).cloned();
         }
         if !ty.is_primitive() {
             return None;
@@ -409,4 +409,110 @@ pub(super) fn prove<'tcx>(
         site: tail.hir_id,
         value,
     })
+}
+
+// The cursor's state is moved, while its first field aliases a unique
+// lender. A thin forwarding method may inline this exact constructor.
+pub(super) fn cursor<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<(String, String, String)> {
+    let tcx = types.tcx;
+    let [source, state] = sig.inputs() else {
+        return None;
+    };
+    let ty::Ref(_, target, hir::Mutability::Mut) = *source.kind() else {
+        return None;
+    };
+    let ty::Adt(record, args) = *sig.output().kind() else {
+        return None;
+    };
+    let loan = types.exclusive_loan(sig.output())?;
+    if key.args.is_some()
+        || sig.safety().is_unsafe()
+        || track_caller(tcx, key.id)
+        || tcx.generics_of(key.id).count() != 2
+        || !target.is_param(0)
+        || !target.is_sized(tcx, ty::TypingEnv::post_analysis(tcx, key.id))
+        || !state.is_param(1)
+        || record.repr().packed()
+        || record.non_enum_variant().fields.len() != 2
+        || !args.types().eq([target, *state])
+    {
+        return None;
+    }
+    let other = record.all_fields().find(|field| field.name != loan)?;
+    if other.ty(tcx, args).skip_normalization() != *state
+        || !record
+            .all_fields()
+            .any(|field| field.name == loan && field.ty(tcx, args).skip_normalization() == *source)
+    {
+        return None;
+    }
+    let mut current = body;
+    for depth in 0..=1 {
+        let [owner, payload] = current.params else {
+            return None;
+        };
+        let check = tcx.typeck_body(current.id());
+        let E::Block(block, None) = current.value.kind else {
+            return None;
+        };
+        let tail = block.expr?;
+        if !block.stmts.is_empty() || !check.expr_adjustments(tail).is_empty() {
+            return None;
+        }
+        let (first, second, next) = match tail.kind {
+            E::Struct(_, [a, b], hir::StructTailExpr::None)
+                if check.expr_ty(tail).ty_adt_def()? == record =>
+            {
+                if a.ident.name == loan {
+                    (a.expr, b.expr, None)
+                } else {
+                    (b.expr, a.expr, None)
+                }
+            }
+            E::Call(fun, [a, b]) if depth == 0 && matches!(fun.kind, E::Path(_)) => {
+                let ty::FnDef(id, subst) = *check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                if !id.is_local()
+                    || tcx.def_kind(id) != DefKind::Fn
+                    || !subst.skip_binder().types().eq([target, *state])
+                    || track_caller(tcx, id)
+                    || normalized_signature(
+                        tcx,
+                        Key {
+                            args: Some(subst.skip_binder()),
+                            ..Key::original(id)
+                        },
+                    )
+                    .ok()?
+                        != sig
+                {
+                    return None;
+                }
+                (a, b, Some(tcx.hir_maybe_body_owned_by(id.as_local()?)?))
+            }
+            _ => return None,
+        };
+        if !matches!(first.kind, E::Path(_))
+            || !matches!(second.kind, E::Path(_))
+            || loan_path_local(check, first)? != entry_fold::by_value(owner.pat)?
+            || loan_path_local(check, second)? != entry_fold::by_value(payload.pat)?
+            || !builtin_reborrow(check.expr_adjustments(first))
+            || !check.expr_adjustments(second).is_empty()
+        {
+            return None;
+        }
+        if let Some(callee) = next {
+            current = callee;
+        } else {
+            let output = types.cursor_view(sig.output())?;
+            return Some((output, ident(loan), ident(other.name)));
+        }
+    }
+    None
 }

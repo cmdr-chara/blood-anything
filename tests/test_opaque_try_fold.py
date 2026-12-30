@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from tests.fold_witness import streamed
 
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
@@ -538,19 +539,7 @@ pub struct Opts { pub index: u64, pub end: u64, pub none_at: u64 }
 
 impl BaTrait_Itertools<Option<u64>> for Opts { }
 
-impl BaIteratorFold<Option<u64>, u64> for Opts {
-    fn fold(move iter: Self, move init: u64, f: (move u64, move Option<u64>) -> u64) -> u64 {
-        let cursor = iter
-        let acc = init
-        loop {
-            match BaTrait_std_iter_Iterator.next(mut cursor) {
-                .Some(item) => acc = f(move acc, move item),
-                .None => break,
-            }
-        }
-        acc
-    }
-}
+""" + streamed("Opts", "Option<u64>") + r"""
 
 @derive(Copy)
 pub struct Limit { pub seen: u64, pub limit: u64 }
@@ -562,6 +551,8 @@ impl BaFnMutR<Option<u64>, bool> for Limit {
 }
 
 impl BaTrait_std_iter_Iterator<Option<u64>> for Opts {
+    fn all_G(mut arg0: Self, arg1: (move Option<u64>) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
     fn item_clone(arg0: Option<u64>) -> Option<u64> { arg0 }
     fn item_cmp(arg0: Option<u64>, arg1: Option<u64>) -> Ext_std__cmp__Ordering { Ext_std__cmp__Ordering.Equal }

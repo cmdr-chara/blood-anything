@@ -252,7 +252,6 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             blocked = {item["name"]: item["todo"] for item in report["functions"] if item["todo"]}
             self.assertEqual(blocked, {
-                "custom": "concrete trait witness",
                 "missing": "concrete trait witness",
             })
             lines = ['namespace baport', '', 'test "owned cursor positions" {']
@@ -266,6 +265,7 @@ fn main() {
                 lines.append(f"    assert via_projection({n}) == {want}")
                 lines.append(f"    assert forward<u32, Steps>(move {cursor}) == {want}")
                 lines.append(f"    assert indirect({n}) == {want}")
+            lines.append("    assert custom() == Option<u64>.Some(1u64)")
             lines.append("}")
             test = port / "positions_test.blood"
             test.write_text("\n".join(lines) + "\n")

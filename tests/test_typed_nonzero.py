@@ -164,7 +164,7 @@ pub fn run(n: u32) -> u32 {
 }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertEqual(items["cell"]["todo"], "call to std::cell::Cell::<T>::new")
+        self.assertEqual(items["cell"]["todo"], "method std::cell::Cell::<T>::get")
         self.assertEqual(items["checked"]["todo"], "method std::num::NonZero::<u32>::checked_add")
         self.assertEqual(items["run"]["todo"], "blocked by checked")
         self.assertEqual(report["translated"], 0)

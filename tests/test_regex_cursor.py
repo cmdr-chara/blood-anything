@@ -54,64 +54,149 @@ def literal(mode, data):
     return json.dumps(bytes(data).decode(), ensure_ascii=False)
 
 
-def capture_case(number, data, rows, count):
+METHOD = {"Matches": "find_iter", "CaptureMatches": "captures_iter", "Split": "split", "SplitN": "splitn"}
+
+
+def factory(mode, kind):
+    view, data, label = ("str", "str", "Text") if mode == "string" else ("[u8]", "Vec<u8>", "Bytes")
+    engine = f"Engine{label}{kind}"
+    cursor = "CaptureRows" if kind == "CaptureMatches" else f"Rows{kind}"
+    if kind == "CaptureMatches":
+        fields = "rows: this.script.rows.clone(), count: this.script.count, calls: 0"
+    else:
+        fields = "rows: this.script.rows.clone(), position: 0, calls: 0"
+    extra = ", limit: u64" if kind == "SplitN" else ""
+    check = "assert limit == this.limit" if extra else ""
+    return f"""
+struct {engine} {{ data: {data}, script: {cursor}, limit: u64 }}
+impl BaStart_{label}_Ext_regex_automata__meta__Regex__{METHOD[kind]}<{cursor}> for {engine} {{
+    fn start(this: {engine}, data: {view}{extra}) -> {cursor} {{
+        assert data == this.data
+        {check}
+        {cursor} {{ {fields} }}
+    }}
+}}
+"""
+
+
+def construct(mode, kind, script, limit=0):
+    label, view = ("Text", "data") if mode == "string" else ("Bytes", "data[..]")
+    engine = f"Engine{label}{kind}"
+    cursor = "CaptureRows" if kind == "CaptureMatches" else f"Rows{kind}"
+    extra = f", {limit}" if kind == "SplitN" else ""
+    return [
+        f"let engine = [{engine} {{ data: data.clone(), script: {script}, limit: {limit} }}]",
+        f"let state = regex__{mode}__Regex_{METHOD[kind]}<{engine}, {cursor}>(engine, {view}{extra})",
+        "assert state.data == data && state.engine.len() == 1",
+    ]
+
+
+def capture_case(number, mode, data, rows, count):
+    # A retained capture nested under a view str would also borrow
+    # the engine in Blood. Pass the original text to the next adapter.
+    arg = "data" if mode == "string" else "state.data"
+    ty = "str" if mode == "string" else "Vec<u8>"
     length = f"Option<u64>.Some({count})" if count else "Option<u64>.None"
     lines = [
         f'test "capture cursor {number}" {{',
-        f"let data: Vec<u8> = {data}",
-        f"let cursor = CaptureRows {{ rows: {rows}, count: {length}, calls: 0 }}",
+        f"let data: {ty} = {literal(mode, data)}",
+        *construct(mode, "CaptureMatches", f"CaptureRows {{ rows: {rows}, count: {length}, calls: 0 }}"),
     ]
     for i in range(len(rows) + 2):
-        lines.append(f"let hit{i} = regex__bytes__CaptureMatches__r___h__next<CaptureRows>(mut cursor, data[..])")
-        lines.append(f"assert cursor.calls == {i + 1}")
+        lines.append(f"let hit{i} = regex__{mode}__CaptureMatches__r___h__next<CaptureRows>(mut state.it, {arg})")
+        lines.append(f"assert state.it.calls == {i + 1}")
     for i, slots in enumerate(rows):
         lines.append(f"match hit{i} {{ .Some(v) => {{")
         lines.append(f"assert v.haystack == data && v.static_captures_len == {length}")
-        lines.append(f"assert regex__bytes__Captures__h__len(v) == {len(slots) // 2}")
-        for j in range(len(slots) // 2 + 1):
-            get = f"regex__bytes__Captures__h__get(v, {j})"
-            if j * 2 == len(slots) or slots[j * 2] == 0:
-                lines.append(f"assert {get}.is_none()")
-            else:
-                lo, hi = (n - 1 for n in slots[j * 2:j * 2 + 2])
-                lines.append(f"assert match {get} {{ .Some(m) => m.start == {lo} && m.end == {hi}, _ => false }}")
+        if mode == "string":
+            lines.append(f"assert v.caps.slots.len() == {len(slots)}")
+            for j, slot in enumerate(slots):
+                if slot:
+                    lines.append(f"assert match v.caps.slots[{j}] {{ .Some(n) => n.field0 == {slot}, _ => false }}")
+                else:
+                    lines.append(f"assert v.caps.slots[{j}].is_none()")
+        else:
+            lines.append(f"assert regex__bytes__Captures__h__len(v) == {len(slots) // 2}")
+            for j in range(len(slots) // 2 + 1):
+                get = f"regex__bytes__Captures__h__get(v, {j})"
+                if j * 2 == len(slots) or slots[j * 2] == 0:
+                    lines.append(f"assert {get}.is_none()")
+                else:
+                    lo, hi = (n - 1 for n in slots[j * 2:j * 2 + 2])
+                    lines.append(f"assert match {get} {{ .Some(m) => m.start == {lo} && m.end == {hi}, _ => false }}")
         lines.append("}, _ => { assert false } }")
     lines.append(f"assert hit{len(rows)}.is_none() && hit{len(rows) + 1}.is_none()")
     return "\n    ".join(lines) + "\n}\n"
 
 
-def case(number, mode, kind, data, spans, expected):
+def case(number, mode, kind, data, spans, expected, limit=0):
     if kind == "CaptureMatches":
-        return capture_case(number, data, spans, expected)
+        return capture_case(number, mode, data, spans, expected)
     rows = ", ".join(f"row({a},{b})" for a, b in spans)
     ty = "Vec<u8>" if mode == "bytes" else "str"
-    view = "data[..]" if mode == "bytes" else "data"
-    step = f"regex__{mode}__{kind}__r___h__next<Rows{kind}>(mut cursor, {view})"
+    step = f"regex__{mode}__{kind}__r___h__next<Rows{kind}>(mut state.it, state.data)"
     lines = [
         f'test "cursor {number} {mode} {kind}" {{',
         f"let data: {ty} = {literal(mode, data)}",
-        f"let cursor = Rows{kind} {{ rows: [{rows}], position: 0, calls: 0 }}",
+        *construct(mode, kind, f"Rows{kind} {{ rows: [{rows}], position: 0, calls: 0 }}", limit),
     ]
     # Keep all returned views alive across subsequent advances.
     for i in range(len(spans) + 2):
         lines.append(f"let result{i} = {step}")
-        lines.append(f"assert cursor.position == {min(i + 1, len(spans))} && cursor.calls == {i + 1}")
+        lines.append(f"assert state.it.position == {min(i + 1, len(spans))} && state.it.calls == {i + 1}")
     for i, value in enumerate(expected):
         lines.append(f"let expected{i}: {ty} = {literal(mode, value)}")
         check = f"v == expected{i}"
         if kind == "Matches":
             lo, hi = spans[i]
-            check = (f"v.start == {lo} && v.end == {hi} && v.haystack == data && "
-                     f"regex__bytes__Match__h__as_bytes(v) == expected{i}")
+            value = "regex__bytes__Match__h__as_bytes(v)" if mode == "bytes" else "v.haystack[v.start..v.end]"
+            check = f"v.start == {lo} && v.end == {hi} && v.haystack == data && {value} == expected{i}"
         lines.append(f"assert match result{i} {{ .Some(v) => {check}, _ => false }}")
     for i in (len(spans), len(spans) + 1):
         lines.append(f"assert result{i}.is_none()")
     return "\n    ".join(lines) + "\n}\n"
 
 
+def remaining(number, mode, kind, data, spans, expected):
+    if kind not in ("Matches", "CaptureMatches"):
+        return ""
+    ty, view = ("str", "data") if mode == "string" else ("Vec<u8>", "data[..]")
+    if kind == "Matches":
+        rows = ", ".join(f"row({a},{b})" for a, b in spans)
+        cursor = "RowsMatches"
+        fields = f"rows: [{rows}], position: 0, calls: 0"
+    else:
+        cursor = "CaptureRows"
+        count = f".Some({expected})" if expected else ".None"
+        fields = f"rows: {spans}, count: {count}, calls: 0"
+    method = f"regex__{mode}__{kind}__r___h"
+    lines = [f'test "remaining {number} {mode} {kind}" {{',
+             f"let data: {ty} = {literal(mode, data)}"]
+    for n in range(len(spans) + 2):
+        lines.append(f"let c{n} = {cursor} {{ {fields} }}")
+        for i in range(n):
+            lines.append(f"assert {method}__next<{cursor}>(mut c{n}, {view}).is_some() == {str(i < len(spans)).lower()}")
+        lines.append(f"assert {method}__count<{cursor}>(move c{n}) == {max(0, len(spans)-n)}")
+    return "\n    ".join(lines) + "\n}\n"
+
+
 def render(records, capture):
     providers = "".join(provider(kind) for kind in (*KINDS, "Matches"))
-    return SUPPORT + capture + providers + "".join(case(i, *record) for i, record in enumerate(records))
+    counts = """
+impl BaConsume_Ext_regex_automata__meta__FindMatches_Ext_core__iter__Iterator__count for RowsMatches {
+    fn invoke(move cursor: RowsMatches) -> u64 { cursor.rows.len() - cursor.position }
+}
+impl BaConsume_Ext_regex_automata__meta__CapturesMatches_Ext_core__iter__Iterator__count for CaptureRows {
+    fn invoke(move cursor: CaptureRows) -> u64 {
+        if cursor.calls >= cursor.rows.len() { return 0 }
+        cursor.rows.len() - cursor.calls
+    }
+}
+"""
+    providers += "".join(factory(mode, kind) for mode in ("bytes", "string") for kind in METHOD)
+    return SUPPORT + capture + providers + counts + "".join(
+        case(i, *record) + remaining(i, *record[:5]) for i, record in enumerate(records)
+    )
 
 
 def backing_probe(capture):
@@ -151,6 +236,23 @@ pub fn backing(mode: u8, x: [u8], lo: u64, hi: u64) -> u64 {
         }}
 """
     code += """
+        if mode == 6 {
+            let matches = RowsMatches { rows: [row(lo, hi)], position: 0, calls: 0 }
+            let script = CaptureRows { rows: [[lo + 1, hi + 1]], count: .Some(1), calls: 0 }
+            let engine = [EngineTextCaptureMatches { data: text.clone(), script: move script, limit: 0 }]
+            let groups = regex__string__Regex_captures_iter<EngineTextCaptureMatches, CaptureRows>(engine, text)
+            let retained: [u8] = groups.data
+            let original: [u8] = text
+            assert Trace.compare(original, retained, 0, original.len()) == 1
+            let hit = regex__string__Matches__r___h__next<RowsMatches>(mut matches, text)
+            let caps = regex__string__CaptureMatches__r___h__next<CaptureRows>(mut groups.it, text)
+            let input: [u8] = text
+            assert match caps { .Some(c) => Trace.compare(input, c.haystack, 0, x.len()) == 1, _ => false }
+            return match hit {
+                .Some(m) => Trace.compare(input, m.haystack, 0, x.len()),
+                _ => 3
+            }
+        }
         if mode == 5 {
             let cursor = CaptureRows { rows: [[lo + 1, hi + 1]], count: .Some(1), calls: 0 }
             let hit = regex__bytes__CaptureMatches__r___h__next<CaptureRows>(mut cursor, x)
@@ -174,19 +276,19 @@ pub fn backing(mode: u8, x: [u8], lo: u64, hi: u64) -> u64 {
 
 
 def conflict(mode, kind, capture):
-    if kind == "CaptureMatches":
-        return render([], capture) + """
-test "conflict" {
-    let data: Vec<u8> = [97]
-    let cursor = CaptureRows { rows: [[1, 2]], count: .Some(1), calls: 0 }
-    let hit = regex__bytes__CaptureMatches__r___h__next<CaptureRows>(mut cursor, data[..])
-    data.push(98)
-    assert match hit { .Some(v) => v.haystack.len() == 1, _ => false }
-}
-"""
     data = 'let data: Vec<u8> = [97]' if mode == "bytes" else 'let data = "a"'
     arg = 'data[..]' if mode == "bytes" else 'data'
     write = 'data.push(98)' if mode == "bytes" else 'std.text.push(mut data, "b")'
+    if kind == "CaptureMatches":
+        return render([], capture) + f"""
+test "conflict" {{
+    {data}
+    let cursor = CaptureRows {{ rows: [[1, 2]], count: .Some(1), calls: 0 }}
+    let hit = regex__{mode}__CaptureMatches__r___h__next<CaptureRows>(mut cursor, {arg})
+    {write}
+    assert match hit {{ .Some(v) => v.haystack.len() == 1, _ => false }}
+}}
+"""
     length = "v.haystack.len()" if kind == "Matches" else "v.len()"
     return render([], capture) + f"""
 test "conflict" {{
@@ -304,6 +406,39 @@ impl<'h> Iterator for {name}<'_, 'h> {{
     fn next(&mut self) -> Option<Self::Item> {{ {expr} }}
 }}
 """
+    for name, body in [
+        ("Forward", "self.inner.count()"),
+        ("Offset", "self.inner.count() + 1"),
+        ("Inspect", "assert!(self.text.is_empty()); self.inner.count()"),
+        ("Skip", "self.inner.skip(1).count()"),
+        ("Alternate", "self.inner.size_hint().0"),
+    ]:
+        source += f"""
+struct {name}<'r, 'h> {{ inner: regex_automata::meta::FindMatches<'r, 'h>, text: &'h str }}
+impl Iterator for {name}<'_, '_> {{
+    type Item = ();
+    fn next(&mut self) -> Option<()> {{ None }}
+    fn count(self) -> usize {{ {body} }}
+}}
+"""
+    source += """
+struct Factory { query: regex_automata::meta::Regex }
+struct Built<'r, 'h> { data: &'h str, state: regex_automata::meta::SplitN<'r, 'h> }
+impl Factory {
+"""
+    for name, saved, query, limit in [
+        ("start", "data", "data", "n"),
+        ("shift", "&data[1..]", "data", "n"),
+        ("replace", "data", "data.trim()", "n"),
+        ("incr", "data", "data", "n + 1"),
+        ("effect", "data", "data", "{ assert!(n != 0); n }"),
+    ]:
+        source += f"""
+    fn {name}<'r,'h>(&'r self, data: &'h str, n: usize) -> Built<'r,'h> {{
+        Built {{ data: {saved}, state: self.query.splitn({query}, {limit}) }}
+    }}
+"""
+    source += "}"
     return source, cases.keys() | records.keys() | captures.keys()
 
 
@@ -330,19 +465,20 @@ class RegexCursor(unittest.TestCase):
                 ["cargo", "+" + TOOLCHAIN, "run", "--quiet"], cwd=root, env=env, text=True,
             )
             records = list(map(json.loads, data.splitlines()))
-            self.assertEqual(len(records), 94)
-            self.assertEqual(sum(len(row[3]) + 2 for row in records), 382)
+            self.assertEqual(len(records), 108)
+            self.assertEqual(sum(len(row[3]) + 2 for row in records if row[0] == "bytes" or row[1] in KINDS), 382)
             port = root / "port"
             subprocess.run([*CLI, source / "Cargo.toml", port], check=True, env=env, stdout=subprocess.PIPE)
             code = (port / "port.blood").read_text()
             adapters = [f for f in code.split("\n\n") if "__next<BaIter:" in f]
-            self.assertEqual(len(adapters), 6)
+            self.assertEqual(len(adapters), 8)
             for adapter in adapters:
                 self.assertIn("from { baView }", adapter)
                 self.assertNotIn(".clone()", adapter)
                 self.assertNotIn("Match__h__new", adapter)
             cases = port / "cursor.blood"
-            adapter, = [a for a in adapters if "CaptureMatches__" in a]
+            adapter, other = [a for a in adapters if "CaptureMatches__" in a]
+            self.assertLess(other.index(".metadata("), other.index(".advance("))
             self.assertLess(adapter.index(".metadata("), adapter.index(".advance("))
             self.assertIn("caps: move ", adapter)
             witness = re.search(r"<BaIter: (\w+)>", adapter).group(1)
@@ -355,8 +491,8 @@ class RegexCursor(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             print(result.stdout.strip())
-            self.assertIn("executed=94 passed=94 failed=0 skipped=0 refused=0", result.stdout)
-            for mode, kind in [*CASES, ("bytes", "CaptureMatches")]:
+            self.assertIn("executed=141 passed=141 failed=0 skipped=0 refused=0", result.stdout)
+            for mode, kind in [*CASES, ("bytes", "CaptureMatches"), ("string", "Matches"), ("string", "CaptureMatches")]:
                 cases.write_text(conflict(mode, kind, capture))
                 rejected = subprocess.run(
                     ["blood", "check", "--db", root / f"{kind}-{mode}.db"],
@@ -384,6 +520,12 @@ class RegexCursor(unittest.TestCase):
             self.assertRegex(code, r"fn Other_+h__next<BaIter:")
             self.assertRegex(code, r"fn Ranges_+h__next<BaIter:")
             self.assertRegex(code, r"fn Groups_+h__next<BaIter:")
+            self.assertIn("fn Factory_start<BaEngine:", code)
+            for name in ("shift", "replace", "incr", "effect"):
+                self.assertIn(f"// TODO Factory::{name} ", code)
+            self.assertRegex(code, r"fn Forward_+.*__count<BaIter:")
+            for name in ("Offset", "Inspect", "Skip", "Alternate"):
+                self.assertRegex(code, rf"// TODO <{name}<.*>::count ")
             for name in names - {"Other", "Ranges", "Groups"}:
                 self.assertRegex(code, rf"// TODO <{name}<.*>::next ")
             subprocess.run(["blood", "check", "--db", root / "negative.db"], cwd=out, check=True, env=env)

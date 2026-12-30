@@ -24,6 +24,60 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class TypedOptionPayload(unittest.TestCase):
+    def test_shared_fallback_for_fixed_float_array(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fixture.rs"
+            source.write_text("""
+pub struct Dispatch;
+impl Dispatch {
+    pub fn choose(&self, value: Option<[f32; 2]>, fallback: &dyn Fn() -> [f32; 2]) -> [f32; 2] {
+        value.unwrap_or_else(fallback)
+    }
+    pub fn forward(&self, value: Option<[f32; 2]>, fallback: &dyn Fn() -> [f32; 2]) -> [f32; 2] {
+        self.choose(value, fallback)
+    }
+    pub fn fixed(&self, value: Option<[f32; 2]>) -> [f32; 2] {
+        self.forward(value, &|| [0.5, 1.0])
+    }
+    pub fn captured(&self, value: Option<[f32; 2]>, x: f32) -> [f32; 2] {
+        self.forward(value, &|| [x, 1.0])
+    }
+    pub fn repeated(&self, value: Option<[f32; 2]>, fallback: &dyn Fn() -> [f32; 2]) -> [f32; 2] {
+        let _ = self.choose(value, fallback);
+        self.choose(value, fallback)
+    }
+    pub fn string(&self, value: Option<String>, fallback: &dyn Fn() -> String) -> String {
+        value.unwrap_or_else(fallback)
+    }
+    pub fn mutated(&self, value: Option<[f32; 2]>, fallback: &mut dyn FnMut() -> [f32; 2]) -> [f32; 2] {
+        value.unwrap_or_else(fallback)
+    }
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["rust"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"Dispatch::captured", "Dispatch::repeated", "Dispatch::string", "Dispatch::mutated"})
+            (port / "payload_test.blood").write_text("""namespace baport
+
+test "fallback invoked only for None" {
+    let calls = 0u32
+    let first = Dispatch_forward(Dispatch {}, .Some([1.0f32, 2.0f32]), { () -> [f32; 2] => { calls += 1u32; [0.0f32, 0.0f32] } })
+    assert first[1] == 2.0f32 && calls == 0u32
+    let next = Dispatch_choose(Dispatch {}, .None, { () -> [f32; 2] => { calls += 1u32; [0.5f32, 2.0f32] } })
+    assert next[0] == 0.5f32 && calls == 1u32
+    assert Dispatch_fixed(Dispatch {}, .None)[0] == 0.5f32
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "payload.db", "payload_test.blood"],
+                cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -260,6 +314,51 @@ pub fn baseline(n: u32) -> u32 { n }
         for name in ["cell", "mutable", "nested", "interior", "slice"]:
             self.assertEqual(items[name]["todo"], "non-Copy or borrowed Option payload", name)
         self.assertIsNotNone(items["identity"]["todo"])
+
+    def test_shared_opaque_error_projection(self):
+        source = self.root / "borrow.rs"
+        source.write_text("""
+use std::error::Error;
+type Cause = Box<dyn Error + Send + Sync>;
+pub struct Fault { primary: Option<Cause>, other: Option<Cause> }
+pub fn cause(owner: &Fault) -> Option<&(dyn Error + 'static)> {
+    match &owner.primary { Some(e) => Some(&**e), None => None }
+}
+pub fn side_effect(owner: &Fault) -> Option<&(dyn Error + 'static)> {
+    match &owner.primary { Some(e) => { println!("hit"); Some(&**e) }, None => None }
+}
+pub fn guarded(owner: &Fault) -> Option<&(dyn Error + 'static)> {
+    match &owner.primary { Some(e) if owner.other.is_none() => Some(&**e), _ => None }
+}
+""")
+        port = self.root / "port"
+        _, items = self.translate(source, port)
+        self.assertIsNone(items["cause"]["todo"])
+        for name in ("side_effect", "guarded"):
+            self.assertIsNotNone(items[name]["todo"])
+        (port / "cause_test.blood").write_text("""namespace baport
+test "optional cause" {
+    let item = Fault { primary: .Some(BaOpaqueError { handle: 7 }), other: .None }
+    let result = cause(item)
+    assert match result { .Some(e) => e.handle == 7, _ => false }
+    let blank = Fault { primary: .None, other: .Some(BaOpaqueError { handle: 1 }) }
+    assert match cause(blank) { .None => true, _ => false }
+}
+""")
+        run = subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "native"],
+                             cwd=port, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr + run.stdout)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", run.stdout)
+        (port / "escape.blood").write_text("""namespace baport
+pub fn escape() -> Option<view BaOpaqueError> {
+    let local = Fault { primary: .Some(BaOpaqueError { handle: 9 }), other: .None }
+    cause(local)
+}
+""")
+        rejected = subprocess.run(["blood", "check", "--db", self.root / "escape"],
+                                  cwd=port, text=True, capture_output=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("view_escapes", rejected.stderr + rejected.stdout)
 
     def test_absent_opaque_error_field(self):
         source = self.root / "opaque.rs"

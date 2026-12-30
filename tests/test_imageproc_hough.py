@@ -73,6 +73,10 @@ impl BaTrait_num_Zero for @T {
     fn zero() -> Self { 0@T }
 }
 impl BaTrait_image_GenericImageView<Ext_image__Luma<@T>> for BUFFER {
+    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool { x < BaTrait_image_GenericImageView.width(p) && y < BaTrait_image_GenericImageView.height(p) }
+    fn pixels(p: Self) -> Ext_image__Pixels<BUFFER> {
+        Ext_image__Pixels<BUFFER> { image: p.clone(), x: 0u32, y: 0u32, width: p.width, height: p.height }
+    }
     fn dimensions(src: BUFFER) -> (u32, u32) { (src.width, src.height) }
     fn width(src: BUFFER) -> u32 { src.width }
     fn height(src: BUFFER) -> u32 { src.height }

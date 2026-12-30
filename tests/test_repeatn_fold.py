@@ -130,7 +130,7 @@ test "fold clones twice and moves the original last" {{
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
             text = (crate_port / "port.blood").read_text()
-            self.assertIn("pub fn repeatn__RepeatN_A__fold<A: BaTrait_std_clone_Clone, B>", text)
+            self.assertIn("pub fn repeatn__RepeatN_A__fold<A: BaTrait_std_clone_Clone + std.Storable, B: std.Storable>", text)
             self.assertIn("f(move baAcc45, move baMapped47)", text)
             self.native(
                 crate_port,

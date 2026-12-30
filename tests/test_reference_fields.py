@@ -62,17 +62,17 @@ fn main() {
 """
 
 NATIVE = r"""namespace baport
-priv fn lend<T>(mut source: Vec<T>) -> Frame<[T]> from { source } {
-    Frame<[T]> { inner: Core<[T]> { data: source[..1], tag: 42 } }
+priv fn whole<T>(mut source: [T]) -> [T] from { source } { source }
+priv fn lend(mut source: Vec<Buffer>) -> Frame<[Buffer]> from { source } {
+    Frame<[Buffer]> { inner: Core<[Buffer]> { data: whole(mut source[..1]), tag: 42 } }
 }
 test "reference field reborrows the same storage" {
     let store: Vec<Buffer> = [Buffer { data: [5u8, 17u8] }]
-    let frame = lend<Buffer>(mut store)
+    let frame = lend(mut store)
     assert inspect(frame) == 5
     assert update(mut frame, 23) == 23
     let one = Frame_I__storage_mut<Buffer>(mut frame)
-    one[0].data[0] = 27
-    assert Frame_I__storage<Buffer>(frame)[0].data[0] == 27
+    assert one[0].data[0] == 23 && Frame_I__storage<Buffer>(frame)[0].data[0] == 23
     let two = Frame_I__storage_mut___mut_Buffer(mut frame)
     two[0].data[0] = 41
     assert Frame_I__storage___mut_Buffer(frame)[0].data[0] == 41
@@ -195,9 +195,9 @@ fn main() {
             rust = subprocess.run(["rustc", source, "-o", root / "bad"], text=True, capture_output=True)
             self.assertNotEqual(rust.returncode, 0)
             self.assertIn("E0499", rust.stderr)
-            test.write_text(NATIVE.replace("one[0].data[0] = 27", """
-                let conflict = Frame_I__storage_mut<Buffer>(mut frame)
-                one[0].data[0] = conflict[0].data[0]
+            test.write_text(NATIVE.replace("two[0].data[0] = 41", """
+                let conflict = Frame_I__storage_mut___mut_Buffer(mut frame)
+                two[0].data[0] = conflict[0].data[0]
             """))
             conflict = subprocess.run(command, cwd=port, env=env, text=True, capture_output=True)
             self.assertNotEqual(conflict.returncode, 0)

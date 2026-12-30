@@ -306,5 +306,14 @@ fn main() {
                 "checked_overflow",
             ]:
                 self.assertEqual(todos[name], "parallel for_each callback capture", name)
-            for name in ["effectful_same_shape", "effectful_trait_conversion"]:
-                self.assertEqual(todos[name], "parallel mutable slice conversion", name)
+            # Effectful factories are now inspected rather than rejected up
+            # front: the side effect inside them is the exact reason they
+            # cannot lower, so the message names it.
+            self.assertEqual(
+                todos["effectful_same_shape"],
+                "chunk dependency std::vec::Vec::<T, A>::push",
+            )
+            self.assertEqual(
+                todos["effectful_trait_conversion"],
+                "chunk dependency rayon::iter::IntoParallelIterator::into_par_iter",
+            )

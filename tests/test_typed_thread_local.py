@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+import os
 import re
 import shutil
 import subprocess
@@ -2841,11 +2842,21 @@ pub fn again(c: &Cursor<'_>) -> usize { c.0.len() }
         functions = {f["name"]: f for f in report["functions"]}
         for name in ("hint", "remaining", "again"):
             self.assertIsNone(functions[name]["todo"], name)
-            self.assertEqual(len(functions[name]["needs"]), 2)
-        hint = set(functions["hint"]["needs"])
-        remaining = set(functions["remaining"]["needs"])
-        self.assertTrue(hint.isdisjoint(remaining))
-        self.assertEqual(remaining, set(functions["again"]["needs"]))
+            self.assertEqual(functions[name]["needs"], [])
+        (self.port / "cursor_test.blood").write_text("""namespace baport
+test "a partly consumed cursor reports the rows left" {
+    let rows: Vec<(u32, u32)> = [(1u32, 10u32), (2u32, 20u32), (3u32, 30u32)]
+    let c = Cursor { field0: BaRowCursor<(u32, u32)> { rows: rows, front: 1u64, back: 3u64 } }
+    let (low, high) = hint(c)
+    assert low == 2u64 && (high ?? 0u64) == 2u64
+    assert remaining(c) == 2u64 && again(c) == 2u64
+}
+""")
+        run = subprocess.run(["blood", "test", "--json", "--db", self.port.parent / "cursor.db"],
+                             cwd=self.port, capture_output=True, text=True,
+                             env=os.environ | {"BLOOD_NO_VERDICT_CACHE": "1"})
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn('"executed":1', run.stdout.replace(" ", ""))
 
     def test_field_dispatch(self):
         source = r"""

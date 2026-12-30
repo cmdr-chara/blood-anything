@@ -2,6 +2,8 @@
 pub struct ScalarProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -90,6 +92,8 @@ fn scalar_probe(first: i32) -> ScalarProbe {
 pub struct OptionProbe { v0: Option<i32>, v1: Option<i32>, v2: Option<i32>, v3: Option<i32>, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
+    fn all_G(mut arg0: Self, arg1: (move Option<i32>) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: Option<i32>, b: Option<i32>) -> bool { a == b }
     fn item_ne(a: Option<i32>, b: Option<i32>) -> bool { a != b }
     fn item_cmp(arg0: Option<i32>, arg1: Option<i32>) -> baport.Ext_std__cmp__Ordering {
@@ -167,6 +171,8 @@ impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
 pub struct ResultProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<i32, bool>) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: std.Result<i32, bool>, b: std.Result<i32, bool>) -> bool { a == b }
     fn item_ne(a: std.Result<i32, bool>, b: std.Result<i32, bool>) -> bool { a != b }
     fn item_cmp(arg0: std.Result<i32, bool>, arg1: std.Result<i32, bool>) -> baport.Ext_std__cmp__Ordering {
@@ -249,6 +255,8 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
 pub struct InexactProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -628,6 +636,8 @@ fn range_min_from(mut p: RangeProbe, best: i32) -> i32 {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for RangeProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -745,6 +755,8 @@ fn clone_probe(first: i32, limit: i32) -> CloneProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for CloneProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -867,6 +879,8 @@ impl baport.BaTrait_std_clone_Clone for ItemProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<ItemCloneProbe> for ItemProbe {
+    fn all_G(mut arg0: Self, arg1: (move ItemCloneProbe) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: ItemCloneProbe, b: ItemCloneProbe) -> bool { a.value == b.value && a.cloned == b.cloned }
     fn item_ne(a: ItemCloneProbe, b: ItemCloneProbe) -> bool { !baport.BaTrait_std_iter_Iterator.item_eq<Self>(a, b) }
     fn item_cmp(arg0: ItemCloneProbe, arg1: ItemCloneProbe) -> baport.Ext_std__cmp__Ordering {
@@ -1073,6 +1087,8 @@ test "tuple collect no buffer consumes in order" {
 pub struct EmptyNestedResultProbe {  }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNestedResultProbe {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<ScalarProbe, bool>) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: std.Result<ScalarProbe, bool>, b: std.Result<ScalarProbe, bool>) -> bool { match a { .Ok(x) => b is .Ok(y) && x.v0 == y.v0 && x.v1 == y.v1 && x.v2 == y.v2 && x.v3 == y.v3 && x.at == y.at, .Err(e) => b is .Err(f) && e == f } }
     fn item_ne(a: std.Result<ScalarProbe, bool>, b: std.Result<ScalarProbe, bool>) -> bool { !baport.BaTrait_std_iter_Iterator.item_eq<Self>(a, b) }
     fn item_cmp(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> baport.Ext_std__cmp__Ordering {
@@ -1263,6 +1279,8 @@ fn zip_probe_len(base: i32, len: u32) -> ZipProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -1357,6 +1375,8 @@ fn once_empty_probe(base: i32) -> OnceEmptyProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -1703,6 +1723,8 @@ fn unfused_probe() -> UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for UnfusedProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -1821,6 +1843,8 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, UnfusedProbe> for UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for NestedResultProbe {
+    fn all_G(mut arg0: Self, arg1: (move std.Result<ScalarProbe, bool>) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: std.Result<ScalarProbe, bool>, b: std.Result<ScalarProbe, bool>) -> bool { match a { .Ok(x) => b is .Ok(y) && x.v0 == y.v0 && x.v1 == y.v1 && x.v2 == y.v2 && x.v3 == y.v3 && x.at == y.at, .Err(e) => b is .Err(f) && e == f } }
     fn item_ne(a: std.Result<ScalarProbe, bool>, b: std.Result<ScalarProbe, bool>) -> bool { !baport.BaTrait_std_iter_Iterator.item_eq<Self>(a, b) }
     fn item_cmp(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> baport.Ext_std__cmp__Ordering {
@@ -2482,6 +2506,8 @@ test "tuple combination next yields lexicographic prefixes" {
 @derive(Copy)
 pub struct CollectOverrideProbe { done: bool }
 impl baport.BaTrait_std_iter_Iterator<i32> for CollectOverrideProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
@@ -2825,6 +2851,8 @@ test "indirect callback capture state matches rust ordering" {
 
 pub struct ReductionOverrideProbe { at: u32, forced: bool }
 impl baport.BaTrait_std_iter_Iterator<i32> for ReductionOverrideProbe {
+    fn all_G(mut arg0: Self, arg1: (move i32) -> bool) -> bool { loop { match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn item_eq(a: i32, b: i32) -> bool { a == b }
     fn item_ne(a: i32, b: i32) -> bool { a != b }
     fn count(move arg0: Self) -> u64 { if arg0.at == 0 { 1u64 } else { 0u64 } }

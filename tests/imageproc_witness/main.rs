@@ -1,6 +1,7 @@
 use image::{GenericImageView, GrayImage, Luma, Pixel, Rgb};
 use imageproc::{
     binary_descriptors::brief::{brief, TestPair},
+    stats::{peak_signal_to_noise_ratio, root_mean_squared_error},
     corners::{corners_fast12, corners_fast9, fast_corner_score, Fast},
     definitions::{Clamp, Image},
     integral_image::integral_image,
@@ -22,6 +23,7 @@ fn main() {
     channels();
     scalar_map();
     pixel_map();
+    mse();
 }
 
 fn column() {
@@ -236,7 +238,7 @@ fn extra() {
         data: &mut [0f32; 24],
         lengths: [2, 3, 4],
     };
-    println!("let arr = View3dView {{ lengths: [2,3,4] }}");
+    println!("let data: Vec<f32> = Vec<f32>.filled(24, 0.0f32)\nlet arr = View3d<f32> {{ data: data, lengths: [2,3,4] }}");
     for i in 0..5 {
         for j in 0..6 {
             let b = contains_outer(&view, i, j);
@@ -414,4 +416,39 @@ fn pixel_map() {
         )
     }}"#
     );
+}
+
+fn mse() {
+    println!("test \"mean squared error\" {{\n provide {{ BaFfi }} {{");
+    let w = 5u32;
+    let h = 4u32;
+    let mk = |off: u8| {
+        GrayImage::from_fn(w, h, |x, y| Luma([((x * 7 + y * 13 + x * y * 3) % 200) as u8 + off / 2]))
+    };
+    let a = mk(0);
+    let b = mk(3);
+    for (name, img) in [("msa", &a), ("msb", &b)] {
+        println!(
+            "let {name} = MseImage {{ width: {w}, height: {h}, data: {:?} }}",
+            img.as_raw()
+        );
+    }
+    let rmse = root_mean_squared_error(&a, &b);
+    let psnr = peak_signal_to_noise_ratio(&a, &b);
+    println!("let mrmse: f64 = root_mean_squared_error<MseImage, MseImage, u8, Ext_image__Luma<u8>>(msa, msb)");
+    println!("assert mrmse.to_bits() == {}u64", rmse.to_bits());
+    println!("let mpsnr: f64 = peak_signal_to_noise_ratio<MseImage, MseImage, u8, Ext_image__Luma<u8>>(msa.clone(), msb.clone())");
+    // Blood lowers log10 as ln(x)/ln(10); compare with tolerance.
+    println!("let mpd: f64 = mpsnr - {psnr}f64");
+    println!("let mpabs: f64 = if mpd < 0.0f64 {{ 0.0f64 - mpd }} else {{ mpd }}");
+    println!("assert mpabs < 0.000000001f64");
+    println!("}}}}");
+    // identical images: mse zero, rmse zero
+    println!("test \"mean squared identical\" {{");
+    println!(
+        "let ia = MseImage {{ width: {w}, height: {h}, data: {:?} }}",
+        a.as_raw()
+    );
+    println!("assert root_mean_squared_error<MseImage, MseImage, u8, Ext_image__Luma<u8>>(ia, ia).to_bits() == 0u64");
+    println!("}}");
 }

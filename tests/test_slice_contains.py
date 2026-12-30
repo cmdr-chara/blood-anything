@@ -248,7 +248,7 @@ pub fn lookup(x: u8) -> u32 {
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         text = (generated / "port.blood").read_text()
         self.assertIn(
-            "pub fn generic_contains<T: Copy + BaTrait_std_cmp_PartialEq>", text
+            "pub fn generic_contains<T: Copy + BaTrait_std_cmp_PartialEq + std.Storable>", text
         )
         test = generated / "direct_test.blood"
         test.write_text("""test "direct generic manual partial eq dispatch" {

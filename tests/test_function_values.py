@@ -164,7 +164,7 @@ pub fn mutable(mut x: u32) -> u32 {
         items = {item["rust"]: item["todo"] for item in report["functions"]}
         self.assertCountEqual(
             [name for name, reason in items.items() if reason],
-            ["captured", "nested_try", "interior", "mutable"],
+            ["nested_try", "interior", "mutable"],
         )
         self.assertEqual(items["interior"], "local closure argument with interior borrow")
         self.assertCountEqual(report["verified_symbols"], ["observed", "stored", "indirect"])
@@ -172,6 +172,8 @@ pub fn mutable(mut x: u32) -> u32 {
         (out / "local_result_test.blood").write_text("""
 namespace baport
 test "the first mismatch wins" {
+    assert match (try captured(0u32)) { .Err(e) => e.value == 0u32, .Ok(_) => false }
+    assert match (try captured(17u32)) { .Ok(v) => v == 17u32, .Err(_) => false }
     assert match (try compare(9u32, 3u32)) {
         .Ok(_) => false,
         .Err(e) => match e.value { .Pair { field0: v } => v.0 == 9u32 && v.1 == 3u32 }

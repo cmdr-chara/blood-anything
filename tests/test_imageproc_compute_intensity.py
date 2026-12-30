@@ -30,6 +30,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
         Ext_image__Luma<u8> { field0: [f(move p.field0[0])] }
     }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
     fn subpixel_clamp_f32(move x: f32) -> u8 {
         if x < 255.0f32 {
             if x > 0.0f32 { x.to_u8() } else { 0u8 }
@@ -39,6 +40,8 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> { p }
 }
 impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
@@ -60,6 +63,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
         Ext_image__Rgb<u8> { field0: [f(move p.field0[0]), f(move p.field0[1]), f(move p.field0[2])] }
     }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
     fn subpixel_clamp_f32(move x: f32) -> u8 {
         if x < 255.0f32 {
             if x > 0.0f32 { x.to_u8() } else { 0u8 }
@@ -69,6 +73,8 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> {
         let r: u32 = p.field0[0].to_u32()
         let g: u32 = p.field0[1].to_u32()

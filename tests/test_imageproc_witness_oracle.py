@@ -91,6 +91,8 @@ num = "0.4"
                 ("accumulate channels", 180),
                 ("scalar image constructor", 46),
                 ("pixel map", 306),
+                ("mean squared error", 2),
+                ("mean squared identical", 1),
             ]:
                 with self.subTest(name=name):
                     body = oracle.stdout.split(f'test "{name}"', 1)[1].split('test "', 1)[0]

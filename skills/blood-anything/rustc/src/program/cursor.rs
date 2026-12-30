@@ -293,3 +293,286 @@ pub(super) fn prove<'tcx>(
         view,
     })
 }
+
+// A consuming wrapper can project the dependency cursor by value when
+// all remaining fields are inert shared loans. Require delegation to
+// the same trait item so a provider can implement the selected operation
+// directly, including overrides that do not iterate through next().
+pub(super) fn consuming_projection<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<String> {
+    let tcx = types.tcx;
+    let [input] = sig.inputs() else { return None };
+    let ty::Adt(owner, args) = *input.kind() else {
+        return None;
+    };
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    let outer = tcx.opt_associated_item(id)?.trait_item_def_id()?;
+    if !owner.did().is_local()
+        || !owner.is_struct()
+        || owner.has_dtor(tcx)
+        || owner.repr().packed()
+        || owner.non_enum_variant().fields.len() != 2
+        || args.iter().any(|arg| arg.as_region().is_none())
+        || ty::GenericArgs::identity_for_item(tcx, id)
+            .iter()
+            .any(|arg| arg.as_region().is_none())
+        || !sig.output().is_usize()
+        || sig.safety().is_unsafe()
+        || track_caller(tcx, id)
+    {
+        return None;
+    }
+    let check = tcx.typeck_body(body.id());
+    let call = value(body.value);
+    let ExprKind::MethodCall(_, field, [], _) = call.kind else {
+        return None;
+    };
+    let ExprKind::Field(base, _) = field.kind else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(call.hir_id)?;
+    let receiver = check.expr_ty(field);
+    let ty::Adt(external, params) = *receiver.kind() else {
+        return None;
+    };
+    let site = check.node_args(call.hir_id);
+    let env = ty::TypingEnv::post_analysis(tcx, id);
+    if method != outer
+        || !tcx.is_lang_item(tcx.trait_of_assoc(method)?, crate::LangItem::Iterator)
+        || loan_path_local(check, base) != Some(root)
+        || !check.expr_adjustments(base).is_empty()
+        || !check.expr_adjustments(field).is_empty()
+        || !check.expr_adjustments(call).is_empty()
+        || check.expr_ty(call) != sig.output()
+        || !site.types().eq([receiver])
+        || site.consts().next().is_some()
+        || external.did().is_local()
+        || !receiver.needs_drop(tcx, env)
+        || params.iter().any(|arg| arg.as_region().is_none())
+    {
+        return None;
+    }
+    for (index, member) in owner.non_enum_variant().fields.iter_enumerated() {
+        if index != check.field_index(field.hir_id) {
+            let ty = member.ty(tcx, args).skip_normalization();
+            if !crate::types::shared_str(ty) && !crate::types::shared_slice(ty) {
+                return None;
+            }
+        }
+    }
+    let instance = ty::Instance::try_resolve(tcx, env, method, site).ok()??;
+    let ty::InstanceKind::Item(target) = instance.def else {
+        return None;
+    };
+    let resolved = tcx.instantiate_bound_regions_with_erased(
+        tcx.try_normalize_erasing_regions(env, tcx.fn_sig(target).instantiate(tcx, instance.args))
+            .ok()?,
+    );
+    if target.is_local()
+        || track_caller(tcx, method)
+        || track_caller(tcx, target)
+        || resolved.safety().is_unsafe()
+        || resolved.inputs() != [tcx.erase_and_anonymize_regions(receiver)]
+        || resolved.output() != sig.output()
+    {
+        return None;
+    }
+    let witness = bounded_name(format!(
+        "BaConsume_{}_{}",
+        types.external_name(external.did()),
+        types.external_name(method),
+    ));
+    let declaration =
+        format!("pub trait {witness} {{\n    fn invoke(move cursor: Self) -> u64\n}}");
+    types
+        .witness_declarations
+        .borrow_mut()
+        .insert(witness.clone(), declaration);
+    Some(witness)
+}
+
+// A constructor keeps both loans live. Its dependency creates the owned
+// state consumed by the projected next/count methods. The one-element
+// array is a lender for the engine, even for non-Copy provider types.
+pub(super) fn constructor<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    function: &mut Function<'tcx>,
+) -> Option<String> {
+    let tcx = types.tcx;
+    let [owner, data, rest @ ..] = sig.inputs() else {
+        return None;
+    };
+    let ty::Ref(_, holder, hir::Mutability::Not) = *owner.kind() else {
+        return None;
+    };
+    let ty::Adt(holder, params) = *holder.kind() else {
+        return None;
+    };
+    let ty::Adt(record, regions) = *sig.output().kind() else {
+        return None;
+    };
+    let text = crate::types::shared_str(*data);
+    if !key.is_original()
+        || sig.safety().is_unsafe()
+        || track_caller(tcx, key.id)
+        || !holder.did().is_local()
+        || !holder.is_struct()
+        || holder.repr().packed()
+        || !params.is_empty()
+        || !record.did().is_local()
+        || !record.is_struct()
+        || record.has_dtor(tcx)
+        || record.repr().packed()
+        || record.non_enum_variant().fields.len() != 2
+        || regions.len() != 2
+        || regions.iter().any(|a| a.as_region().is_none())
+        || ty::GenericArgs::identity_for_item(tcx, key.id)
+            .iter()
+            .any(|a| a.as_region().is_none())
+        || !(text
+            || matches!(*data.kind(), ty::Ref(_, el, hir::Mutability::Not)
+            if matches!(*el.kind(), ty::Slice(item) if item == tcx.types.u8)))
+        || !(rest.is_empty() || rest == [tcx.types.usize])
+    {
+        return None;
+    }
+    let check = tcx.typeck_body(body.id());
+    let ExprKind::Struct(_, [saved, state], hir::StructTailExpr::None) = value(body.value).kind
+    else {
+        return None;
+    };
+    let call = state.expr;
+    let ExprKind::MethodCall(_, receiver, arguments, _) = call.kind else {
+        return None;
+    };
+    let ExprKind::Field(base, _) = receiver.kind else {
+        return None;
+    };
+    let direct = |expr: &'tcx Expr<'tcx>, index: usize| {
+        matches!(body.params[index].pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None)
+            if loan_path_local(check, expr) == Some(id))
+            && builtin_reborrow(check.expr_adjustments(expr))
+            && tcx.erase_and_anonymize_regions(check.expr_ty(expr))
+                == tcx.erase_and_anonymize_regions(sig.inputs()[index])
+    };
+    if arguments.len() + 1 != sig.inputs().len()
+        || !direct(saved.expr, 1)
+        || !direct(base, 0)
+        || !arguments
+            .iter()
+            .enumerate()
+            .all(|(i, arg)| direct(arg, i + 1))
+        || !builtin_reborrow(check.expr_adjustments(receiver))
+        || !check.expr_adjustments(call).is_empty()
+    {
+        return None;
+    }
+    let engine = check.expr_ty(receiver);
+    let state_ty = check.expr_ty(call);
+    let ty::Adt(cursor, args) = *state_ty.kind() else {
+        return None;
+    };
+    let method = check.type_dependent_def_id(call.hir_id)?;
+    let env = ty::TypingEnv::post_analysis(tcx, key.id);
+    let site = check.node_args(call.hir_id);
+    let erase = |v: Ty<'tcx>| tcx.erase_and_anonymize_regions(v);
+    let ty::Adt(provider, provider_args) = *engine.kind() else {
+        return None;
+    };
+    if provider.did().is_local()
+        || !provider_args.is_empty()
+        || holder
+            .non_enum_variant()
+            .fields
+            .iter()
+            .filter(|f| f.ty(tcx, params).skip_normalization() == engine)
+            .count()
+            != 1
+        || engine.has_non_region_param()
+        || cursor.did().is_local()
+        || args.len() != 2
+        || args.iter().any(|a| a.as_region().is_none())
+        || !state_ty.needs_drop(tcx, env)
+        || method.krate != provider.did().krate
+        || cursor.did().krate != method.krate
+        || tcx.trait_of_assoc(method).is_some()
+        || track_caller(tcx, method)
+        || !site.types().map(erase).eq([erase(*data)])
+        || site.consts().next().is_some()
+    {
+        return None;
+    }
+    let resolved = tcx.instantiate_bound_regions_with_erased(
+        tcx.try_normalize_erasing_regions(env, tcx.fn_sig(method).instantiate(tcx, site))
+            .ok()?,
+    );
+    if resolved.safety().is_unsafe()
+        || !matches!(*resolved.inputs().first()?.kind(), ty::Ref(_, t, hir::Mutability::Not) if erase(t) == erase(engine))
+        || !resolved.inputs().iter().copied().skip(1).map(erase).eq(sig
+            .inputs()
+            .iter()
+            .copied()
+            .skip(1)
+            .map(erase))
+        || erase(resolved.output()) != erase(state_ty)
+    {
+        return None;
+    }
+    let iterator = tcx.lang_items().get(crate::LangItem::Iterator)?;
+    if !tcx.all_impls(iterator).any(|imp| {
+        !imp.is_local()
+            && erase(tcx.type_of(imp).instantiate_identity().skip_normalization())
+                == erase(state_ty)
+    }) {
+        return None;
+    }
+    let next = tcx.lang_items().get(crate::LangItem::IteratorNext)?;
+    let instance =
+        ty::Instance::try_resolve(tcx, env, next, tcx.mk_args(&[state_ty.into()])).ok()??;
+    if !matches!(instance.def, ty::InstanceKind::Item(id) if !id.is_local()) {
+        return None;
+    }
+    let mode = if text { "Text" } else { "Bytes" };
+    let view = if text { "str" } else { "[u8]" };
+    let field = if text { "view str" } else { "[u8]" };
+    let witness = bounded_name(format!("BaStart_{mode}_{}", types.external_name(method)));
+    let pair = format!("BaCursorPair_{mode}");
+    let mut declarations = types.witness_declarations.borrow_mut();
+    declarations.insert(
+        pair.clone(),
+        format!("pub struct {pair}<Q, I> {{\n    engine: [Q],\n    data: {field},\n    it: I\n}}"),
+    );
+    function.params = vec![
+        ("this".into(), "[BaEngine; 1]".into()),
+        ("data".into(), view.into()),
+    ];
+    let (limit, pass) = if rest.is_empty() {
+        ("", "")
+    } else {
+        function.params.push(("limit".into(), "u64".into()));
+        (", limit: u64", ", limit")
+    };
+    declarations.insert(
+        witness.clone(),
+        format!(
+            "pub trait {witness}<I> {{\n    fn start(this: Self, data: {view}{limit}) -> I\n}}"
+        ),
+    );
+    function.generics = vec![format!("BaEngine: {witness}<BaIter>"), "BaIter".into()];
+    function.erased_borrows = true;
+    function.output = format!("{pair}<BaEngine, BaIter>");
+    Some(format!(
+        "{{\n    {} {{ engine: this[..], data: data, it: {witness}.start(this[0], data{pass}) }}\n}}",
+        function.output
+    ))
+}

@@ -128,3 +128,72 @@ pub fn inspect_retained(direct: bool, x: [u8], start: u64) -> u64 {
         }
     }
 }
+
+fn trace_in_place<Q: BaQuery_Ext_regex_automata__meta__Regex__search_captures_Ext_regex_automata__Input>(original: [u8], receiver: Q, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__util__captures__Captures) needs { Trace } {
+    observe(original, input)
+    BaQuery_Ext_regex_automata__meta__Regex__search_captures_Ext_regex_automata__Input.invoke(receiver, input, mut output)
+}
+
+@export("inspect_locations")
+pub fn inspect_locations(mode: u8, x: [u8], start: u64) -> u64 {
+    let table = exact_table()
+    let dst = new_locations(table)
+    provide { Trace } {
+        let result = match mode {
+            0 => regex__bytes__Regex_captures_read_at<Dfa>(table, mut dst, x, start),
+            1 => regex__bytes__Regex_read_captures_at<Dfa>(table, mut dst, x, start),
+            _ => regex__bytes__Regex_captures_read<Dfa>(table, mut dst, x)
+        }
+        match result {
+            .Some(m) => {
+                assert Trace.same(x, m.haystack, 0, x.len()) == 1
+                assert Trace.same(x, regex__bytes__Match__h__as_bytes(m), m.start, m.end) == 1
+                1 + m.start * 1024 + m.end
+            },
+            .None => 0
+        }
+    }
+}
+
+@export("inspect_text")
+pub fn inspect_text(direct: bool, x: [u8], start: u64) -> u64 {
+    let text = match (try std.text.from_utf8_slice(x)) { .Ok(s) => s, _ => return 9 }
+    let original: [u8] = text
+    let table = exact_table()
+    let dst = CaptureLocations_2 { field0: new_locations(table).field0 }
+    provide { Trace } {
+        let hit = if direct {
+            regex__string__Regex_find<Dfa>(table, text)
+        } else {
+            regex__string__Regex_find_at<Dfa>(table, text, start)
+        }
+        let group = if direct {
+            regex__string__Regex_captures<Dfa>(table, text)
+        } else {
+            regex__string__Regex_captures_at<Dfa>(table, text, start)
+        }
+        let read = if direct {
+            regex__string__Regex_captures_read<Dfa>(table, mut dst, text)
+        } else {
+            regex__string__Regex_captures_read_at<Dfa>(table, mut dst, text, start)
+        }
+        match hit {
+            .Some(m) => {
+                assert Trace.same(original, m.haystack, 0, x.len()) == 1
+                match group {
+                    .Some(c) => { assert Trace.same(original, c.haystack, 0, x.len()) == 1 },
+                    .None => { assert false }
+                }
+                match read {
+                    .Some(v) => { assert Trace.same(original, v.haystack, 0, x.len()) == 1 },
+                    .None => { assert false }
+                }
+                1 + m.start * 1024 + m.end
+            },
+            .None => {
+                assert group.is_none() && read.is_none()
+                0
+            }
+        }
+    }
+}

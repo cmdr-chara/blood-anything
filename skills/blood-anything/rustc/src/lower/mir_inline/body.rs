@@ -29,7 +29,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn declare_element_projection(&self) {
         self.program.types.witness_declarations.borrow_mut().insert(
             "BaElementProjection".into(),
-            "pub struct BaElementProjection<T, P> { data: [T], tag: Option<P> }".into(),
+            "pub struct BaElementProjection<T, P> { data: [T], tag: Option<()> }".into(),
         );
     }
 

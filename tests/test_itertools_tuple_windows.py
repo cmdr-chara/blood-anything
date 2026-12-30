@@ -134,9 +134,10 @@ struct Four {}
 struct Storage { cells: Vec<Option<u8>>, calls: u64 }
 
 impl BaOptionSliceMut<u8> for Storage {
-    fn as_mut(mut arg0: Self) -> [Option<u8>] {
+    fn take_at(mut arg0: Self, at: u64) -> Option<Option<u8>> {
         arg0.calls += 1
-        arg0.cells[1..]
+        if at >= arg0.cells.len() - 1 { return .None }
+        .Some(std.mem.replace(mut arg0.cells[at + 1], Option<u8>.None))
     }
 }
 
@@ -386,7 +387,10 @@ impl BaOptionSlice<u8> for [Option<u8>; 3] {{
     fn as_ref(arg0: Self) -> [Option<u8>] {{ arg0[..] }}
 }}
 impl BaOptionSliceMut<u8> for [Option<u8>; 3] {{
-    fn as_mut(mut arg0: Self) -> [Option<u8>] {{ arg0[..] }}
+    fn take_at(mut arg0: Self, at: u64) -> Option<Option<u8>> {{
+        if at >= arg0.len() {{ return .None }}
+        .Some(std.mem.replace(mut arg0[at], Option<u8>.None))
+    }}
 }}
 test "generic and specialized" {{
     let data: [Option<u8>; 3] = [.Some(7), .None, .Some(9)]

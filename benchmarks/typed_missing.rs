@@ -1931,6 +1931,9 @@ pub fn imageproc() {
     println!("    fn put_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
     println!("}}");
     println!("impl BaTrait_image_GenericImageView<u8> for TinyCanvas {{");
+    println!("    fn pixels(p: Self) -> Ext_image__Pixels<TinyCanvas> {{");
+    println!("        Ext_image__Pixels<TinyCanvas> {{ image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }}");
+    println!("    }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
@@ -2551,6 +2554,9 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
+            println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
+        }
         let limit = max.split_once('u').unwrap().0.parse::<u128>().unwrap() + 1;
         println!("    fn baNumCastFromF64(arg0: f64) -> Option<{ty}> {{ if arg0 > -1.0f64 && arg0 < {limit}.0f64 {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
         println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
@@ -2563,6 +2569,9 @@ pub fn image() {
     }
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
+            println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
+        }
         if ty == "f64" {
             println!("    fn baNumCastFromF64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
         } else {
@@ -2589,6 +2598,7 @@ pub fn image() {
         println!("    fn channels(p: Self) -> [{subpixel}] {{ p.field0[..] }}");
         println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
+        println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move {subpixel}, move {subpixel}) -> {subpixel}) -> Self {{ let out: Self = p.clone(); color__{name}_T__apply2<{subpixel}>(mut out, b, {{ (x: {subpixel}, y: {subpixel}) -> {subpixel} => f(x, y) }}); out }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
         println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({subpixel}) -> {subpixel}, g: (move {subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, {{ (x: {subpixel}) -> {subpixel} => g(move x) }}) }}");
         crate::typed_traits::print_pixel_methods(pixel, subpixel);
@@ -2815,6 +2825,7 @@ pub fn image() {
     println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.field0[0] = f(p.field0[0], b.field0[0]); out.field0[1] = f(p.field0[1], b.field0[1]); out }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     crate::typed_traits::print_pixel_methods("DefaultAlphaNoPixel", "u8");
@@ -2830,6 +2841,7 @@ pub fn image() {
     println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.field0[0] = f(p.field0[0], b.field0[0]); out.field0[1] = f(p.field0[1], b.field0[1]); out }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(move p.field0[1]) }}");
     crate::typed_traits::print_pixel_methods("DefaultAlphaYesPixel", "u8");
@@ -4060,6 +4072,7 @@ fn json_slice_parse_str(mut reader: MissingSliceRead, mut scratch: Vec<u8>) -> s
     }
 }
 impl BaTrait_read_Read for MissingSliceRead {
+    fn should_early_return_if_failed() -> bool { false }
     fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
@@ -4088,6 +4101,7 @@ impl BaTrait_read_Read for MissingSliceRead {
     }
 }
 impl BaTrait_read_Read for MissingStrRead {
+    fn should_early_return_if_failed() -> bool { false }
     fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.delegate.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {
@@ -4806,6 +4820,8 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
 pub struct WideProbe { }
 impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
     fn expecting(arg0: Self) -> str { "a wide integer" }
+    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<(u64, u64), Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a wide integer")) }
+    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<(u64, u64), Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a wide integer")) }
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
@@ -4943,9 +4959,9 @@ impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
 
     println!("test \"missing json reader constructors and fix position\" {{");
     println!("    let sf = de__Deserializer_read__SliceRead__a___from_slice([97, 10, 98])");
-    println!("    assert sf.read.index == 0u64 && sf.read.slice.len() == 3u64 && sf.read.slice[1] == 10u8 && sf.remaining_depth == 128u8");
+    println!("    assert sf.read.index == 0u64 && sf.read.baLen_slice == 3u64 && sf.read.baFull_slice[1] == 10u8 && sf.remaining_depth == 128u8");
     println!("    let st = de__Deserializer_read__StrRead__a___from_str(\"a\\nb\")");
-    println!("    assert st.read.delegate.index == 0u64 && st.read.delegate.slice.len() == 3u64 && st.remaining_depth == 128u8");
+    println!("    assert st.read.delegate.index == 0u64 && st.read.delegate.baLen_slice == 3u64 && st.remaining_depth == 128u8");
     let fix_text = "18446744073709551616";
     let expr = json_str_expr(fix_text.as_bytes(), 0);
     println!("    let fd = de__Deserializer_R__new<MissingStrRead>({expr})");

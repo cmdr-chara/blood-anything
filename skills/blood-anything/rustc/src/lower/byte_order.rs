@@ -1,6 +1,6 @@
 //! Local byteorder-lite cursors over fixed byte arrays. The borrowed slice
 //! advances independently of its backing array, including on short I/O.
-use super::{Code, E, Expr, Lower, MutableRangeAlias, block, intravisit, verified_definition};
+use super::{Code, E, Expr, Lower, MutableRangeAlias, Operation, block, intravisit, verified_definition};
 use rustc_middle::ty;
 
 #[derive(Clone, Copy)]
@@ -61,6 +61,144 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             _ => None,
         }
+    }
+
+
+    fn byteorder_write_width(&self, call: &Expr<'tcx>) -> Option<Width> {
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(call.hir_id)?;
+        let owner = tcx.trait_of_assoc(method)?;
+        if method.is_local()
+            || tcx.crate_name(method.krate).as_str() != "byteorder_lite"
+            || tcx.item_name(owner).as_str() != "WriteBytesExt"
+            || !verified_definition(
+                tcx,
+                method,
+                "BA_VERIFIED_BYTEORDER_LITE",
+                "md5=fe0941ae95926f567f7cbb38d910d341",
+                "sha256=09963cd6169270907475bb0fe8615718a1287aa3a8c0b653a77ba5b4acae0281",
+            )
+        {
+            return None;
+        }
+        let args = self.check.node_args(call.hir_id);
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+        if instance.def_id() != method {
+            return None;
+        }
+        match tcx.item_name(method).as_str() {
+            "write_u8" => Some(Width::Byte),
+            "write_u16" => {
+                let order = args.type_at(1).ty_adt_def()?.did();
+                if order.krate != method.krate {
+                    return None;
+                }
+                match tcx.item_name(order).as_str() {
+                    "LittleEndian" => Some(Width::Little),
+                    "BigEndian" => Some(Width::Big),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    // The verified byteorder-lite writer defaults serialize into a complete
+    // fixed buffer and then make exactly one write_all call. Only apply this
+    // to a mutable object witness represented by the enclosing function; a
+    // concrete writer can have different ownership/view requirements and is
+    // left to ordinary dispatch.
+    pub(super) fn byte_order_object_write(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let Some(width) = self.byteorder_write_width(e) else {
+            return Ok(None);
+        };
+        let [value_arg] = args else {
+            return Ok(None);
+        };
+        if !matches!(receiver.kind, E::Path(_))
+            || !crate::program::object_reborrow(self.check.expr_adjustments(receiver))
+        {
+            return Ok(None);
+        }
+        let ty::Ref(_, object, crate::hir::Mutability::Mut) =
+            *self.check.expr_ty_adjusted(receiver).kind()
+        else {
+            return Ok(None);
+        };
+        let Some(principal) = crate::types::dynamic(object) else {
+            return Ok(None);
+        };
+        if !self.program.functions[&self.key]
+            .object_names
+            .contains_key(&principal)
+        {
+            return Err("byte order writer witness".into());
+        }
+        let writer = self.expr(receiver)?;
+        let n = e.hir_id.local_id.as_u32();
+        let input = self.unique_local(format!("baByteOrderValue{n}"));
+        let bytes = self.unique_local(format!("baByteOrderBytes{n}"));
+        let input_ty = self.ty(self.check.expr_ty(value_arg))?;
+        let value = self.expr(value_arg)?;
+        let mut lines = vec![format!("let {input}: {input_ty} = {value}")];
+        let list = match width {
+            Width::Byte => format!("[{input}]"),
+            Width::Little => format!(
+                "[({input} & 255u16).to_u8(), ({input} >> 8u16).to_u8()]"
+            ),
+            Width::Big => format!(
+                "[({input} >> 8u16).to_u8(), ({input} & 255u16).to_u8()]"
+            ),
+        };
+        lines.push(format!("let {bytes}: [u8] = {list}"));
+        for (method_name, declaration, result) in [
+            (
+                "write",
+                "fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError>",
+                "std.Result<u64, BaIoError>",
+            ),
+            (
+                "write_all",
+                "fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError>",
+                "std.Result<(), BaIoError>",
+            ),
+        ] {
+            if let Some(dependency) = self
+                .tcx
+                .associated_items(principal)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == method_name)
+                && !self.operations.iter().any(|operation| operation.method == dependency.def_id)
+            {
+                self.operations.push(Operation {
+                    owner: principal,
+                    method: dependency.def_id,
+                    name: method_name.into(),
+                    declaration: declaration.into(),
+                    result: result.into(),
+                    arg_count: 2,
+                    fallible: true,
+                    error_value: false,
+                    constant: false,
+                    projection: None,
+                    method_types: Vec::new(),
+                    nested_witness: None,
+                    witness: None,
+                    byte_buffer_args: Vec::new(),
+                });
+            }
+        }
+        lines.push(format!(
+            "BaTrait_std_io_Write.write_all(mut {writer}, {bytes})"
+        ));
+        self.std_results.insert(e.hir_id);
+        Ok(Some(block(&lines)))
     }
 
     pub(super) fn bind_byte_order_slice(

@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.fold_witness import streamed
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -150,6 +152,7 @@ BLOOD_TEST = r"""
 pub struct W { pub index: u64, pub end: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for W {
+
     fn next(mut arg0: Self) -> Option<u64> {
         if arg0.index >= arg0.end { Option<u64>.None } else {
             let at = arg0.index
@@ -209,6 +212,8 @@ REAL_WITNESS = r"""
 pub struct RW { pub index: u64, pub end: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for RW {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
     fn item_clone(arg0: u64) -> u64 { arg0 }
     fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering { Ext_std__cmp__Ordering.Equal }
@@ -341,7 +346,7 @@ class MoveCaptureFnMutFold(unittest.TestCase):
         self.assertIsNone(items["M::<I, F>::fold_it"]["todo"])
         self.assertEqual(items["copied_callback"]["todo"], "owned iterator callback capture")
         test = out / "witness.blood"
-        test.write_text("namespace baport\n" + BLOOD_TEST)
+        test.write_text("namespace baport\n" + BLOOD_TEST + streamed("W", "u64"))
         native, check = run_native_and_check(out, test)
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native.stdout)
@@ -432,7 +437,7 @@ test "tuple fold {start} {end}" {{
 }}
 """)
         test = port / "msc_test.blood"
-        test.write_text("namespace baport\n" + REAL_WITNESS + "".join(cases))
+        test.write_text("namespace baport\n" + REAL_WITNESS + streamed("RW", "u64") + "".join(cases))
         native, check = run_native_and_check(port, test)
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn("picked=63 executed=63 passed=63 failed=0 skipped=0 refused=0", native.stdout)

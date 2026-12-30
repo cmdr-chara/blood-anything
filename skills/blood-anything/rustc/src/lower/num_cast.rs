@@ -171,7 +171,38 @@ fn to_f64_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
         && verified_cast_source(tcx, method)
 }
 
+fn to_f32_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    !method.is_local()
+        && tcx.crate_name(method.krate).as_str() == "num_traits"
+        && tcx.def_path_str(method) == "num_traits::ToPrimitive::to_f32"
+        && verified_cast_source(tcx, method)
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // to_f32 and to_f64 on a concrete number are a plain widening or rounding
+    // cast that always succeeds.
+    pub(super) fn concrete_to_float(&mut self, method: DefId, value: &'tcx Expr<'tcx>) -> Option<Code> {
+        let tcx = self.tcx;
+        let to = if to_f64_method(tcx, method) {
+            tcx.types.f64
+        } else if to_f32_method(tcx, method) {
+            tcx.types.f32
+        } else {
+            return None;
+        };
+        let from = self.check.expr_ty(value).peel_refs();
+        if !from.is_floating_point() || !numeric(tcx, from) {
+            return None;
+        }
+        let local = self.unique_local(format!("baToFloat{}", value.hir_id.local_id.as_u32()));
+        Some(self.expr(value).map(|arg| {
+            block(&[
+                format!("let {local}: {} = {arg}", number_name(from)),
+                convert(tcx, from, to, &local),
+            ])
+        }))
+    }
+
     pub(super) fn nested_to_f64(&mut self, method: DefId, value: &'tcx Expr<'tcx>) -> Option<Code> {
         let channel = self.check.expr_ty(value);
         if !self.program.functions[&self.key]
@@ -294,7 +325,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             nested_witness: None,
             witness: None,
             byte_buffer_args: Vec::new(),

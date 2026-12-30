@@ -121,6 +121,84 @@ const UNIX_PATH_EXTENSION: &str = "fn baUnixPathExtension(bytes: [u8]) -> Option
     .None
 }";
 
+// The last component, unless it is the root or "..". A "." is only a
+// component at the start of a relative path, and is not a name either.
+const UNIX_PATH_FILE_NAME: &str = "fn baUnixPathFileName(bytes: [u8]) -> Option<Vec<u8>> {
+    let end = bytes.len()
+    while end > 0 {
+        let start = end
+        while start > 0 && bytes[start - 1] != 47u8 { start -= 1 }
+        let size = end - start
+        if size > 0 && !(size == 1 && bytes[start] == 46u8) {
+            if size == 2 && bytes[start] == 46u8 && bytes[start + 1] == 46u8 { return .None }
+            return .Some(bytes[start..end].to_vec())
+        }
+        if start == 0 { break }
+        end = start - 1
+    }
+    .None
+}";
+
+// Rust's Path::iter: repeated separators and inner "." parts vanish, a
+// leading "." and the root stay.
+const UNIX_PATH_PARTS: &str = "fn baUnixPathParts(bytes: [u8]) -> Vec<Vec<u8>> {
+    let parts: Vec<Vec<u8>> = []
+    let rooted = bytes.len() > 0 && bytes[0] == 47u8
+    if rooted { parts.push(bytes[0..1].to_vec()) }
+    let start = 0u64
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != 47u8 { end += 1 }
+        let dot = end - start == 1 && bytes[start] == 46u8
+        if end > start && (!dot || (start == 0 && !rooted)) { parts.push(bytes[start..end].to_vec()) }
+        start = end + 1
+    }
+    parts
+}";
+
+const UNIX_PATH_RANK: &str = "fn baUnixPathRank(part: [u8]) -> i32 {
+    if part.len() == 1 && part[0] == 47u8 { return 0 }
+    if part.len() == 1 && part[0] == 46u8 { return 1 }
+    if part.len() == 2 && part[0] == 46u8 && part[1] == 46u8 { return 2 }
+    3
+}";
+
+// The bounds of the component at or after a byte offset, empty at the end.
+const UNIX_PATH_NEXT: &str = "fn baUnixPathNext(bytes: [u8], from_at: u64) -> (u64, u64) {
+    if from_at == 0 && bytes.len() > 0 && bytes[0] == 47u8 { return (0, 1) }
+    let start = from_at
+    while start < bytes.len() {
+        let end = start
+        while end < bytes.len() && bytes[end] != 47u8 { end += 1 }
+        if end > start && (start == 0 || end - start != 1 || bytes[start] != 46u8) { return (start, end) }
+        start = end + 1
+    }
+    (bytes.len(), bytes.len())
+}";
+
+// Path orders by component kind, then by the bytes of a normal component.
+const UNIX_PATH_CMP: &str = "fn baUnixPathCmp(left: [u8], right: [u8]) -> i32 {
+    let a: (u64, u64) = baUnixPathNext(left, 0)
+    let b: (u64, u64) = baUnixPathNext(right, 0)
+    while a.0 < a.1 && b.0 < b.1 {
+        let x = baUnixPathRank(left[a.0..a.1])
+        let y = baUnixPathRank(right[b.0..b.1])
+        if x != y { return if x < y { -1 } else { 1 } }
+        let i: u64 = a.0
+        let j: u64 = b.0
+        while i < a.1 && j < b.1 {
+            if left[i] != right[j] { return if left[i] < right[j] { -1 } else { 1 } }
+            i += 1
+            j += 1
+        }
+        if i < a.1 { return 1 }
+        if j < b.1 { return -1 }
+        a = baUnixPathNext(left, a.1)
+        b = baUnixPathNext(right, b.1)
+    }
+    if a.0 < a.1 { 1 } else if b.0 < b.1 { -1 } else { 0 }
+}";
+
 const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> Vec<u8> {
     if suffix.len() > 0 && suffix[0] == 47u8 {
         return suffix.to_vec()
@@ -540,6 +618,28 @@ const PARSE_WIDE: &str = "fn baParseWide(s: str, signed: bool) -> Option<(u64, u
     .Some((low, high))
 }";
 
+// The error core's integer parsers store for a text they rejected: 0 Empty,
+// 1 InvalidDigit, 2 PosOverflow, 3 NegOverflow. The first bad character
+// decides, and there an invalid digit wins over the overflow.
+const PARSE_INT_KIND: &str =
+    "fn baParseIntKind(s: str, radix: u64, signed: bool, max: u64) -> u64 {
+    let bytes: [u8] = s
+    if bytes.len() == 0 { return 0 }
+    let negative = signed && bytes[0] == 45
+    let at: u64 = if negative || bytes[0] == 43 { 1 } else { 0 }
+    let limit: u64 = if negative { max + 1 } else { max }
+    let value: u64 = 0
+    while at < bytes.len() {
+        let digit: i64 = baRadixDigit(bytes[at])
+        if digit < 0 || digit.to_u64() >= radix { return 1 }
+        let d: u64 = digit.to_u64()
+        if d > limit || value > (limit - d) / radix { return if negative { 3 } else { 2 } }
+        value = value * radix + d
+        at += 1
+    }
+    1
+}";
+
 const PARSE_RADIX_SIGNED: &str =
     "fn baParseRadixSigned(s: str, radix: i64, max: i64) -> Option<i64> {
     let bytes: [u8] = s
@@ -605,6 +705,119 @@ const RADIX_DIGIT: &str = "fn baRadixDigit(b: u8) -> i64 {
         return (b - 55).to_i64()
     }
     -1
+}";
+
+const BIGINT_REM: &str = "fn baBigRem(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    assert b != std.bigint.BigInt.zero()
+    match (try std.bigint.BigInt.rem(a, b)) { .Ok(v) => v, .Err(_) => { assert false } }
+}";
+
+const BIGINT_DIV: &str = "fn baBigDiv(a: std.bigint.BigInt, b: std.bigint.BigInt) -> std.bigint.BigInt {
+    assert b != std.bigint.BigInt.zero()
+    match (try std.bigint.BigInt.div(a, b)) { .Ok(v) => v, .Err(_) => { assert false } }
+}";
+
+// Exponentiation by squaring is exact for nonnegative mathematical integers.
+// num-bigint chooses Montgomery or plain multiplication as an implementation
+// strategy; both compute the same value and have no distinct observable effect.
+const BIGINT_MODPOW: &str = "fn baBigModpow(move base: std.bigint.BigInt, move exponent: std.bigint.BigInt, move modulus: std.bigint.BigInt) -> std.bigint.BigInt {
+    assert modulus != std.bigint.BigInt.zero()
+    let two: std.bigint.BigInt = std.bigint.BigInt.from_u64(2u64)
+    let result: std.bigint.BigInt = baBigRem(std.bigint.BigInt.one(), modulus.clone())
+    let factor: std.bigint.BigInt = baBigRem(base, modulus)
+    let exp: std.bigint.BigInt = exponent
+    while exp > std.bigint.BigInt.zero() {
+        if baBigRem(exp.clone(), two.clone()) == std.bigint.BigInt.one() {
+            result = baBigRem(std.bigint.BigInt.mul(result, factor.clone()), modulus.clone())
+        }
+        exp = baBigDiv(exp, two.clone())
+        factor = baBigRem(std.bigint.BigInt.mul(factor, factor.clone()), modulus.clone())
+    }
+    result
+}";
+
+const BIGINT_TRAILING_ZEROS: &str = "fn baBigTrailingZeros(move value: std.bigint.BigInt) -> Option<u64> {
+    if value == std.bigint.BigInt.zero() {
+        Option<u64>.None
+    } else {
+        let current: std.bigint.BigInt = value
+        let zeros: u64 = 0u64
+        let two: std.bigint.BigInt = std.bigint.BigInt.from_u64(2u64)
+        while baBigRem(current.clone(), two.clone()) == std.bigint.BigInt.zero() {
+            current = baBigDiv(current, two.clone())
+            zeros += 1u64
+        }
+        Option<u64>.Some(zeros)
+    }
+}";
+
+// num-bigint's little-endian byte conversion is the mathematical base-256
+// expansion. Zero is explicitly one zero byte in to_bytes_le, while an empty
+// input is zero in from_bytes_le.
+const BIGINT_FROM_BYTES_LE: &str = "fn baBigFromBytesLe(bytes: [u8]) -> std.bigint.BigInt {
+    let out: std.bigint.BigInt = std.bigint.BigInt.zero()
+    let at: u64 = bytes.len()
+    while at > 0 {
+        at -= 1u64
+        out = std.bigint.BigInt.add(std.bigint.BigInt.shl(out, 8u64), std.bigint.BigInt.from_u64(bytes[at].to_u64()))
+    }
+    out
+}";
+
+const BIGINT_TO_BYTES_LE: &str = "fn baBigToBytesLe(move value: std.bigint.BigInt) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if value == std.bigint.BigInt.zero() {
+        out.push(0u8)
+    } else {
+        let current: std.bigint.BigInt = value
+        let unit: std.bigint.BigInt = std.bigint.BigInt.from_u64(256u64)
+        while current > std.bigint.BigInt.zero() {
+            let digit: std.bigint.BigInt = baBigRem(current.clone(), unit.clone())
+            let small: u64 = match (try std.bigint.BigInt.to_u64_checked(digit)) { .Ok(v) => v, .Err(_) => { assert false } }
+            out.push(small.to_u8())
+            current = std.bigint.BigInt.shr(current, 8u64)
+        }
+    }
+    out
+}";
+
+const BIGINT_SET_BIT: &str = "fn baBigSetBit(move value: std.bigint.BigInt, bit: u64, set: bool) -> std.bigint.BigInt {
+    let mask: std.bigint.BigInt = std.bigint.BigInt.shl(std.bigint.BigInt.one(), bit)
+    if set {
+        std.bigint.BigInt.bit_or(value, mask)
+    } else {
+        std.bigint.BigInt.bit_and(value, std.bigint.BigInt.bit_not(mask))
+    }
+}";
+
+// Unlike primitive integer parsing, num-bigint ignores underscores after the
+// first digit, including repeated and trailing underscores. A leading plus is
+// accepted, but a negative sign is an invalid digit for BigUint.
+const BIGINT_PARSE_RADIX: &str = "fn baBigParseRadix(bytes: [u8], radix: u64) -> Option<std.bigint.BigInt> {
+    assert radix >= 2 && radix <= 36
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 {
+        if bytes.len() == 1 || bytes[1] != 43 { at = 1 }
+    }
+    if at == bytes.len() { return Option<std.bigint.BigInt>.None }
+    if bytes[at] == 95 { return Option<std.bigint.BigInt>.None }
+    let out: std.bigint.BigInt = std.bigint.BigInt.zero()
+    let radix_big: std.bigint.BigInt = std.bigint.BigInt.from_u64(radix)
+    while at < bytes.len() {
+        let b: u8 = bytes[at]
+        if b != 95 {
+            let digit: i64 = if b >= 48 && b <= 57 { (b - 48).to_i64() } else if b >= 97 && b <= 122 { (b - 87).to_i64() } else if b >= 65 && b <= 90 { (b - 55).to_i64() } else { -1 }
+            if digit < 0 || digit >= radix.to_i64() { return Option<std.bigint.BigInt>.None }
+            out = std.bigint.BigInt.add(std.bigint.BigInt.mul(out, radix_big.clone()), std.bigint.BigInt.from_u64(digit.to_u64()))
+        }
+        at += 1u64
+    }
+    Option<std.bigint.BigInt>.Some(out)
+}";
+
+const BIGINT_PARSE_BYTES_RADIX: &str = "fn baBigParseBytesRadix(bytes: [u8], radix: u64) -> Option<std.bigint.BigInt> {
+    match (try std.text.from_utf8_slice(bytes)) { .Ok(text) => { let checked: [u8] = text
+        baBigParseRadix(checked, radix) }, .Err(_) => Option<std.bigint.BigInt>.None }
 }";
 
 const CHAR_WIDTH: &str = "fn baCharWidth(c: u32) -> u64 {
@@ -1294,7 +1507,13 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 
 pub fn sources(name: &str) -> Vec<String> {
     match name {
+        "baUnixPathParts" => return vec![UNIX_PATH_PARTS.to_string()],
+        "baAnyErrorDebug" => return vec![crate::lower::ANY_ERROR_DEBUG.to_string()],
+        "baUnixPathCmp" => {
+            return vec![UNIX_PATH_NEXT.to_string(), UNIX_PATH_RANK.to_string(), UNIX_PATH_CMP.to_string()];
+        }
         "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
+        "baUnixPathFileName" => return vec![UNIX_PATH_FILE_NAME.to_string()],
         "baUnixPathExtension" => return vec![UNIX_PATH_EXTENSION.to_string()],
         "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
         "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
@@ -1353,6 +1572,13 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baCountMatches" => &[COUNT_MATCHES],
         "baCountMatchesChars" => &[CHAR_IN, COUNT_MATCHES_CHARS],
         "baRfindChars" => &[CHAR_IN, RFIND_CHARS],
+        "baBigModpow" => &[BIGINT_REM, BIGINT_DIV, BIGINT_MODPOW],
+        "baBigTrailingZeros" => &[BIGINT_REM, BIGINT_DIV, BIGINT_TRAILING_ZEROS],
+        "baBigFromBytesLe" => &[BIGINT_FROM_BYTES_LE],
+        "baBigToBytesLe" => &[BIGINT_REM, BIGINT_TO_BYTES_LE],
+        "baBigSetBit" => &[BIGINT_SET_BIT],
+        "baBigParseRadix" => &[BIGINT_PARSE_RADIX],
+        "baBigParseBytesRadix" => &[BIGINT_PARSE_RADIX, BIGINT_PARSE_BYTES_RADIX],
         "baCharWidth" => &[CHAR_WIDTH],
         "baCharFromU32" => &[CHAR_FROM_U32],
         "baCaseMapping" => &[CASE_MAPPING],
@@ -1406,6 +1632,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baParseUnsignedResult" => &[PARSE_UNSIGNED_RESULT],
         "baParseWide" => &[PARSE_WIDE],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
+        "baParseIntKind" => &[RADIX_DIGIT, PARSE_INT_KIND],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
         _ => unreachable!("unknown helper {name}"),
     }

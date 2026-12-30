@@ -85,6 +85,7 @@ fn main() {
 SIMPLE_WITNESS = r'''
 pub struct Wheel { next: u64, end: u64, marks: u64 }
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
+
 }
 impl BaTrait_It<u64> for Wheel {
 }
@@ -111,6 +112,8 @@ ITERTOOLS_WITNESS = r'''
 pub struct Wheel { next: u64, end: u64, marks: u64 }
 
 impl BaTrait_std_iter_Iterator<u64> for Wheel {
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 {
         if arg0.next >= arg0.end { 0 } else { arg0.end - arg0.next }
     }

@@ -279,7 +279,6 @@ pub struct Operation<'tcx> {
     // trait-method parameter name. Witness generation uses these only when
     // the instantiation is concrete enough to render inside the impl.
     pub method_types: Vec<(String, Ty<'tcx>)>,
-    pub concrete_witness: bool,
     // Witness trait override for operations whose correct encoding is not
     // the trait's default witness family (notably slice-target AsRef).
     pub witness: Option<Witness>,
@@ -757,7 +756,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(format!("(BaCrossPartialEq.eq({x}, {y}))")))
     }
 
-    pub(super) fn clone_witness(&mut self) -> Option<String> {
+    pub(crate) fn slot_operation(&mut self, method: DefId, input: usize, value: String, result: String) {
+        let name = self.tcx.item_name(method).to_string();
+        self.operations.push(Operation {
+            owner: self.tcx.parent(method),
+            method,
+            declaration: format!("fn {name}(arg0: Self, mut arg{input}: {value}) -> {result}"),
+            name,
+            result,
+            arg_count: 2,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            nested_witness: None,
+            witness: None,
+            byte_buffer_args: Vec::new(),
+        });
+    }
+
+    pub(crate) fn clone_witness(&mut self) -> Option<String> {
         let owner = self.tcx.lang_items().clone_trait()?;
         let method = self.tcx.lang_items().clone_fn()?;
         self.operations.push(Operation {
@@ -772,7 +791,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             nested_witness: None,
             witness: None,
             byte_buffer_args: Vec::new(),
@@ -810,7 +828,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             witness: None,
             byte_buffer_args: Vec::new(),
         });
@@ -934,7 +951,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let ty::Param(implementation) = bound.projection_term.self_ty().kind() else {
                         continue;
                     };
-                    if tcx.parent(bound.def_id()) != owner
+                    if !trait_includes(tcx, owner, tcx.parent(bound.def_id()))
                         || !function.traits.contains(&(owner, implementation.index))
                     {
                         continue;
@@ -948,6 +965,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection_name(tcx, "Self", bound.def_id()),
                     ));
                     break;
+                }
+                if found.is_none()
+                    && let Some((path, index, middle)) = NestedProjection::from_bounds(tcx, self.id, ty)
+                    && path.root(tcx) == owner
+                    && function.traits.contains(&(owner, index))
+                {
+                    if nested.is_some_and(|other| other != (path, index)) {
+                        return false;
+                    }
+                    *nested = Some((path, index));
+                    let from = if function.projection_equalized_params.contains(&param.index) {
+                        projection_name(tcx, projection_owner_name(middle.name, middle.index), path.second())
+                    } else {
+                        type_param_name(param.name, param.index)
+                    };
+                    if !replacements.iter().any(|(old, _)| *old == from) {
+                        replacements.push((from, path.parameter(tcx)));
+                    }
+                    return true;
                 }
                 let Some((from, to)) = found else {
                     return false;
@@ -1282,7 +1318,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: true,
             projection: projection.map(|assoc| (assoc, args)),
             method_types: Vec::new(),
-            concrete_witness: false,
             nested_witness: None,
             witness: None,
             byte_buffer_args: Vec::new(),
@@ -1314,7 +1349,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 constant: false,
                 projection: None,
                 method_types: Vec::new(),
-                concrete_witness: false,
                 witness: None,
                 nested_witness: None,
                 byte_buffer_args: Vec::new(),
@@ -1652,7 +1686,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            concrete_witness: false,
             nested_witness: None,
             witness: None,
             byte_buffer_args: Vec::new(),
@@ -1997,7 +2030,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     constant: false,
                     projection: None,
                     method_types: Vec::new(),
-                    concrete_witness: false,
                     nested_witness: None,
                     witness: None,
                     byte_buffer_args: Vec::new(),
@@ -2112,7 +2144,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         constant: false,
                         projection: None,
                         method_types: Vec::new(),
-                        concrete_witness: false,
                         nested_witness: None,
                         witness: None,
                         byte_buffer_args: Vec::new(),
@@ -2148,7 +2179,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         constant: false,
                         projection: None,
                         method_types: Vec::new(),
-                        concrete_witness: false,
                         nested_witness: None,
                         witness: None,
                         byte_buffer_args: Vec::new(),
@@ -2186,7 +2216,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                         constant: false,
                         projection: None,
                         method_types: Vec::new(),
-                        concrete_witness: false,
                         nested_witness: None,
                         witness: None,
                         byte_buffer_args: Vec::new(),
@@ -2338,7 +2367,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if !matches!(item.kind(), ty::Param(_) | ty::Alias(..)) {
             return None;
         }
-        let witness = tcx.mk_args(&[iterator.into(), item.into(), accumulator.into()]);
+        let witness = if reverse {
+            tcx.mk_args(&[iterator.into(), item.into(), accumulator.into()])
+        } else {
+            tcx.mk_args(&[iterator.into(), item.into()])
+        };
         let (operation, method) = if reverse {
             ("BaIteratorRFold", "rfold")
         } else {
@@ -2347,7 +2380,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.method_witnesses.push((rustc_span::Symbol::intern(operation), witness));
         self.program.types.witness_declarations.borrow_mut().insert(
             operation.into(),
-            format!("pub trait {operation}<A, B> {{\n    fn {method}(move iter: Self, move init: B, f: (move B, move A) -> B) -> B\n}}"),
+            if reverse {
+                format!("pub trait {operation}<A, B> {{\n    fn {method}(move iter: Self, move init: B, f: (move B, move A) -> B) -> B\n}}")
+            } else {
+                super::iter::FOLD_WITNESS.into()
+            },
         );
         Some((|| {
             let owner = self.ty(iterator)?;
@@ -2360,7 +2397,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 self.expr(callback)?
             };
-            let fold = |cursor: &str| format!("{operation}.{method}<{owner}>(move {cursor}, move {init}, {f})");
+            let call = if reverse {
+                format!("{operation}.{method}<{owner}>")
+            } else {
+                format!("baIteratorFold<{}, {owner}, {}>", self.ty(item)?, self.ty(accumulator)?)
+            };
+            let fold = |cursor: &str| format!("{call}(move {cursor}, move {init}, {f})");
             if fused {
                 let inner = self.unique_local(format!("baFuseInner{}", expr.hir_id.local_id.as_u32()));
                 let reduced = fold(&inner);
@@ -2552,7 +2594,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types,
-            concrete_witness: false,
             nested_witness: None,
             witness: None,
             byte_buffer_args: Vec::new(),
@@ -2750,9 +2791,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
-        let witness = self.program.functions[&self.key].mutable_virtual_calls.get(&e.hir_id);
+        let witness = self.program.functions[&self.key]
+            .mutable_virtual_calls
+            .get(&e.hir_id)
+            .filter(|owner| self.tcx.trait_of_assoc(method) == Some(**owner));
         let tr = witness.copied().or_else(|| self.bound_trait(method, receiver_ty)).or_else(|| {
             let tr = self.tcx.trait_of_assoc(method)?;
+            // A concrete crate-local writer still needs trait dispatch for
+            // write_fmt: inheriting the default is not the same as calling a
+            // write_fmt override, and the witness encodes exactly the impl
+            // selected for this type.
+            if crate::program::std_io_trait(self.tcx, tr)
+                && self.tcx.item_name(method).as_str() == "write_fmt"
+                && !receiver_ty.has_non_region_param()
+                && matches!(receiver_ty.peel_refs().kind(), ty::Adt(def, _) if def.did().is_local())
+            {
+                return Some(tr);
+            }
             let parents = self.tcx.generics_of(tr).count();
             let has_receiver = self.tcx
                 .opt_associated_item(method)
@@ -2797,6 +2852,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             if native {
                 return None;
             }
+        }
+        if crate::program::std_io_trait(self.tcx, tr)
+            && self.tcx.item_name(method).as_str() == "write_fmt"
+            && let [template] = args
+            && let Some(rendered) = self.io_fmt_arguments(template).ok()?
+        {
+            self.expr_substitutions.insert(template.hir_id, rendered);
         }
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         Some(self.call_operation(e, tr, method, &all, capture))
@@ -2962,7 +3024,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let output = self.ty(sig.output()).ok()?;
         let mode = if consume_input { "move " } else { "" };
         Some((|| {
-            let call = self.lower_operation(e, tr, method, &[], false, Some(site), Some("baCallback0"))?;
+            let call = self.lower_operation(e, tr, method, &[], false, Some(site), &["baCallback0"])?;
             Ok(format!(
                 "{{ ({mode}baCallback0: {input}) -> {output} => {call} }}"
             ))
@@ -2989,7 +3051,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         capture: bool,
         site_override: Option<ty::GenericArgsRef<'tcx>>,
     ) -> Code {
-        self.lower_operation(e, tr, method, args, capture, site_override, None)
+        if let Some(call) = self.detached_operation(method, args, e)
+        {
+            return Ok(call);
+        }
+        self.lower_operation(e, tr, method, args, capture, site_override, &[])
     }
 
     // Option::map supplies a payload binding instead of a Rust
@@ -3101,7 +3167,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.program.functions[&self.key].traits.contains(&(tr, receiver.index)) {
             return None;
         }
-        Some(self.lower_operation(expr, tr, method, &[], false, Some(site), Some(payload)))
+        Some(self.lower_operation(expr, tr, method, &[], false, Some(site), &[payload]))
     }
 
     // Blood cannot quantify a method over an iterator type. Lift the
@@ -3323,29 +3389,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         let source = self.expr(receiver)?;
         let option = self.ty(self.check.expr_ty(take))?;
         let mut lines = Vec::new();
-        let data = if let Some((owner, element)) = projected {
+        let at = self.unique_local("baSlotIndex".into());
+        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        // A view returned by a witness is read only, so the witness itself
+        // takes the value out of the slot.
+        let (taken, condition) = if let Some((owner, element)) = projected {
             let name = "BaOptionSliceMut";
-            let data = self.unique_local("baSlots".into());
-            lines.push(format!("let {data} = baLoan_{name}<{element}, {owner}>(mut {source})"));
             self.iterator_methods.push(IteratorMethod {
                 kind: IteratorMethodKind::OptionSliceMut,
                 owner,
                 name: name.into(),
                 arguments: vec![element],
             });
-            data
+            let taken = self.unique_local("baTaken".into());
+            let condition = format!("{name}.take_at(mut {source}, {at}) is .Some({taken})");
+            (taken, condition)
         } else {
-            source
+            (format!("std.mem.replace(mut {source}[{at}], {option}.None)"), format!("{at} < {source}.len()"))
         };
-        let at = self.unique_local("baSlotIndex".into());
-        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
-        self.expr_substitutions.insert(take.hir_id,
-            format!("std.mem.replace(mut {data}[{at}], {option}.None)"));
+        self.expr_substitutions.insert(take.hir_id, taken);
         let found = self.expr(yes);
         self.expr_substitutions.remove(&take.hir_id);
         let found = found?;
         let missing = self.expr(no)?;
-        lines.push(format!("if {at} < {data}.len() {found} else {missing}"));
+        lines.push(format!("if {condition} {found} else {missing}"));
         Ok(Some(block(&lines)))
     }
 
@@ -3386,11 +3453,20 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Keep each nested slice as its own checked range. Combining offsets
     // could hide a failed inner bound or overflow during addition.
-    fn direct_slice_place(&self, expr: &'tcx Expr<'tcx>, bounded: bool) -> bool {
+    pub(super) fn direct_slice_place(&self, expr: &'tcx Expr<'tcx>, bounded: bool) -> bool {
         match expr.kind {
             E::Path(hir::QPath::Resolved(_, path)) => matches!(path.res, Res::Local(_)),
+            // A vector in a field of the receiver is the same storage.
+            E::Field(base, _) => {
+                self.check.expr_ty(expr).ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                    && self.direct_slice_place(base, bounded)
+            }
             E::Index(base, range, _) => {
-                matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Array(..) | ty::Slice(_))
+                let owner = self.check.expr_ty(base).peel_refs();
+                (matches!(owner.kind(), ty::Array(..) | ty::Slice(_))
+                    || owner.ty_adt_def()
+                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
                     && (self.range_full(range) || bounded && self.direct_slice_bounds(range))
                     && self.direct_slice_place(base, bounded)
             }
@@ -3463,6 +3539,69 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || matches!(output.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String)))
     }
 
+    // A concrete use of a generic local impl is valid in Blood only when
+    // every instantiated trait predicate has a witness representable here.
+    // Lifetime predicates are erased. A mutable trait-object parameter
+    // already carries the witness of its principal trait and supertraits.
+    fn concrete_open_impl_supported(&self, tr: DefId, implementor: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(imp) = crate::program::covering_impl(tcx, tr, implementor) else {
+            return false;
+        };
+        let formal = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        let (ty::Adt(_, formal_args), ty::Adt(_, actual_args)) = (formal.kind(), implementor.kind())
+        else {
+            return false;
+        };
+        let mut substitutions = HashMap::new();
+        for (formal, actual) in formal_args.iter().zip(actual_args.iter()) {
+            if let (Some(formal), Some(actual)) = (formal.as_type(), actual.as_type())
+                && let ty::Param(param) = formal.kind()
+            {
+                substitutions.insert(param.index, actual);
+            }
+        }
+        for (clause, _) in tcx.explicit_clauses_of(imp).clauses {
+            match clause.kind().skip_binder() {
+                ty::ClauseKind::Trait(pred) => {
+                    if pred.polarity != ty::ClausePolarity::Positive {
+                        return false;
+                    }
+                    let bound = pred.trait_ref.def_id;
+                    if tcx.lang_items().sized_trait() == Some(bound) || tcx.trait_is_auto(bound) {
+                        continue;
+                    }
+                    let ty::Param(param) = pred.trait_ref.self_ty().kind() else {
+                        return false;
+                    };
+                    let Some(actual) = substitutions.get(&param.index).copied() else {
+                        return false;
+                    };
+                    let object_forward = match actual.kind() {
+                        ty::Ref(_, object, hir::Mutability::Mut) => {
+                            crate::types::dynamic(*object).is_some_and(|principal| {
+                                self.program.functions[&self.key].object_names.contains_key(&principal)
+                                    && trait_includes(tcx, principal, bound)
+                            })
+                        }
+                        _ => false,
+                    };
+                    if object_forward {
+                        continue;
+                    }
+                    if self.program.concrete_local_witness(bound, actual).is_none() {
+                        return false;
+                    }
+                }
+                ty::ClauseKind::ConstArgHasType(..)
+                | ty::ClauseKind::RegionOutlives(..)
+                | ty::ClauseKind::TypeOutlives(..) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(super) fn lower_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3471,13 +3610,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         capture: bool,
         site_override: Option<ty::GenericArgsRef<'tcx>>,
-        payload: Option<&str>,
+        payload: &[&str],
     ) -> Code {
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let tcx = self.tcx;
         // A value-returning trait operation cannot express a reborrow.
         // Only a statically resolved binding can preserve its provenance.
-        if self.program.functions.get(&Key::original(method)).is_some_and(|f| f.wrapper_reborrow) {
+        if self.program.functions.get(&Key::original(method)).is_some_and(|f| f.wrapper_reborrow || f.cursor_fields.is_some()) {
             return Err("loan wrapper requires a resolved receiver".into());
         }
         let snapshot_conversion = self.snapshot_slice_conversions.contains(&e.hir_id);
@@ -3661,7 +3800,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let projection_receiver = args
             .first()
             .map(|receiver| self.check.expr_ty(receiver).peel_refs())
-            .or_else(|| payload.is_some().then(|| site.type_at(0).peel_refs()));
+            .or_else(|| (!payload.is_empty()).then(|| site.type_at(0).peel_refs()));
         if method_has_receiver
             && direct_bound.is_none()
             && projected_bound.is_none()
@@ -3693,7 +3832,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             _ => left == right,
                         }
                     };
-                    let direct_projection_bound = payload.is_some()
+                    let direct_projection_bound = !payload.is_empty()
                         && ty::GenericArgs::identity_for_item(tcx, assoc).len() == 1
                         && tcx.explicit_item_bounds(assoc).iter_instantiated_copied(
                             tcx,
@@ -4062,6 +4201,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             args.iter().any(|arg| {
                 matches!(arg.kind, E::Closure(closure) if closure.def_id == local_def_id)
             }) && tcx.closure_captures(local_def_id).iter().all(|capture| {
+                if super::calls::generic_owner_loan(capture) {
+                    return true;
+                }
                 if !capture.place.projections.is_empty()
                     || capture.place.base_ty.has_non_region_param()
                 {
@@ -4107,7 +4249,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err("generic trait operation".into());
         }
-        if sig.inputs().len() != args.len() + usize::from(payload.is_some()) {
+        if sig.inputs().len() != args.len() + payload.len() {
             return Err("unsupported trait operation".into());
         }
         // Keep the unsafe ABI confined to a closed trait with a by-value
@@ -4150,8 +4292,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut params = Vec::new();
         let mut values = Vec::new();
         let mut input_self = false;
-        if let Some(payload) = payload {
-            let input = declaration_sig.inputs()[0];
+        for (index, payload) in payload.iter().copied().enumerate() {
+            let input = declaration_sig.inputs()[index];
             if crate::types::shared_slice(input)
                 || matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Not))
             {
@@ -4160,15 +4302,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     self.program.types.in_trait(tr, |types| types.signature_type(input))?
                 };
-                params.push(format!("arg0: {mapped}"));
+                params.push(format!("arg{index}: {mapped}"));
                 values.push(payload.to_owned());
             } else {
                 let mapped = self.program.types.signature_type(input)?;
-                params.push(format!("move arg0: {mapped}"));
+                params.push(format!("move arg{index}: {mapped}"));
                 let instantiated = tcx.instantiate_bound_regions_with_erased(
                     tcx.fn_sig(method).instantiate(tcx, site).skip_normalization(),
                 );
-                let input_ty = instantiated.inputs()[0];
+                let input_ty = instantiated.inputs()[index];
                 if matches!(input_ty.kind(), ty::Param(_))
                     && tcx.type_is_copy_modulo_regions(
                         ty::TypingEnv::post_analysis(tcx, self.id),
@@ -4235,7 +4377,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.program.functions[&self.key].boxed_receiver == Some(arg.hir_id)
                 {
                     self.program.functions[&self.key].params[0].0.clone()
-                } else if payload.is_none()
+                } else if payload.is_empty()
                     && !sig.inputs()[index].is_ref()
                     && let Some(value) = self.projected_slice_index(arg, None)?
                 {
@@ -4411,6 +4553,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // (Blood passes mutable places directly), so it is as much of a
             // place as the plain path: peel the reborrow layers here.
             let mut peeled = arg;
+            while let E::MethodCall(_, receiver, [], _) = peeled.kind
+                && self.inherited_by_ref(peeled, receiver)
+            {
+                peeled = receiver;
+            }
             loop {
                 match peeled.kind {
                     E::AddrOf(_, _, inner) | E::Use(inner, _) | E::DropTemps(inner) => {
@@ -5116,7 +5263,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         // escaping views. This is a conservative provenance refinement even
         // for implementations backed by longer-lived storage.
         let as_ref_view = parametric_asref && method_name == "as_ref";
-        let view_row = if slice_loan {
+        // A fallible operation can lend the receiver's storage on success. The
+        // shared region proves that the slice comes from its only input.
+        let result_view = matches!(declared.inputs(), [input]
+            if matches!(*input.kind(), ty::Ref(region, _, _)
+                if result_parts(tcx, declared.output()).is_some_and(|(value, _)|
+                    matches!(*value.kind(), ty::Ref(out, inner, hir::Mutability::Not)
+                        if inner.is_slice() && out == region))));
+        let view_row = if slice_loan || result_view {
             " from { arg0 }"
         } else if shared_slice_output || deref_view || as_ref_view || snapshot_conversion {
             let [input] = declared.inputs() else {
@@ -5209,7 +5363,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("borrowed aggregate from temporary slice snapshot".into());
         }
-        let operation = Operation {
+        let mut operation = Operation {
             owner,
             method,
             declaration: format!("fn {name}({}) -> {result}{view_row}", params.join(", ")),
@@ -5221,8 +5375,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: projection.map(|assoc| (assoc, site)),
             method_types,
-            concrete_witness: implementor
-                .is_some_and(|implementor| !implementor.has_non_region_param()),
             witness: parametric_asref.then(|| Witness::Named(crate::types::ASREF_SLICE_WITNESS.to_string())),
             nested_witness: nested.map(|(path, index)| crate::program::NestedWitness {
                 path,
@@ -5231,6 +5383,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }),
             byte_buffer_args,
         };
+        let io_write_fmt = crate::program::std_io_trait(tcx, owner)
+            && tcx.def_path_str(owner).as_str() == "std::io::Write"
+            && method_name == "write_fmt";
+        if io_write_fmt {
+            if args.get(1).is_none_or(|template| {
+                !self.expr_substitutions.contains_key(&template.hir_id)
+            }) {
+                return Err("io fmt arguments provenance".into());
+            }
+            operation.declaration = operation
+                .declaration
+                .replace("BaFmtArguments", "BaIoFmtArguments");
+        }
         // Keep the generic call virtual even when all local impls inherit
         // the method. Only a concrete witness may select the default body.
         for key in self.program.default_targets(&operation) {
@@ -5285,11 +5450,57 @@ impl<'tcx> Lower<'_, 'tcx> {
                 constant: false,
                 projection: None,
                 method_types: Vec::new(),
-                concrete_witness: false,
                 nested_witness: None,
                 witness: None,
                 byte_buffer_args: Vec::new(),
             });
+        }
+        // std::io::Write::write_fmt's default body lowers to write_all for
+        // every format fragment, and write_all's default body lowers to write
+        // for each partial fragment. A virtual Write witness using either
+        // inherited method must therefore carry its primitive dependencies even
+        // when the caller never invokes them directly. The declaration is read
+        // from the resolved trait item, not from the call site's crate or
+        // function names.
+        if io_write_fmt || (crate::program::std_io_trait(tcx, owner)
+            && tcx.def_path_str(owner).as_str() == "std::io::Write"
+            && method_name == "write_all") {
+            for (method_name, declaration, result) in [
+                (
+                    "write",
+                    "fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError>",
+                    "std.Result<u64, BaIoError>",
+                ),
+                (
+                    "write_all",
+                    "fn write_all(mut arg0: Self, arg1: [u8]) -> std.Result<(), BaIoError>",
+                    "std.Result<(), BaIoError>",
+                ),
+            ] {
+                if let Some(dependency) = tcx
+                    .associated_items(operation.owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == method_name)
+                    && !self.operations.iter().any(|operation| operation.method == dependency.def_id)
+                {
+                    self.operations.push(Operation {
+                        owner: operation.owner,
+                        method: dependency.def_id,
+                        name: method_name.into(),
+                        declaration: declaration.into(),
+                        result: result.into(),
+                        arg_count: 2,
+                        fallible: true,
+                        error_value: false,
+                        constant: false,
+                        projection: None,
+                        method_types: Vec::new(),
+                        nested_witness: None,
+                        witness: None,
+                        byte_buffer_args: Vec::new(),
+                    });
+                }
+            }
         }
         if tr.is_local()
             && self.program.types.encodes_trait_type_parameters(tr)
@@ -5298,6 +5509,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.propagated_refs
                 .borrow_mut()
                 .push(ty::TraitRef::from_assoc(tcx, tr, site));
+        }
+        if let Some(implementor) = implementor
+            && !implementor.has_non_region_param()
+            && crate::program::covering_impl(tcx, owner, implementor).is_some()
+        {
+            if !self.concrete_open_impl_supported(owner, implementor) {
+                return Err("open trait implementor witness".into());
+            }
+            self.open_trait_impls
+                .borrow_mut()
+                .push((owner, implementor));
         }
         self.operations.push(operation);
         // A projected receiver already supplies the outer implementor.
@@ -5345,8 +5567,61 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             None
         };
+        // A borrowed row in a chunk loop cannot lend its local elements
+        // past the iteration. Copy the receiver for an immediate slice read.
+        // For an associated value returned by value, isolate the call in
+        // a helper so the result has an explicit empty provenance row.
+        let mut copied_projection = None;
+        if method_has_receiver && owner == tr && owner.is_local()
+            && nested.is_none() && site.len() == 1 && method_generics.count() == 1
+            && crate::types::copy_bound(tcx, owner)
+            && let [input] = declared.inputs()
+            && matches!(input.kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == tcx.types.self_param)
+            && let [value] = values.as_mut_slice()
+            && let Some(implementor) = implementor
+            && matches!(implementor.kind(), ty::Param(_))
+        {
+            if shared_slice_output
+                && let hir::Node::Expr(access) = tcx.parent_hir_node(e.hir_id)
+                && let E::MethodCall(_, receiver, [], _) = access.kind
+                && receiver.hir_id == e.hir_id
+                && let Some(access_id) = self.check.type_dependent_def_id(access.hir_id)
+                && self.inherent_slice_method(access_id, &["last", "first"])
+                && let hir::Node::Expr(unwrap) = tcx.parent_hir_node(access.hir_id)
+                && let E::MethodCall(segment, _, [], _) = unwrap.kind
+                && segment.ident.name.as_str() == "unwrap"
+                && let hir::Node::Arm(arm) = tcx.parent_hir_node(unwrap.hir_id)
+                && arm.body.hir_id == unwrap.hir_id
+                && let hir::Node::Expr(choice) = tcx.parent_hir_node(arm.hir_id)
+                && matches!(choice.kind, E::Match(_, _, hir::MatchSource::Normal))
+                && let hir::Node::Expr(deref) = tcx.parent_hir_node(choice.hir_id)
+                && matches!(deref.kind, E::Unary(hir::UnOp::Deref, _))
+                && tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, self.id), self.check.expr_ty(deref))
+            {
+                let copy = self.copy_witness(implementor)?;
+                *value = format!("{copy}.copy_value({value})");
+            } else if !self.chunk_loop_calls.is_empty()
+                && let ty::Alias(_, associated) = declared.output().kind()
+                && let ty::AliasTyKind::Projection { def_id } = associated.kind
+                && tcx.parent(def_id) == owner
+                && crate::types::associated_types(tcx, owner).len() == 1
+                && self.program.types.is_copy(normalized_output)
+            {
+                let helper = format!("baRead_{owner_name}_{name}");
+                let declaration = format!(
+                    "priv fn {helper}<S: Copy, P: Copy + {owner_name}<S>>(p: P) -> S from {{}} {{ {owner_name}.{name}(p) }}"
+                );
+                self.program.types.witness_declarations.borrow_mut().insert(helper.clone(), declaration);
+                let receiver = self.ty(implementor)?;
+                let output = self.ty(normalized_output)?;
+                copied_projection = Some(format!("{helper}<{output}, {receiver}>({value})"));
+            }
+        }
         let mut call =
-            if slice_loan {
+            if let Some(copy) = copied_projection {
+                copy
+            } else if slice_loan {
                 format!("baLoan_{owner_name}_{name}({})", values.join(", "))
             } else if let Some(implementor) = projection_implementor.or(static_implementor.clone()) {
                 format!("{owner_name}.{name}<{implementor}>({})", values.join(", "))
@@ -5390,6 +5665,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("trait operation error type")?;
             let payload = match &error_conversion {
                 Some(conversion) => format!("{conversion}(baErr)"),
+                None if result_view => "(baErr).clone()".into(),
                 None => "baErr".into(),
             };
             return Ok(format!(

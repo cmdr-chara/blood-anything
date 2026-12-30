@@ -1,6 +1,6 @@
 # Native commands and workers
 
-Use Python 3.10+, Blood 0.0.23 and a native linker. From the repository root, install the parsers in a virtual environment and set the launcher path.
+Use Python 3.10+, Blood 0.0.28 and a native linker. From the repository root, install the parsers in a virtual environment and set the launcher path.
 
 ```sh
 python3 -m pip install -r skills/blood-anything/requirements-ast.txt

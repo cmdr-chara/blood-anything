@@ -137,27 +137,20 @@ pub fn rust() {
         };
         table.set(index as usize, BigUint::from(value));
         assert_eq!(table.buffer[index as usize], BigUint::from(value));
-        let inline = if value == 0 {
-            "Option<u64>.None".to_string()
-        } else {
-            format!("Option<u64>.Some({value})")
-        };
-        println!(
-            "    let zero{index} = Ext_math__binomial_coefficient__num_bigint__BigUint {{ data: Ext_math__binomial_coefficient__num_bigint__big_digit__BigDigits.Inline {{ field0: Option<u64>.None }} }}"
-        );
-        println!(
-            "    let one{index} = Ext_math__binomial_coefficient__num_bigint__BigUint {{ data: Ext_math__binomial_coefficient__num_bigint__big_digit__BigDigits.Inline {{ field0: Option<u64>.Some(1) }} }}"
-        );
+        for (name, n) in [("zero", 0), ("one", 1), ("big", value)] {
+            println!(
+                "    let {name}{index} = Ext_math__binomial_coefficient__num_bigint__BigUint {{ raw: std.bigint.BigInt.from_u64({n}u64) }}"
+            );
+        }
         println!("    let table{index} = MemTable {{ buffer: [zero{index}, one{index}] }}");
-        println!(
-            "    let big{index} = Ext_math__binomial_coefficient__num_bigint__BigUint {{ data: Ext_math__binomial_coefficient__num_bigint__big_digit__BigDigits.Inline {{ field0: {inline} }} }}"
-        );
         println!(
             "    math__bell_numbers__MemTable_set(mut table{index}, {index}, move big{index})"
         );
-        println!(
-            "    assert match table{index}.buffer[{index}].data {{ .Inline {{ field0: v }} => v.unwrap_or(0) == {value}, _ => false }}"
-        );
+        for (slot, expected) in table.buffer.iter().enumerate() {
+            println!(
+                "    assert std.bigint.BigInt.to_str(table{index}.buffer[{slot}].raw) == \"{expected}\""
+            );
+        }
     }
     println!("}}");
 }

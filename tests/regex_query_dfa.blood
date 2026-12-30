@@ -158,3 +158,30 @@ impl RetainedQuery for Dfa {
         }
     }
 }
+
+fn new_locations(table: Dfa) -> CaptureLocations {
+    CaptureLocations { field0: RetainedQuery.allocate(table) }
+}
+
+impl BaQuery_Ext_regex_automata__meta__Regex__search_captures_Ext_regex_automata__Input for Dfa {
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__util__captures__Captures) {
+        output.pid = .None
+        RetainedQuery.invoke(this, input, mut output)
+    }
+}
+
+impl BaQuery_Ext_regex_automata__meta__Regex__search_Ext_regex_automata__Input for Dfa {
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input) -> Option<Ext_regex_automata__Match> {
+        BaQuery_Ext_regex_automata__meta__Regex__find_Ext_regex_automata__Input.invoke(this, input)
+    }
+}
+
+impl TextQuery for Dfa {
+    fn metadata(this: Dfa) -> Option<u64> { RetainedQuery.metadata(this) }
+    fn allocate(this: Dfa) -> Ext_regex_automata__util__captures__Captures {
+        RetainedQuery.allocate(this)
+    }
+    fn invoke(this: Dfa, input: Ext_regex_automata__Input, mut output: Ext_regex_automata__util__captures__Captures) {
+        RetainedQuery.invoke(this, input, mut output)
+    }
+}

@@ -56,15 +56,9 @@ impl BaTrait_std_iter_Iterator<str> for Tail {
     fn size_hint(arg0: Self) -> (u64, Option<u64>) { (arg0.items.len(), .Some(arg0.items.len())) }
 }
 
-impl BaIteratorFold<str, str> for Tail {
-    fn fold(move iter: Self, move init: str, f: (move str, move str) -> str) -> str {
-        let acc: str = init
-        while iter.items.len() > 0 {
-            let item = match (try iter.items.pop()) { .Ok(v) => v, .Err(_) => { assert false } }
-            acc = f(move acc, move item)
-        }
-        acc
-    }
+impl BaIteratorFold<str> for Tail {
+    fn begin(move iter: Self) -> BaFoldCursor<Self, str> { BaFoldCursor<Self, str> { source: [move iter], items: [] } }
+    fn step(mut cursor: BaFoldCursor<Self, str>) -> Option<str> { cursor.source[0].items.try_pop() }
 }
 
 fn combine(move acc: str, move item: str) -> str {

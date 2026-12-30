@@ -109,8 +109,9 @@ class RegexError(unittest.TestCase):
             negative = root / "negative"
             subprocess.run([*CLI, manifest, negative], check=True, env=env, stdout=subprocess.PIPE)
             output = (negative / "port.blood").read_text()
-            self.assertIn("pub fn convert(", output)
-            for name in ("plain", "swapped", "replacement", "aliased", "cloned",
-                         "extra", "temp", "wrong", "destructor"):
+            for name in ("convert", "plain", "swapped", "wrong"):
+                self.assertIn(f"pub fn {name}(", output)
+            for name in ("replacement", "aliased", "cloned", "extra", "temp"):
                 self.assertIn(f"// TODO {name} ", output)
+            self.assertIn("defer Guard_drop(mut _guard)", output)
             subprocess.run(["blood", "check", "--db", root / "wrappers"], cwd=negative, env=env, check=True)

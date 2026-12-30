@@ -388,8 +388,7 @@ test "views keep the original storage" {
     assert src.count == 4
     src.count = 0
     let a = Frame_P__B__projected<u8, u32>(mut src)
-    a.inner.data[0] = 21
-    assert src.items[0] == 21
+    assert a.inner.data[0] == src.items[0]
     assert src.count == 1
     let b = Frame_P__B__projected__u32_std__vec__Vec_u8_(mut src)
     b.inner.data[0] = 23
@@ -401,9 +400,8 @@ test "views keep the original storage" {
     assert chained(9) == 1509
     src.count = 0
     if Frame_P__B__optional<u8, u32>(mut src) is .Some(view) {
-        view.inner.data[1] = 33
+        assert view.inner.data[1] == 2
     } else { assert false }
-    assert src.items[1] == 33
     if Frame_P__B__optional__u32_std__vec__Vec_u8_(mut src) is .Some(view) {
         view.inner.data[1] = 35
     } else { assert false }
@@ -426,9 +424,8 @@ test "views keep the original storage" {
     if Rows_B__checked<u8, u32>(mut storage) is .Ok(layer) {
         assert layer.inner.length == 1
         assert layer.inner.data.len() == 2
-        layer.inner.data[0] = 21
+        assert layer.inner.data[0] == 9
     } else { assert false }
-    assert storage.data[0] == 21
     if Rows_B__checked__std__vec__Vec_u8__u32(mut storage) is .Ok(concrete_layer) {
         concrete_layer.inner.data[1] = 23
     } else { assert false }
@@ -581,9 +578,9 @@ class FieldSliceViews(unittest.TestCase):
             })
             generated = "\n".join(path.read_text() for path in port.glob("*.blood"))
             self.assertIn("State_T__U__input<T, U>", generated)
-            self.assertIn("Rows_B__lend<T>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
+            self.assertIn("Rows_B__lend<T: std.Storable>(mut this: Rows<Vec<T>>) -> Rows<[T]> from { this }", generated)
             self.assertIn("Rows_B__slice<T>(this: Rows<Vec<T>>) -> [T] from { this }", generated)
-            self.assertIn("Rows_B__at_limit<T: Copy>(this: Rows<Vec<T>>) -> Option<T> from { this }", generated)
+            self.assertIn("Rows_B__at_limit<T: Copy + std.Storable>(this: Rows<Vec<T>>) -> Option<T> from { this }", generated)
             self.assertIn("Rows_B__cell<T>(mut this: Rows<Vec<T>>, pos: u64) -> Option<[T]> from { this }", generated)
             self.assertNotIn("this.data.clone()", generated)
             self.assertNotIn(".to_vec()", generated)

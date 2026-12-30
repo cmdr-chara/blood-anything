@@ -66,6 +66,28 @@ pub fn mutable<T: Copy>(src: &mut [T]) -> &mut [Pair<T>] {
     let len = src.len() / 2;
     unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr() as *mut Pair<T>, len) }
 }
+pub fn checked<T: Copy>(src: &mut [T]) -> &mut Pair<T> {
+    assert_eq!(src.len(), 2);
+    unsafe { &mut *(src.as_mut_ptr() as *mut Pair<T>) }
+}
+pub fn wrong_width<T: Copy>(src: &mut [T]) -> &mut Pair<T> {
+    assert_eq!(src.len(), 3);
+    unsafe { &mut *(src.as_mut_ptr() as *mut Pair<T>) }
+}
+pub fn message<T: Copy>(src: &mut [T]) -> &mut Pair<T> {
+    assert_eq!(src.len(), 2, "{}", { println!("effect"); 1 });
+    unsafe { &mut *(src.as_mut_ptr() as *mut Pair<T>) }
+}
+pub fn wrong_count<T: Copy>(src: &mut [T]) -> &mut [Pair<T>] {
+    unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr() as *mut Pair<T>, src.len() / 3) }
+}
+pub fn wrong_layout<T: Copy>(src: &mut [T]) -> &mut [Unspecified<T>] {
+    unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr() as *mut Unspecified<T>, src.len() / 2) }
+}
+pub fn side_effect<T: Copy>(src: &mut [T]) -> &mut [Pair<T>] {
+    src.reverse();
+    unsafe { std::slice::from_raw_parts_mut(src.as_mut_ptr() as *mut Pair<T>, src.len() / 2) }
+}
 pub fn noncopy<T>(src: &[T]) -> &[Pair<T>] {
     let len = src.len() / 2;
     unsafe { std::slice::from_raw_parts(src.as_ptr() as *const Pair<T>, len) }
@@ -78,6 +100,10 @@ fn main() {
     let b = [0, 300, 511, 129, 65535, 99, 101, 125];
     std::panic::set_hook(Box::new(|_| {}));
     assert!(std::panic::catch_unwind(|| read_pair(&a[..3])).is_err());
+    for len in [1, 3] {
+        assert!(std::panic::catch_unwind(|| { checked(&mut vec![1u8; len]); }).is_err());
+    }
+    assert!(std::panic::catch_unwind(|| { mutable(&mut [1, 2, 3])[1] = Pair([4, 5]); }).is_err());
     println!("{:?}", Pair::elements(pairs(&a)));
     println!("{:?}", Triple::elements(triples(&b)));
     println!("{} {}", read_pair(&a), read_triple(&b));
@@ -99,10 +125,11 @@ class ArrayRegroup(unittest.TestCase):
                        check=True, stdout=subprocess.DEVNULL)
         report = json.loads((port / "translation.json").read_text())
         self.assertEqual({f["name"] for f in report["functions"] if f["todo"]},
-                         {"layout", "count", "origin", "mutable", "noncopy"})
+                         {"layout", "count", "origin", "noncopy", "wrong_width", "message",
+                          "wrong_count", "wrong_layout", "side_effect"})
 
         oracle = root / "oracle.rs"
-        oracle.write_text(SOURCE + ORACLE)
+        oracle.write_text(SOURCE + UNPROVEN + ORACLE)
         subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2021",
                         oracle, "-o", root / "oracle"], check=True)
         pair, triple, reads = subprocess.check_output([root / "oracle"], text=True).splitlines()
@@ -144,6 +171,35 @@ test "incomplete pair is excluded" {
 }
 """)
         self.native(port, 0, 1)
+        for size in (1, 3):
+            cases.write_text(f"""namespace baport
+test "bad row length" {{
+    let src: Vec<u8> = {[1] * size}
+    let row = checked<u8>(mut src[..])
+    assert row.length == 1u64
+}}
+""")
+            self.native(port, 0, 1)
+        cases.write_text("""namespace baport
+test "partial last pair" {
+    let src: Vec<u8> = [1, 2, 3]
+    let pairs = mutable<u8>(mut src[..])
+    assert baGet_mutable<u8>(pairs, 1).field0[0] == 4u8
+}
+""")
+        self.native(port, 0, 1)
+        cases.write_text("""namespace baport
+test "cannot replace the borrowed vector" {
+    let src: Vec<u8> = [1, 2, 3]
+    let pairs = mutable<u8>(mut src[..])
+    src = [4, 5]
+    assert baGet_mutable<u8>(pairs, 0).field0[0] == 1u8
+}
+""")
+        result = subprocess.run(["blood", "check", "--db", root / "alias.db"],
+                                cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("live_view", result.stdout + result.stderr)
 
     def native(self, port, passed, failed):
         result = subprocess.run(

@@ -160,7 +160,7 @@ pub fn use_push(n: u8) -> u8 {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             blood = (port / "module.blood").read_text()
-            self.assertIn("pub fn generic_swap<T: Copy>(mut a: T, mut b: T)", blood)
+            self.assertIn("pub fn generic_swap<T: Copy + std.Storable>(mut a: T, mut b: T)", blood)
             self.assertEqual(report["verified_symbols"], ["use_swap", "use_push"])
 
     def test_borrowed_interior_mutation_stays_todo(self):
@@ -200,5 +200,5 @@ pub fn use_wrap(n: u8) -> u8 { let xs = [n, 2]; wrap(&xs).x[0] }
             report = json.loads((port / "translation.json").read_text())
             self.assertEqual(report["verified_symbols"], ["use_wrap"])
             blood = (port / "module.blood").read_text()
-            self.assertIn("pub fn wrap<T: Copy>(x: T) -> Borrowed<T>", blood)
+            self.assertIn("pub fn wrap<T: Copy + std.Storable>(x: T) -> Borrowed<T>", blood)
             self.assertNotIn("pub fn wrap<T>(x: T) -> Borrowed<T>", blood)

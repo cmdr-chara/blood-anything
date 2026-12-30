@@ -179,7 +179,9 @@ pub fn local() -> u32 { let g = Guard(0); g.0 }
 """)
         self.assertIsNone(todos["count"])
         self.assertIsNone(todos["update"])
-        for name in ("loan", "pop", "clear", "pair", "local", "Guard_drop"):
+        self.assertIsNone(todos["local"])
+        self.assertIsNone(todos["Guard_drop"])
+        for name in ("loan", "pop", "clear", "pair"):
             self.assertTrue(todos[name], name)
         (self.port / "views_test.blood").write_text("""
 namespace baport
@@ -203,14 +205,21 @@ pub fn read(frame: &Frame) -> i32 { frame.stack[0] }
 pub fn consume(frame: Frame) -> i32 { frame.count }
 """)
         self.assertIsNone(todos["advance"])
-        for name in ("overwrite", "read", "consume"):
-            self.assertTrue(todos[name], name)
+        self.assertIsNone(todos["overwrite"])
+        self.assertIsNone(todos["read"])
+        self.assertIsNone(todos["consume"])
         (self.port / "frame_test.blood").write_text("""
 namespace baport
 test "borrowed stack stays outside the projection" {
-    let frame = FrameView { count: 5 }
+    let stack: Vec<i32> = [7, 8]
+    let view: [i32] = stack.view_of_mut()
+    let frame = Frame { stack: view, count: 5 }
     assert advance(mut frame, -3) == 2
     assert frame.count == 2
+    assert read(frame) == 7
+    overwrite(mut frame)
+    assert read(frame) == 0
+    assert consume(frame) == 2
 }
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)

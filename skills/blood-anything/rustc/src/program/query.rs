@@ -11,6 +11,7 @@ pub(crate) struct Query {
     pub(crate) witness: String,
     pub(crate) forward: Option<DefId>,
     pub(crate) fill: Option<Fill>,
+    pub(crate) in_place: bool,
     pub(crate) record: Option<Record>,
     pub(crate) retained: Option<retained::Metadata>,
 }
@@ -305,7 +306,7 @@ fn buffer<'tcx>(
 
 pub(super) fn slice_record<'tcx>(types: &Types<'tcx>, data: Ty<'tcx>, output: Ty<'tcx>) -> bool {
     let tcx = types.tcx;
-    crate::types::shared_slice(data)
+    (crate::types::shared_slice(data) || crate::types::shared_str(data))
         && types.option_payload(output).is_some_and(|t| {
             let ty::Adt(record, args) = *t.kind() else {
                 return false;
@@ -527,6 +528,13 @@ fn retained_buffer<'tcx>(
     let E::Field(_, _) = receiver.kind else {
         return None;
     };
+    // A producer can pass the complete request by value or borrow that
+    // local directly. The selected method signature is checked below.
+    let request_value = match argument.kind {
+        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner)
+            if builtin_reborrow(check.expr_adjustments(argument)) => inner,
+        _ => argument,
+    };
     let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, destination) = loan.kind else {
         return None;
     };
@@ -578,13 +586,14 @@ fn retained_buffer<'tcx>(
         || check.expr_ty(destination) != shape.item
         || !check.expr_adjustments(init).is_empty()
         || !check.expr_adjustments(input.init?).is_empty()
-        || check.expr_ty(argument) != check.expr_ty(input.init?)
-        || !check.expr_adjustments(argument).is_empty()
+        || check.expr_ty(request_value) != check.expr_ty(input.init?)
+        || !check.expr_adjustments(request_value).is_empty()
+        || check.expr_ty_adjusted(argument) != check.expr_ty(argument)
         || !builtin_reborrow(check.expr_adjustments(loan))
         || check.expr_ty_adjusted(loan) != check.expr_ty(loan)
         || !check.expr_ty(call).is_unit()
         || !check.expr_ty(test).is_bool()
-        || loan_path_local(check, argument) != Some(request)
+        || loan_path_local(check, request_value) != Some(request)
         || loan_path_local(check, destination) != Some(storage)
         || loan_path_local(check, observed) != Some(storage)
         || loan_path_local(check, view.expr) != Some(source)
@@ -614,6 +623,69 @@ fn retained_buffer<'tcx>(
     ))
 }
 
+// A caller-supplied output field is lent directly to the dependency.
+// Its getter is still evaluated by ordinary lowering after the call.
+// The only borrow retained in the mapped result comes from the source.
+struct InPlace<'tcx> {
+    call: &'tcx Expr<'tcx>,
+    request: &'tcx Expr<'tcx>,
+    output: Ty<'tcx>,
+    record: Record,
+}
+
+fn in_place<'tcx>(
+    types: &Types<'tcx>,
+    check: &TypeckResults<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    block: &'tcx hir::Block<'tcx>,
+    destination: hir::HirId,
+    source: hir::HirId,
+) -> Option<InPlace<'tcx>> {
+    let [request, write] = block.stmts else { return None };
+    let hir::StmtKind::Let(local) = request.kind else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, input, _, None) = local.pat.kind else {
+        return None;
+    };
+    let hir::StmtKind::Semi(call) = write.kind else { return None };
+    let E::MethodCall(_, _, [argument, loan], _) = call.kind else { return None };
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, path) = argument.kind else {
+        return None;
+    };
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = loan.kind else {
+        return None;
+    };
+    let E::Field(owner, _) = place.kind else { return None };
+    let tail = block.expr?;
+    let E::MethodCall(_, get, [callback], _) = tail.kind else { return None };
+    let (read, getter) = retained::getter(types, check, env, get)?;
+    let E::Field(base, _) = read.kind else { return None };
+    let output = check.expr_ty(place);
+    if local.els.is_some()
+        || !check.expr_ty(call).is_unit()
+        || loan_path_local(check, path) != Some(input)
+        || check.expr_ty(path) != check.expr_ty(local.init?)
+        || !check.expr_adjustments(local.init?).is_empty()
+        || loan_path_local(check, owner) != Some(destination)
+        || loan_path_local(check, base) != Some(destination)
+        || !builtin_reborrow(check.expr_adjustments(owner))
+        || !builtin_reborrow(check.expr_adjustments(base))
+        || !builtin_reborrow(check.expr_adjustments(loan))
+        || check.expr_ty_adjusted(loan) != check.expr_ty(loan)
+        || check.field_index(place.hir_id) != check.field_index(read.hir_id)
+        || check.expr_ty(read) != output
+        || types.is_partial_view(check.expr_ty(owner).peel_refs())
+        || types.is_partial_view(output)
+        || types.borrowed(output)
+        || !types.tcx.is_mir_available(getter)
+        || !types.is_option_method(check.type_dependent_def_id(tail.hir_id)?)
+    {
+        return None;
+    }
+    let record = record(types, check, env, Origin::Parameter(source),
+                        types.option_payload(check.expr_ty(tail))?, callback)?;
+    Some(InPlace { call, request: local.init?, output, record })
+}
+
 pub(super) fn prove<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
@@ -635,6 +707,13 @@ pub(super) fn prove<'tcx>(
                 std::slice::from_ref(start),
                 Some(binding(&body.params[1])?),
             )
+        }
+        [owner, dest, data, extra @ ..]
+            if matches!(*dest.kind(), ty::Ref(_, ty, hir::Mutability::Mut)
+                if ty.ty_adt_def().is_some_and(|d| d.did().is_local() && d.is_struct() && !d.repr().packed()))
+                && slice_record(types, *data, sig.output()) =>
+        {
+            (owner, data, extra, Some(binding(&body.params[1])?))
         }
         [owner, data, extra @ ..] => (owner, data, extra, None),
         _ => return None,
@@ -695,7 +774,13 @@ pub(super) fn prove<'tcx>(
         )
     };
     let mut projection = None;
-    let call = if let Some(buffer) = &fill {
+    let mut supplied = None;
+    let call = if let Some(dest) = destination && slice_result && !block.stmts.is_empty() {
+        let output = in_place(types, check, env, block, dest, source)?;
+        projection = Some(output.record);
+        supplied = Some((output.request, output.output));
+        output.call
+    } else if let Some(buffer) = &fill {
         if slice_result {
             return None;
         }
@@ -714,7 +799,8 @@ pub(super) fn prove<'tcx>(
                 (Some(dest), [first, arg, offset])
                     if loan_path_local(check, first) == Some(dest)
                         && builtin_reborrow(check.expr_adjustments(first))
-                        && loan_path_local(check, offset) == Some(scalar)
+                        && (loan_path_local(check, offset) == Some(scalar)
+                            || (extra.is_empty() && matches!(offset.kind, E::Lit(_))))
                         && check.expr_adjustments(offset).is_empty() =>
                 {
                     arg
@@ -848,7 +934,9 @@ pub(super) fn prove<'tcx>(
     }
     // A request may be passed by value or borrowed directly from a single
     // initialized local. Reject replacement, aliasing and extra statements.
-    let value = if let Some(buffer) = &fill {
+    let value = if let Some((request, _)) = supplied {
+        request
+    } else if let Some(buffer) = &fill {
         buffer.request
     } else {
         match (block.stmts, arg.kind) {
@@ -907,6 +995,11 @@ pub(super) fn prove<'tcx>(
             let fill = Fill { setup: buffer.setup, output: buffer.output };
             (Some(fill), extra, metadata, suffix)
         }
+        (None, [out]) if let Some((_, storage)) = supplied => {
+            expected.push(tcx.erase_and_anonymize_regions(check.expr_ty(out)));
+            let extra = format!(", mut output: {}", types.blood(storage).ok()?);
+            (None, extra, String::new(), String::new())
+        }
         (None, []) => (None, String::new(), String::new(), String::new()),
         _ => return None,
     };
@@ -950,6 +1043,7 @@ pub(super) fn prove<'tcx>(
         forward: None,
         retained,
         record: projection,
+        in_place: supplied.is_some(),
         fill,
     })
 }

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 
 from test_image_resize_dimensions import IMAGE, installed as image_installed
+from witness_stubs import complete
 from test_typed import CLI, ROOT, TOOLCHAIN, installed
 
 
@@ -429,7 +430,7 @@ class SharedResult(unittest.TestCase):
 
     def native(self, tests, count):
         path = self.port / "snapshots_test.blood"
-        path.write_text(tests)
+        path.write_text(complete((self.port / "port.blood").read_text(), tests))
         subprocess.run(["blood", "check", "--all-errors", "--db", self.root / "check.db"],
                        cwd=self.port, env=self.env, check=True)
         result = subprocess.run(

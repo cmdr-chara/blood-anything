@@ -171,6 +171,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             .borrow_mut()
             .entry(service.clone())
             .or_insert(decl);
+        // The host operation consumes the handle and releases the guard.
+        self.host_drop_spans.push(handle.span);
         self.effects.needs.insert(service.clone());
         self.calls.push(Call {
             target: key,

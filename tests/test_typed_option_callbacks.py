@@ -130,7 +130,7 @@ fn main() {
         blocked = {f["name"] for f in report["functions"] if f["todo"]}
         self.assertEqual(blocked, {
             "escaping", "effect", "owned", "factory", "Other_get_or_insert_with",
-            "unrelated", "Guard_drop", "discard",
+            "unrelated", "discard",
         })
         [instance] = report["instances"]
         self.assertEqual(instance["name"], "pair__i32_2")

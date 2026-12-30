@@ -107,6 +107,9 @@ fn main() {
             let re = regex::Regex::new(pattern);
             let set = regex::RegexSet::new(patterns);
             let enclosed = regex::bytes::Regex::new(&format!("({pattern})")).unwrap();
+            let mut locations = enclosed.capture_locations();
+            let text_group = utf8.then(|| regex::Regex::new(&format!("({pattern})")).unwrap());
+            let mut text_locations = text_group.as_ref().map(|re| re.capture_locations());
             for start in 0..=data.len() + 1 {
                 let (hit, end, any) = if utf8 {
                     let h = text.unwrap();
@@ -192,6 +195,45 @@ fn main() {
                     assert_eq!(captured.as_ref().and_then(|c| c.get(i)), expected);
                     if start == 0 {
                         assert_eq!(enclosed.captures(data).and_then(|c| c.get(i)), expected);
+                    }
+                }
+                if let Some(group) = &text_group {
+                    let text = text.unwrap();
+                    let locs = text_locations.as_mut().unwrap();
+                    let hit = group.find_at(text, start);
+                    assert_eq!(hit.map(|m| m.range()), found.map(|m| m.range()));
+                    let caps = group.captures_at(text, start);
+                    assert_eq!(group.static_captures_len(), Some(2));
+                    if start == 0 {
+                        assert_eq!(group.find(text), hit);
+                        assert_eq!(group.captures(text).and_then(|c| c.get(0)), hit);
+                    }
+                    for mode in 0..if start == 0 { 3 } else { 2 } {
+                        let actual = match mode {
+                            0 => group.captures_read_at(locs, text, start),
+                            1 => group.read_captures_at(locs, text, start),
+                            _ => group.captures_read(locs, text),
+                        };
+                        assert_eq!(actual, hit);
+                        for i in 0..=2 {
+                            let expected = if i == 2 { None } else { hit };
+                            assert_eq!(caps.as_ref().and_then(|c| c.get(i)), expected);
+                            assert_eq!(locs.get(i), expected.map(|m| (m.start(), m.end())));
+                        }
+                    }
+                } else {
+                    let expected = found.map(|m| (m.start(), m.end()));
+                    for mode in 0..if start == 0 { 3 } else { 2 } {
+                        let actual = match mode {
+                            0 => enclosed.captures_read_at(&mut locations, data, start),
+                            1 => enclosed.read_captures_at(&mut locations, data, start),
+                            _ => enclosed.captures_read(&mut locations, data),
+                        };
+                        assert_eq!(actual, found);
+                        assert_eq!(locations.len(), 2);
+                        assert_eq!(locations.get(0), expected);
+                        assert_eq!(locations.get(1), expected);
+                        assert_eq!(locations.get(2), None);
                     }
                 }
                 let span = found.map_or_else(

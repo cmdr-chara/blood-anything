@@ -107,7 +107,7 @@ class ImageprocBits64New(unittest.TestCase):
             self.assertIsNone(items["image_hash__bits__Bits64_new"]["todo"], items["image_hash__bits__Bits64_new"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn(
-                "pub fn image_hash__bits__Bits64_new<BaImpl0_IntoIter: BaTrait_std_iter_Iterator<bool>, BaImpl0: BaTrait_std_iter_IntoIterator<bool, BaImpl0_IntoIter>>",
+                "pub fn image_hash__bits__Bits64_new<BaImpl0_IntoIter: BaTrait_std_iter_Iterator<bool> + std.Storable, BaImpl0: BaTrait_std_iter_IntoIterator<bool, BaImpl0_IntoIter>>",
                 generated,
             )
 

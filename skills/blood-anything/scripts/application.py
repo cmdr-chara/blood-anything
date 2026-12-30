@@ -270,7 +270,7 @@ def build_linux_ui(native, run):
     # In 0.0.23 the Linux UI emits inline assembly for its optional libraries,
     # which Clang rejects in external packages (anomalyco/blood#6534).
     # Build the example in the official release workspace with its local UI.
-    release = "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+    release = "c3b7430d145ebedb7248e0b92a86780d14c8c211"
     root = native.parent.parent / "blood-src"
     subprocess.run(
         ["git", "clone", "--quiet", "--depth=1", "--branch", f"v{BLOOD_VERSION}",

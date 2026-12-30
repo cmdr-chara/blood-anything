@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 from test_image_field_slice_views import FROM_FN_RGB_IMPLS, NATIVE
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
 
@@ -107,7 +109,7 @@ test "crop {mode} {i}" {{
     assert img.data == output
 }}""")
             test = port / "crop_test.blood"
-            test.write_text("\n".join(lines) + "\n")
+            test.write_text(complete((port / "port.blood").read_text(), "\n".join(lines) + "\n"))
             run = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "crop.db", test.name],
                 cwd=port, env=env, capture_output=True, text=True,
@@ -128,7 +130,7 @@ test "crop {mode} {i}" {{
                                env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
                 report = json.loads((port / "translation.json").read_text())
                 paint = next(f for f in report["functions"] if f["rust"].endswith("::paint"))
-                self.assertEqual(paint["todo"], None if label == "pure" else "unresolved trait argument")
+                self.assertEqual(paint["todo"], None)
                 self.assertEqual("baFieldRead_" in (port / "port.blood").read_text(), label == "pure")
                 subprocess.run(["blood", "check", "--db", root / f"{label}.db"], cwd=port,
                                check=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))

@@ -1,3 +1,4 @@
+use rustc_middle::ty::TypeVisitableExt;
 use super::{Code, Lower, block, literal_condition, with_setup};
 use crate::program::{local_path_binding, strip_trivial_hir};
 use hir::intravisit::{self, Visitor};
@@ -182,7 +183,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let mut fields = Vec::new();
         for (index, field) in proof.fields.iter().enumerate() {
             if index == proof.item {
-                fields.push(format!("{place}.0[{at}..({at} + 1)]"));
+                // A generic sub-slice cannot carry write authority through a
+                // Blood return. Lend the original slice and the proved index.
+                let item = self.check.expr_ty_adjusted(field);
+                fields.push(if item.has_non_region_param() {
+                    format!("({place}.0, {at})")
+                } else {
+                    format!("{place}.0[{at}..({at} + 1)]")
+                });
             } else {
                 fields.push(self.expr(field)?);
             }
@@ -229,7 +237,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let mut entries = Vec::new();
             for field in fields {
                 let value = if field.expr.hir_id == iterator {
-                    format!("({chunk}[..], (0u64, {chunk}.len()))")
+                    chunk.clone()
                 } else {
                     self.expr(field.expr)?
                 };
@@ -403,11 +411,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let cursor = self.ty(self.check.expr_ty(field.expr))?;
         let wrapper = self.constructor_name(e)?;
         let name = crate::types::ident(field.ident);
-        let slice = self.ty(self.check.expr_ty(receiver))?;
         Ok(block(&[
             format!("let {size}: u64 = {}", self.expr(width)?),
             format!("assert {size} != 0"),
-            format!("{wrapper} {{ {name}: {cursor} {{ data: [], width: {size}, front: 0 }}, baChunkView: Option<{slice}>.Some({data}[..]) }}"),
+            format!("{wrapper} {{ {name}: {cursor} {{ data: {data}[..], width: {size}, front: 0 }} }}"),
         ]))
     }
 
@@ -864,6 +871,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             || key
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            // The cursor only walks the stored order, set by the insertions.
+            || key.ty_adt_def()
+                .is_some_and(|def| crate::types::is_std_path_buf(self.tcx, def.did()))
             || matches!(key.kind(), ty::Param(param)
                 if self.program.functions[&self.key].ordered.contains(&param.index));
         if !ordered_key {
@@ -925,14 +935,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    fn chunk_data_len(&self, place: &str, wrapper: Option<&str>) -> String {
-        let owned = format!("{place}.data.len()");
-        match wrapper {
-            Some(base) => format!("(match {base}.baChunkView {{ .Some(s) => s.len(), .None => {owned} }})"),
-            None => owned,
-        }
-    }
-
     pub(super) fn sequence_cursor_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -945,6 +947,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         }
         let cursor_ty = self.check.expr_ty(receiver).peel_refs();
+        // Rust validates one argument per call and panics on invalid UTF-8
+        // only when that argument is reached.
+        if name == "next"
+            && cursor_ty.ty_adt_def().is_some_and(|def| crate::types::is_std_env_args(self.tcx, def.did()))
+            && self.tcx.trait_of_assoc(id).is_some_and(|tr| self.cursor_trait_method(tr, name))
+            && self.expr_local(receiver).is_some()
+        {
+            self.ty(cursor_ty)?;
+            self.effects.needs.insert("std.sys.Env".into());
+            let place = self.direct_value(receiver)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let raw = self.unique_local(format!("baArgBytes{suffix}"));
+            let text = self.unique_local(format!("baArgText{suffix}"));
+            return Ok(Some(block(&[
+                format!("let {raw} = if {place}.at == 0 {{ std.sys.Env.arg0_bytes() }} else {{ std.sys.Env.arg_bytes({place}.at - 1) }}"),
+                format!("match {raw} {{ .None => Option<str>.None, .Some({text}) => {{
+    {place}.at += 1
+    Option<str>.Some(match (try {text}.to_str()) {{ .Ok(t) => t, .Err(_) => {{ assert false }} }})
+}} }}"),
+            ])));
+        }
         let text_drain = self.program.types.string_drain(cursor_ty)
             && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut))
             && self.expr_local(receiver).is_some();
@@ -1048,26 +1071,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
                 return Ok(None);
             };
-            let result = self.program.types.mutable_view_type(self.check.expr_ty(e))?;
+            let result = &self.program.functions[&self.key].output;
             let front = self.unique_local("baChunkFront".into());
             let width = self.unique_local("baChunkWidth".into());
             let end = self.unique_local("baChunkEnd".into());
             lines.push(format!("let {front} = {place}.front"));
             lines.push(format!("let {width} = {place}.width"));
-            let wrapper = self.chunk_base(receiver).map(|base| self.expr(base)).transpose()?;
-            let len = self.chunk_data_len(&place, wrapper.as_deref());
-            lines.push(format!("let {end} = {len} / {width} - {place}.back"));
+            lines.push(format!("let {end} = {place}.data.len() / {width} - {place}.back"));
             let (side, at) = if name == "next" {
                 ("front", front.clone())
             } else {
                 ("back", format!("({end} - 1)"))
             };
-            let range = format!("({at} * {width})..(({at} + 1) * {width})");
-            let owned = format!("{result}.Some({place}.data[{range}])");
-            let row = if let Some(base) = wrapper {
-                format!("match {base}.baChunkView {{ .Some(s) => {result}.Some(s[{range}]), .None => {owned} }}")
+            let lo = format!("({at} * {width})");
+            let hi = format!("(({at} + 1) * {width})");
+            let row = if self.chunk_base(receiver).is_some() {
+                // Preserve the exclusive storage and carry the bounds into
+                // the iterator assembled by mapped_chunk_view.
+                format!("{result}.Some(({place}.data, ({lo}, {hi})))")
             } else {
-                owned
+                format!("{result}.Some({place}.data[{lo}..{hi}])")
             };
             let step = block(&[format!("{place}.{side} += 1"), row]);
             lines.push(format!("if {front} == {end} {{ {result}.None }} else {step}"));
@@ -1111,9 +1134,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let chunks = self.unique_local(format!("baChunks{serial}"));
             let mut lines = vec![format!("let {chunks} = {}", self.expr(receiver)?)];
             let len = if crate::types::is_chunks_exact_mut(self.tcx, def.did()) {
-                let wrapper = self.chunk_base(receiver).map(|base| self.expr(base)).transpose()?;
-                let len = self.chunk_data_len(&chunks, wrapper.as_deref());
-                format!("({len} / {chunks}.width - {chunks}.front - {chunks}.back)")
+                format!("({chunks}.data.len() / {chunks}.width - {chunks}.front - {chunks}.back)")
             } else {
                 format!("(({chunks}.back - {chunks}.front) / {chunks}.chunk_size)")
             };

@@ -224,7 +224,7 @@ pub fn unused_output<P: Pixel, F: Fn(u8) -> P::Subpixel>(_f: F) -> u8 { 0 }
             self.assertEqual(items["mutcb"]["todo"], "unsupported function parameter")
             blood = (out / "port.blood").read_text()
             self.assertIn(
-                "pub fn unused_output<P_Subpixel: Copy, P: Copy + BaTrait_image_Pixel<P_Subpixel>>(_f: (u8) -> P_Subpixel) -> u8",
+                "pub fn unused_output<P_Subpixel: Copy + std.Storable, P: Copy + BaTrait_image_Pixel<P_Subpixel> + std.Storable>(_f: (u8) -> P_Subpixel) -> u8",
                 blood,
             )
 
@@ -408,9 +408,12 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
         let b2: u8 = b.field0[2]
         Ext_image__Rgb<u8> { field0: [f(move a0, move b0), f(move a1, move b1), f(move a2, move b2)] }
     }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
     fn subpixel_clamp_f32(move x: f32) -> u8 { BaTrait_definitions_Clamp.clamp_T<u8>(move x) }
     fn subpixel_from_P_Subpixel(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
     fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> {
         let r: u32 = p.field0[0].to_u32()
         let g: u32 = p.field0[1].to_u32()
@@ -444,9 +447,12 @@ impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
     fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move f32, move f32) -> f32) -> Self {
         Ext_image__Rgb<f32> { field0: [f(move p.field0[0], move b.field0[0]), f(move p.field0[1], move b.field0[1]), f(move p.field0[2], move b.field0[2])] }
     }
+    fn subpixel_as__P_Subpixel(move x: f32) -> f32 { x }
     fn subpixel_clamp_f32(move x: f32) -> f32 { x }
     fn subpixel_from_P_Subpixel(move x: f32) -> f32 { x }
     fn subpixel_into_f32(move x: f32) -> f32 { x }
+    fn subpixel_into_f64(move x: f32) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> f32 { f32.from_bits(2139095039u32) }
     fn to_luma(p: Self) -> Ext_image__Luma<f32> {
         let r: f64 = p.field0[0].to_f64()
         let g: f64 = p.field0[1].to_f64()

@@ -18,7 +18,7 @@ Start with one function or a Cargo library. Edit the generated code and compare 
 
 ## Run the demo
 
-You’ll need Linux or macOS, Python 3.10+, Rust, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and a native linker.
+You’ll need Linux or macOS, Python 3.10+, Rust, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and a native linker.
 
 Open a terminal in the folder containing this README.
 
@@ -75,21 +75,21 @@ python3 skills/blood-anything/scripts/ba.py translate \
   ../my-project/Cargo.toml my-port --rustc
 ~~~
 
-Check `my-port/translation.json` for functions that still need work. [Supported Rust features](skills/blood-anything/references/automation.md#typed-rust-translation)
+Check `my-port/translation.json` for functions that still need work. The `tokens` estimate adds the Rust input and Blood output for translated functions only. It excludes TODOs, generated helpers, specializations and retries. [Supported Rust features](skills/blood-anything/references/automation.md#typed-rust-translation)
 
 </details>
 
-For a **Cargo workspace**, use the [`feat/workspace-translation` branch](https://github.com/cmdr-chara/blood-anything/tree/feat/workspace-translation). Add `--workspace` to the command above and point it at the workspace manifest. [Workspace example](docs/status.md#cargo-workspace-translation)
+For a **Cargo workspace**, add `--workspace` to the command above and point it at the workspace manifest. [Workspace example](docs/status.md#cargo-workspace-translation)
 
 ### How much Rust can it translate?
 
 The translator is experimental. In Cargo projects, it marks functions it can’t translate with a `TODO` pointing to the Rust source.
 
-These results come from the [workspace preview](docs/status.md). “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
+The ten-library run used Blood 0.0.28. The earlier pz-rs run used Blood 0.0.23. “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
 
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
-| [Ten libraries](docs/status.md#typed-library-inventory) | 5,807 / 6,692 (86.78%) | 885 | 2,603 / 2,603 |
+| [Ten libraries](docs/status.md#typed-library-inventory) | 6,171 / 6,692 (92.21%) | 521 | 2,603 / 2,603 |
 | [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 14,780 / 29,796 (49.60%) | 15,016 | 4,573 / 4,573 |
 
 Native tests cover a subset of the generated code. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)

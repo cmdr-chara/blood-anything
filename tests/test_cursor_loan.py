@@ -1371,6 +1371,7 @@ test "heap predicate {i}" {{
             start = fixtures.index("@derive(Copy)\npub struct CloneProbe")
             tests = fixtures[:fixtures.index('test "')] + fixtures[start:fixtures.index('test "', start)]
             tests += """
+impl BaTrait_Itertools<i32> for CloneProbe {}
 impl BaTrait_std_fmt_Debug for CloneProbe {
     fn debug_text(value: Self) -> str {
         if value.at == value.limit { "empty" } else { "ready" }
@@ -1395,13 +1396,19 @@ impl BaFnMutR<i32, bool> for EveryThird {
     }
 }
 """
-            for _ in range(4):
+            for n in range(4):
+                suffix = "_2" if n % 2 else ""
+                item = "i32, " if suffix else ""
+                make_take = "take_while_ref" + suffix
+                make_peek = "peeking_take_while" + suffix
+                self.assertIsNone(todo[make_take])
+                self.assertIsNone(todo[make_peek])
                 limit, lo, hi = next(rows).split()
                 tests += f"""
 test "rollback and resume at limit {limit}" {{
-    let state = TakeWhileRefView<CloneProbe, EveryThird> {{
-        iter: clone_probe(1, {limit}), f: EveryThird {{ calls: 0, trace: 0 }}
-    }}
+    let owner = [clone_probe(1, {limit})]
+    let cursor = {make_take}<{item}CloneProbe, EveryThird>(mut owner, EveryThird {{ calls: 0, trace: 0 }})
+    let state = TakeWhileRefView<CloneProbe, EveryThird> {{ iter: cursor.iter[0], f: cursor.f }}
     let peek = PeekingTakeWhileView<CloneProbe, bool> {{ iter: clone_probe(1, {limit}), f: true }}
     assert {peek_debug}<CloneProbe, bool>(peek) == {json.dumps(next(rows))}
     assert {peek}<i32, CloneProbe, bool>(peek) == ({lo}u64, Option<u64>.Some({hi}u64))
@@ -1418,12 +1425,13 @@ test "rollback and resume at limit {limit}" {{
                 at, cloned, resumed = next(rows).split()
                 tests += f"""
     assert state.iter.at == {at} && state.iter.cloned == {cloned}
-    assert BaTrait_std_iter_Iterator.next(mut state.iter) == {option(resumed)}
+    cursor.iter[0] = state.iter
+    assert BaTrait_std_iter_Iterator.next(mut owner[0]) == {option(resumed)}
 }}
 test "predicate state at limit {limit}" {{
-    let state = PeekingTakeWhileView<CloneProbe, EveryThird> {{
-        iter: clone_probe(1, {limit}), f: EveryThird {{ calls: 0, trace: 0 }}
-    }}
+    let owner = [clone_probe(1, {limit})]
+    let cursor = {make_peek}<{item}CloneProbe, EveryThird>(mut owner, EveryThird {{ calls: 0, trace: 0 }})
+    let state = PeekingTakeWhileView<CloneProbe, EveryThird> {{ iter: cursor.iter[0], f: cursor.f }}
 """
                 for _ in range(7):
                     got, calls, trace, hi = next(rows).split()
@@ -1435,7 +1443,8 @@ test "predicate state at limit {limit}" {{
                 at, resumed = next(rows).split()
                 tests += f"""
     assert state.iter.at == {at}
-    assert BaTrait_std_iter_Iterator.next(mut state.iter) == {option(resumed)}
+    cursor.iter[0] = state.iter
+    assert BaTrait_std_iter_Iterator.next(mut owner[0]) == {option(resumed)}
 }}
 test "ordered predicate callbacks at limit {limit}" {{
     let state = PeekingTakeWhileView<CloneProbe, EveryThird> {{

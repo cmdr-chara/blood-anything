@@ -45,7 +45,7 @@ class ViewProvenance(unittest.TestCase):
             self.assertIn("pub fn mutable_source(mut x: [u8]) -> [u8] from { x }", text)
             for signature in (
                 "pub fn two(x: [u8], y: [u8]) -> [u8] {\n    (x).clone()",
-                "pub fn mutable_other(x: [u8], mut y: u8) -> [u8] {\n    (x).clone()",
+                "pub fn mutable_other(x: [u8], mut y: u8) -> [u8] from { x, y } {\n    (x).clone()",
                 "pub fn nested_other(x: [u8], move y: Nested) -> [u8] {\n    (x).clone()",
                 "pub fn different(x: [u8], y: [u8]) -> [u8] {\n    (x).clone()",
             ):

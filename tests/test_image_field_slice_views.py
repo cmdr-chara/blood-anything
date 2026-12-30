@@ -9,6 +9,8 @@ import sys
 import tempfile
 import unittest
 
+from witness_stubs import complete
+
 ROOT = Path(__file__).resolve().parents[1]
 CLI = [sys.executable, ROOT / "skills/blood-anything/scripts/ba.py", "translate", "--rustc"]
 IMAGE = os.environ.get("BA_IMAGE_CHECKOUT")
@@ -222,13 +224,15 @@ impl BaTrait_traits_Pixel<u8> for Luma<u8> {
         Luma<u8> { field0: [arg0[0]] } }
     fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(arg0: Luma<u8>, arg1: (u8) -> u8, arg2: (move u8) -> u8) -> Luma<u8> { Luma<u8> { field0: [arg1(arg0.field0[0])] } }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(arg0: Luma<u8>) -> LumaA<u8> { LumaA<u8> { field0: [arg0.field0[0],255u8] } }
 }
 
 priv fn lendImage<T>(mut source: Vec<T>) -> SubImage<[T]> from { source } {
     SubImage<[T]> { inner: SubImageInner<[T]> {
-        image: source[..1], xoffset: 1, yoffset: 0, xstride: 1, ystride: 1
+        image: source.slice_mut(0, 1), xoffset: 1, yoffset: 0, xstride: 1, ystride: 1
     } }
 }
 
@@ -562,6 +566,8 @@ impl BaTrait_traits_Pixel<u8> for Rgb<u8> {
         Rgb<u8> { field0: [arg1(arg0.field0[0]), arg1(arg0.field0[1]), arg1(arg0.field0[2])] }
     }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_bitxor(move a: u8, move b: u8) -> u8 { a ^ b }
+    fn subpixel_into_u64(move a: u8) -> u64 { a.to_u64() }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(arg0: Rgb<u8>) -> LumaA<u8> { assert false }
 }
@@ -735,15 +741,15 @@ class ImageFieldSliceViews(unittest.TestCase):
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
             direct = port / "views_test.blood"
-            direct.write_text(NATIVE + layout_checks(oracle))
+            direct.write_text(complete((port / "port.blood").read_text(), NATIVE + layout_checks(oracle)))
             result = subprocess.run(["blood", "test", "--engine", "native", "views_test.blood"],
                                     cwd=port, env=env, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=9 passed=9", result.stdout + result.stderr)
-            direct.write_text(NATIVE.replace("view.inner.samples[1] = 33u8", """
+            direct.write_text(complete((port / "port.blood").read_text(), NATIVE.replace("view.inner.samples[1] = 33u8", """
                 let second = images__flat__FlatSamples_Buffer__as_mut_slice<u8>(mut src)
                 view.inner.samples[1] = second[0]
-            """))
+            """)))
             conflict = subprocess.run(["blood", "test", "--engine", "native", direct.name],
                                       cwd=port, env=env, text=True, capture_output=True)
             self.assertNotEqual(conflict.returncode, 0)
@@ -781,14 +787,14 @@ class ImageBufferFromFn(unittest.TestCase):
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
             positive = port / "fromfn_test.blood"
-            positive.write_text(NATIVE + FROM_FN_LUMA_WITNESS + FROM_FN_RGB_IMPLS + FROM_FN_POSITIVE)
+            positive.write_text(complete((port / "port.blood").read_text(), NATIVE + FROM_FN_LUMA_WITNESS + FROM_FN_RGB_IMPLS + FROM_FN_POSITIVE))
             result = subprocess.run(["blood", "test", "--engine", "native", positive.name],
                                     cwd=port, env=env, text=True, capture_output=True)
             output = result.stdout + result.stderr
             self.assertEqual(result.returncode, 0, output)
             self.assertIn("listed=0 picked=11 executed=11 passed=11 failed=0 skipped=0 refused=0", output)
             base = NATIVE[:NATIVE.index('\ntest "')]
-            positive.write_text(base + FROM_FN_LUMA_WITNESS + FROM_FN_PANIC_TEST)
+            positive.write_text(complete((port / "port.blood").read_text(), base + FROM_FN_LUMA_WITNESS + FROM_FN_PANIC_TEST))
             panic = subprocess.run(["blood", "test", "--engine", "native", positive.name],
                                    cwd=port, env=env, text=True, capture_output=True)
             panic_output = panic.stdout + panic.stderr
@@ -848,7 +854,7 @@ fn main() {
             check = subprocess.check_output(["blood", "check", "--json", "--all-errors"], cwd=port)
             self.assertTrue(json.loads(check)["ok"])
             positive = port / "pixels_test.blood"
-            positive.write_text(NATIVE + PIXELS_POSITIVE)
+            positive.write_text(complete((port / "port.blood").read_text(), NATIVE + PIXELS_POSITIVE))
             result = subprocess.run(["blood", "test", "--engine", "native", positive.name],
                                     cwd=port, env=env, text=True, capture_output=True)
             output = result.stdout + result.stderr
@@ -1105,7 +1111,7 @@ class MonocolorSnapshot(unittest.TestCase):
             self.assertEqual(functions["negative_mixed"]["todo"], "generic slice snapshot field")
             self.assertEqual(functions["negative_char"]["todo"], "generic slice snapshot field")
             blood = (port / "port.blood").read_text()
-            self.assertIn("pub fn mono<S: Copy + BaTrait_std_marker_Copy, P: Copy + BaTrait_Pix<S>>(pixel: P, width: u32) -> Flat<Vec<S>>", blood)
+            self.assertIn("pub fn mono<S: Copy + BaTrait_std_marker_Copy + std.Storable, P: Copy + BaTrait_Pix<S> + std.Storable>(pixel: P, width: u32) -> Flat<Vec<S>>", blood)
             self.assertIn("impl BaTrait_Pix<u8> for Flex", blood)
 
             (port / "monocolor_test.blood").write_text('''namespace baport
@@ -1193,7 +1199,7 @@ fn main() {
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(functions["images::flat::FlatSamples::<&'buf [Subpixel]>::with_monocolor"]["todo"])
             base = NATIVE[:NATIVE.index('\ntest "')]
-            (port / "monocolor_image_test.blood").write_text(base + r'''
+            (port / "monocolor_image_test.blood").write_text(complete((port / "port.blood").read_text(), base + r'''
 test "flat samples with monocolor" {
     let direct_generic = images__flat__FlatSamples___buf__Subpixel___with_monocolor<u8, Luma<u8>>(Luma<u8> { field0: [7u8] }, 3u32, 2u32)
     assert direct_generic.samples == [7u8]
@@ -1210,7 +1216,7 @@ test "flat samples with monocolor" {
     assert empty.layout.width == 0u32
     assert empty.layout.height == 4294967295u32
 }
-''')
+'''))
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."], cwd=port, env=env, capture_output=True, text=True, timeout=600)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)

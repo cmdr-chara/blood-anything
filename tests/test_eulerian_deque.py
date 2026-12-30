@@ -100,7 +100,7 @@ class EulerianDeque(unittest.TestCase):
             full = root / "full"
             self.translate(GENERIC_FIELD_SOURCE, full)
             text = (full / "port.blood").read_text()
-            self.assertIn("pub fn push_front_generic<T: Copy>", text)
+            self.assertIn("pub fn push_front_generic<T: Copy + std.Storable>", text)
             self.native(
                 full,
                 "direct_test.blood",

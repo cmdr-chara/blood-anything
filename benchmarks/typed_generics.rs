@@ -132,6 +132,9 @@ fn print_canvas_probe() {
     println!("impl BaTrait_definitions_HasBlack for u8 {{  }}");
     println!("impl BaTrait_definitions_HasWhite for u8 {{  }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
+    println!("    fn pixels(p: Self) -> Ext_image__Pixels<CanvasProbe> {{");
+    println!("        Ext_image__Pixels<CanvasProbe> {{ image: p, x: 0u32, y: 0u32, width: 4u32, height: 4u32 }}");
+    println!("    }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
@@ -285,6 +288,9 @@ fn canvas_projection_snapshots() {
 
     println!("@derive(Copy)\npub struct StarProbe {{ data: [u8; 16] }}");
     println!("impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for StarProbe {{");
+    println!("    fn pixels(p: Self) -> Ext_image__Pixels<StarProbe> {{");
+    println!("        Ext_image__Pixels<StarProbe> {{ image: p, x: 0u32, y: 0u32, width: 4u32, height: 4u32 }}");
+    println!("    }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
@@ -8374,6 +8380,7 @@ fn json_utf8_as_str_oracle() {
     println!("pub struct WitnessJsonRead {{ line: u64, column: u64, failed: bool }}");
     println!("fn witness_json_error() -> Error {{ Error {{ err: ErrorImpl {{ code: ErrorCode.EofWhileParsingString, line: 0, column: 0 }} }} }}");
     println!("impl BaTrait_read_Read for WitnessJsonRead {{");
+    println!("    fn should_early_return_if_failed() -> bool {{ false }}");
     println!("    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> {{ assert false }}");
     println!("    fn byte_offset(arg0: Self) -> u64 {{ 0 }}");
     println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");

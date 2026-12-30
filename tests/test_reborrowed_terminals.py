@@ -515,6 +515,8 @@ priv fn key_step(mut arg0: KeyStream) -> Option<Key> {
 }
 
 impl BaTrait_std_iter_Iterator<Key> for KeyStream {
+    fn all_G(mut arg0: Self, arg1: (move Key) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
+
     fn count(move arg0: Self) -> u64 { arg0.end - arg0.index }
     fn item_clone(arg0: Key) -> Key { arg0 }
     fn item_cmp(arg0: Key, arg1: Key) -> Ext_std__cmp__Ordering {

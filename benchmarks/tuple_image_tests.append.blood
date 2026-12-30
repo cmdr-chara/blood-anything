@@ -1022,11 +1022,17 @@ test "dynamic image cicp setters" {
 @derive(Copy)
 pub struct FarbfeldProbeSink { hash: u64, calls: u64 }
 impl BaTrait_std_io_Write for FarbfeldProbeSink {
+    fn write(mut s: Self, bytes: [u8]) -> std.Result<u64, BaIoError> {
+        s.calls += 1
+        for b in bytes { s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }
+        .Ok(bytes.len())
+    }
     fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
         s.calls += 1
         for b in bytes { s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }
         .Ok(())
     }
+    fn flush(mut s: Self) -> std.Result<(), BaIoError> { .Ok(()) }
 }
 
 test "farbfeld encoder writes through mutable chunks" {
