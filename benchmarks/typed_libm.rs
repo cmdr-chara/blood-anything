@@ -139,7 +139,78 @@ macro_rules! shaped {
     };
 }
 
+fn check_hex<T>(ty: &str, value: &str, formatter: &str, input: T)
+where
+    libm::support::Hexf<T>: std::fmt::LowerHex,
+{
+    let expected = libm::support::Hexf(input);
+    let prefix = "math__support__hex_float__Hexf";
+    let lower = format!("{prefix}_{formatter}");
+    let arg = format!("Hexf<{ty}> {{ field0: {value} }}");
+    println!("    assert {lower}({arg}) == \"{expected:x}\"");
+    println!("    assert {prefix}_T__fmt<{ty}>({arg}, {lower}) == \"{expected}\"");
+    println!("    assert {prefix}_T__fmt_debug<{ty}>({arg}, {lower}) == \"{expected:?}\"");
+}
+
+fn hex_formatters() {
+    println!("test \"Hexf integer\" {{");
+    for n in [i32::MIN, -1, 0, 15, i32::MAX] {
+        check_hex("i32", &format!("{n}i32"), "i32__fmt", n);
+    }
+    println!("}}");
+
+    macro_rules! floats {
+        ($float:ident, $int:ident, $signed:ident) => {{
+            let ty = stringify!($float);
+            let args = format!("<{}, {}, {ty}>", stringify!($int), stringify!($signed));
+            let tiny = $float::from_bits(1);
+            let inputs = [
+                0.0,
+                -0.0,
+                tiny,
+                -tiny,
+                $float::MIN_POSITIVE,
+                1.0,
+                -1.5,
+                $float::MAX,
+                $float::INFINITY,
+                $float::NEG_INFINITY,
+                $float::NAN,
+                -$float::NAN,
+            ];
+            println!("test \"Hexf {ty} and pairs\" {{");
+            for (index, x) in inputs.into_iter().enumerate() {
+                let y = inputs[inputs.len() - 1 - index];
+                let n = index as i32 - 6;
+                let a = format!("{ty}.from_bits({})", x.to_bits());
+                let b = format!("{ty}.from_bits({})", y.to_bits());
+                println!(
+                    "    assert fmt_any_hex{args}({a}) == \"{:x}\"",
+                    libm::support::Hexf(x)
+                );
+                check_hex(ty, &a, &format!("F__fmt{args}"), x);
+                check_hex(
+                    &format!("({ty}, {ty})"),
+                    &format!("({a}, {b})"),
+                    &format!("_F__F___fmt{args}"),
+                    (x, y),
+                );
+                check_hex(
+                    &format!("({ty}, i32)"),
+                    &format!("({a}, {n}i32)"),
+                    &format!("_F__i32___fmt{args}"),
+                    (x, n),
+                );
+            }
+            println!("}}");
+        }};
+    }
+    floats!(f32, u32, i32);
+    floats!(f64, u64, i64);
+}
+
 pub fn libm() {
+    hex_formatters();
     let wide = bits64();
     let narrow = bits32();
     unary!(f64, wide; acosh acosh, asinh asinh, atan atan, atanh atanh, cosh cosh, erf erf, erfc erfc,
@@ -185,6 +256,14 @@ pub fn libm() {
         println!("}}");
     }
 
+    // With libm's default features, math/arch/mod.rs adds a second body
+    // for these four functions only on NEON. The wasm32 rounding routines
+    // require unstable-intrinsics, which the benchmark does not enable.
+    let has_neon = cfg!(all(
+        any(target_arch = "aarch64", target_arch = "arm64ec"),
+        target_feature = "neon"
+    ));
+    let available = |name: &&str| has_neon || !name.ends_with("_2");
     println!("test \"fma and rounding modes\" {{");
     for (index, &xb) in wide.iter().step_by(3).enumerate() {
         let yb = wide[(index * 5 + 1) % wide.len()];
@@ -192,7 +271,10 @@ pub fn libm() {
         let (x, y, z) = (f64::from_bits(xb), f64::from_bits(yb), f64::from_bits(zb));
         let result = libm::fma(x, y, z).to_bits();
         let args = format!("f64.from_bits({xb}), f64.from_bits({yb}), f64.from_bits({zb})");
-        for name in ["fma", "fma_2", "f64_fma", "libm_helper__Libm_f64__fma"] {
+        for name in ["fma", "fma_2", "f64_fma", "libm_helper__Libm_f64__fma"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}({args}).to_bits() == {result}");
         }
         let (x, y, z) = (
@@ -205,19 +287,28 @@ pub fn libm() {
             "f32.from_bits({}), f32.from_bits({}), f32.from_bits({})",
             xb as u32, yb as u32, zb as u32
         );
-        for name in ["fmaf", "fmaf_2", "f32_fma", "libm_helper__Libm_f32__fma"] {
+        for name in ["fmaf", "fmaf_2", "f32_fma", "libm_helper__Libm_f32__fma"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}({args}).to_bits() == {result}");
         }
     }
     for &bits in wide.iter().step_by(2) {
         let x = f64::from_bits(bits);
         let result = libm::rint(x).to_bits();
-        for name in ["rint", "rint_2", "libm_helper__Libm_f64__rint"] {
+        for name in ["rint", "rint_2", "libm_helper__Libm_f64__rint"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}(f64.from_bits({bits})).to_bits() == {result}");
         }
         let x32 = f32::from_bits(bits as u32);
         let result = libm::rintf(x32).to_bits();
-        for name in ["rintf", "rintf_2", "libm_helper__Libm_f32__rint"] {
+        for name in ["rintf", "rintf_2", "libm_helper__Libm_f32__rint"]
+            .into_iter()
+            .filter(available)
+        {
             println!(
                 "    assert {name}(f32.from_bits({})).to_bits() == {result}",
                 bits as u32
@@ -514,12 +605,54 @@ pub fn libm() {
     println!("}}");
 
     fn status_bits(status: libm::support::Status) -> u8 {
-        if status == libm::support::Status::INEXACT {
-            32
-        } else {
-            0
+        use libm::support::Status;
+        match status {
+            Status::OK => 0,
+            Status::UNDERFLOW => 16,
+            Status::INEXACT => 32,
+            other => panic!("unexpected rounding status {other:?}"),
         }
     }
+
+    // Public fmaf uses the wide algorithm and discards the status.
+    macro_rules! check_fma_round {
+        ($ty:ident, $int:ident, $signed:ident) => {{
+            let ty = stringify!($ty);
+            let int = stringify!($int);
+            let signed = stringify!($signed);
+            let tiny = $ty::from_bits(16);
+            let eps = $ty::EPSILON;
+            let cases = [
+                (1.5, 2.0, -0.5),
+                (1.0 + eps, 1.0 - eps, -1.0),
+                (-tiny, tiny, 0.0),
+                (-0.0, 1.0, -0.0),
+                ($ty::MAX, 2.0, 1.0),
+                (1.0, 1.0, -$ty::NAN),
+                (1.0, 1.0, $ty::INFINITY),
+                (tiny, tiny, $ty::from_bits($ty::MIN_POSITIVE.to_bits() - 8)),
+                (tiny, tiny, -$ty::MIN_POSITIVE),
+            ];
+            println!("test \"generic fma_round {ty}\" {{");
+            use libm::support::Round;
+            for round in [Round::Nearest, Round::Negative, Round::Positive, Round::Zero] {
+                for (index, (x, y, z)) in cases.into_iter().enumerate() {
+                    let result = crate::libm_private::fma_original::fma_round::<$ty>(x, y, z, round);
+                    let var = format!("r{round:?}{index}");
+                    println!(
+                        "    let {var} = fma_round<{int}, {signed}, {ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.{round:?})",
+                        x.to_bits(), y.to_bits(), z.to_bits()
+                    );
+                    println!("    assert {var}.val.to_bits() == {}", result.val.to_bits());
+                    println!("    assert {var}.status.field0 == {}u8", status_bits(result.status));
+                }
+            }
+            println!("}}");
+        }};
+    }
+    check_fma_round!(f32, u32, i32);
+    check_fma_round!(f64, u64, i64);
+
     println!("test \"generic rounding status instances\" {{");
     for (index, &bits) in narrow.iter().step_by(8).enumerate() {
         if index != 0 {

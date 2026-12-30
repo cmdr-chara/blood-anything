@@ -1,0 +1,152 @@
+namespace baport
+impl BaTrait_std_convert_Into<f32> for u8 {
+    fn into_T(move x: u8) -> f32 { x.to_f32() }
+}
+impl BaTrait_definitions_Clamp<i32> for u8 {
+    fn clamp_T(move x: i32) -> Self { u8_clamp_3(x) }
+}
+impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Rgb<u8> { field0: [f(move p.field0[0]), f(move p.field0[1]), f(move p.field0[2])] }
+    }
+    fn from_slice(data: [u8]) -> Self {
+        assert data.len() == 3
+        Ext_image__Rgb<u8> { field0: [data[0], data[1], data[2]] }
+    }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
+        let a0: u8 = p.field0[0]
+        let a1: u8 = p.field0[1]
+        let a2: u8 = p.field0[2]
+        let b0: u8 = b.field0[0]
+        let b1: u8 = b.field0[1]
+        let b2: u8 = b.field0[2]
+        Ext_image__Rgb<u8> { field0: [f(move a0, move b0), f(move a1, move b1), f(move a2, move b2)] }
+    }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
+    fn subpixel_clamp_f32(move x: f32) -> u8 { u8_clamp_5(x) }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> {
+        let r: u32 = p.field0[0].to_u32()
+        let g: u32 = p.field0[1].to_u32()
+        let b: u32 = p.field0[2].to_u32()
+        Ext_image__Luma<u8> { field0: [((2126u32 * r + 7152u32 * g + 722u32 * b) / 10000u32).to_u8()] }
+    }
+}
+impl BaTrait_map_WithChannel<u16, Ext_image__Rgb<u16>> for Ext_image__Rgb<u8> {
+    fn pixel_CHANNEL_COUNT() -> u8 { 3u8 }
+}
+impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
+    fn blend(mut dst: Self, src: Self) -> () { dst = src }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn channels(p: Self) -> [u8] { p.field0[..] }
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {
+        Ext_image__Luma<u8> { field0: [f(move p.field0[0])] }
+    }
+    fn from_slice(data: [u8]) -> Self {
+        assert data.len() == 1
+        Ext_image__Luma<u8> { field0: [data[0]] }
+    }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
+        Ext_image__Luma<u8> { field0: [f(move p.field0[0], move b.field0[0])] }
+    }
+    fn subpixel_as__P_Subpixel(move x: f32) -> u8 { if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 } }
+    fn subpixel_clamp_f32(move x: f32) -> u8 { u8_clamp_5(x) }
+    fn subpixel_from_P_Subpixel(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
+    fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
+    fn subpixel_max_value() -> u8 { 255u8 }
+    fn to_luma(p: Self) -> Ext_image__Luma<u8> { p }
+}
+impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Rgb<u8> {
+    fn snapshot(p: Self) -> Vec<u8> { [p.field0[0], p.field0[1], p.field0[2]] }
+}
+impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Luma<u8> {
+    fn snapshot(p: Self) -> Vec<u8> { [p.field0[0]] }
+}
+
+impl BaTrait_num_Zero for u8 {
+    fn zero() -> u8 { 0 }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_CHANNEL_COUNT for u8 {
+    fn get() -> u8 { BaTrait_image_Pixel.CHANNEL_COUNT<Ext_image__Rgb<u8>>() }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_CHANNEL_COUNT for u8 {
+    fn get() -> u8 { BaTrait_image_Pixel.CHANNEL_COUNT<Ext_image__Luma<u8>>() }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_from_slice for u8 {
+    fn read(data: [u8]) -> Ext_image__Rgb<u8> {
+        BaTrait_image_Pixel.from_slice<Ext_image__Rgb<u8>>(data)
+    }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_from_slice for u8 {
+    fn read(data: [u8]) -> Ext_image__Luma<u8> {
+        BaTrait_image_Pixel.from_slice<Ext_image__Luma<u8>>(data)
+    }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Rgb_channels for u8 {
+    fn snapshot(p: Ext_image__Rgb<u8>) -> Vec<u8> { BaOwned_BaTrait_image_Pixel_channels.snapshot(p) }
+}
+impl BaComponent_BaTrait_image_Pixel_Ext_image__Luma_channels for u8 {
+    fn snapshot(p: Ext_image__Luma<u8>) -> Vec<u8> { BaOwned_BaTrait_image_Pixel_channels.snapshot(p) }
+}
+
+impl BaTrait_std_clone_Clone for Ext_image__Luma<u8> {
+    fn clone_from(mut dst: Self, src: Self) -> () { dst = src }
+    fn clone_op(p: Self) -> Self { p }
+}
+@derive(Copy)
+pub struct MseImage { width: u32, height: u32, data: [u8; 20] }
+
+impl BaTrait_std_clone_Clone for MseImage {
+    fn clone_from(mut dst: Self, src: Self) -> () { dst = src }
+    fn clone_op(p: Self) -> Self { p }
+}
+impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for MseImage {
+    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool { x < BaTrait_image_GenericImageView.width(p) && y < BaTrait_image_GenericImageView.height(p) }
+    fn dimensions(p: Self) -> (u32, u32) { (p.width, p.height) }
+    fn width(p: Self) -> u32 { p.width }
+    fn height(p: Self) -> u32 { p.height }
+    fn get_pixel(p: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {
+        let i: u64 = (y * p.width + x).to_u64()
+        Ext_image__Luma<u8> { field0: [p.data[i]] }
+    }
+    fn unsafe_get_pixel(p: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {
+        let i: u64 = (y * p.width + x).to_u64()
+        Ext_image__Luma<u8> { field0: [p.data[i]] }
+    }
+    fn pixels(p: Self) -> Ext_image__Pixels<MseImage> {
+        Ext_image__Pixels<MseImage> { image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }
+    }
+    fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }
+    fn pixel_black() -> Ext_image__Luma<u8> { Ext_image__Luma<u8> { field0: [0u8] } }
+    fn pixel_white() -> Ext_image__Luma<u8> { Ext_image__Luma<u8> { field0: [255u8] } }
+    fn pixel_blend(mut dst: Ext_image__Luma<u8>, src: Ext_image__Luma<u8>) -> () { dst = src }
+    fn pixel_eq(a: Ext_image__Luma<u8>, b: Ext_image__Luma<u8>) -> bool { a.field0[0] == b.field0[0] }
+}
+impl BaTrait_num_Bounded for u8 {
+}
+impl BaTrait_image_Primitive for u8 {
+}
+impl BaTrait_num_One for u8 {
+}
+impl BaTrait_num_NumCast for u8 {
+    fn baNumCastFromF64(x: f64) -> Option<u8> {
+        if x >= 0.0f64 && x <= 255.0f64 { Option<u8>.Some(x.to_u8()) } else { Option<u8>.None }
+    }
+    fn baNumCastFromUsize(x: u64) -> Option<u8> {
+        if x <= 255u64 { Option<u8>.Some(x.to_u8()) } else { Option<u8>.None }
+    }
+}
+impl BaTrait_num_ToPrimitive for u8 {
+    fn to_f64(x: u8) -> Option<f64> { Option<f64>.Some(x.to_f64()) }
+    fn to_i16(x: u8) -> Option<i16> { Option<i16>.Some(x.to_i16()) }
+    fn to_i32(x: u8) -> Option<i32> { Option<i32>.Some(x.to_i32()) }
+}

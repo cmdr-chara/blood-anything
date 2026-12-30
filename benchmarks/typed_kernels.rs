@@ -1,7 +1,7 @@
 // Compare libm kernels, enum pairs and matrix products through the original code.
 use crate::typed_floats::original::{
     center_data, checked_binomial, dp_fits_u64, extract_remaining_primes, find_full_matches, floor,
-    index, start_positions, HogOptions, HogSpec, Projection as Matrix, TransformationClass, N,
+    index, rotate_to_value, start_positions, HogOptions, HogSpec, Projection as Matrix, TransformationClass, N,
 };
 use image::flat::NormalForm;
 use libm::support::{HInt, Int};
@@ -390,6 +390,18 @@ pub fn image() {
 
 pub fn imageproc() {
     use TransformationClass::*;
+    println!("test \"Rotate a contour to the first matching value\" {{");
+    for input in [vec![7], vec![7, 1, 2], vec![-1, 7, 2, 7], vec![3, 4, 5, 6, 7]] {
+        println!("    let values: Vec<i32> = {input:?}");
+        println!("    rotate_to_value<i32>(mut values, 7)");
+        let mut expected = std::collections::VecDeque::from(input);
+        rotate_to_value(&mut expected, 7);
+        println!("    assert values.len() == {}", expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            println!("    assert values[{i}] == {value}");
+        }
+    }
+    println!("}}");
     let class = |c: &TransformationClass| match c {
         Translation => "Translation",
         Affine => "Affine",

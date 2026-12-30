@@ -76,6 +76,46 @@ test "conversion evaluates input once" {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
+    def test_infallible_conversion_with_mapped_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "mapped.rs"
+            port = root / "port"
+            source.write_text(r"""
+pub fn mapped(x: &mut u8) -> Result<i32, u16> {
+    Ok(i32::try_from({ *x += 1; *x }).map_err(|_| 7u8)?)
+}
+pub fn via_into(x: i16) -> Result<i64, u16> {
+    Ok(x.try_into().map_err(|_| 7u8)?)
+}
+pub fn effectful_callee(x: &mut u8) -> Result<i32, u16> {
+    Ok(({ *x += 1; i32::try_from })(*x).map_err(|_| 7u8)?)
+}
+pub fn narrow(x: u32) -> Result<u8, u16> {
+    Ok(x.try_into().map_err(|_| 7u8)?)
+}
+pub fn captured(x: u8, code: u8) -> Result<u32, u16> {
+    Ok(x.try_into().map_err(|_| code)?)
+}
+""")
+            report = self.translate(source, port)
+            self.assertCountEqual(report["symbols"], ["mapped", "via_into"])
+            self.assertEqual(report["blocked"], 3)
+            (port / "mapped_test.blood").write_text("""namespace baport
+
+test "mapped conversion evaluates the operand once" {
+    let x: u8 = 254
+    assert match (try mapped(mut x)) { .Ok(n) => n == 255, _ => false }
+    assert x == 255
+    assert match (try via_into(-32768)) { .Ok(n) => n == -32768, _ => false }
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", result.stdout + result.stderr)
+
     def test_all_integer_conversion_pairs_pass_blood_check(self):
         types = ["u8", "u16", "u32", "u64", "usize", "i8", "i16", "i32", "i64", "isize"]
         with tempfile.TemporaryDirectory() as temporary:
@@ -141,16 +181,22 @@ pub fn narrowing(x: u32) -> i32 { i32::try_from(x).unwrap() }
 pub fn signed_narrowing(x: i32) -> u32 { u32::try_from(x).unwrap() }
 pub fn narrowing_into(x: u32) -> i32 { x.try_into().unwrap() }
 pub fn signed_narrowing_into(x: i32) -> u32 { x.try_into().unwrap() }
+pub fn expect_conversion(x: u32) -> i32 { i32::try_from(x).expect("small") }
 """)
             report = self.translate(source, port)
             self.assertEqual(report["blocked"], 0)
             (port / "panic.blood").write_text("""namespace baport
 
 test "conversion success" {
+    assert expect_conversion(2147483647) == 2147483647
     assert narrowing(5) == 5
     assert signed_narrowing(7) == 7
     assert narrowing_into(5) == 5
     assert signed_narrowing_into(7) == 7
+}
+
+test "expect overflow" {
+    assert expect_conversion(2147483648) >= 0
 }
 
 test "conversion overflow" {
@@ -176,7 +222,7 @@ test "negative try_into overflow" {
                 text=True,
             )
             self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
-            for test in ["conversion overflow", "negative conversion overflow", "try_into overflow", "negative try_into overflow"]:
+            for test in ["expect overflow", "conversion overflow", "negative conversion overflow", "try_into overflow", "negative try_into overflow"]:
                 blood = subprocess.run(
                     ["blood", "test", test, "--engine", "native"],
                     cwd=port,
@@ -204,20 +250,27 @@ test "negative try_into overflow" {
             rust = subprocess.run([binary], capture_output=True, text=True)
             self.assertEqual(rust.returncode, 0, rust.stdout + rust.stderr)
 
-    def test_expect_and_wide_integer_conversion_stay_todo(self):
+    def test_expect_evaluates_message_once_and_wide_conversions_stay_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "negative.rs"
             port = root / "port"
             source.write_text(r"""
-pub fn expect_conversion(x: u32) -> i32 { i32::try_from(x).expect("small") }
+pub fn expect_conversion(x: u32, y: &mut u32) -> i32 {
+    i32::try_from(x).expect({ *y += 1; "small" })
+}
+pub fn probe(x: u32) -> u32 {
+    let mut count = 0;
+    let n = expect_conversion(x & 0x7fff_ffff, &mut count);
+    (n as u32) ^ count
+}
 pub fn wide(x: u128) -> u64 { u64::try_from(x).unwrap() }
 pub fn wide_into(x: u128) -> u64 { x.try_into().unwrap() }
 """)
-            report = self.translate(source, port)
+            report = self.translate(source, port, "--verify", "--edges")
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            self.assertEqual(
-                todos["expect_conversion"], "method std::result::Result::<T, E>::expect"
-            )
+            self.assertIsNone(todos["expect_conversion"])
+            self.assertEqual(report["verified_symbols"], ["probe"])
+            self.assertEqual(report["verified_samples"], 32)
             self.assertEqual(todos["wide"], "unsupported integer conversion")
             self.assertEqual(todos["wide_into"], "unsupported integer conversion")

@@ -1,0 +1,41 @@
+struct CaptureRows { rows: Vec<Vec<u64>>, count: Option<u64>, calls: u64 }
+
+impl CAPTURE_WITNESS for CaptureRows {
+    fn metadata(cursor: CaptureRows) -> Option<u64> {
+        cursor.count
+    }
+
+    fn advance(mut cursor: CaptureRows) -> Option<Ext_regex_automata__util__captures__Captures> {
+        let i = cursor.calls
+        cursor.calls += 1
+        if i >= cursor.rows.len() { return .None }
+        let slots: Vec<Option<Ext_regex_automata__util__primitives__NonMaxUsize>> = []
+        let names: Vec<Option<str>> = []
+        let width = 0u32
+        let j = 0u64
+        while j < cursor.rows[i].len() {
+            let encoded = cursor.rows[i][j]
+            if encoded == 0 {
+                slots.push(.None)
+            } else {
+                slots.push(.Some(Ext_regex_automata__util__primitives__NonMaxUsize { field0: encoded }))
+            }
+            if j % 2 == 0 { names.push(.None) }
+            width += 1
+            j += 1
+        }
+        let start = Ext_regex_automata__util__primitives__SmallIndex { field0: 2 }
+        let end = Ext_regex_automata__util__primitives__SmallIndex { field0: width }
+        let info = Ext_regex_automata__util__captures__GroupInfoInner {
+            slot_ranges: [(start, end)], name_to_index: [Map.new()],
+            index_to_name: [move names], memory_extra: 0
+        }
+        let pid = Ext_regex_automata__PatternID {
+            field0: Ext_regex_automata__util__primitives__SmallIndex { field0: 0 }
+        }
+        .Some(Ext_regex_automata__util__captures__Captures {
+            group_info: Ext_regex_automata__util__captures__GroupInfo { field0: move info },
+            pid: .Some(pid), slots: move slots
+        })
+    }
+}

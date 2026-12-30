@@ -446,6 +446,59 @@ mod group_inner_private_probe {
     }
 
     #[test]
+    #[allow(deprecated)]
+    fn fresh_group_state() {
+        use crate::Itertools;
+        let direct = super::new_chunks(10..14, 3);
+        assert_eq!(direct.inner.borrow().key.size, 3);
+        let chunks = (10..14).chunks(2);
+        assert_eq!(chunks.index.get(), 0);
+        assert_eq!(chunks.inner.borrow().key.size, 2);
+        assert!(std::panic::catch_unwind(|| (10..14).chunks(0)).is_err());
+        let pairs = (10..14).chunk_by(key);
+        assert_eq!(pairs.index.get(), 0);
+        assert_eq!(pairs.inner.borrow().iter.start, 10);
+        let legacy = (10..14).group_by(key);
+        assert!(legacy.inner.borrow().buffer.is_empty());
+    }
+
+    #[test]
+    fn interleaved_buffered_groups() {
+        let mut calls = 0;
+        let groups = super::new(10..14, |x: &i32| { calls += 1; *x / 2 });
+        let mut state = groups.inner.into_inner();
+        assert_eq!(state.step(0), Some(10));
+        assert_eq!(state.step(1), Some(12));
+        assert_eq!(state.step(2), None);
+        assert!(state.done);
+        assert_eq!(state.step(1), Some(13));
+        assert_eq!(state.step(1), None);
+        assert_eq!(state.oldest_buffered_group, 0);
+        assert_eq!(state.lookup_buffer(0), Some(11));
+        assert_eq!(state.lookup_buffer(0), None);
+        assert_eq!((state.bottom_group, state.oldest_buffered_group), (2, 2));
+        assert!(state.buffer.is_empty());
+        assert_eq!(state.step(0), None);
+        assert_eq!(calls, 4);
+    }
+
+    #[test]
+    fn compact_only_expired_slots() {
+        let mut state = make();
+        state.buffer = [vec![], vec![], vec![20, 21], vec![], vec![40]]
+            .into_iter().map(Vec::into_iter).collect();
+        assert_eq!(state.lookup_buffer(0), None);
+        assert_eq!((state.bottom_group, state.oldest_buffered_group), (2, 2));
+        assert_eq!(state.buffer.len(), 3);
+        assert_eq!(state.lookup_buffer(2), Some(20));
+        assert_eq!(state.lookup_buffer(4), Some(40));
+        assert_eq!(state.lookup_buffer(2), Some(21));
+        assert_eq!(state.lookup_buffer(2), None);
+        assert_eq!(state.bottom_group, 5);
+        assert!(state.buffer.is_empty());
+    }
+
+    #[test]
     fn push_next_group_fills_gaps() {
         let mut inner = make();
         inner.push_next_group(vec![1, 2]);
@@ -866,8 +919,14 @@ mod powerset_private_probe {
 RS
 
 either_rlib=$(find "$probe/target/debug" -name 'libeither-*.rlib' | head -n 1)
+# Nightly can leave only a metadata stub in the rlib.
+set -- --extern either="$either_rlib"
+either_metadata="${either_rlib%.rlib}.rmeta"
+if [ -f "$either_metadata" ]; then
+    set -- "$@" --extern either="$either_metadata"
+fi
 rustc --edition 2021 --test "$probe/itertools-private-src/lib.rs" \
-    --extern either="$either_rlib" \
+    "$@" \
     --cfg 'feature="use_std"' --cfg 'feature="use_alloc"' \
     -o "$probe/itertools-private-test"
 "$probe/itertools-private-test" tuple_count_overflow_panics --quiet
@@ -877,7 +936,7 @@ mkdir -p "$probe/package"
 cp "$package/port.blood" "$probe/package/port.blood"
 cp "$package/package.blood" "$probe/package/package.blood"
 cat benchmarks/iterator_tests.append.blood >> "$probe/package/port.blood"
-(cd "$probe/package" && blood test port.blood)
+(cd "$probe/package" && BLOOD_NO_VERDICT_CACHE=1 blood test port.blood --engine native --db "$probe/iterator.db")
 
 mkdir -p "$probe/panicpackage"
 cp "$package/port.blood" "$probe/panicpackage/port.blood"
@@ -886,7 +945,8 @@ cat benchmarks/iterator_panic_tests.append.blood >> "$probe/panicpackage/port.bl
 for panic_test in 'tuple count overflow' 'inclusive range index start zero end max panics'; do
     panic_log="$probe/panic-$(printf '%s' "$panic_test" | tr ' ' '-').out"
     set +e
-    (cd "$probe/panicpackage" && blood test "$panic_test" --engine native) > "$panic_log" 2>&1
+    rm -rf "$probe/panic.db"
+    (cd "$probe/panicpackage" && BLOOD_NO_VERDICT_CACHE=1 blood test "$panic_test" --engine native --db "$probe/panic.db") > "$panic_log" 2>&1
     panic_status=$?
     set -e
     if [ "$panic_status" -eq 0 ]; then

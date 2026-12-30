@@ -74,9 +74,8 @@
 #   panic_split_probe.rs hand-shaped: str::split_at out-of-boundary cut — compared
 #                       per-seed against the rustc oracle: exit 101 on the same inputs,
 #                       values bitwise elsewhere (seeds 0-7, run log in the delivery)
-#   text_negative.rs    negative probes: handwritten-PartialEq elements, non-scalar and
-#                       wide elements for reverse/contains, char-pattern find, slice
-#                       split_at — every one must stay TODO
+#   text_negative.rs    reject handwritten equality for contains, verify record
+#                       and wide reversal, char-pattern find and slice split_at
 #   hash_probe.rs       Rust crate verbatim bodies unlocked by HashMap/HashSet support:
 #                       src/string/boyer_moore_search.rs build_bad_char_table/calc_match_shift/
 #                       calc_mismatch_shift/boyer_moore_search; src/string/isomorphism.rs
@@ -101,7 +100,7 @@
 #                       trees verbatim over scaffold root() with safe indexing
 #                       (get_unchecked in-bounds is exact indexing, assert guards the rest)
 #   hash_negative.rs    hand-shaped negative probes: custom hasher, map iteration,
-#                       entry API, struct keys, interior-mutability values must stay TODO
+#                       entry API, custom key equality, interior-mutability values must stay TODO
 #   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
 #                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
 #   box_probe.rs        Rust compression/data-structures/general/machine-learning/sorting
@@ -164,7 +163,7 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   seeds; train_naive_bayes uses iterator patterns outside this block so the
   #   bayes model is hand-built while predict_naive_bayes/gaussian_log_pdf are
   #   compared verbatim. trans_fxprobe.rs probes receivers/arguments with side
-  #   effects and unsuffixed literals; trans_negprobe.rs asserts the non-dispatch float methods (hypot/exp_m1/ln_1p/log-with-base) stay TODO.
+  #   effects and unsuffixed literals. trans_negprobe.rs checks exp_m1, ln_1p and acosh.
   #   Bitwise exactness of the BaFfi/libm path was established against the system
   #   libm on 373 inputs x 7 functions incl. +-0.0, subnormals and extremes.
   # case_probe*.rs — block C (Unicode casing): the blood implementation uses

@@ -1257,6 +1257,7 @@ fn main() {
 }
 
 fn into_iter_intersperse_witness(name: &str, item: &str) {
+    println!("    fn into_iter_join(mut arg0: {name}, sep: str) -> str {{ assert false }}");
     println!("    fn into_iter_intersperse(move arg0: {name}, move arg1: {item}) -> IntersperseWith<{name}, IntersperseElementSimple<{item}>, {item}> {{");
     println!("        IntersperseWith<{name}, IntersperseElementSimple<{item}>, {item}> {{ peek: Option<Option<{item}>>.None, iter: Ext_std__iter__Fuse<{name}> {{ iter: Option<{name}>.Some(arg0) }}, element: IntersperseElementSimple<{item}> {{ field0: arg1 }} }}
     }}");
@@ -1265,6 +1266,13 @@ fn into_iter_intersperse_witness(name: &str, item: &str) {
 // A Blood iterator witness over a Copy probe that owns its `at` cursor.
 fn iterator_witness(name: &str, item: &str, left: &str) {
     println!("impl BaTrait_std_iter_Iterator<{item}> for {name} {{");
+    let equality = match item {
+        "AffineToken" => "a.value == b.value",
+        "((i32, i32), i32)" => "a.0.0 == b.0.0 && a.0.1 == b.0.1 && a.1 == b.1",
+        _ => "a == b",
+    };
+    println!("    fn item_eq(a: {item}, b: {item}) -> bool {{ {equality} }}");
+    println!("    fn item_ne(a: {item}, b: {item}) -> bool {{ !({equality}) }}");
     println!("    fn next(mut arg0: Self) -> Option<{item}> {{ BaTrait_std_iter_IntoIterator.into_iter_next<{name}>(mut arg0) }}");
     println!("    fn count(move arg0: Self) -> u64 {{ BaTrait_std_iter_Iterator.size_hint(arg0).0 }}");
     println!("    fn nth(mut arg0: Self, move arg1: u64) -> Option<{item}> {{");

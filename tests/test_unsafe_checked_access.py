@@ -197,6 +197,7 @@ pub fn reference_transmute(x: u64) -> u64 {
                 "integer_transmute_widths",
                 "unchecked_integer_ops",
                 "volatile_mut_local",
+                "unchecked_range",
             ]
             for name in verified:
                 self.assertIsNone(items[name]["todo"], name)
@@ -204,13 +205,6 @@ pub fn reference_transmute(x: u64) -> u64 {
             self.assertEqual(report["verified_samples"], 32 * len(verified))
             self.assertEqual(items["stored_mut_reference"]["todo"], "local mutable reference alias")
             self.assertIsNotNone(items["volatile_pointer"]["todo"])
-            self.assertIn(
-                items["unchecked_range"]["todo"],
-                [
-                    "method core::slice::<impl [T]>::get_unchecked",
-                    "method std::slice::<impl [T]>::get_unchecked",
-                ],
-            )
             for name in ["enum_transmute", "reference_transmute"]:
                 self.assertIn(
                     items[name]["todo"],

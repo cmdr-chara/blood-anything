@@ -1,4 +1,5 @@
 import importlib.util
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -90,3 +91,99 @@ extern uint32_t ba_value(int32_t x0);"""
         (self.dest / "bindings.rs").write_text("// replaced")
         with self.assertRaisesRegex(ValueError, "changed"):
             bridge.build(self.dest)
+
+    def test_restore_bindings(self):
+        bridge.generate(MATH / "math.blood", self.dest)
+        original = (self.dest / "port.blood").read_bytes()
+        output = self.dest / "jvm/BloodBridge.java"
+        expected = output.read_bytes()
+        output.write_text("edited")
+        with self.assertRaisesRegex(ValueError, "changed"):
+            bridge.build(self.dest)
+        (self.dest / "bindings.go").unlink()
+        subprocess.run([sys.executable, BA, "bridge", self.dest, "--regenerate"], check=True)
+        self.assertEqual(output.read_bytes(), expected)
+        self.assertTrue((self.dest / "bindings.go").is_file())
+        self.assertEqual((self.dest / "port.blood").read_bytes(), original)
+        (self.dest / "port.blood").write_bytes(
+            original.replace(b"left: i32, right: i32", b"right: i32, left: i32")
+        )
+        with self.assertRaisesRegex(ValueError, "drift"):
+            bridge.regenerate(self.dest)
+
+    @unittest.skipUnless(shutil.which("blood") and sys.platform in ("linux", "darwin"),
+                         "requires a native linker and Blood")
+    def test_changed_signature_rebuilds_callers(self):
+        bridge.generate(MATH / "math.blood", self.dest)
+        bridge.build(self.dest)
+        source = self.dest / "port.blood"
+        updated = source.read_text().replace("left: i32, right: i32", "left: i32, right: i32, extra: i32")
+        updated = updated.replace("left + right", "left + right + extra")
+        source.write_text(updated)
+        subprocess.run([sys.executable, BA, "bridge", self.dest, "--regenerate",
+                        "--update-signatures"], check=True)
+        self.assertFalse((self.dest / "bridge.h").exists())
+        self.assertFalse((self.dest / "libba_bridge.a").exists())
+        self.assertEqual(source.read_text(), updated)
+        library = bridge.build(self.dest)["libraries"][1]
+        subprocess.run([sys.executable, "-c",
+                        f"from bindings import Bridge; assert Bridge({library!r}).add(1, 2, 4) == 7"],
+                       cwd=self.dest, check=True)
+
+    @unittest.skipUnless(sys.platform == "linux" and all(
+        shutil.which(tool) for tool in ("blood", "cc", "javac", "java", "kotlinc", "mcs", "mono")
+    ), "requires Linux with JDK, Kotlin, Mono and Blood")
+    def test_managed_callers(self):
+        def run(*argv):
+            subprocess.run(argv, cwd=self.dest, check=True, timeout=90,
+                           env={**os.environ, "LD_LIBRARY_PATH": str(self.dest)})
+
+        bridge.generate(MATH / "math.blood", self.dest)
+        bridge.build(self.dest)
+        include = Path(shutil.which("javac")).resolve().parents[1] / "include"
+        run("cc", "-std=c11", "-O2", "-Wall", "-Werror", "-fPIC", "-shared", "-I", include,
+            "-I", include / "linux", "jvm/bridge.c", "-L.", "-lba_bridge", "-o", "libba_jni.so")
+        (self.dest / "Probe.java").write_text("""
+public class Probe {
+    public static void main(String[] args) {
+        System.loadLibrary("ba_jni");
+        if (BloodBridge.ba_add(3, -5) != -2) throw new AssertionError();
+        byte[] dst = new byte[2];
+        if (BloodBridge.ba_copy_bytes(new byte[]{-1,2,3}, dst) != 2 || dst[0] != -1)
+            throw new AssertionError();
+        if (BloodBridge.ba_copy_bytes(new byte[0], dst) != 0) throw new AssertionError();
+        try { BloodBridge.ba_copy_bytes(dst, dst); throw new AssertionError(); }
+        catch (IllegalArgumentException expected) {}
+    }
+}
+""")
+        run("javac", "-d", ".", "jvm/BloodBridge.java", "Probe.java")
+        run("java", "-Xcheck:jni", "Probe")
+        (self.dest / "Check.kt").write_text("""
+fun main() {
+    System.loadLibrary("ba_jni")
+    check(BloodBindings.ba_add(-2, 3) == 1)
+    val dst = ByteArray(2)
+    check(BloodBindings.ba_copy_bytes(byteArrayOf(1,2,3), dst) == 2L)
+    check(dst.contentEquals(byteArrayOf(1,2)))
+}
+""")
+        run("kotlinc", "-classpath", ".", "jvm/BloodBindings.kt", "Check.kt",
+            "-include-runtime", "-d", "check.jar")
+        run("java", "-cp", ".:check.jar", "CheckKt")
+        (self.dest / "Test.cs").write_text("""
+using System;
+class Test {
+    static void Main() {
+        if (BloodBridge.ba_add(6, -8) != -2) throw new Exception();
+        byte[] dst = new byte[2];
+        if (BloodBridge.ba_copy_bytes(new byte[]{255,2,3}, dst) != 2 || dst[0] != 255)
+            throw new Exception();
+        if (BloodBridge.ba_copy_bytes(new byte[0], dst) != 0) throw new Exception();
+        try { BloodBridge.ba_copy_bytes(dst, dst); throw new Exception(); }
+        catch (ArgumentException) {}
+    }
+}
+""")
+        run("mcs", "-out:Test.exe", "BloodBridge.cs", "Test.cs")
+        run("mono", "Test.exe")

@@ -97,6 +97,7 @@ pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
     }}
 }}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for MutableImageProbe {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
@@ -106,10 +107,44 @@ pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
 }}");
 }
 
+fn image_from_vec() {
+    let constructor = "images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_vec";
+    println!("test \"image buffer length and trailing bytes\" {{");
+    for (width, height, len) in [(0, 1, 0), (2, 1, 7), (2, 1, 8), (2, 1, 9), (u32::MAX, u32::MAX, 1)] {
+        let bytes: Vec<u8> = (0..len).collect();
+        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_vec(width, height, bytes.clone());
+        println!("    match {constructor}<u8, Rgba<u8>>({width}u32, {height}u32, {bytes:?}) {{");
+        if let Some(image) = image {
+            println!("        .Some(img) => {{");
+            println!("            assert img.width == {}u32", image.width());
+            println!("            assert img.height == {}u32", image.height());
+            println!("            assert img.data.len() == {}u64", image.as_raw().len());
+            for (i, byte) in image.as_raw().iter().enumerate() {
+                println!("            assert img.data[{i}] == {byte}u8");
+            }
+            println!("        }}, .None => assert false");
+        } else {
+            println!("        .Some(_) => assert false, .None => assert true");
+        }
+        println!("    }}");
+    }
+    println!("}}");
+}
+
 pub fn image_generic_mutation() {
+    image_from_vec();
     print_mutable_image_probe();
-    println!("test \"image generic in-place operations\" {{");
     let initial = MutableImageProbe::new().data;
+    let mut probe = MutableImageProbe::new();
+    let shared = probe.to_pixel_view().is_none();
+    let exclusive = image::GenericImage::to_pixel_view_mut(&mut probe).is_none();
+    println!("test \"default pixel views preserve the image\" {{");
+    println!("    let p = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+    println!("    assert (match to_pixel_view<Luma<u8>, MutableImageProbe>(p) {{ .None => true, .Some(_) => false }}) == {shared}");
+    println!("    assert (match to_pixel_view_mut<Luma<u8>, MutableImageProbe>(mut p) {{ .None => true, .Some(_) => false }}) == {exclusive}");
+    println!("    assert p.data == {:?}", probe.data);
+    println!("}}");
+    println!("test \"image generic in-place operations\" {{");
     let unary: [(&str, fn(&mut MutableImageProbe)); 4] = [
         ("invert", |p| image::imageops::invert(p)),
         ("flip_horizontal_in_place", |p| image::imageops::flip_horizontal_in_place(p)),
@@ -180,14 +215,22 @@ impl ColorMap for TestMap {
 }
 
 #[derive(Clone, Copy)]
-struct TestDecoder;
+struct TestDecoder {
+    reads: u8,
+}
 
 impl ImageDecoder for TestDecoder {
     fn prepare_image(&mut self) -> ImageResult<DecoderPreparedImage> {
         Ok(DecoderPreparedImage::new(4, 3, ColorType::L8))
     }
 
-    fn read_image(&mut self, _buf: &mut [u8]) -> ImageResult<DecodedImageAttributes> {
+    fn read_image(&mut self, buf: &mut [u8]) -> ImageResult<DecodedImageAttributes> {
+        self.reads += 1;
+        buf[0] = self.reads;
+        if buf[1] == 255 {
+            return Err(ImageError::Limits(image::error::LimitErrorKind::DimensionError.into()));
+        }
+        buf[11] = self.reads;
         Ok(DecodedImageAttributes::default())
     }
 }
@@ -215,6 +258,13 @@ struct HeaderValues {
     at: u32,
     fail_at: u32,
 }
+
+// Both fixtures exercise the numeric reader and bitmap header only.
+// Fail immediately if the generated code dispatches to another reader.
+pub const UNUSED_HEADER_READS: &str = r#"    fn read_arbitrary_header(mut arg0: Self) -> std.Result<ArbitraryHeader, ImageError> { assert false }
+    fn read_graymap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<GraymapHeader, ImageError> { assert false }
+    fn read_magic_constant(mut arg0: Self) -> std.Result<[u8; 2], ImageError> { assert false }
+    fn read_pixmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<PixmapHeader, ImageError> { assert false }"#;
 
 impl CopiedHeaderReader for HeaderValues {
     fn read_next_u32(&mut self) -> ImageResult<u32> {
@@ -535,156 +585,44 @@ pub fn imageproc_trait_defaults() {
 pub fn libm_trait_defaults() {
     use libm::support::{CastFrom, DInt, Float};
 
-    for (
-        float,
-        int,
-        signed,
-        sigbits,
-        bias,
-        signmask,
-        sigmask,
-        expmask,
-        onebits,
-        negonebits,
-        negzerobits,
-    ) in [
-        (
-            "f32",
-            "u32",
-            "i32",
-            23,
-            127,
-            "0x8000_0000",
-            "0x007f_ffff",
-            "0x7f80_0000",
-            "0x3f80_0000",
-            "0xbf80_0000",
-            "0x8000_0000",
-        ),
+    for (float, int, signed, sigbits, onebits, negzerobits, expmask) in [
+        ("f32", "u32", "i32", 23, "0x3f80_0000", "0x8000_0000", "0x7f80_0000"),
         (
             "f64",
             "u64",
             "i64",
             52,
-            1023,
-            "0x8000_0000_0000_0000",
-            "0x000f_ffff_ffff_ffff",
-            "0x7ff0_0000_0000_0000",
             "0x3ff0_0000_0000_0000",
-            "0xbff0_0000_0000_0000",
             "0x8000_0000_0000_0000",
+            "0x7ff0_0000_0000_0000",
         ),
     ] {
-        let (bits, expmax, expmin, epsbits, expsat) = if int == "u32" {
-            (32u32, 127i32, -126i32, 0x3400_0000u64, 0xffu32)
-        } else {
-            (64u32, 1023i32, -1022i32, 0x3cb0_0000_0000_0000u64, 0x7ffu32)
-        };
-        println!("impl BaTrait_math_support_float_traits_Float<{int}, {signed}> for {float} {{");
-        println!("    fn BITS() -> u32 {{ {bits}u32 }}");
-        println!("    fn EPSILON() -> Self {{ {float}_from_bits({epsbits}{int}) }}");
-        println!("    fn EXP_BIAS() -> u32 {{ {bias}u32 }}");
-        println!("    fn EXP_BITS() -> u32 {{ {}u32 }}", bits - sigbits - 1);
-        println!("    fn EXP_SAT() -> u32 {{ {expsat}u32 }}");
-        println!("    fn EXP_MAX() -> i32 {{ {expmax} }}");
-        println!("    fn EXP_MIN() -> i32 {{ {expmin} }}");
-        println!("    fn EXP_MIN_SUBNORM() -> i32 {{ {} }}", expmin - sigbits as i32);
-        println!("    fn EXP_MASK() -> {int} {{ {expmask}{int} }}");
-        println!("    fn NEG_ONE() -> Self {{ {float}_from_bits({negonebits}{int}) }}");
-        println!("    fn NEG_ZERO() -> Self {{ {float}_from_bits({negzerobits}{int}) }}");
-        println!("    fn ONE() -> Self {{ {float}_from_bits({onebits}{int}) }}");
-        println!("    fn SIGN_MASK() -> {int} {{ {signmask}{int} }}");
-        println!("    fn SIG_BITS() -> u32 {{ {sigbits}u32 }}");
-        println!("    fn SIG_MASK() -> {int} {{ {sigmask}{int} }}");
-        println!("    fn ZERO() -> Self {{ {float}_from_bits(0{int}) }}");
-        println!(
-            "    fn biteq(move this: {float}, move rhs: {float}) -> bool {{ {float}_to_bits(this) == {float}_to_bits(rhs) }}"
-        );
-        println!(
-            "    fn copysign(move x: {float}, move y: {float}) -> {float} {{ {float}_from_bits(({float}_to_bits(x) & (~{signmask}{int})) | ({float}_to_bits(y) & {signmask}{int})) }}"
-        );
-        if int == "u32" {
-            println!(
-                "    fn ex(move this: {float}) -> u32 {{ ({float}_to_bits(this) >> {sigbits}{int}) & {expsat}{int} }}"
-            );
-        } else {
-            println!(
-                "    fn ex(move this: {float}) -> u32 {{ (({float}_to_bits(this) >> {sigbits}{int}).to_u32()) & {expsat}u32 }}"
-            );
+        // Exercise the generic normalization path even on targets where
+        // only f64 has a separate specialized body.
+        let params = format!("<{int}, {signed}, {float}>");
+        let norm = "math__fma__Norm_F__";
+        println!("test \"libm normalization {float}\" {{");
+        for (name, raw, zero, special) in [
+            ("unit", onebits, false, false),
+            ("negative_zero", negzerobits, true, true),
+            ("infinity", expmask, false, true),
+            ("subnormal", "1", false, false),
+        ] {
+            println!("    let {name} = {norm}from_float{params}({float}.from_bits({raw}{int}))");
+            println!("    assert {norm}is_zero{params}({name}.clone()) == {zero}");
+            println!("    assert {norm}is_zero_nan_inf{params}({name}.clone()) == {special}");
+            if float == "f64" {
+                println!("    let concrete_{name} = {norm}from_float__f64(f64.from_bits({raw}u64))");
+                println!("    assert concrete_{name}.m == {name}.m");
+                println!("    assert concrete_{name}.e == {name}.e");
+                println!("    assert concrete_{name}.neg == {name}.neg");
+                println!("    assert {norm}is_zero__f64(concrete_{name}.clone()) == {zero}");
+                println!("    assert {norm}is_zero_nan_inf__f64(concrete_{name}.clone()) == {special}");
+            }
         }
-        if int == "u32" {
-            println!(
-                "    fn exp_unbiased(move this: {float}) -> i32 {{ (({float}_to_bits(this) >> {sigbits}{int}) & {expsat}{int}).to_i32() - {bias} }}"
-            );
-        } else {
-            println!(
-                "    fn exp_unbiased(move this: {float}) -> i32 {{ ((({float}_to_bits(this) >> {sigbits}{int}).to_u32()) & {expsat}u32).to_i32() - {bias} }}"
-            );
-        }
-        println!("    fn from_bits(move x: {int}) -> {float} {{ {float}_from_bits(x) }}");
-        if int == "u32" {
-            println!(
-                "    fn from_parts(move negative: bool, move exponent: u32, move significand: {int}) -> {float} {{"
-            );
-            println!("        let sign: u32 = if negative {{ 1u32 }} else {{ 0u32 }}");
-            println!(
-                "        {float}_from_bits((sign << 31u32) | ((exponent & {expsat}u32) << {sigbits}u32) | (significand & {sigmask}{int}))"
-            );
-            println!("    }}");
-        } else {
-            println!(
-                "    fn from_parts(move negative: bool, move exponent: u32, move significand: {int}) -> {float} {{"
-            );
-            println!("        let sign: u64 = if negative {{ 1u64 }} else {{ 0u64 }}");
-            println!(
-                "        {float}_from_bits((sign << 63u64) | (((exponent & {expsat}u32).to_u64()) << {sigbits}u64) | (significand & {sigmask}{int}))"
-            );
-            println!("    }}");
-        }
-        if int == "u32" {
-            println!("    fn int_MAX() -> u32 {{ 0xffff_ffffu32 }}");
-        } else {
-            println!("    fn int_MAX() -> u64 {{ 0xffff_ffff_ffff_ffffu64 }}");
-        }
-        println!("    fn int_ONE() -> {int} {{ 1{int} }}");
-        println!("    fn int_ZERO() -> {int} {{ 0{int} }}");
-        println!("    fn int_sub(move x: {int}, move y: {int}) -> {int} {{ x - y }}");
-        println!("    fn int_add_assign(mut x: {int}, move y: {int}) -> () {{ x += y }}");
-        println!("    fn int_bitand(move x: {int}, move y: {int}) -> {int} {{ (x & y) }}");
-        println!("    fn int_bitand_assign(mut x: {int}, move y: {int}) -> () {{ x &= y }}");
-        println!("    fn int_bitor(move x: {int}, move y: {int}) -> {int} {{ (x | y) }}");
-        println!("    fn int_bitor_assign(mut x: {int}, move y: {int}) -> () {{ x |= y }}");
-        if int == "u32" {
-            println!("    fn int_cast_from_Self_Int(move x: u32) -> u32 {{ x }}");
-            println!("    fn int_cast_from_i32(move x: i32) -> u32 {{ assert x >= 0; x.to_u32() }}");
-            println!("    fn int_cast_from_u32(move x: u32) -> u32 {{ x }}");
-        } else {
-            println!("    fn int_cast_from_Self_Int(move x: u64) -> u32 {{ assert x <= 4294967295u64; x.to_u32() }}");
-            println!("    fn int_cast_from_i32(move x: i32) -> u64 {{ assert x >= 0; x.to_u64() }}");
-            println!("    fn int_cast_from_u32(move x: u32) -> u64 {{ x.to_u64() }}");
-        }
-        println!("    fn int_eq(x: {int}, y: {int}) -> bool {{ (x == y) }}");
-        println!("    fn int_le(x: {int}, y: {int}) -> bool {{ (x <= y) }}");
-        println!("    fn int_leading_zeros(move x: {int}) -> u32 {{ {int}_leading_zeros(x) }}");
-        println!("    fn int_ne(x: {int}, y: {int}) -> bool {{ (x != y) }}");
-        println!("    fn int_not(move x: {int}) -> {int} {{ (~x) }}");
-        println!("    fn int_shl_assign_i32(mut x: {int}, move y: i32) -> () {{ x <<= y.to_u32() }}");
-        println!("    fn int_shl_assign_u32(mut x: {int}, move y: u32) -> () {{ x <<= y }}");
-        println!("    fn int_shl_i32(move x: {int}, move y: i32) -> {int} {{ x << y.to_u32() }}");
-        println!("    fn int_shl_u32(move x: {int}, move y: u32) -> {int} {{ x << y }}");
-        println!("    fn int_shr_assign_i32(mut x: {int}, move y: i32) -> () {{ x >>= y.to_u32() }}");
-        println!("    fn int_shr_u32(move x: {int}, move y: u32) -> {int} {{ x >> y }}");
-        println!("    fn int_signed(move x: {int}) -> {signed} {{ x.to_{signed}() }}");
-        println!("    fn int_sub_assign(mut x: {int}, move y: {int}) -> () {{ x -= y }}");
-        println!("    fn int_wrapping_sub(move x: {int}, move y: {int}) -> {int} {{ {int}_wrapping_sub(x, y) }}");
-        println!("    fn is_nan(move this: {float}) -> bool {{ {float}_is_nan(this) }}");
-        println!(
-            "    fn is_sign_negative(move this: {float}) -> bool {{ {float}_is_sign_negative(this) }}"
-        );
-        println!(
-            "    fn is_sign_positive(move this: {float}) -> bool {{ !{float}_is_sign_negative(this) }}"
-        );
-        println!("    fn to_bits(move this: {float}) -> {int} {{ {float}_to_bits(this) }}");
+        println!("    assert unit.m == {}{int}", 1u64 << (sigbits + 1));
+        println!("    assert unit.e == -{}", sigbits + 1);
+        println!("    assert negative_zero.neg");
         println!("}}");
     }
     println!("impl BaTrait_math_support_int_traits_CastInto<u32> for u16 {{");
@@ -698,9 +636,27 @@ pub fn libm_trait_defaults() {
     println!("impl BaTrait_core_convert_From<u8> for u32 {{");
     println!("    fn from_T(move x: u8) -> u32 {{ x.to_u32() }}");
     println!("}}");
-    println!("impl BaTrait_core_fmt_LowerHex for u32 {{  }}");
-    println!("impl BaTrait_core_fmt_Binary for u32 {{  }}");
-    println!("impl BaTrait_core_fmt_Display for u32 {{  }}");
+    for int in ["u32", "u64"] {
+        println!("impl BaTrait_core_fmt_Display for {int} {{  }}");
+    }
+    println!("test \"libm direct generic square roots\" {{");
+    for x in [0.0f32, -0.0, f32::from_bits(1), 2.0, 4.0, f32::MAX, f32::INFINITY] {
+        let bits = x.to_bits();
+        let expected = libm::sqrtf(x).to_bits();
+        let params = "<u32, u32, u32, i32, f32>";
+        println!("    assert sqrt{params}(f32.from_bits({bits})).to_bits() == {expected}");
+        println!("    assert sqrt_round{params}(f32.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+        println!("    assert sqrt_round__f32(f32.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+    }
+    for x in [0.0f64, -0.0, f64::from_bits(1), 2.0, 4.0, f64::MAX, f64::INFINITY] {
+        let bits = x.to_bits();
+        let expected = libm::sqrt(x).to_bits();
+        let params = "<u32, u32, u64, i64, f64>";
+        println!("    assert sqrt{params}(f64.from_bits({bits})).to_bits() == {expected}");
+        println!("    assert sqrt_round{params}(f64.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+        println!("    assert sqrt_round__f64(f64.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+    }
+    println!("}}");
     println!("test \"libm float trait default methods\" {{");
     for bits in [
         0u32,
@@ -1024,6 +980,7 @@ pub fn image_trait_defaults() {
     println!("    ((out * 255.0f32) + 0.5f32).to_u8()");
     println!("}}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestView {{");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 4u8 }}");
     println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}");
     println!("    fn width(this: Self) -> u32 {{ this.w }}");
     println!("    fn height(this: Self) -> u32 {{ this.h }}");
@@ -1105,7 +1062,7 @@ pub fn image_trait_defaults() {
     }
     println!("}}");
 
-    println!("@derive(Copy)\npub struct TestDecoder {{  }}");
+    println!("@derive(Copy)\npub struct TestDecoder {{ reads: u8 }}");
     println!(
         "fn test_prepare_image(mut this: TestDecoder) -> std.Result<DecoderPreparedImage, ImageError> {{"
     );
@@ -1113,13 +1070,49 @@ pub fn image_trait_defaults() {
         "    std.Result<DecoderPreparedImage, ImageError>.Ok(DecoderPreparedImage {{ layout: ImageLayout {{ color: ColorType.L8, width: 4, height: 3 }} }})"
     );
     println!("}}");
-    println!("impl BaTrait_io_decoder_ImageDecoder for TestDecoder {{");
-    println!(
-        "    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, ImageError> {{ test_prepare_image(mut arg0) }}\n}}"
-    );
+    println!("{}", r#"impl BaTrait_io_decoder_ImageDecoder for TestDecoder {
+    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, ImageError> { test_prepare_image(mut arg0) }
+    fn format_attributes(d: Self) -> FormatAttributes { format_attributes<Self>(d) }
+    fn animation_attributes(mut d: Self) -> Option<DecodedAnimationAttributes> { animation_attributes<Self>(mut d) }
+    fn more_images(d: Self) -> SequenceControl { more_images<Self>(d) }
+    fn read_image(mut d: Self, mut buf: [u8]) -> std.Result<DecodedImageAttributes, ImageError> {
+        d.reads += 1u8
+        buf[0] = d.reads
+        if buf[1] == 255u8 {
+            return std.Result<DecodedImageAttributes, ImageError>.Err(ImageError.Limits {
+                field0: LimitError { kind: LimitErrorKind.DimensionError }
+            })
+        }
+        buf[11] = d.reads
+        std.Result<DecodedImageAttributes, ImageError>.Ok(DecodedImageAttributes {
+            x: 0, y: 0, delay: .None, orientation: .None, original_color_type: .None
+        })
+    }
+    fn set_limits(mut d: Self, move limits: Limits) -> std.Result<(), ImageError> {
+        match (try set_limits<Self>(mut d, move limits)) {
+            .Ok(_) => std.Result<(), ImageError>.Ok(()),
+            .Err(e) => std.Result<(), ImageError>.Err(e.value)
+        }
+    }
+    fn finish(mut d: Self) -> std.Result<(), ImageError> {
+        std.Result<(), ImageError>.Ok(())
+    }
+    fn icc_profile(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn exif_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn xmp_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+    fn iptc_metadata(mut d: Self) -> std.Result<Option<Vec<u8>>, ImageError> {
+        std.Result<Option<Vec<u8>>, ImageError>.Ok(.None)
+    }
+}"#);
     println!("test \"decoder default methods\" {{");
-    println!("    let d = TestDecoder {{  }}");
-    let mut decoder = TestDecoder;
+    println!("    let d = TestDecoder {{ reads: 0 }}");
+    let mut decoder = TestDecoder { reads: 0 };
     for name in [
         "icc_profile",
         "exif_metadata",
@@ -1159,6 +1152,61 @@ pub fn image_trait_defaults() {
             expected, !expected
         );
     }
+    println!("}}");
+
+    let mut boxed = Box::new(TestDecoder { reads: 0 });
+    let prefix = "std__boxed__Box_T__";
+    let size = ImageDecoder::prepare_image(&mut boxed).unwrap().total_bytes();
+    println!("test \"boxed decoder delegation\" {{");
+    println!("    let d = TestDecoder {{ reads: 0 }}");
+    println!("    let prepared = {prefix}prepare_image<TestDecoder>(mut d)?");
+    println!("    assert io__DecoderPreparedImage_total_bytes(prepared) == {size}u64");
+    let attrs = ImageDecoder::format_attributes(&boxed);
+    println!("    let attrs = {prefix}format_attributes<TestDecoder>(d)");
+    println!("    assert attrs.supports_animation == {}", attrs.supports_animation);
+    println!("    assert attrs.supports_sequence == {}", attrs.supports_sequence);
+    for (field, hint) in [
+        ("icc", attrs.icc), ("exif", attrs.exif), ("iptc", attrs.iptc), ("xmp", attrs.xmp),
+    ] {
+        println!("    assert attrs.{field} is .{hint:?}");
+    }
+    for (name, result) in [
+        ("icc_profile", ImageDecoder::icc_profile(&mut boxed)),
+        ("exif_metadata", ImageDecoder::exif_metadata(&mut boxed)),
+        ("xmp_metadata", ImageDecoder::xmp_metadata(&mut boxed)),
+        ("iptc_metadata", ImageDecoder::iptc_metadata(&mut boxed)),
+    ] {
+        println!("    let {name}_value = {prefix}{name}<TestDecoder>(mut d)?");
+        println!("    assert {name}_value.is_none() == {}", result.unwrap().is_none());
+    }
+    println!("    assert ({prefix}more_images<TestDecoder>(d) is .MaybeMore) == {}",
+        matches!(ImageDecoder::more_images(&boxed), SequenceControl::MaybeMore));
+    println!("    assert {prefix}animation_attributes<TestDecoder>(mut d).is_none() == {}",
+        ImageDecoder::animation_attributes(&mut boxed).is_none());
+    for width in [3, 4] {
+        let mut limits = image::Limits::no_limits();
+        limits.max_image_width = Some(width);
+        let expected = ImageDecoder::set_limits(&mut boxed, limits).is_ok();
+        println!("    let cap{width} = Limits {{ max_image_width: .Some({width}), max_image_height: .None, max_alloc: .None }}");
+        println!("    assert match (try {prefix}set_limits<TestDecoder>(mut d, move cap{width})) {{ .Ok(_) => {expected}, .Err(_) => {} }}", !expected);
+    }
+    for (case, marker) in [7, 255, 0].into_iter().enumerate() {
+        let mut buf = [marker; 12];
+        println!("    let bytes{case}: Vec<u8> = {buf:?}");
+        let outcome = ImageDecoder::read_image(&mut boxed, &mut buf);
+        println!("    let result{case} = try {prefix}read_image<TestDecoder>(mut d, mut bytes{case})");
+        match outcome {
+            Ok(attrs) => println!("    assert match result{case} {{ .Ok(a) => a.x == {} && a.y == {}, .Err(_) => false }}", attrs.x, attrs.y),
+            Err(ImageError::Limits(e)) if matches!(e.kind(), image::error::LimitErrorKind::DimensionError) => {
+                println!("    assert match result{case} {{ .Err(e) => match e.value {{ .Limits {{ field0 }} => field0.kind is .DimensionError, _ => false }}, _ => false }}");
+            }
+            other => panic!("unexpected decoder result {other:?}"),
+        }
+        println!("    assert bytes{case} == {buf:?}");
+        println!("    assert d.reads == {}u8", boxed.reads);
+    }
+    ImageDecoder::finish(&mut boxed).unwrap();
+    println!("    {prefix}finish<TestDecoder>(mut d)?");
     println!("}}");
 
     println!("@derive(Copy)\npub struct TestEncoder {{  }}");
@@ -1214,6 +1262,7 @@ pub fn image_trait_defaults() {
     println!("        let i = this.at\n        this.at = this.at + 1");
     println!("        std.Result<u32, ImageError>.Ok(this.values[i])\n    }}\n}}");
     println!("impl BaTrait_codecs_pnm_decoder_HeaderReader for HeaderValues {{");
+    println!("{UNUSED_HEADER_READS}");
     println!(
         "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> {{ next_header_value(mut arg0) }}"
     );
@@ -1417,6 +1466,14 @@ pub fn json() {
     );
     println!("    else {{ std.Result<Seen, Error>.Ok(Seen {{ kind: kind, bits: bits }}) }}\n}}");
     println!("impl BaTrait_serde_de_Visitor<Seen> for Trace {{");
+    println!("    fn expecting(arg0: Self) -> str {{ \"a number\" }}");
+    println!(r#"    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<Seen, Error> {{ .Err(error__Error_custom___str("invalid type: byte array, expected a number")) }}"#);
+    println!(r#"    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<Seen, Error> {{ .Err(error__Error_custom___str("invalid type: byte array, expected a number")) }}"#);
+    println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapDeserializer_size_hint(d).unwrap_or(0))}
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<Seen, Error> {traced(arg0, 7, value__de__MapRefDeserializer__de__size_hint(d).unwrap_or(0))}
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<Seen, Error> {if arg1 { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `true`, expected a number" }, 0, 0)) } else { .Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: boolean `false`, expected a number" }, 0, 0)) }}
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<Seen, Error> {.Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a number" }, 0, 0))}
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<Seen, Error> {.Err(error__Error_syntax(ErrorCode.Message { field0: "invalid type: sequence, expected a number" }, 0, 0))}"#);
     for (name, arg, kind, bits) in [
         ("f64", ", move arg1: f64", 3, "arg1.to_bits()"),
         (
@@ -1426,14 +1483,20 @@ pub fn json() {
             "if arg1 < 0 { 18446744073709551615 - (0 - (arg1 + 1)).to_u64() } else { arg1.to_u64() }",
         ),
         ("u64", ", move arg1: u64", 1, "arg1"),
+        ("i128", ", move arg1: (u64, u64)", 9, "arg1.0"),
+        ("u128", ", move arg1: (u64, u64)", 10, "arg1.0"),
         ("unit", "", 4, "0"),
         ("borrowed_str", ", arg1: str", 5, "arg1.len()"),
+        ("str", ", arg1: str", 11, "arg1.len()"),
         ("string", ", move arg1: str", 6, "arg1.len()"),
     ] {
         println!(
             "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, Error> {{ traced(arg0, {kind}, {bits}) }}"
         );
     }
+    println!("    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<Seen, Error> {{ .Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
@@ -1708,8 +1771,21 @@ pub fn image_direct_generic_blend() {
 }
 
 pub fn json_direct_generic_option_from() {
-    println!("impl BaTrait_core_convert_Into<Value> for bool {{\n    fn into_T(move x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
     println!("impl BaTrait_core_convert_Into<Value> for u64 {{\n    fn into_T(move x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
+    println!("impl BaTrait_core_convert_Into<Value> for str {{\n    fn into_T(move x: str) -> Value {{ value__Value_from_14(move x) }}\n}}");
+    for input in [vec![], vec![""], vec!["first", "é", "中", "first"]] {
+        let value = serde_json::Value::from(input.iter().copied().map(String::from).collect::<Vec<_>>());
+        let items = value.as_array().unwrap();
+        println!("test \"direct generic Value from Vec length {}\" {{", items.len());
+        println!("    let values: Vec<str> = {input:?}");
+        println!("    match value__Value_from_19<str>(move values) {{");
+        println!("        .Array {{ field0: items }} => {{");
+        println!("            assert items.len() == {}u64", items.len());
+        for (index, item) in items.iter().enumerate() {
+            println!("            assert match items[{index}] {{ .String {{ field0: s }} => s == {:?}, _ => false }}", item.as_str().unwrap());
+        }
+        println!("        }}\n        _ => assert false\n    }}\n}}");
+    }
     println!("test \"direct generic Value from Option\" {{");
     println!("    assert match value__Value_from_23<bool>(.Some(true)) {{ .Bool {{ field0: x }} => x == true, _ => false }}");
     println!("    assert match value__Value_from_23<bool>(.None) {{ .Null => true, _ => false }}");
@@ -1718,12 +1794,37 @@ pub fn json_direct_generic_option_from() {
     println!("}}");
 }
 
+pub fn print_pixel_methods(pixel: &str, channel: &str) {
+    println!("    fn subpixel_bitxor(move a: {channel}, move b: {channel}) -> {channel} {{ a ^ b }}");
+    println!("    fn subpixel_into_u64(move a: {channel}) -> u64 {{ a.to_u64() }}");
+    println!("    fn alpha(p: Self) -> {channel} {{");
+    println!("        if BaTrait_traits_Pixel.HAS_ALPHA<{pixel}>() {{");
+    println!("            let data = BaTrait_traits_Pixel.channels(p)");
+    println!("            data[data.len() - 1]");
+    println!("        }} else {{ BaTrait_traits_Pixel.subpixel_DEFAULT_MAX_VALUE<{pixel}>() }}");
+    println!("    }}");
+    // These fixture types have no borrowed channel-to-pixel cast in Blood.
+    // Fail the test if a new caller starts requiring one.
+    println!("    fn pixels_from_channels(data: [{channel}]) -> [Self] {{ assert false }}");
+    println!("    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(p: Self, f: ({channel}) -> {channel}, g: (move {channel}) -> {channel}) -> Self {{");
+    println!("        map_with_alpha<{channel}, {pixel}>(move p, f, {{ (x: {channel}) -> {channel} => g(move x) }})");
+    println!("    }}");
+}
+
 pub fn image() {
-    println!("@derive(Copy)\npub struct TestPixel {{ sample: u8 }}");
+    println!("@derive(Copy)\npub struct TestPixel {{ sample: [u8; 1] }}");
     println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample[0] = f(p.sample[0], b.sample[0]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.sample[0] = f(p.sample[0], b.sample[0]); out }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample[0] = f(p.sample[0]) }}");
+    println!("    fn channels(p: Self) -> [u8] {{ p.sample[..] }}");
+    crate::typed_traits::print_pixel_methods("TestPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
-    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: arg0 }} }}");
+    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: [bytes[0]] }} }}");
+    println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: [arg0] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");

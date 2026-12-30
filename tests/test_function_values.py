@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -111,16 +112,120 @@ pub fn result_question(x: u32) -> Result<u32, u32> {
         self.assertIn("unsupported closure capture", items["owned_capture"]["todo"])
         self.assertIn("try operator in function closure", items["result_question"]["todo"])
 
-    def test_result_returning_function_parameter_stays_todo(self):
+    def test_local_result_closure_keeps_errors_as_values(self):
+        source = self.root / "local_result.rs"
+        source.write_text("""
+pub enum Fault { Pair((u32, u32)) }
+pub fn compare(x: u32, y: u32) -> Result<(), Fault> {
+    let same = |a, b| if a == b { Ok(()) } else { Err((a, b)) };
+    same(x, y).map_err(Fault::Pair)?;
+    same(y, 2).map_err(Fault::Pair)?;
+    Ok(())
+}
+pub fn observed(x: u32) -> u32 {
+    let y = if x & 1 == 0 { x } else { 0 };
+    match compare(x, y) {
+        Ok(()) => 1,
+        Err(e) => match e { Fault::Pair((a, b)) => a.wrapping_sub(b) }
+    }
+}
+pub fn ordered(mut x: u32) -> Result<u32, u32> {
+    let diff = |a: u32, b: u32| if a == b { Ok(a) } else { Err(a.wrapping_sub(b)) };
+    diff({ x = x.wrapping_add(1); x }, { x = x.wrapping_mul(2); x })
+}
+pub fn stored(x: u32) -> u32 {
+    let f = |n| ordered(n);
+    let value = f(x);
+    match value { Ok(y) => y, Err(e) => e }
+}
+pub fn indirect(x: u32) -> u32 { stored(x).wrapping_add(observed(x)) }
+pub fn captured(x: u32) -> Result<u32, u32> {
+    let f = |n| if n == 0 { Err(x) } else { Ok(n) };
+    f(x)
+}
+pub fn nested_try(x: u32) -> Result<u32, u32> {
+    let f = |n| Ok(ordered(n)?);
+    f(x)
+}
+pub fn interior(x: u32) -> u32 {
+    let c = std::cell::Cell::new(x);
+    let f = |v: &std::cell::Cell<u32>| -> Result<(), u32> { v.set(9); Ok(()) };
+    let _ = f(&c);
+    c.get()
+}
+pub fn mutable(mut x: u32) -> u32 {
+    let f = |v: &mut u32| -> Result<(), u32> { *v = 9; Ok(()) };
+    let _ = f(&mut x);
+    x
+}
+""")
+        out = self.root / "local_result"
+        report = self.translate(source, out, "--verify", "--edges")
+        items = {item["rust"]: item["todo"] for item in report["functions"]}
+        self.assertCountEqual(
+            [name for name, reason in items.items() if reason],
+            ["nested_try", "interior", "mutable"],
+        )
+        self.assertEqual(items["interior"], "local closure argument with interior borrow")
+        self.assertCountEqual(report["verified_symbols"], ["observed", "stored", "indirect"])
+        self.assertEqual(report["verified_samples"], 96)
+        (out / "local_result_test.blood").write_text("""
+namespace baport
+test "the first mismatch wins" {
+    assert match (try captured(0u32)) { .Err(e) => e.value == 0u32, .Ok(_) => false }
+    assert match (try captured(17u32)) { .Ok(v) => v == 17u32, .Err(_) => false }
+    assert match (try compare(9u32, 3u32)) {
+        .Ok(_) => false,
+        .Err(e) => match e.value { .Pair { field0: v } => v.0 == 9u32 && v.1 == 3u32 }
+    }
+    assert match (try compare(2u32, 2u32)) { .Ok(_) => true, .Err(_) => false }
+}
+test "the arguments run once and in order" {
+    assert match (try ordered(2u32)) { .Ok(_) => false, .Err(e) => e.value == 4294967293u32 }
+    assert match (try ordered(4294967295u32)) { .Ok(n) => n == 0u32, .Err(_) => false }
+}
+""")
+        check = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"], cwd=out,
+        )
+        self.assertEqual(json.loads(check)["diagnostics"], [])
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=out, text=True, stderr=subprocess.STDOUT,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        self.assertIn("picked=2 executed=2 passed=2 failed=0 skipped=0 refused=0", native)
+
+    def test_result_returning_function_parameter(self):
         source = self.root / "fallible.rs"
         source.write_text("""
 fn pick(n: u32) -> Result<u32, u32> { if n > 5 { Err(n) } else { Ok(n) } }
-fn apply<F: Fn(u32) -> Result<u32, u32>>(f: F, x: u32) -> Result<u32, u32> { Ok(f(x)? + 1) }
+pub fn apply<F: Fn(u32) -> Result<u32, u32>>(f: F, x: u32) -> Result<u32, u32> { Ok(f(x)? + 1) }
 pub fn results(x: u32) -> u32 { match apply(|v| pick(v), x) { Ok(v) => v, Err(e) => e } }
 """)
         out = self.root / "fallible_port"
-        report = self.translate(source, out)
+        report = self.translate(source, out, "--verify", "--edges")
         items = {item["rust"]: item for item in report["functions"]}
-        self.assertTrue(items["apply"]["todo"])
-        self.assertTrue(items["results"]["todo"])
-        subprocess.run(["blood", "check"], cwd=out, check=True)
+        self.assertIsNone(items["apply"]["todo"])
+        self.assertIsNone(items["results"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["results"])
+        self.assertEqual(report["verified_samples"], 32)
+        (out / "fallible_test.blood").write_text("""
+namespace baport
+test "Fn returns a Result value before propagation" {
+    let ok = try apply({ (x: u32) -> std.Result<u32, u32> => std.Result<u32, u32>.Ok(x) }, 5u32)
+    assert match ok { .Ok(n) => n == 6u32, .Err(_) => false }
+    let err = try apply({ (x: u32) -> std.Result<u32, u32> => std.Result<u32, u32>.Err(x) }, 6u32)
+    assert match err { .Ok(_) => false, .Err(e) => e.value == 6u32 }
+}
+""")
+        check = subprocess.check_output(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"], cwd=out,
+        )
+        self.assertEqual(json.loads(check)["diagnostics"], [])
+        native = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=out, text=True, stderr=subprocess.STDOUT,
+            env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
+        )
+        self.assertIn("picked=1 executed=1 passed=1 failed=0 skipped=0 refused=0", native)

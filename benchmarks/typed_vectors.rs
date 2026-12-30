@@ -92,6 +92,12 @@ fn patterns() {
 }
 
 fn skipped_values() {
+    println!("test \"Generic three-way minimum\" {{");
+    for (a, b, c) in [(1, 4, 3), (7, -2, 3), (7, 0, -9), (2, 2, 2)] {
+        let expected = _min3(a, b, c);
+        println!("    assert _min3<i32>({a}, {b}, {c}) == {expected}");
+    }
+    println!("}}");
     for (i, values) in [
         vec![],
         vec![42],
@@ -110,6 +116,11 @@ fn skipped_values() {
         max_min(&values, &mut low, &mut high);
         println!("    max_min(values, mut low, mut high)");
         println!("    assert low == {low} && high == {high}");
+        let mut sorted = values.clone();
+        the_algorithms_rust::sorting::bingo_sort(&mut sorted);
+        println!("    let sorted: Vec<i32> = {values:?}");
+        println!("    bingo_sort(mut sorted)");
+        vector("sorted", &sorted);
         let best = the_algorithms_rust::general::max_sub_array(values);
         println!("    assert max_sub_array(move values) == {best}");
         println!("}}");
@@ -262,9 +273,9 @@ fn check_text(expr: &str, expected: &str) {
 
 fn string_edits() {
     use the_algorithms_rust::{
-        ciphers::{base64_encode, gronsfeld_decrypt, gronsfeld_encrypt},
+        ciphers::{base64_decode, base64_encode, gronsfeld_decrypt, gronsfeld_encrypt},
         compression::move_to_front_decode,
-        conversions::{decimal_to_hexadecimal, hexadecimal_to_binary},
+        conversions::{decimal_to_binary, decimal_to_hexadecimal, hexadecimal_to_binary},
         math::get_week_day,
     };
     println!("test \"Collect mapped characters\" {{");
@@ -296,6 +307,25 @@ fn string_edits() {
         );
     }
     println!("}}");
+    println!("test \"Decode run lengths by Unicode scalar\" {{");
+    for input in ["", "  ", "123", "0a1b", "3a2é5中", "2𝄞1e3́", "0004Z", "1 1a", "12𝄞"] {
+        let decoded = the_algorithms_rust::string::run_length_decoding(input);
+        check_text(&format!("run_length_decoding({input:?})"), &decoded);
+    }
+    println!("}}");
+    println!("test \"Binary digits from a local character iterator\" {{");
+    for n in [0, 1, 2, 13, 255, 1 << 63, u64::MAX] {
+        println!("    assert decimal_to_binary({n}u64) == {:?}", decimal_to_binary(n));
+    }
+    println!("}}");
+    println!("test \"Invalid Base64 byte and padding errors\" {{");
+    for input in ["A", "Zm8", "Z!", "水", "abcé"] {
+        let (message, byte) = base64_decode(input).unwrap_err();
+        println!("    match (try base64_decode({input:?})) {{");
+        println!("        .Err(e) => {{ assert e.value.0 == {message:?}; assert e.value.1 == {byte} }},");
+        println!("        _ => {{ assert false }}\n    }}");
+    }
+    println!("}}");
     for (i, bytes) in [
         vec![],
         vec![0],
@@ -315,10 +345,13 @@ fn string_edits() {
         println!("}}");
         println!("test \"Encoding bytes {i}\" {{");
         println!("    let data: Vec<u8> = {bytes:?}");
-        println!(
-            "    assert base64_encode(data) == {:?}",
-            base64_encode(&bytes)
-        );
+        let encoded = base64_encode(&bytes);
+        let decoded = base64_decode(&encoded).unwrap();
+        println!("    assert base64_encode(data) == {encoded:?}");
+        println!("    let expected: Vec<u8> = {decoded:?}");
+        println!("    match (try base64_decode({encoded:?})) {{");
+        println!("        .Ok(actual) => {{ assert actual == expected }},");
+        println!("        _ => {{ assert false }}\n    }}");
         println!("}}");
     }
     for n in [0, 1, 3, 84, 85, 86, 7224, 7225, 7226, u32::MAX] {
@@ -493,7 +526,69 @@ fn compression() {
     }
 }
 
+fn geometry() {
+    use the_algorithms_rust::math::perfect_square_binary_search;
+
+    println!("test \"Perfect squares by binary search\" {{");
+    for n in [-19, 0, 1, 2, 3, 4, 80, 81, 82, 90_000, 92_681] {
+        println!(
+            "    assert perfect_square_binary_search({n}) == {}",
+            perfect_square_binary_search(n)
+        );
+    }
+    println!("}}");
+
+    println!("test \"Polygon area in either winding order\" {{");
+    for coordinates in [
+        vec![],
+        vec![(1.0, 2.0)],
+        vec![(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)],
+        vec![(-1.5, 0.0), (0.0, 1.0), (2.0, 0.0)],
+        vec![(0.0, 0.0), (0.0, 2.0), (3.0, 2.0), (3.0, 0.0)],
+    ] {
+        let mut points: Vec<Point> = coordinates.into_iter().map(|(x, y)| Point { x, y }).collect();
+        for _ in 0..2 {
+            println!("    let points: Vec<Point_2> = []");
+            for Point { x, y } in &points {
+                println!("    points.push(Point_2 {{ x: {x:?}, y: {y:?} }})");
+            }
+            println!("    assert area_of_polygon(points).to_bits() == {}u64", area_of_polygon(&points).to_bits());
+            points.reverse();
+        }
+    }
+    println!("}}");
+}
+
+fn ipv4_addresses() {
+    use the_algorithms_rust::conversions::{Ipv4Error, alt_ipv4_to_decimal, ipv4_to_decimal};
+
+    println!("test \"IPv4 octets and parse errors\" {{");
+    for address in [
+        "", "1.2.3", "1.2.3.4.5", ".1.2.3", "1..2.3", "1.2.3.",
+        "0.0.0.0", "255.255.255.255", "127.0.0.1", "001.+2.003.4",
+        "0.0.0.256", "4294967295.2.3.4", "4294967296.2.3.4",
+        "é.2.3.4", "-1.2.3.4", "1. 2.3.4", "256.x.1.2", "x.256.1.2",
+    ] {
+        for (name, result) in [
+            ("ipv4_to_decimal", ipv4_to_decimal(address)),
+            ("alt_ipv4_to_decimal", alt_ipv4_to_decimal(address)),
+        ] {
+            let arm = match result {
+                Ok(value) => format!(".Ok(n) => n == {value}u32"),
+                Err(Ipv4Error::InvalidOctet(value)) => format!(
+                    ".Err(e) => match e.value {{ .InvalidOctet {{ field0: n }} => n == {value}u32, _ => false }}"
+                ),
+                Err(error) => format!(".Err(e) => e.value is .{error:?}"),
+            };
+            println!("    assert match (try {name}({address:?})) {{ {arm}, _ => false }}");
+        }
+    }
+    println!("}}");
+}
+
 pub fn compare() {
+    ipv4_addresses();
+    geometry();
     println!("test \"LZ77 search buffers\" {{");
     let prefix = "compression__lz77__LZ77Compressor_";
     let custom = LZ77Compressor::new(21, 4);

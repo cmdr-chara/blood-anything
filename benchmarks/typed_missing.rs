@@ -64,24 +64,26 @@ macro_rules! impl_alpha_probe_pixel {
             fn to_luma_alpha(&self) -> image::LumaA<u8> {
                 ($to_luma_alpha)(self)
             }
-            fn apply<F>(&mut self, _f: F)
+            fn apply<F>(&mut self, f: F)
             where
                 F: FnMut(u8) -> u8,
             {
-                unimplemented!()
+                self.0 = self.0.map(f);
             }
-            fn apply_with_alpha<F, G>(&mut self, _f: F, _g: G)
+            fn apply_with_alpha<F, G>(&mut self, mut f: F, mut g: G)
             where
                 F: FnMut(u8) -> u8,
                 G: FnMut(u8) -> u8,
             {
-                unimplemented!()
+                self.0[0] = f(self.0[0]);
+                self.0[1] = if $has_alpha { g(self.0[1]) } else { f(self.0[1]) };
             }
-            fn apply2<F>(&mut self, _other: &Self, _f: F)
+            fn apply2<F>(&mut self, other: &Self, mut f: F)
             where
                 F: FnMut(u8, u8) -> u8,
             {
-                unimplemented!()
+                self.0[0] = f(self.0[0], other.0[0]);
+                self.0[1] = f(self.0[1], other.0[1]);
             }
             fn invert(&mut self) {
                 unimplemented!()
@@ -472,11 +474,18 @@ fn print_field_impls() {
     for (name, modulus) in [("FieldMod7", 7u64), ("FieldMod13", 13u64)] {
         println!("@derive(Copy)");
         println!("pub struct {name} {{ a: u64 }}");
+        println!("impl BaTrait_std_marker_Copy for {name} {{");
+        println!("    fn copy_value(value: Self) -> Self {{ value }}");
+        println!("    fn copy_result(move value: Self) -> Self {{ value }}");
+        println!("}}");
         println!("@derive(Copy)");
         println!("pub struct {name}Elements {{  }}");
         println!("impl BaTrait_std_iter_Iterator<{name}> for {name}Elements {{  }}");
         println!("impl BaTrait_math_field_Field<{name}Elements> for {name} {{");
+        println!("    fn CHARACTERISTIC() -> u64 {{ {modulus} }}");
         println!("    fn ONE() -> Self {{ {name} {{ a: 1 }} }}");
+        println!("    fn ZERO() -> Self {{ {name} {{ a: 0 }} }}");
+        println!("    fn from_integer(move arg0: i64) -> Self {{ from_integer<{name}Elements, {name}>(arg0) }}");
         println!("    fn integer_mul(move arg0: Self, move arg1: i64) -> Self {{");
         println!("        let acc = {name} {{ a: 0 }}");
         println!("        let x = arg0");
@@ -495,6 +504,7 @@ fn print_field_impls() {
         println!("}}");
         println!("impl BaTrait_std_clone_Clone for {name} {{");
         println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
+        println!("    fn clone_from(mut dst: Self, src: Self) -> () {{ dst = src }}");
         println!("}}");
     }
 }
@@ -718,12 +728,72 @@ fn blood_f64_bits(value: f64) -> String {
     }
 }
 
+mod tournament {
+    include!("tournament.rs");
+
+    mod rand {
+        pub trait RngExt {
+            fn random_range(&mut self, range: std::ops::Range<usize>) -> usize;
+        }
+    }
+
+    struct Draws(usize);
+
+    impl rand::RngExt for Draws {
+        fn random_range(&mut self, range: std::ops::Range<usize>) -> usize {
+            assert_eq!(range, 0..5);
+            let value = [4, 2, 4, 1][self.0];
+            self.0 += 1;
+            value
+        }
+    }
+
+    impl Chromosome<Draws, u32> for i32 {
+        fn mutate(&mut self, _: &mut Draws) { unreachable!() }
+        fn crossover(&self, _: &Self, _: &mut Draws) -> Self { unreachable!() }
+        fn fitness(&self) -> u32 { unreachable!() }
+    }
+
+    pub fn select(population: &[i32]) -> (i32, i32, usize) {
+        let mut game = Tournament::<3, _>::new(Draws(0));
+        let (first, second) = game.select(population);
+        (*first, *second, game.rng.0)
+    }
+}
+
+fn print_ordered_set_tests() {
+    println!("test \"minimum excluded value via ordered set\" {{");
+    for input in [&[][..], &[0, 1, 2], &[2, 0, 0, -1], &[i64::MAX, 1, 4], &[1, 0, 3, 2, 5]] {
+        let expected = the_algorithms_rust::general::mex_using_set(input);
+        println!("    assert mex_using_set({input:?}) == {expected}");
+    }
+    println!("}}");
+    let population = [61, 42, 13, 24, 55];
+    let (first, second, draws) = tournament::select(&population);
+    println!("struct TournamentSize {{}}");
+    println!("impl BaConst_usize for TournamentSize {{ fn value() -> u64 {{ 3 }} }}");
+    println!("test \"tournament discards repeated indices and returns the two lowest\" {{");
+    println!("    let rng = RouletteTestRng {{ spin: 0.0, draws: 0 }}");
+    println!("    let game = general__genetic__Tournament_K__Rng__new<TournamentSize, RouletteTestRng>(move rng)");
+    println!("    let pair = general__genetic__Tournament_K__Rng__select<TournamentSize, RouletteTestRng, u32, i32>(mut game, {population:?})");
+    println!("    assert pair == ({first}i32, {second}i32)");
+    println!("    assert game.rng.draws == {draws}");
+    println!("}}");
+}
+
 fn print_roulette_wheel_tests() {
     println!("@derive(Copy)");
-    println!("pub struct RouletteTestRng {{ spin: f64 }}");
+    println!("pub struct RouletteTestRng {{ spin: f64, draws: u64 }}");
     println!("@derive(Copy)");
     println!("pub struct RouletteChromosome {{ id: i32, fitness: u32 }}");
     println!("impl BaTrait_rand_RngExt for RouletteTestRng {{");
+    println!("    fn random_range_usize_std__ops__Range_usize_(mut arg0: Self, move arg1: (u64, u64)) -> u64 {{");
+    println!("        assert arg1 == (0u64, 5u64)");
+    println!("        let values: Vec<u64> = [4, 2, 4, 1]");
+    println!("        let value = values[arg0.draws]");
+    println!("        arg0.draws += 1");
+    println!("        value");
+    println!("    }}");
     println!("    fn random_range_f64_std__ops__RangeInclusive_f64_(mut arg0: Self, move arg1: Ext_std__ops__RangeInclusive<f64>) -> f64 {{ arg0.spin }}");
     println!("}}");
     println!("impl BaTrait_std_convert_Into<f64> for u32 {{");
@@ -748,7 +818,7 @@ fn print_roulette_wheel_tests() {
             .collect();
         let expected = copied_roulette_wheel::select(spin, &population);
         let spin_text = blood_f64_bits(spin);
-        println!("    let rw{case} = RouletteWheel<RouletteTestRng> {{ rng: RouletteTestRng {{ spin: {spin_text} }} }}");
+        println!("    let rw{case} = RouletteWheel<RouletteTestRng> {{ rng: RouletteTestRng {{ spin: {spin_text}, draws: 0 }} }}");
         let values = population
             .iter()
             .map(|c| format!("RouletteChromosome {{ id: {}, fitness: {}u32 }}", c.id, c.fitness))
@@ -760,8 +830,68 @@ fn print_roulette_wheel_tests() {
     println!("}}");
 }
 
+fn print_vector_updates() {
+    use the_algorithms_rust::machine_learning::perceptron;
+    use the_algorithms_rust::math::gaussian_error_linear_unit;
+
+    println!("test \"GELU updates a copy and preserves signed zero\" {{");
+    let input = vec![-3.0, -1.5, -0.0, 0.0, 0.5, 1.0, 3.0];
+    let expected = gaussian_error_linear_unit(&input);
+    println!("    let input: Vec<f64> = [{}]", blood_vec_f64(&input));
+    println!("    let result = gaussian_error_linear_unit(input)");
+    println!("    assert result.len() == {}u64", expected.len());
+    for (i, value) in expected.iter().enumerate() {
+        println!("    assert result[{i}].to_bits() == {}", value.to_bits());
+        println!("    assert input[{i}].to_bits() == {}", input[i].to_bits());
+    }
+    println!("}}");
+
+    println!("test \"perceptron updates only the overlapping features\" {{");
+    for (i, (data, rounds)) in [
+        (vec![], 3),
+        (vec![(vec![], 1.0)], 3),
+        (vec![(vec![1.0, 2.0], -1.0)], 0),
+        (vec![(vec![2.0, 3.0], -1.0), (vec![1.0], 1.0)], 4),
+        (vec![(vec![1.0], -1.0), (vec![2.0, 3.0], 1.0)], 5),
+    ].into_iter().enumerate() {
+        let items = data.iter().map(|(features, label)| {
+            format!("([{}], {})", blood_vec_f64(features), f64_expr(*label))
+        }).collect::<Vec<_>>().join(", ");
+        println!("    let points{i}: Vec<(Vec<f64>, f64)> = [{items}]");
+        println!("    match perceptron(move points{i}, {rounds}, 0.25f64) {{");
+        if let Some((weights, bias)) = perceptron(data, rounds, 0.25) {
+            println!("        .Some(result) => {{");
+            println!("            assert result.0.len() == {}u64", weights.len());
+            for (j, weight) in weights.iter().enumerate() {
+                println!("            assert result.0[{j}].to_bits() == {}", weight.to_bits());
+            }
+            println!("            assert result.1.to_bits() == {}", bias.to_bits());
+            println!("        }}, .None => assert false,");
+        } else {
+            println!("        .None => {{}}, .Some(_) => assert false,");
+        }
+        println!("    }}");
+    }
+    println!("}}");
+}
+
 pub fn rust() {
+    for value in [0u32, 3, u32::MAX] {
+        let expected = linked_list_original::node_value(value);
+        println!("test \"generic linked list node {value}\" {{");
+        println!("    let node = data_structures__linked_list__Node_T__new<u32>(move {value}u32)");
+        println!("    assert node.val == {expected}u32");
+        println!("}}");
+    }
+    print_vector_updates();
     print_roulette_wheel_tests();
+    print_ordered_set_tests();
+    println!("test \"lossy UTF-8 at byte chunk boundaries\" {{");
+    for text in ["", "A", "AAAAA", "AAAABAAAAB", "AAAAéAAAA", "界界", "AAAA😀A"] {
+        let expected = the_algorithms_rust::ciphers::baconian_decode(text);
+        println!("    assert baconian_decode({text:?}) == {expected:?}");
+    }
+    println!("}}");
     use the_algorithms_rust::data_structures::{FenwickTree, RangeMinimumQuery};
     use the_algorithms_rust::graph::DinicMaxFlow;
     use the_algorithms_rust::searching::kth_smallest;
@@ -1377,6 +1507,8 @@ fn print_itertools_trait_operation_tests() {
     println!("pub struct TuplePairIter {{ values: [(i32, i32); 2], at: u64 }}");
     println!("impl BaTrait_Itertools<(i32, i32)> for TuplePairIter {{  }}");
     println!("impl BaTrait_std_iter_Iterator<(i32, i32)> for TuplePairIter {{");
+    println!("    fn item_eq(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 == b.0 && a.1 == b.1 }}");
+    println!("    fn item_ne(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 != b.0 || a.1 != b.1 }}");
     println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
     println!("    fn last(move arg0: Self) -> Option<(i32, i32)> {{ assert false }}");
     println!("    fn item_clone(arg0: (i32, i32)) -> (i32, i32) {{ arg0 }}");
@@ -1416,6 +1548,27 @@ fn print_itertools_trait_operation_tests() {
 
 pub fn itertools() {
     print_itertools_trait_operation_tests();
+    use itertools::Itertools as _;
+    let values = [(1i32, 20i32), (3, 40)];
+    for (start, wanted) in [(0, 1), (0, 3), (0, 5), (1, 1), (2, 3)] {
+        let mut calls = 0;
+        let result = values.into_iter().skip(start).find_or_first(|item| {
+            calls += 1;
+            item.0 == wanted
+        });
+        let expected = match result {
+            Some(pair) => format!("Option<(i32, i32)>.Some({pair:?})"),
+            None => "Option<(i32, i32)>.None".into(),
+        };
+        println!(r#"test "find_or_first from {start} looking for {wanted}" {{
+    let calls = 0u64
+    let result = find_or_first<(i32, i32), TuplePairIter>(
+        TuplePairIter {{ values: {values:?}, at: {start} }},
+        {{ (item: (i32, i32)) -> bool => calls += 1; item.0 == {wanted} }})
+    assert result == {expected}
+    assert calls == {calls}
+}}"#);
+    }
     use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
     println!("test \"missing merge lte ordering\" {{");
     for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {
@@ -1531,6 +1684,7 @@ pub fn itertools() {
     println!("impl BaTrait_std_clone_Clone for PairIter {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
     println!("impl BaTrait_std_iter_IntoIterator<u32, PairIter> for PairIter {{");
     println!("    fn into_iter(move arg0: Self) -> PairIter {{ arg0 }}");
+    println!("    fn into_iter_join(mut arg0: PairIter, sep: str) -> str {{ join_2<u32, PairIter>(mut arg0, sep) }}");
     println!("    fn into_iter_intersperse(move arg0: PairIter, move arg1: u32) -> IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ peek: Option<Option<u32>>.None, iter: Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }}, element: IntersperseElementSimple<u32> {{ field0: arg1 }} }} }}");
     println!("{}", "    fn into_iter_max(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] >= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
     println!("{}", "    fn into_iter_min(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] <= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
@@ -1538,10 +1692,13 @@ pub fn itertools() {
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
     println!("    fn into_iter_rev(move arg0: PairIter) -> Ext_std__iter__Rev<PairIter> {{ Ext_std__iter__Rev<PairIter> {{ iter: arg0 }} }}");
-    println!("{}", "    fn into_iter_sorted(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
-    println!("{}", "    fn into_iter_sorted_unstable(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
+    for method in ["sorted", "sorted_unstable"] {
+        println!("    fn into_iter_{method}(move arg0: PairIter) -> Vec<u32> {{ {method}_2<u32, PairIter>(move arg0) }}");
+    }
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
+    println!("    fn item_eq(a: u32, b: u32) -> bool {{ a == b }}");
+    println!("    fn item_ne(a: u32, b: u32) -> bool {{ a != b }}");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
     println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
     println!("    fn item_cmp(arg0: u32, arg1: u32) -> Ext_std__cmp__Ordering {{ if arg0 < arg1 {{ Ext_std__cmp__Ordering.Less }} else if arg0 > arg1 {{ Ext_std__cmp__Ordering.Greater }} else {{ Ext_std__cmp__Ordering.Equal }} }}");
@@ -1557,6 +1714,48 @@ pub fn itertools() {
     println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let remaining = if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }}\n        (remaining, Option<u64>.Some(remaining)) }}");
     println!("}}");
     println!("impl BaTrait_Itertools<u32> for PairIter {{  }}");
+    println!("impl BaTrait_std_iter_DoubleEndedIterator<u32> for PairIter {{");
+    println!("    fn next_back(mut arg0: Self) -> Option<u32> {{");
+    println!("        if arg0.at >= 2 {{ return Option<u32>.None }}");
+    println!("        let last = arg0.values[1]");
+    println!("        if arg0.at == 0 {{ arg0.values[1] = arg0.values[0] }}");
+    println!("        arg0.at += 1");
+    println!("        Option<u32>.Some(last)");
+    println!("    }}");
+    println!("    fn nth_back(mut arg0: Self, move arg1: u64) -> Option<u32> {{");
+    println!("        let skipped: u64 = 0");
+    println!("        while skipped < arg1 && arg0.at < 2 {{");
+    println!("            let ignored = BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("            skipped += 1");
+    println!("        }}");
+    println!("        BaTrait_std_iter_DoubleEndedIterator.next_back(mut arg0)");
+    println!("    }}");
+    println!("}}");
+    println!("test \"join consumes the remaining iterator\" {{");
+    for at in 0..=2 {
+        for (index, sep) in ["", ", ", "→"].iter().enumerate() {
+            let source = PairIter { values: [0, u32::MAX], at };
+            let expected = itertools::join(source, sep);
+            println!("    let src{at}_{index} = PairIter {{ values: [0u32, 4294967295u32], at: {at} }}");
+            println!("    assert join<u32, PairIter, PairIter>(move src{at}_{index}, {sep:?}) == {expected:?}");
+        }
+    }
+    println!("}}");
+    println!("test \"sorting consumes the remaining iterator\" {{");
+    for (case, values) in [[u32::MAX, 0], [7, 7], [2, 13]].into_iter().enumerate() {
+        for at in 0..=2 {
+            let source = PairIter { values, at };
+            let expected = source.clone().sorted().collect_vec();
+            assert_eq!(expected, source.sorted_unstable().collect_vec());
+            println!("    let expected{case}_{at}: Vec<u32> = {expected:?}");
+            for method in ["sorted", "sorted_unstable"] {
+                let input = format!("PairIter {{ values: {values:?}, at: {at} }}");
+                println!("    assert {method}_2<u32, PairIter>(move {input}) == expected{case}_{at}");
+                println!("    assert {method}<u32, PairIter, PairIter>(move {input}) == expected{case}_{at}");
+            }
+        }
+    }
+    println!("}}");
     println!("test \"interleave and zip_eq constructors\" {{");
     use itertools::Itertools as _;
     for case in 0..2 {
@@ -1579,6 +1778,19 @@ pub fn itertools() {
         println!("    let zq{case} = zip_eq_2<u32, PairIter, u32, PairIter, PairIter>(move zq{case}a, move zq{case}b)");
         println!("    assert zq{case}.a.at == 0 && zq{case}.a.values == [{}u32, {}u32]", left.values[0], left.values[1]);
         println!("    assert zq{case}.b.at == 0 && zq{case}.b.values == [{}u32, {}u32]", right.values[0], right.values[1]);
+        let mut pairs = left.values.into_iter().zip_eq(right.values);
+        for back in [case == 0, case != 0, case == 0] {
+            let (method, result) = if back {
+                ("next_back", pairs.next_back())
+            } else {
+                ("next", pairs.next())
+            };
+            let expected = match result {
+                Some((a, b)) => format!("Some(({a}u32, {b}u32))"),
+                None => "None".to_string(),
+            };
+            println!("    assert zip_eq_impl__ZipEq_I__J__{method}<u32, PairIter, u32, PairIter>(mut zq{case}) == Option<(u32, u32)>.{expected}");
+        }
         let oracle_product = left.clone().cartesian_product(right.clone());
         let product_debug = format!("{oracle_product:?}");
         assert!(product_debug.contains("a_cur: None"));
@@ -1591,6 +1803,30 @@ pub fn itertools() {
         println!("    assert cp{case}.b_orig.at == 0 && cp{case}.b_orig.values == [{}u32, {}u32]", right.values[0], right.values[1]);
     }
     println!("}}");
+
+    for a in 0..=2 {
+        for b in 0..=2 {
+            let left = [11u32, 23].into_iter().skip(a);
+            let right = [37u32, 41].into_iter().skip(b);
+            let mut product = left.cartesian_product(right);
+            println!("test \"cartesian product from offsets {a} and {b}\" {{");
+            println!("    let left = PairIter {{ values: [11u32, 23u32], at: {a} }}");
+            println!("    let right = PairIter {{ values: [37u32, 41u32], at: {b} }}");
+            println!("    let p = cartesian_product<u32, PairIter, PairIter>(move left, move right)");
+            // Include repeated polls after exhaustion and a reset of the right cursor.
+            for _ in 0..6 {
+                let (low, high) = product.size_hint();
+                let high = high.unwrap();
+                println!("    assert adaptors__Product_I__J__size_hint<u32, PairIter, u32, PairIter>(p) == ({low}u64, Option<u64>.Some({high}u64))");
+                let expected = match product.next() {
+                    Some((x, y)) => format!("Some(({x}u32, {y}u32))"),
+                    None => "None".into(),
+                };
+                println!("    assert adaptors__Product_I__J__next<u32, PairIter, u32, PairIter>(mut p) == Option<(u32, u32)>.{expected}");
+            }
+            println!("}}");
+        }
+    }
 
     println!("test \"collect_vec constructor\" {{");
     for case in 0..2 {
@@ -1619,6 +1855,42 @@ pub fn itertools() {
     println!("}}");
 }
 
+fn print_point_specializations() {
+    use point_distance_original::Point;
+    use std::collections::VecDeque;
+
+    let point = Point::new(i32::MAX as usize, 11usize).to_i32();
+    let difference = point - Point::new(3, 16);
+    let key = Point::new(2, 3);
+    let mut points = VecDeque::from([Point::new(7, 4), key, Point::new(7, 2), key]);
+    crate::typed_floats::original::rotate_to_value(&mut points, key);
+    println!("{}", r#"impl BaTrait_std_cmp_PartialEq for Point<i32> {
+    fn eq(arg0: Self, arg1: Self) -> bool { arg0.x == arg1.x && arg0.y == arg1.y }
+}
+test "generic and specialized point conversions and rotation" {
+    let a = point__Point_T__new<u64>(move 2147483647u64, move 11u64)
+    let b = point__Point_T__new__usize(2147483647u64, 11u64)
+    let c = point__Point_T__to_i32<u64>(a)
+    let d = point__Point_T__to_i32__usize(b)
+    let z = Point<i32> { x: 3, y: 16 }
+    let e = point__Point_T__sub<i32>(move c, move z)
+    let f = point__Point_T__sub__i32(d, z)
+    let key = Point<i32> { x: 2, y: 3 }
+    let generic: Vec<Point<i32>> = [Point<i32> { x: 7, y: 4 }, key, Point<i32> { x: 7, y: 2 }, key]
+    let specialized = generic.clone()
+    rotate_to_value<Point<i32>>(mut generic, move key)
+    rotate_to_value__point__Point_i32_(mut specialized, key)"#);
+    println!("    assert c.x == {} && c.y == {} && d.x == c.x && d.y == c.y", point.x, point.y);
+    println!("    assert e.x == {} && e.y == {} && f.x == e.x && f.y == e.y", difference.x, difference.y);
+    for name in ["generic", "specialized"] {
+        println!("    assert {name}.len() == {}", points.len());
+        for (i, point) in points.iter().enumerate() {
+            println!("    assert {name}[{i}].x == {} && {name}[{i}].y == {}", point.x, point.y);
+        }
+    }
+    println!("}}");
+}
+
 pub fn imageproc() {
     use crate::CanvasProbe;
     use imageproc::image::{GenericImage, GenericImageView, Luma};
@@ -1640,29 +1912,37 @@ pub fn imageproc() {
         fn blend_pixel(&mut self, _x: u32, _y: u32, _pixel: Self::Pixel) { unimplemented!() }
     }
 
-    println!("impl BaTrait_num_ToPrimitive for u32 {{");
-    println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
-    println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if arg0 <= 32767u32 {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
-    println!("    fn to_i32(arg0: Self) -> Option<i32> {{ if arg0 <= 2147483647u32 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }}");
-    println!("}}");
+    for ty in ["u32", "u64"] {
+        println!("impl BaTrait_num_ToPrimitive for {ty} {{");
+        println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
+        println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if arg0 <= 32767{ty} {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
+        println!("    fn to_i32(arg0: Self) -> Option<i32> {{ if arg0 <= 2147483647{ty} {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }}");
+        println!("}}");
+    }
     println!("impl BaTrait_num_ToPrimitive for i32 {{");
     println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
     println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if (arg0 >= -32768) && (arg0 <= 32767) {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
     println!("    fn to_i32(arg0: Self) -> Option<i32> {{ Option<i32>.Some(arg0) }}");
     println!("}}");
-    for ty in ["u32", "i32"] {
-    }
+    print_point_specializations();
     println!("@derive(Copy)");
     println!("pub struct TinyCanvas {{ data: [u8; 6], width: u32, height: u32 }}");
     println!("impl BaTrait_image_GenericImage<u8> for TinyCanvas {{");
     println!("    fn put_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
     println!("}}");
     println!("impl BaTrait_image_GenericImageView<u8> for TinyCanvas {{");
+    println!("    fn pixels(p: Self) -> Ext_image__Pixels<TinyCanvas> {{");
+    println!("        Ext_image__Pixels<TinyCanvas> {{ image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }}");
+    println!("    }}");
+    println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
-    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    for method in ["get_pixel", "unsafe_get_pixel"] {
+        println!("    fn {method}(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    }
     println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_eq(arg0: u8, arg1: u8) -> bool {{ arg0 == arg1 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
@@ -1740,6 +2020,34 @@ pub fn imageproc() {
         println!("    let diq{case} = Point<i32> {{ x: {}, y: {} }}", q.0, q.1);
         println!("    assert distance_sq<i32>(dip{case}, diq{case}).to_bits() == {}", point_distance_original::distance_sq(op, oq).to_bits());
         println!("    assert distance<i32>(dip{case}, diq{case}).to_bits() == {}", point_distance_original::distance(op, oq).to_bits());
+    }
+    println!("}}");
+    println!("test \"line distance and recursive polygon approximation\" {{");
+    {
+        use point_distance_original::{Line, Point};
+        let line = Line::from_points(Point::new(1.0, 2.0), Point::new(4.0, 6.0));
+        println!("    let line = point__Line_from_points(Point<f64> {{ x: 1.0, y: 2.0 }}, Point<f64> {{ x: 4.0, y: 6.0 }})");
+        for (x, y) in [(1.0, 2.0), (-3.0, 9.0), (13.0, 0.0)] {
+            let bits = line.distance_from_point(Point::new(x, y)).to_bits();
+            println!("    assert point__Line_distance_from_point(line, Point<f64> {{ x: {x:?}, y: {y:?} }}).to_bits() == {bits}u64");
+        }
+    }
+    for (case, (points, epsilon, closed)) in [
+        (vec![(0, 0), (2, 2), (4, 0)], 2.0, false),
+        (vec![(-1, 0), (0, 5), (1, 0), (2, 5), (3, 0)], 0.25, false),
+        (vec![(0, 0), (1, 2), (2, 4), (3, 0)], 0.5, true),
+        (vec![(0, 0), (1, 1), (0, 0)], 1.0, true),
+    ].into_iter().enumerate() {
+        let curve: Vec<_> = points.iter().map(|&(x, y)| imageproc::point::Point::new(x, y)).collect();
+        let expected = imageproc::geometry::approximate_polygon_dp(&curve, epsilon, closed);
+        let values = points.iter().map(|(x, y)| format!("Point<i32> {{ x: {x}, y: {y} }}"))
+            .collect::<Vec<_>>().join(", ");
+        println!("    let curve{case}: Vec<Point<i32>> = [{values}]");
+        println!("    let result{case} = approximate_polygon_dp<i32>(curve{case}, {epsilon:?}f64, {closed})");
+        println!("    assert result{case}.len() == {}", expected.len());
+        for (i, p) in expected.iter().enumerate() {
+            println!("    assert result{case}[{i}].x == {} && result{case}[{i}].y == {}", p.x, p.y);
+        }
     }
     println!("}}");
     println!("test \"arc length and contour area\" {{");
@@ -2246,8 +2554,12 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
-        println!("    fn from_f64(move arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
+            println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
+        }
+        let limit = max.split_once('u').unwrap().0.parse::<u128>().unwrap() + 1;
+        println!("    fn baNumCastFromF64(arg0: f64) -> Option<{ty}> {{ if arg0 > -1.0f64 && arg0 < {limit}.0f64 {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
             println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }}");
@@ -2257,12 +2569,15 @@ pub fn image() {
     }
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
-        if ty == "f64" {
-            println!("    fn from_f64(move arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
-        } else {
-            println!("    fn from_f64(move arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+        for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
+            println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
         }
-        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
+        if ty == "f64" {
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
+        } else {
+            println!("    fn baNumCastFromF64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+        }
+        println!("    fn baNumCastFromI32(arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
         println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }}");
         println!("    fn zero() -> {ty} {{ 0.0{ty} }}");
@@ -2278,17 +2593,77 @@ pub fn image() {
         ("Rgb<u16>", "u16", 3, false, "65535u16", "0u16"),
         ("Rgba<u16>", "u16", 4, true, "65535u16", "0u16"),
     ] {
+        let name = pixel.split_once('<').unwrap().0;
         println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
+        println!("    fn channels(p: Self) -> [{subpixel}] {{ p.field0[..] }}");
+        println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
+        println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
+        println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move {subpixel}, move {subpixel}) -> {subpixel}) -> Self {{ let out: Self = p.clone(); color__{name}_T__apply2<{subpixel}>(mut out, b, {{ (x: {subpixel}, y: {subpixel}) -> {subpixel} => f(x, y) }}); out }}");
+        println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
+        println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({subpixel}) -> {subpixel}, g: (move {subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, {{ (x: {subpixel}) -> {subpixel} => g(move x) }}) }}");
+        crate::typed_traits::print_pixel_methods(pixel, subpixel);
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
+        println!("    fn from_slice(data: [{subpixel}]) -> Self {{ color__{name}_T__from_slice<{subpixel}>(data) }}");
         println!("    fn broadcast(move arg0: {subpixel}) -> Self {{ {pixel} {{ field0: [arg0; {count}] }} }}");
         println!("    fn subpixel_DEFAULT_MAX_VALUE() -> {subpixel} {{ {max} }}");
         println!("    fn subpixel_zero() -> {subpixel} {{ {zero} }}");
         println!("    fn to_luma_alpha(arg0: Self) -> LumaA<{subpixel}> {{ assert false }}");
         println!("}}");
     }
-    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{  }}");
-    println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{  }}");
+    {
+        use image::{GenericImageView, ImageBuffer, Rgba};
+        let bytes = vec![1u8, 2, 3, 4, 21, 22, 23, 24, 99];
+        let image = ImageBuffer::<Rgba<u8>, _>::from_raw(2, 1, bytes.clone()).unwrap();
+        let buffer = "images__buffer__ImageBuffer_P__Container_";
+        let params = "<u8, Rgba<u8>, Vec<u8>>";
+        println!("test \"generic pixel reads with trailing storage\" {{");
+        println!("    match {buffer}_from_raw{params}(2, 1, {bytes:?}) {{");
+        println!("        .Some(img) => {{");
+        println!("            assert {buffer}_subpixels{params}(img).len() == {}u64", image.subpixels().len());
+        for x in 0..2 {
+            let pixel = image.get_pixel(x, 0).0;
+            let view = GenericImageView::get_pixel(&image, x, 0).0;
+            let indexed = image[(x, 0)].0;
+            println!("            assert {buffer}_get_pixel{params}(img, {x}, 0).field0 == {pixel:?}");
+            println!("            assert {buffer}_get_pixel_2{params}(img, {x}, 0).field0 == {view:?}");
+            println!("            assert {buffer}_index{params}(img, ({x}, 0)).field0 == {indexed:?}");
+        }
+        let dynamic = image::DynamicImage::ImageRgba8(image);
+        let pixel = dynamic.get_pixel(1, 0).0;
+        println!("            let dynimg = DynamicImage.ImageRgba8 {{ field0: move img }}");
+        println!("            assert images__dynimage__DynamicImage_get_pixel(dynimg, 1, 0).field0 == {pixel:?}");
+        println!("        }}, .None => assert false,");
+        println!("    }}");
+        println!("}}");
+    }
+    {
+        use image::Pixel;
+        let p = image::Rgba([1u8, 5, 19, 255]);
+        let mapped = p.map(|v| 255 - v);
+        let alpha = p.map_with_alpha(|v| v + 1, |v| v - 2);
+        let preserved = p.map_without_alpha(|v| 255 - v);
+        let paired = p.map2(&alpha, |a, b| a ^ b);
+        println!("test \"generic pixel callback defaults\" {{");
+        println!("    let p = Rgba<u8> {{ field0: {:?} }}", p.0);
+        println!("    assert map<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => 255u8 - v }}).field0 == {:?}", mapped.0);
+        println!("    let a = map_with_alpha<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => v + 1 }}, {{ (v: u8) -> u8 => v - 2 }})");
+        println!("    assert a.field0 == {:?}", alpha.0);
+        println!("    assert map_without_alpha<u8, Rgba<u8>>(p, {{ (v: u8) -> u8 => 255u8 - v }}).field0 == {:?}", preserved.0);
+        println!("    assert map2<u8, Rgba<u8>>(move p, a, {{ (x: u8, y: u8) -> u8 => x ^ y }}).field0 == {:?}", paired.0);
+        let mut pixel = p;
+        let mut calls = 0;
+        pixel.apply_without_alpha(|v| {
+            calls += 1;
+            v + calls
+        });
+        println!("    let pixel = Rgba<u8> {{ field0: {:?} }}", p.0);
+        println!("    let calls: u8 = 0");
+        println!("    apply_without_alpha<u8, Rgba<u8>>(mut pixel, {{ (v: u8) -> u8 => {{ calls += 1; v + calls }} }})");
+        println!("    assert pixel.field0 == {:?} && calls == {calls}", pixel.0);
+        println!("}}");
+    }
+    println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{ fn deref(data: Self) -> [u16] {{ data }} }}");
 
     println!("test \"missing image invert colors\" {{");
     macro_rules! invert_case {
@@ -2342,6 +2717,8 @@ pub fn image() {
 
     for (ty, max) in [("u8", "255u32"), ("u16", "65535u32")] {
         println!("impl BaTrait_traits_Enlargeable<u32> for {ty} {{");
+        println!("    fn larger_add_assign(mut a: u32, move b: u32) -> () {{ a += b }}");
+        println!("    fn larger_to_f32(a: u32) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
         println!("    fn clamp_from(move arg0: u32) -> {ty} {{ if arg0 > {max} {{ {max}.to_{ty}() }} else {{ arg0.to_{ty}() }} }}");
         println!("    fn larger_add(move arg0: u32, move arg1: u32) -> u32 {{ arg0 + arg1 }}");
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
@@ -2356,6 +2733,8 @@ pub fn image() {
         println!("}}");
     }
     println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
+    println!("    fn larger_add_assign(mut a: u64, move b: u64) -> () {{ a += b }}");
+    println!("    fn larger_to_f32(a: u64) -> Option<f32> {{ Option<f32>.Some(a.to_f32()) }}");
     println!("    fn clamp_from(move arg0: u64) -> u32 {{ if arg0 > 4294967295u64 {{ 4294967295u32 }} else {{ arg0.to_u32() }} }}");
     println!("    fn larger_add(move arg0: u64, move arg1: u64) -> u64 {{ arg0 + arg1 }}");
     println!("    fn larger_div(move arg0: u64, move arg1: u64) -> u64 {{ arg0 / arg1 }}");
@@ -2443,16 +2822,32 @@ pub fn image() {
     println!("@derive(Copy)\npub struct DefaultAlphaNoPixel {{ field0: [u8; 2] }}");
     println!("@derive(Copy)\npub struct DefaultAlphaYesPixel {{ field0: [u8; 2] }}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.field0[0] = f(p.field0[0], b.field0[0]); out.field0[1] = f(p.field0[1], b.field0[1]); out }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    crate::typed_traits::print_pixel_methods("DefaultAlphaNoPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaNoPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
     println!("}}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
+    println!("    fn channels(p: Self) -> [u8] {{ p.field0[..] }}");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {{ let out: Self = p.clone(); out.field0[0] = f(p.field0[0], b.field0[0]); out.field0[1] = f(p.field0[1], b.field0[1]); out }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(move p.field0[1]) }}");
+    crate::typed_traits::print_pixel_methods("DefaultAlphaYesPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
+    println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaYesPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
@@ -2770,26 +3165,48 @@ pub fn log() {
     struct TargetLogger;
     impl Log for TargetLogger {
         fn enabled(&self, metadata: &Metadata) -> bool { metadata.target() == "core" }
-        fn log(&self, _record: &log::Record) {}
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.target(), "café");
+            assert_eq!(record.module_path(), Some("水"));
+            assert_eq!(record.args().as_str(), Some("literal 🦀"));
+            assert_eq!(record.args().to_string(), "literal 🦀");
+        }
         fn flush(&self) {}
     }
     #[derive(Clone, Copy)]
     struct ErrorLogger;
     impl Log for ErrorLogger {
         fn enabled(&self, metadata: &Metadata) -> bool { metadata.level() == Level::Error }
-        fn log(&self, _record: &log::Record) {}
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.level(), Level::Error);
+            assert_eq!(record.line(), Some(433));
+            assert_eq!(record.args().as_str(), Some(""));
+            assert_eq!(record.args().to_string(), "");
+        }
         fn flush(&self) {}
     }
     println!("@derive(Copy)");
     println!("pub struct TargetLogger {{  }}");
     println!("impl BaTrait_Log for TargetLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ arg1.target == \"core\" }}");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
+    println!("        assert Record__a__target(record) == \"café\"");
+    println!("        assert Record__a__module_path(record) == Option<str>.Some(\"水\")");
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"literal 🦀\")");
+    println!("        assert (Record__a__args(record).text) == \"literal 🦀\"");
+    println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
     println!("@derive(Copy)");
     println!("pub struct ErrorLogger {{  }}");
     println!("impl BaTrait_Log for ErrorLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ match arg1.level {{ .Error => true, _ => false }} }}");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
+    println!("        assert match Record__a__level(record) {{ .Error => true, _ => false }}");
+    println!("        assert Record__a__line(record) == Option<u32>.Some(433u32)");
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"\")");
+    println!("        assert (Record__a__args(record).text) == \"\"");
+    println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
     println!("test \"missing log reference forwarding\" {{");
@@ -2805,12 +3222,128 @@ pub fn log() {
         let error = ErrorLogger;
         let custom_expected = <&TargetLogger as Log>::enabled(&&custom, &metadata);
         let error_expected = <&ErrorLogger as Log>::enabled(&&error, &metadata);
+        let target_enabled = log::__private_api::enabled(custom, level, target);
+        let error_enabled = log::__private_api::enabled(error, level, target);
+        println!("    assert enabled<TargetLogger>(TargetLogger {{}}, Level.{level:?}, \"{target}\") == {target_enabled}");
+        println!("    assert enabled<ErrorLogger>(ErrorLogger {{}}, Level.{level:?}, \"{target}\") == {error_enabled}");
         println!("    let meta{case} = Metadata {{ level: Level.{level:?}, target: \"{target}\" }}");
         println!("    assert _T_enabled<TargetLogger>(TargetLogger {{  }}, meta{case}) == {custom_expected}");
         println!("    assert _T_enabled<ErrorLogger>(ErrorLogger {{  }}, meta{case}) == {error_expected}");
     }
     println!("    _T_flush<TargetLogger>(TargetLogger {{  }})");
     println!("    _T_flush<ErrorLogger>(ErrorLogger {{  }})");
+    println!("}}");
+
+    let mut builder = log::Record::builder();
+    let first = builder
+        .level(Level::Info)
+        .target("café")
+        .module_path(Some("水"))
+        .args(format_args!("literal 🦀"))
+        .build();
+    let second = builder
+        .level(Level::Error)
+        .target("core")
+        .line(Some(433))
+        .args(format_args!(""))
+        .build();
+    <&TargetLogger as Log>::log(&&TargetLogger, &first);
+    <&ErrorLogger as Log>::log(&&ErrorLogger, &second);
+    println!("test \"reference log dispatch preserves earlier record snapshots\" {{");
+    println!("    let b = Record__a__builder()");
+    println!("    let info = RecordBuilder__a__level(mut b, Level.Info)");
+    println!("    let name = RecordBuilder__a__target(mut b, \"café\")");
+    println!("    let path = RecordBuilder__a__module_path(mut b, Option<str>.Some(\"水\"))");
+    println!("    let args = RecordBuilder__a__args(mut b, BaFmtArguments {{ text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") }})");
+    println!("    let first = RecordBuilder__a__build(b)");
+    println!("    let error = RecordBuilder__a__level(mut b, Level.Error)");
+    println!("    let core_target = RecordBuilder__a__target(mut b, \"core\")");
+    println!("    let line = RecordBuilder__a__line(mut b, Option<u32>.Some(433u32))");
+    println!("    let empty_args = RecordBuilder__a__args(mut b, BaFmtArguments {{ text: \"\", literal: Option<str>.Some(\"\") }})");
+    println!("    let second = RecordBuilder__a__build(b)");
+    println!("    _T_log<TargetLogger>(TargetLogger {{}}, first)");
+    println!("    _T_log<ErrorLogger>(ErrorLogger {{}}, second)");
+    println!("    assert Record__a__target(first) == {:?}", first.target());
+    println!("    assert Record__a__target(second) == {:?}", second.target());
+    println!("    assert (Record__a__args(first).literal) == Option<str>.Some({:?})", first.args().as_str().unwrap());
+    println!("    assert (Record__a__args(first).text) == {:?}", first.args().to_string());
+    println!("    assert (Record__a__args(second).literal) == Option<str>.Some({:?})", second.args().as_str().unwrap());
+    println!("    assert (Record__a__args(second).text) == {:?}", second.args().to_string());
+    println!("}}");
+
+    thread_local! {
+        static EXPECTED_TUPLE_FILE: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+        static EXPECTED_TUPLE_LINE: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
+    }
+    struct TupleLogger;
+    impl Log for TupleLogger {
+        fn enabled(&self, _metadata: &Metadata) -> bool { true }
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.level(), Level::Info);
+            assert_eq!(record.target(), "café");
+            assert_eq!(record.module_path(), Some("水"));
+            assert_eq!(record.args().as_str(), Some("literal 🦀"));
+            assert_eq!(record.args().to_string(), "literal 🦀");
+            assert_eq!(record.file(), EXPECTED_TUPLE_FILE.with(|value| value.get()));
+            assert_eq!(record.line(), EXPECTED_TUPLE_LINE.with(|value| value.get()));
+        }
+        fn flush(&self) {}
+    }
+    let location = log::__private_api::loc();
+    EXPECTED_TUPLE_FILE.with(|value| value.set(Some(location.file())));
+    EXPECTED_TUPLE_LINE.with(|value| value.set(Some(location.line())));
+    let mut tuple = ("wrong", "wrong", location);
+    tuple.0 = "café";
+    tuple.1 = "水";
+    let mut log_effects = 0u32;
+    log::__private_api::log(
+        { log_effects = log_effects * 10 + 1; TupleLogger },
+        { log_effects = log_effects * 10 + 2; format_args!("literal 🦀") },
+        Level::Info,
+        &{ log_effects = log_effects * 10 + 3; tuple },
+        { log_effects = log_effects * 10 + 4; () },
+    );
+    assert_eq!(log_effects, 1234);
+
+    println!("@derive(Copy)");
+    println!("pub struct TupleLogger {{  }}");
+    println!("impl BaTrait_Log for TupleLogger {{");
+    println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ true }}");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
+    println!("        assert match Record__a__level(record) {{ .Info => true, _ => false }}");
+    println!("        assert Record__a__target(record) == \"café\"");
+    println!("        assert Record__a__module_path(record) == Option<str>.Some(\"水\")");
+    println!("        assert Record__a__file(record) == Option<str>.Some({:?})", location.file());
+    println!("        assert Record__a__line(record) == Option<u32>.Some({}u32)", location.line());
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"literal 🦀\")");
+    println!("        assert (Record__a__args(record).text) == \"literal 🦀\"");
+    println!("    }}");
+    println!("    fn flush(arg0: Self) -> () {{ () }}");
+    println!("}}");
+    println!("test \"private log tuple mutation literal args and ordered effects\" {{");
+    println!(
+        "    let tuple = (\"wrong\", \"wrong\", BaLocation {{ file: {:?}, line: {}u32, column: {}u32 }})",
+        location.file(),
+        location.line(),
+        location.column(),
+    );
+    for line in [
+        "    tuple.0 = \"café\"",
+        "    tuple.1 = \"水\"",
+        "    let effects = 0u32",
+        "    log<(), TupleLogger>(",
+        "        { effects = effects * 10u32 + 1u32; TupleLogger {} },",
+        "        { effects = effects * 10u32 + 2u32; BaFmtArguments { text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") } },",
+        "        Level.Info,",
+        "        { effects = effects * 10u32 + 3u32; tuple },",
+        "        { effects = effects * 10u32 + 4u32; () }",
+        "    )",
+        "    assert effects == 1234u32",
+        "    let msg = BaFmtArguments { text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") }",
+        "    log_impl<TupleLogger>(TupleLogger {}, msg, Level.Info, tuple, Option<[(str, str)]>.None)",
+    ] {
+        println!("{line}");
+    }
     println!("}}");
 }
 
@@ -3313,6 +3846,75 @@ impl<'de, R: serde_json::de::Read<'de>> MiniJson<R> {
     }
 }
 
+fn json_map_key_dispatch() {
+    use serde_core::de::{Deserialize, Deserializer, Visitor};
+    use serde_json::de::{Read, SliceRead};
+    use std::collections::BTreeMap;
+
+    #[derive(Eq, PartialEq, Ord, PartialOrd)]
+    struct Key(u64);
+    struct KeyVisitor;
+    impl<'de> Visitor<'de> for KeyVisitor {
+        type Value = Key;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON map key")
+        }
+        fn visit_borrowed_str<E>(self, s: &'de str) -> Result<Key, E> {
+            Ok(Key(1000 + s.len() as u64))
+        }
+        fn visit_str<E>(self, s: &str) -> Result<Key, E> {
+            Ok(Key(1500 + s.len() as u64))
+        }
+    }
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(KeyVisitor)
+        }
+    }
+
+    // The pinned MapKey forwards all twelve methods to deserialize_any.
+    for (case, key) in [r#""水""#, r#""a\nb""#, r#""""#].into_iter().enumerate() {
+        let object = format!("{{{key}:null}}");
+        let map: BTreeMap<Key, ()> = serde_json::from_str(&object).unwrap();
+        let expected = map.keys().next().unwrap().0;
+        let mut reader = SliceRead::new(key.as_bytes());
+        reader.discard();
+        let mut scratch = Vec::new();
+        let decoded = reader.parse_str(&mut scratch).unwrap().to_string();
+        let variant = if scratch.is_empty() { "Borrowed" } else { "Copied" };
+        let end = reader.byte_offset();
+        println!("test \"map key visitor {case}\" {{");
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let expr = |index| if kind == "MissingSliceRead" {
+                json_slice_expr(key.as_bytes(), index)
+            } else {
+                json_str_expr(key.as_bytes(), index)
+            };
+            let var = format!("read_{kind}");
+            println!("    let {var} = {}", expr(1));
+            println!("    let buf_{kind}: Vec<u8> = []");
+            println!("    assert match (try _mut_R_parse_str<{kind}>(mut {var}, mut buf_{kind})) {{ .Ok(s) => match s {{ .{variant} {{ field0: t }} => t == {decoded:?}, _ => false }}, .Err(_) => false }}");
+            println!("    assert {} == {end}", json_index_expr(kind, &var));
+            for method in ["any", "char", "str", "string", "unit", "unit_struct", "seq",
+                           "tuple", "tuple_struct", "map", "struct", "identifier", "ignored_any"] {
+                let extra = match method {
+                    "unit_struct" => "\"K\", ",
+                    "tuple" => "1, ",
+                    "tuple_struct" => "\"K\", 1, ",
+                    "struct" => "\"K\", [\"field\"], ",
+                    _ => "",
+                };
+                let var = format!("key_{kind}_{method}");
+                println!("    let {var} = Deserializer<{kind}> {{ read: {}, scratch: [42u8], remaining_depth: 128u8 }}", expr(0));
+                println!("    assert match (try de__MapKey__a__R__deserialize_{method}<{kind}, u64, CowProbeVisitor>(mut {var}, {extra}move CowProbeVisitor {{}})) {{ .Ok(n) => n == {expected}, .Err(_) => false }}");
+                println!("    assert {} == {end}", json_index_expr(kind, &format!("{var}.read")));
+                println!("    assert {var}.scratch.len() == {}", scratch.len());
+            }
+        }
+        println!("}}");
+    }
+}
+
 pub fn json() {
     println!("{}", r#"@derive(Copy)
 pub struct MissingSliceRead { data: [u8; 64], len: u64, index: u64 }
@@ -3436,11 +4038,47 @@ fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), Error> {
     }
     std.Result<(), Error>.Ok(())
 }
+// Reader fixture for plain UTF-8 keys and newline escapes. The translated
+// generic calls this method after consuming the opening quote.
+fn json_slice_parse_str(mut reader: MissingSliceRead, mut scratch: Vec<u8>) -> std.Result<Reference<str>, Error> {
+    let start = reader.index
+    match json_slice_ignore_str(mut reader) {
+        .Err(e) => return std.Result<Reference<str>, Error>.Err(e),
+        .Ok(_) => (),
+    }
+    let end = reader.index - 1
+    let at = start
+    while at < end && reader.data[at] != 92 { at += 1 }
+    if at == end && scratch.len() == 0 {
+        match (try std.text.from_utf8_slice(reader.data[start..end])) {
+            .Ok(s) => return std.Result<Reference<str>, Error>.Ok(Reference<str>.Borrowed { field0: s.clone() }),
+            .Err(_) => return std.Result<Reference<str>, Error>.Err(error__Error_syntax(ErrorCode.InvalidUnicodeCodePoint, 1, reader.index)),
+        }
+    }
+    at = start
+    while at < end {
+        if reader.data[at] == 92 {
+            at += 1
+            assert reader.data[at] == 110
+            scratch.push(10)
+        } else {
+            scratch.push(reader.data[at])
+        }
+        at += 1
+    }
+    match (try std.text.from_utf8_slice(scratch[..])) {
+        .Ok(s) => std.Result<Reference<str>, Error>.Ok(Reference<str>.Copied { field0: s.clone() }),
+        .Err(_) => std.Result<Reference<str>, Error>.Err(error__Error_syntax(ErrorCode.InvalidUnicodeCodePoint, 1, reader.index)),
+    }
+}
 impl BaTrait_read_Read for MissingSliceRead {
+    fn should_early_return_if_failed() -> bool { false }
+    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
     fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { if arg0.index < arg0.len {
             let ch = arg0.data[arg0.index]
             arg0.index = arg0.index + 1
@@ -3463,6 +4101,8 @@ impl BaTrait_read_Read for MissingSliceRead {
     }
 }
 impl BaTrait_read_Read for MissingStrRead {
+    fn should_early_return_if_failed() -> bool { false }
+    fn parse_str_raw(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<Vec<u8>>, Error> { assert false }
     fn byte_offset(arg0: Self) -> u64 { arg0.delegate.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {
         let result = json_slice_decode_hex(mut arg0.delegate)
@@ -3473,6 +4113,7 @@ impl BaTrait_read_Read for MissingStrRead {
     }
     fn discard(mut arg0: Self) -> () { arg0.delegate.index = arg0.delegate.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0.delegate) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0.delegate, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.next(mut arg0.delegate) }
     fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.peek(mut arg0.delegate) }
     fn peek_position(arg0: Self) -> Position {
@@ -3505,6 +4146,7 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
         reader
     }
 
+    json_map_key_dispatch();
     println!("test \"missing json read cursor\" {{");
     for (case, bytes, index) in [
         (0usize, b"".as_slice(), 0usize),
@@ -4166,6 +4808,174 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
     println!("    assert match (try from_value<bool>(move Value.Null)) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {} && json_error_column(e) == {} && match e.value.err.code {{ .Message {{ field0: m }} => m == {:?}, _ => false }} }}", bool_error.line(), bool_error.column(), bool_error.to_string());
     println!("}}");
 
+
+    // Real deserializer oracles for the wide integer paths. The Blood
+    // visitor is intentionally explicit because Blood witnesses are
+    // all-or-nothing; only the i128/u128 rows are exercised below.
+    println!("{}", r###"fn wide_error() -> Error {
+    error__Error_syntax(move ErrorCode.ExpectedSomeValue, 0, 0)
+}
+
+@derive(Copy)
+pub struct WideProbe { }
+impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
+    fn expecting(arg0: Self) -> str { "a wide integer" }
+    fn visit_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<(u64, u64), Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a wide integer")) }
+    fn visit_borrowed_bytes_error__Error(move arg0: Self, arg1: [u8]) -> std.Result<(u64, u64), Error> { .Err(error__Error_custom___str("invalid type: byte array, expected a wide integer")) }
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__EnumDeserializer(move arg0: Self, move arg1: EnumDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__EnumRefDeserializer____(move arg0: Self, move arg1: EnumRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_Ext_serde__de__value__CowStrDeserializer_Error_(arg0: Self, arg1: Ext_serde__de__value__CowStrDeserializer<Error>) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut arg1: MapDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut arg1: MapRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_unit_error__Error(move arg0: Self) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+}
+"###);
+
+    struct WideProbe;
+    impl<'de> serde_core::de::Visitor<'de> for WideProbe {
+        type Value = (u64, u64);
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a wide integer")
+        }
+        fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E>
+        where
+            E: serde_core::de::Error,
+        {
+            Ok((value as u64, (value >> 64) as u64))
+        }
+        fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
+        where
+            E: serde_core::de::Error,
+        {
+            Ok((value as u64, (value >> 64) as u64))
+        }
+    }
+    fn wide_oracle(text: &str, signed: bool) -> Result<(u64, u64), serde_json::Error> {
+        let mut oracle = serde_json::Deserializer::from_str(text);
+        if signed {
+            serde_core::de::Deserializer::deserialize_i128(&mut oracle, WideProbe)
+        } else {
+            serde_core::de::Deserializer::deserialize_u128(&mut oracle, WideProbe)
+        }
+    }
+    fn wide_error_variant(error: &serde_json::Error) -> &'static str {
+        let message = error.to_string();
+        if message.starts_with("number out of range") {
+            "NumberOutOfRange"
+        } else if message.starts_with("invalid number") {
+            "InvalidNumber"
+        } else {
+            panic!("unexpected wide oracle error: {error}")
+        }
+    }
+
+    println!("test \"missing json wide integer deserializers\" {{");
+    let imin = i128::MIN.to_string();
+    let imax = i128::MAX.to_string();
+    let umax = u128::MAX.to_string();
+    let uoverflow = "340282366920938463463374607431768211456".to_string();
+    for (case, text, signed) in [
+        (0usize, imin.as_str(), true),
+        (1, imax.as_str(), true),
+        (2, umax.as_str(), false),
+        (3, "18446744073709551616", false),
+        (4, "-1", true),
+        (5, "-1", false),
+        (6, uoverflow.as_str(), false),
+        (7, "0001", false),
+    ] {
+        let expr = json_str_expr(text.as_bytes(), 0);
+        let des = format!("Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        let method = if signed { "deserialize_i128" } else { "deserialize_u128" };
+        println!("    let wd{case} = {des}");
+        match wide_oracle(text, signed) {
+            Ok((low, high)) => println!(
+                "    assert match (try _mut_de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wd{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+            ),
+            Err(error) => println!(
+                "    assert match (try _mut_de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wd{case}, move WideProbe {{ }})) {{ .Ok(_) => false, .Err(e) => e.value.err.line == {} && e.value.err.column == {} && match e.value.err.code {{ .{} => true, _ => false }} }}",
+                error.line(),
+                error.column(),
+                wide_error_variant(&error)
+            ),
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing json wide private bodies direct\" {{");
+    for (case, text, signed) in [(0usize, imin.as_str(), true), (1, umax.as_str(), false)] {
+        let expr = json_str_expr(text.as_bytes(), 0);
+        let des = format!("Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        let method = if signed { "do_deserialize_i128" } else { "do_deserialize_u128" };
+        let (low, high) = wide_oracle(text, signed).unwrap();
+        println!("    let wb{case} = {des}");
+        println!(
+            "    assert match (try de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wb{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing json wide parser and map keys\" {{");
+    let u64max = u64::MAX.to_string();
+    let number_oracle = u64max.parse::<serde_json::Number>().unwrap();
+    let number_low = number_oracle.as_u64().unwrap();
+    let expr = json_str_expr(u64max.as_bytes(), 0);
+    println!("    let wp = Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+    println!("    assert match (try de__Deserializer_R__parse_any_signed_number<MissingStrRead>(mut wp)) {{ .Ok(v) => match v {{ .U64 {{ field0: n }} => n == {number_low}u64, _ => false }}, .Err(_) => false }}");
+    let qmin = format!("\"{}\"", imin);
+    let qmax = format!("\"{}\"", umax);
+    for (case, quoted, inner, signed) in [
+        (0usize, qmin.as_str(), imin.as_str(), true),
+        (1, qmax.as_str(), umax.as_str(), false),
+    ] {
+        let expr = json_str_expr(quoted.as_bytes(), 0);
+        let method = if signed { "deserialize_i128" } else { "deserialize_u128" };
+        let (low, high) = wide_oracle(inner, signed).unwrap();
+        println!("    let wk{case} = Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        println!(
+            "    assert match (try de__MapKey__a__R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wk{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing json reader constructors and fix position\" {{");
+    println!("    let sf = de__Deserializer_read__SliceRead__a___from_slice([97, 10, 98])");
+    println!("    assert sf.read.index == 0u64 && sf.read.baLen_slice == 3u64 && sf.read.baFull_slice[1] == 10u8 && sf.remaining_depth == 128u8");
+    println!("    let st = de__Deserializer_read__StrRead__a___from_str(\"a\\nb\")");
+    println!("    assert st.read.delegate.index == 0u64 && st.read.delegate.baLen_slice == 3u64 && st.remaining_depth == 128u8");
+    let fix_text = "18446744073709551616";
+    let expr = json_str_expr(fix_text.as_bytes(), 0);
+    println!("    let fd = de__Deserializer_R__new<MissingStrRead>({expr})");
+    println!("    let ff = error__Error_syntax(ErrorCode.ExpectedSomeValue, 0, 0)");
+    println!("    let fixed = de__Deserializer_R__fix_position<MissingStrRead>(fd, move ff)");
+    println!("    assert fixed.err.line == 1 && fixed.err.column == 0 && match fixed.err.code {{ .ExpectedSomeValue => true, _ => false }}");
+    println!("}}");
+
+    println!("test \"missing json pretty constructor direct\" {{");
+    println!("    let pw: Vec<u8> = []");
+    println!("    let ps = ser__Serializer_W__ser__PrettyFormatter__a___pretty<Vec<u8>>(move pw)");
+    println!("    assert ps.writer.len() == 0u64 && ps.formatter.current_indent == 0u64 && ps.formatter.has_value == false && ps.formatter.indent.len() == 2u64 && ps.formatter.indent[0] == 32u8 && ps.formatter.indent[1] == 32u8");
+    println!("}}");
+
 }
 
 
@@ -4270,27 +5080,25 @@ pub fn rust_deque_sort_bodies() {
     // negatives and the unordered NaN-adjacent inputs; the equality is exact
     // because the comparison chains are pure arithmetic on copies.
     println!("test \"stdmethods find median interquartile\" {{");
-    for (case, numbers) in [
+    for numbers in [
         vec![1.0f64, 2.0, 3.0, 4.0, 5.0],
         vec![4.0f64, 1.0, 3.0, 2.0],
         vec![2.0f64, 2.0, 2.0, 2.0],
         vec![-1.5f64, 0.0, 1.5, 1e308, -1e308],
         vec![7.0f64],
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let lit = format!(
             "[{}]",
             numbers.iter().map(|v| blood_f64(*v)).collect::<Vec<_>>().join(", ")
         );
-        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::find_median(&numbers).to_bits()) {
-            println!("    assert find_median({lit}).to_bits() == {golden}u64");
-        }
-        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::interquartile_range(&numbers).to_bits()) {
+        let golden = iqr_original::find_median(&numbers).to_bits();
+        println!("    assert find_median({lit}).to_bits() == {golden}u64");
+        // A singleton has empty lower and upper halves. The Rust IQR
+        // implementation panics on their medians and has no numeric result.
+        if numbers.len() > 1 {
+            let golden = iqr_original::interquartile_range(&numbers).to_bits();
             println!("    assert interquartile_range({lit}).to_bits() == {golden}u64");
         }
-        let _ = case;
     }
     println!("}}");
 
@@ -4465,12 +5273,9 @@ pub fn rust_batch86_bodies() {
         for part in ["HEL", "LOX", "ABC"] {
             let golden = batch86_trifid::decrypt_part(part, &reverse);
             println!("    let dp{case}m: Map<u32, str> = Map.new()");
-            let mut mc = 0usize;
-            for (c, trig) in reverse.iter() {
-                println!("    dp{case}m.insert({}, {:?})", *c as u32, trig);
-                mc += 1;
+            for c in alphabet.chars() {
+                println!("    dp{case}m.insert({}, {:?})", c as u32, reverse[&c]);
             }
-            let _ = mc;
             println!("    let dp{case}r = decrypt_part({part:?}, dp{case}m)");
             println!("    assert dp{case}r == ({:?}, {:?}, {:?})", golden.0, golden.1, golden.2);
             case += 1;
@@ -4538,7 +5343,59 @@ mod batch86_nq {
     include!("batch86_nq.rs");
 }
 
+impl hash_table_original::Hashable for u32 {
+    fn hash(&self) -> usize { *self as usize }
+}
+
+fn rust_collection_bodies() {
+    let edges = [(0u32, 1u32), (0, 2), (0, 1), (1, 0), (1, 3), (2, 4), (3, 3)];
+    let graph = dfs_original::Graph::new(
+        (0..6).map(dfs_original::Vertex::from).collect(),
+        edges.into_iter().map(dfs_original::Edge::from).collect(),
+    );
+    println!("test \"depth first search preserves traversal and neighbor order\" {{");
+    let vertices = (0..6).map(|v| format!("Vertex {{ field0: {v}u32 }}")).collect::<Vec<_>>().join(", ");
+    let links = edges.iter().map(|(a,b)| format!("Edge_2 {{ field0: {a}u32, field1: {b}u32 }}")).collect::<Vec<_>>().join(", ");
+    println!("    let graph = graph__depth_first_search__Graph_new([{vertices}], [{links}])");
+    for root in 0..6u32 {
+        let start = dfs_original::Vertex::from(root);
+        let vertex = format!("Vertex {{ field0: {root}u32 }}");
+        let neighbors = start.neighbors(&graph);
+        println!("    let ns{root} = graph__depth_first_search__Vertex_neighbors({vertex}, graph)");
+        println!("    assert ns{root}.len() == {}u64", neighbors.len());
+        for (i, neighbor) in neighbors.iter().enumerate() {
+            println!("    assert ns{root}[{i}].field0 == {}u32", neighbor.value());
+        }
+        for goal in 0..6u32 {
+            let call = format!("depth_first_search(graph, {vertex}, Vertex {{ field0: {goal}u32 }})");
+            match dfs_original::depth_first_search(&graph, start, goal.into()) {
+                Some(history) => {
+                    let checks = history.iter().enumerate()
+                        .map(|(i, v)| format!(" && h[{i}] == {v}u32"))
+                        .collect::<String>();
+                    println!("    assert match {call} {{ .Some(h) => h.len() == {}u64{checks}, .None => false }}", history.len());
+                }
+                None => println!("    assert {call} is .None"),
+            }
+        }
+    }
+    println!("}}");
+    println!("test \"missing letters and pangram categories\" {{");
+    for (i, text) in ["", "Aa! é", "abcdefghijklmnopqrstuvwxyz", "The quick brown fox jumps over the lazy dog", "ABCDefghijklmnopqrstuvwxyz", "abcabc"].into_iter().enumerate() {
+        let status = the_algorithms_rust::string::is_pangram(text);
+        let missing = lipogram_original::compute_missing(text);
+        println!("    assert is_pangram({text:?}) is .{status:?}");
+        println!("    let missing{i} = compute_missing({text:?})");
+        println!("    assert missing{i}.len() == {}u64", missing.len());
+        for letter in 'a'..='z' {
+            println!("    assert missing{i}.contains({}u32) == {}", letter as u32, missing.contains(&letter));
+        }
+    }
+    println!("}}");
+}
+
 pub fn rust_private_order_bodies() {
+    rust_collection_bodies();
     use self::{point_order_original as order, stable_matching_original as stable};
     use std::collections::{HashMap, VecDeque};
 
@@ -4578,6 +5435,49 @@ pub fn rust_private_order_bodies() {
     }
     println!("}}");
 
+    println!("impl BaTrait_data_structures_hash_table_Hashable for u32 {{ fn hash(k: Self) -> u64 {{ k.to_u64() }} }}");
+    println!("test \"hash table search keeps the first matching entry in a collision chain\" {{");
+    let mut table = hash_table_original::HashTable::new();
+    println!("    let table = data_structures__hash_table__HashTable_K__V__new<u32, i32>()");
+    for (k, v) in [(1u32, 3), (3001, 4), (1, 5), (6001, -2)] {
+        table.insert(k, v);
+        println!("    data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, {k}u32, {v}i32)");
+    }
+    println!("    assert table.count == {}u64", table.count);
+    table.resize();
+    println!("    data_structures__hash_table__HashTable_K__V__resize<u32, i32>(mut table)");
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
+    for key in [1, 3001, 6001, 9001, 0] {
+        let call = format!("data_structures__hash_table__HashTable_K__V__search<u32, i32>(table, {key}u32)");
+        if let Some(value) = table.search(key) {
+            println!("    assert match {call} {{ .Some(v) => v == {value}, .None => false }}");
+        } else {
+            println!("    assert {call} is .None");
+        }
+    }
+    println!("}}");
+    println!("test \"hash table grows at the load threshold and keeps duplicate order\" {{");
+    let mut table = hash_table_original::HashTable::new();
+    let threshold = table.elements.len() * 3 / 4;
+    println!("    let table = data_structures__hash_table__HashTable_K__V__new<u32, i32>()");
+    println!("    let i = 0u32");
+    println!("    while i < {threshold}u32 {{");
+    println!("        data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, i, i.to_i32())");
+    println!("        i += 1u32");
+    println!("    }}");
+    for i in 0..threshold as u32 {
+        table.insert(i, i as i32);
+    }
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
+    table.insert(1, -1);
+    println!("    data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, 1u32, -1)");
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
+    println!("    assert table.count == {}u64", table.count);
+    for key in [0, 1, threshold as u32 - 1] {
+        let value = table.search(key).unwrap();
+        println!("    assert match data_structures__hash_table__HashTable_K__V__search<u32, i32>(table, {key}u32) {{ .Some(v) => v == {value}, .None => false }}");
+    }
+    println!("}}");
     println!("test \"private dinic bfs\" {{");
     let graphs: [(usize, usize, usize, &[(usize, usize, i32)]); 4] = [
         (1, 6, 6, &[(1, 2, 16), (1, 4, 13), (2, 3, 12), (3, 4, 9), (3, 6, 20), (4, 2, 4), (4, 5, 14), (5, 3, 7), (5, 6, 4)]),

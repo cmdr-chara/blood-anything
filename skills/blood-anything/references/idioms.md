@@ -1,6 +1,6 @@
 # Blood patterns from Anomaly projects
 
-Choose the section that matches the behavior being ported. Preserve the source contract, including error ordering, ownership and observable side effects. These small independent examples use Blood 0.0.19. Each block belongs in a separate package in a file named patterns_tests.blood. Run `blood test` in that package. The linked upstream snapshots illustrate design choices and may target other toolchains.
+Choose the section that matches the behavior being ported. Preserve the source contract, including error ordering, ownership and observable side effects. These small independent examples use Blood 0.0.23. Each block belongs in a separate package in a file named patterns_tests.blood. Run `blood test` in that package. The linked upstream snapshots illustrate design choices and may target other toolchains.
 
 ## Crypt · keep view state testable
 

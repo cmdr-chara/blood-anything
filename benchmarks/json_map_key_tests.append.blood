@@ -116,7 +116,7 @@ test "JSON value map keys reject compound types" {
 }
 
 test "JSON unit variant access accepts a bare variant" {
-    let de = de__Deserializer_R__new<StrRead>(StrRead { delegate: SliceRead { slice: std.bytes.of_str("1"), index: 0 } })
+    let de = de__Deserializer_R__new<StrRead>(StrRead { delegate: SliceRead { baFull_slice: std.bytes.of_str("1"), baLen_slice: 1, index: 0 } })
     assert (try de__UnitVariantAccess__a__R__unit_variant<StrRead>(mut de)).ok().is_some()
     assert de.read.delegate.index == 0
 }

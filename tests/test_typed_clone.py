@@ -138,7 +138,7 @@ pub fn kmeans_real(n: i32) -> i32 {
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["kmeans"]["todo"])
 
-    def test_recursive_shared_structure_still_rejected(self):
+    def test_recursive_shared_structure_only_clones_visible_fields(self):
         source = self.root / "recursive_clone.rs"
         source.write_text("""
 #[derive(Clone, Copy)]
@@ -150,12 +150,37 @@ pub fn clone_link(link: &Link) -> i32 {
     let copy = link.clone();
     copy.value
 }
+pub fn follow_link(link: &Link) -> i32 {
+    let copy = link.clone();
+    copy.next.unwrap().value
+}
 """)
         output = self.root / "recursive_port"
-        subprocess.run([*CLI, source, output], check=True)
-        report = json.loads((output / "translation.json").read_text())
-        items = {item["name"]: item for item in report["functions"]}
-        self.assertEqual(items["clone_link"]["todo"], "unsupported item Link")
+        _, items = self.translate(source, output)
+        self.assertIsNone(items["clone_link"]["todo"])
+        self.assertIsNotNone(items["follow_link"]["todo"])
+        self.assertIn("struct LinkView { value: i32 }", (output / "port.blood").read_text())
+
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+static CYCLE: Link = Link { next: Some(&CYCLE), value: 42 };
+fn main() {
+    for link in [&CYCLE, &Link { next: None, value: -1 }] {
+        println!("    assert clone_link(LinkView {{ value: {} }}) == {}", link.value, clone_link(link));
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        assertions = subprocess.check_output([binary], text=True)
+        (output / "link_test.blood").write_text(
+            'namespace baport\ntest "clone the visible field" {\n' + assertions + '}\n'
+        )
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native-db"],
+            cwd=output, text=True, stderr=subprocess.STDOUT,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
 
 if __name__ == "__main__":

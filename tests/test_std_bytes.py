@@ -61,6 +61,20 @@ pub fn signed_bytes(seed: u64) -> u64 {
     let back = i32::from_be_bytes(b);
     (back.wrapping_sub(x)) as u64
 }
+pub fn float_bytes(seed: u64) -> u64 {
+    let x = f32::from_bits(seed as u32);
+    let a = f32::from_le_bytes(x.to_be_bytes()).to_bits();
+    let b = f32::from_be_bytes(f32::to_le_bytes(x)).to_bits();
+    let c = f32::from_ne_bytes(x.to_ne_bytes()).to_bits();
+    ((a as u64) << 32) | (b ^ c) as u64
+}
+pub fn double_bytes(seed: u64) -> u64 {
+    let x = f64::from_bits(seed);
+    let a = f64::from_be_bytes(x.to_le_bytes()).to_bits();
+    let b = f64::from_le_bytes(f64::to_be_bytes(x)).to_bits();
+    let c = f64::from_ne_bytes(x.to_ne_bytes()).to_bits();
+    a.wrapping_add(b).wrapping_add(c)
+}
 pub fn extend_check(seed: u64) -> u64 {
     let n = (seed % 5) as u32;
     let mut v = vec![1u32, 2];
@@ -69,11 +83,26 @@ pub fn extend_check(seed: u64) -> u64 {
     v.extend_from_slice(&v.clone()[..2].to_vec());
     v.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
 }
+pub fn extend_text(seed: u64) -> u64 {
+    let text = match seed % 4 {
+        0 => None,
+        1 => Some(""),
+        2 => Some("abc"),
+        _ => Some("à東京"),
+    };
+    let mut bytes = vec![9u8];
+    if let Some(value) = text {
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    bytes.iter().fold(0u64, |a, &x| a.wrapping_mul(257).wrapping_add(x as u64))
+}
 pub fn try_into_check(seed: u64) -> u64 {
     let chunk = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let i = (seed % 2) as usize;
     let arr: [u8; 4] = chunk[4 * i..4 * i + 4].try_into().unwrap();
-    arr.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+    let slice = &chunk[4 * i..4 * i + 4];
+    let value = i32::from_be_bytes(slice.try_into().expect("four bytes"));
+    arr.iter().fold(value as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
 }
 pub fn untyped_literal_fill(seed: u64) -> u64 {
     let mut v = vec![0u32; 6];
@@ -112,7 +141,8 @@ pub fn enum_iter_mut(seed: u64) -> u64 {
         self.assertEqual(
             sorted(report["verified_symbols"]),
             sorted([
-                "to_be", "from_be", "signed_bytes", "extend_check",
+                "to_be", "from_be", "signed_bytes", "extend_check", "extend_text",
+                "float_bytes", "double_bytes",
                 "try_into_check", "untyped_literal_fill", "chunks_loop", "enum_iter_mut",
             ]),
         )
@@ -131,6 +161,49 @@ pub fn extend_strings(seed: u64) -> u64 {
         self.assertEqual(
             functions["extend_strings"]["todo"], "extend_from_slice element"
         )
+
+    def test_try_into_ok_exact_length_and_early_returns(self):
+        source = self.root / "optional_array.rs"
+        source.write_text("""
+fn be32(b: &[u8], i: usize) -> Option<i64> {
+    Some(i32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as i64)
+}
+fn be64(b: &[u8], i: usize) -> Option<i64> {
+    Some(i64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?))
+}
+pub fn words(seed: u64) -> i64 {
+    let bytes = seed.to_le_bytes();
+    be32(&bytes, (seed % 8) as usize).unwrap_or(-99)
+        ^ be64(&bytes, (seed % 2) as usize).unwrap_or(-1)
+}
+pub fn lengths(seed: u64) -> u64 {
+    let bytes = seed.to_le_bytes();
+    let mut calls = 0;
+    let mut result = 0u64;
+    for n in 0..=8 {
+        let word: Option<[u8; 4]> = bytes[..{ calls += 1; n }].try_into().ok();
+        result = result.wrapping_mul(31).wrapping_add(match word {
+            Some(a) => u32::from_be_bytes(a) as u64,
+            None => calls,
+        });
+    }
+    result ^ calls
+}
+pub struct Source;
+impl TryInto<[u8; 4]> for Source {
+    type Error = ();
+    fn try_into(self) -> Result<[u8; 4], ()> { Err(()) }
+}
+pub fn custom(source: Source) -> Option<[u8; 4]> {
+    source.try_into().ok()
+}
+""")
+        report, functions = self.translate(
+            source, self.root / "optional-out", "--verify", "--edges", "--count", "128"
+        )
+        self.assertCountEqual(report["verified_symbols"], ["words", "lengths"])
+        self.assertEqual(report["verified_samples"], 256)
+        self.assertIsNotNone(functions["custom"]["todo"])
 
     def test_try_into_non_array_stays_todo(self):
         source = self.root / "neg2.rs"
@@ -253,7 +326,7 @@ pub fn callback_order(seed: u64) -> u64 {
             ["callback_order", "full_range", "full_view", "passing_never_clones", "reused_source", "structural_clone"],
         )
 
-    def test_unsupported_clones_and_results_stay_todo(self):
+    def test_vec_clone_dispatch_and_result_combinators(self):
         source = self.root / "todo.rs"
         source.write_text("""
 #[derive(Clone)]
@@ -276,12 +349,13 @@ pub fn crossed_clone(n: i32) -> i32 { let v = vec![Crossed { a: n, b: 1 }]; v.cl
 pub fn mapped(n: i32) -> Result<i32, i32> { fallible(n).map(|x| x / 2) }
 pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x| x / 2)?; Ok(x) }
 """)
-        _, functions = self.translate(source, self.root / "todo-out")
+        report, functions = self.translate(source, self.root / "todo-out", "--verify")
         self.assertIsNone(functions["clone_local"]["todo"])
-        for name in ("handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"):
-            self.assertEqual(
-                functions[name]["todo"], "clone of a type with a handwritten Clone impl"
-            )
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"],
+        )
+        self.assertEqual(report["verified_samples"], 128)
         # A returned value combinator with a cloneable scalar error type is
         # exact; map_err with a same-type scalar conversion through ? as well.
         self.assertIsNone(functions["mapped"]["todo"], "mapped")

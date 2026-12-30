@@ -23,6 +23,52 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class SliceArraysControl(unittest.TestCase):
+    def test_byte_cursor_and_outer_loop_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp, "loops.rs")
+            source.write_text("""
+pub fn consume(n: u32) -> u32 {
+    let mut text = if n % 2 == 0 { "é中!" } else { "abc" };
+    let mut input = text.bytes();
+    text = "replacement";
+    let mut value = 0u32;
+    'groups: loop {
+        let mut count = 0;
+        while count < 2 {
+            if let Some(b) = input.next() {
+                if b == b'!' { break 'groups; }
+                value = value.wrapping_mul(31).wrapping_add(b as u32);
+                if n % 3 == 1 { break; }
+                count += 1;
+            } else { break 'groups; }
+        }
+        value = value.wrapping_add(17);
+    }
+    value ^ text.len() as u32 ^ input.next().is_none() as u32
+}
+pub fn deeper(n: u32) -> u32 {
+    'top: loop { loop { while n > 0 { break 'top; } break; } break; }
+    n
+}
+pub fn escape(s: &str) -> std::str::Bytes<'_> {
+    let mut bytes = s.bytes();
+    bytes.next();
+    bytes
+}
+""")
+            port = Path(tmp, "port")
+            subprocess.run(
+                [*CLI, source, port, "--verify", "--edges", "--count", "128"],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["verified_symbols"], ["consume"])
+            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(
+                {f["name"] for f in report["functions"] if f["todo"]},
+                {"deeper", "escape"},
+            )
+
     def test_array_repeat_slice_ranges_and_redundant_labels(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

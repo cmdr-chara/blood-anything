@@ -157,10 +157,6 @@ pub fn usestatic(n: i32) -> i32 {
                 "usestatic",
             ],
         )
-        self.assertEqual(
-            functions["StaticNoSelf::matched_number"]["todo"],
-            "uninferable static trait operation",
-        )
         for rust in [
             "Double::doubled",
             "Double::plus",
@@ -171,6 +167,7 @@ pub fn usestatic(n: i32) -> i32 {
             "Ordered::ordered_args",
             "Fallible::plus_positive",
             "StaticFallible::matched_static",
+            "StaticNoSelf::matched_number",
         ]:
             self.assertIsNone(functions[rust]["todo"], rust)
         port = self.root / "port"
@@ -194,6 +191,8 @@ test "generic trait Self bodies" {
         .Ok(_) => 0, .Err(e) => e.value.field0
     } == 7
     assert matched_static<Small>(Small { field0: 0, field1: 0 }, 3)? == 3
+    assert matched_number<Small>(3)? == 3
+    assert match (try matched_number<Small>(-1)) { .Ok(_) => 0, .Err(e) => e.value.field0 } == 9
     assert match (try matched_static<Small>(Small { field0: 0, field1: 0 }, -1)) {
         .Ok(_) => 0, .Err(e) => e.value.field0
     } == 9

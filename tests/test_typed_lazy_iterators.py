@@ -120,10 +120,10 @@ pub fn unused(n: i32) -> i32 {
             todo = items[name]["todo"]
             self.assertTrue(todo)
             # External iterator adaptors can now be rejected during structural
-            # type validation before the lazy-use check. Either way these
+            # type validation (or its closure field) before the lazy-use check. Either way these
             # cases must remain TODO.
             self.assertTrue(
-                "std::iter::Map" in todo or "non-Copy generic argument" in todo or "borrowed generic argument" in todo,
+                "std::iter::Map" in todo or "non-Copy generic argument" in todo or "borrowed generic argument" in todo or "unsupported type {closure" in todo,
                 todo,
             )
 

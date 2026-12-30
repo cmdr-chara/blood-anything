@@ -193,6 +193,8 @@ def discover(a, root):
 
 
 def fingerprint(root, state, name, unit):
+    from verification_report import verifier_id
+
     inputs = [state / (name + ".record.json")]
     holdout = state / (name + ".holdout.json")
     if holdout.exists():
@@ -216,9 +218,8 @@ def fingerprint(root, state, name, unit):
                 inputs.append(path)
             elif not i:
                 raise ValueError(f"missing executable for {side}")
-    return digest(
-        json.dumps([unit, [digest(p.read_bytes()) for p in inputs]], sort_keys=True).encode()
-    )
+    hashes = [digest(p.read_bytes()) for p in inputs]
+    return digest(json.dumps([verifier_id(), unit, hashes], sort_keys=True).encode())
 
 
 def budget(state, name, unit, key):

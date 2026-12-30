@@ -35,7 +35,7 @@ pub fn entry_api(seed: u64) -> u64 {
     *m.entry(seed % 4).or_insert(0)
 }
 
-// Blood cannot see a key's own Rust equality, so nominal keys stay TODO.
+// Custom equality and hashing observe only the last digit.
 #[derive(Clone, Copy)]
 pub struct LastDigit(pub u32);
 impl PartialEq for LastDigit {
@@ -56,18 +56,6 @@ pub fn custom_key(seed: u32) -> u64 {
 }
 
 use std::collections::HashMap as H2;
-
-// Struct keys hash field-by-field through user-visible impls: must stay TODO
-// even when Eq and Hash are derived, because Blood's native hashing does not
-// reproduce the field-by-field walk.
-#[derive(PartialEq, Eq, Hash)]
-struct Pair(u64, u64);
-
-pub fn struct_key(seed: u64) -> u64 {
-    let mut m: H2<Pair, u64> = H2::new();
-    m.insert(Pair(seed % 3, 1), 7);
-    *m.get(&Pair(seed % 3, 1)).unwrap_or(&0)
-}
 
 // cloned() of interior-mutability data is not exact: must stay TODO.
 pub fn copied_cell_like(seed: u64) -> u64 {

@@ -101,7 +101,59 @@ fn given<T: Same + std::fmt::Debug>(value: &T) -> String {
     v
 }
 
+fn trigonometry() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    println!("test \"inclusive factorial products\" {{");
+    for n in [-2, 0, 1, 2, 12, 21, 33] {
+        let arg = crate::words(n as u128);
+        let expected = crate::words(original::factorial(n) as u128);
+        println!("    assert factorial_2({arg}) == {expected}");
+    }
+    println!("}}");
+
+    println!("impl BaTrait_std_convert_Into<f64> for f64 {{ fn into_T(move x: f64) -> f64 {{ x }} }}");
+    println!("layer QuietTrig: BaStderr {{ fn write(text: str) {{ assert false }} }}");
+    println!("test \"trigonometric series and degree conversion\" {{");
+    println!("    provide {{ QuietTrig }} {{");
+    let tolerance = 1e-8;
+    let functions: [(&str, fn(f64, f64) -> f64); 8] = [
+        ("sine", math::sine),
+        ("cosine", math::cosine),
+        ("tan", math::tan),
+        ("cotan", math::cotan),
+        ("sine_no_radian_arg", math::sine_no_radian_arg),
+        ("cosine_no_radian_arg", math::cosine_no_radian_arg),
+        ("tan_no_radian_arg", math::tan_no_radian_arg),
+        ("cotan_no_radian_arg", math::cotan_no_radian_arg),
+    ];
+    for (name, function) in functions {
+        for x in [0.0, -0.0, 0.25, -1.0, FRAC_PI_2, PI, -2.25, 6.5, 45.0, -90.0, 180.0] {
+            let expected = function(x, tolerance);
+            let args = format!("{}, {}", bits(x), bits(tolerance));
+            let mut calls = vec![format!("{name}<f64>({args})")];
+            if !name.ends_with("_no_radian_arg") {
+                calls.push(format!("{name}__f64({args})"));
+            }
+            if matches!(name, "sine" | "cosine") {
+                let kind = i32::from(name == "sine");
+                calls.push(format!("template<f64>({args}, {kind})"));
+                calls.push(format!("template__f64({args}, {kind})"));
+            }
+            for call in calls {
+                if expected.is_nan() {
+                    println!("        assert {call}.is_nan()");
+                } else {
+                    println!("        assert {call}.to_bits() == {}u64", expected.to_bits());
+                }
+            }
+        }
+    }
+    println!("    }}\n}}");
+}
+
 pub fn algorithms() {
+    trigonometry();
     println!("test \"backtracking searches\" {{");
     for (n, k) in [(0, 0), (0, 1), (2, 3), (4, 0), (4, 2), (5, 3), (3, 3)] {
         fallible(

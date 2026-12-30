@@ -39,6 +39,14 @@ class TypedRoundTranslation(unittest.TestCase):
         source.write_text("""
 pub fn round32(n: i32) -> u32 { let x = (n as f32) / 16.0; x.round().to_bits() }
 pub fn round64(n: i32) -> u64 { let x = (n as f64) / 16.0; x.round().to_bits() }
+pub fn even32(n: i32) -> u32 {
+    let mut x = (n % 8) as f32;
+    ({ x += 0.5; x }).round_ties_even().to_bits() ^ x.to_bits()
+}
+pub fn even64(n: i32) -> u64 {
+    let mut x = (n % 8) as f64;
+    ({ x -= 0.5; x }).round_ties_even().to_bits() ^ x.to_bits()
+}
 pub fn roundhalf32(n: i32) -> u32 {
     let base = ((n % 8) - 4) as f32;
     let x = base + 0.5;
@@ -54,9 +62,9 @@ pub fn roundhalf64(n: i32) -> u64 {
         self.assertEqual(report["blocked"], 0)
         self.assertCountEqual(
             report["verified_symbols"],
-            ["round32", "round64", "roundhalf32", "roundhalf64"],
+            ["round32", "round64", "roundhalf32", "roundhalf64", "even32", "even64"],
         )
-        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(report["verified_samples"], 192)
 
     def test_real_image_nearest_from_differentially(self):
         source = self.root / "nearest.rs"

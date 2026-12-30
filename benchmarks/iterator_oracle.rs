@@ -315,6 +315,14 @@ where
 }
 
 fn main() {
+    let mut fused_all = (1..5).fuse();
+    let fused_all_out = fused_all.all(|x| x < 2);
+    assert!(!fused_all_out);
+    assert_eq!(fused_all.next(), Some(3));
+    let mut fused_any = (1..5).fuse();
+    let fused_any_out = fused_any.any(|x| x > 1);
+    assert!(fused_any_out);
+    assert_eq!(fused_any.next(), Some(3));
     assert_eq!(
         ScalarProbe::new(10).map_into::<i64>().size_hint(),
         (4, Some(4))

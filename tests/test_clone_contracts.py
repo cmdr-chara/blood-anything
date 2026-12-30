@@ -1,3 +1,4 @@
+import os
 import subprocess
 import tempfile
 import unittest
@@ -43,13 +44,17 @@ test "clone contracts" {
     let s = S { v: [1i32, 2i32] }
     assert qq<S>(s) == 2i32
     assert both(s) == 6i32
+    assert dh(H { n: 2i32 }) == 24i32
+    assert den(En2.A { field0: 7i32 }) == 7i32
+    assert den(En2.B) == 0i32
     assert dup2<i32>(7i32) == (7i32, 7i32)
     assert dup<f32>(1.5) == (1.5, 1.5)
 }
 '''
 
-# Clone runs code no witness reaches, so each of these must stay a TODO.
-TODOS = ['dv', 'dh', 'dhh', 'den']
+# Derived HH cannot yet destructure the handwritten leaf clone, and the
+# heterogeneous standard containers in dv remain unsupported.
+TODOS = ['dv', 'dhh']
 
 
 class CloneContracts(unittest.TestCase):
@@ -67,9 +72,25 @@ class CloneContracts(unittest.TestCase):
             todos = {line.split()[2] for line in blood.splitlines() if line.startswith("// TODO")}
             self.assertEqual(set(TODOS) - todos, set())
             (port / "generic_test.blood").write_text(BLOOD)
-            result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+            result = subprocess.run(
+                ["blood", "--db", str(root / "native-db"), "test", "--engine", "native", "generic_test.blood"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
             output = result.stdout + result.stderr
             self.assertIn("passed=1 failed=0 skipped=0 refused=0", output, output[-2000:])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(SOURCE + r"""
+fn main() {
+    println!("{}:{}:{}", dh(&H { n: 2 }), den(&En2::A(7)), den(&En2::B));
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([binary], text=True), "24:7:0\n")
 
 
 if __name__ == "__main__":

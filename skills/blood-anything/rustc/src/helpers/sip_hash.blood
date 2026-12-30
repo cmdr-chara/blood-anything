@@ -1,0 +1,88 @@
+// Bit-exact SipHash-1-3 as used by Rust std DefaultHasher with default or RandomState keys.
+// Reference: core/src/hash/sip.rs of the pinned toolchain.
+
+priv struct BaSip {
+    v0: u64,
+    v1: u64,
+    v2: u64,
+    v3: u64,
+    len: u64,
+    tail: u64,
+    ntail: u64,
+}
+
+priv fn baSipNewKeyed(k0: u64, k1: u64) -> BaSip {
+    BaSip {
+        v0: k0 ^ 0x736f6d6570736575u64,
+        v1: k1 ^ 0x646f72616e646f6du64,
+        v2: k0 ^ 0x6c7967656e657261u64,
+        v3: k1 ^ 0x7465646279746573u64,
+        len: 0u64,
+        tail: 0u64,
+        ntail: 0u64,
+    }
+}
+
+priv fn baSipNew() -> BaSip {
+    baSipNewKeyed(0u64, 0u64)
+}
+
+priv fn baSipCompress(mut h: BaSip) {
+    h.v0 = h.v0.wrapping_add(h.v1)
+    h.v2 = h.v2.wrapping_add(h.v3)
+    h.v1 = h.v1.rotate_left(13u64) ^ h.v0
+    h.v3 = h.v3.rotate_left(16u64) ^ h.v2
+    h.v0 = h.v0.rotate_left(32u64)
+    h.v2 = h.v2.wrapping_add(h.v1)
+    h.v0 = h.v0.wrapping_add(h.v3)
+    h.v1 = h.v1.rotate_left(17u64) ^ h.v2
+    h.v3 = h.v3.rotate_left(21u64) ^ h.v0
+    h.v2 = h.v2.rotate_left(32u64)
+}
+
+// Feed one fixed-width Rust integer at a time. Hasher writes native
+// bytes, then SipHash absorbs little-endian words across write boundaries.
+priv fn baSipWrite(mut h: BaSip, value: u64, width: u64) {
+    h.len = h.len.wrapping_add(width)
+    for i in 0u64..width {
+        let at: u64 = if baSipNativeBigEndian() { width - i - 1u64 } else { i }
+        let byte: u64 = (value >> (at * 8u64)) & 0xffu64
+        h.tail = h.tail | (byte << (h.ntail * 8u64))
+        h.ntail += 1u64
+        if h.ntail == 8u64 {
+            h.v3 = h.v3 ^ h.tail
+            baSipCompress(mut h)
+            h.v0 = h.v0 ^ h.tail
+            h.tail = 0u64
+            h.ntail = 0u64
+        }
+    }
+}
+
+priv fn baSipFinish(h: BaSip) -> u64 {
+    let b: u64 = ((h.len & 0xffu64) << 56u64) | h.tail
+    let st = BaSip { v0: h.v0, v1: h.v1, v2: h.v2, v3: h.v3 ^ b, len: 0u64, tail: 0u64, ntail: 0u64 }
+    baSipCompress(mut st)
+    st.v0 = st.v0 ^ b
+    st.v2 = st.v2 ^ 0xffu64
+    baSipCompress(mut st)
+    baSipCompress(mut st)
+    baSipCompress(mut st)
+    st.v0 ^ st.v1 ^ st.v2 ^ st.v3
+}
+
+priv fn baSipWriteU8(mut h: BaSip, x: u8) {
+    baSipWrite(mut h, x.to_u64(), 1u64)
+}
+
+priv fn baSipWriteU16(mut h: BaSip, x: u16) {
+    baSipWrite(mut h, x.to_u64(), 2u64)
+}
+
+priv fn baSipWriteU32(mut h: BaSip, x: u32) {
+    baSipWrite(mut h, x.to_u64(), 4u64)
+}
+
+priv fn baSipWriteU64(mut h: BaSip, x: u64) {
+    baSipWrite(mut h, x, 8u64)
+}

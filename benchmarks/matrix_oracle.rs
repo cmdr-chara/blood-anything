@@ -70,6 +70,8 @@ fn check_float() {
 fn main() {
     check_integer();
     check_float();
+    let rectangular = Matrix::new(vec![1i32, 2, 3, 4, 5, 6], 2, 3);
+    assert!(std::panic::catch_unwind(|| rectangular.transpose()).is_err());
     let overflowing = Matrix::from(vec![vec![100u8]]);
     assert!(std::panic::catch_unwind(|| {
         let _ = 3u8 * &overflowing;

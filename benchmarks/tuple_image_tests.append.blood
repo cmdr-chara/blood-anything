@@ -10,6 +10,7 @@ fn rgba_tuple_blend_channel(bg: u8, fg: u8, bg_alpha: f32, fg_alpha: f32, alpha:
 }
 
 impl baport.BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestImage {
+    fn pixel_CHANNEL_COUNT() -> u8 { 4u8 }
     fn dimensions(this: Self) -> (u32, u32) { (this.width, this.height) }
     fn width(this: Self) -> u32 { this.width }
     fn height(this: Self) -> u32 { this.height }
@@ -937,8 +938,8 @@ impl baport.BaTrait_num_traits_Bounded for u8 {
     fn min_value() -> u8 { 0u8 }
 }
 impl baport.BaTrait_num_traits_NumCast for u8 {
-    fn from_f64(move arg0: f64) -> Option<u8> { if arg0 <= -1.0f64 || arg0 >= 256.0f64 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
-    fn from_i32(move arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+    fn baNumCastFromF64(arg0: f64) -> Option<u8> { if arg0 > -1.0f64 && arg0 < 256.0f64 { Option<u8>.Some(arg0.to_u8()) } else { Option<u8>.None } }
+    fn baNumCastFromI32(arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
 }
 
 test "generic u8 lerp clamps like rust" {
@@ -1021,11 +1022,17 @@ test "dynamic image cicp setters" {
 @derive(Copy)
 pub struct FarbfeldProbeSink { hash: u64, calls: u64 }
 impl BaTrait_std_io_Write for FarbfeldProbeSink {
+    fn write(mut s: Self, bytes: [u8]) -> std.Result<u64, BaIoError> {
+        s.calls += 1
+        for b in bytes { s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }
+        .Ok(bytes.len())
+    }
     fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
         s.calls += 1
         for b in bytes { s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }
         .Ok(())
     }
+    fn flush(mut s: Self) -> std.Result<(), BaIoError> { .Ok(()) }
 }
 
 test "farbfeld encoder writes through mutable chunks" {

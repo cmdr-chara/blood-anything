@@ -104,6 +104,46 @@ pub fn combinations_real(n: i32) -> i32 {
         self.assertIsNone(items["aliquot_sum_impl"]["todo"])
         self.assertIsNone(items["combinations_impl"]["todo"])
 
+    def test_owned_text_in_a_panic_arm(self):
+        source = self.root / "owned_text.rs"
+        source.write_text("""
+pub struct Config { name: String, value: Option<i32> }
+impl Config {
+    pub fn get(&self) -> i32 {
+        match self.value {
+            Some(n) => n,
+            None => panic!("{} has no value", self.name),
+        }
+    }
+}
+pub fn sample(n: i32) -> i32 {
+    Config { name: String::new(), value: Some(n) }.get()
+}
+pub struct Custom(pub i32);
+impl std::fmt::Display for Custom {
+    fn fmt(&self, _: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::process::abort()
+    }
+}
+pub fn custom(x: Custom) { panic!("custom {}", x) }
+""")
+        port = self.root / "owned_port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertIn("sample", report["verified_symbols"])
+        self.assertIsNone(items["Config_get"]["todo"])
+        self.assertIn("panic_fmt", items["custom"]["todo"])
+        (port / "missing_test.blood").write_text("""namespace baport
+test "missing value" {
+    let missing = Config { name: "missing", value: .None }
+    let value = Config_get(missing)
+}
+""")
+        blood = subprocess.run(
+            ["blood", "test", "--engine", "vm"], cwd=port, capture_output=True, text=True
+        )
+        self.assertNotEqual(blood.returncode, 0)
+        self.assertIn("failed=1", blood.stdout + blood.stderr)
+
     def test_formatted_panic_traps_instead_of_vanishing(self):
         source = self.root / "panic_shape.rs"
         source.write_text("""

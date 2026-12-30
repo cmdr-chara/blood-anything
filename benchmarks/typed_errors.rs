@@ -601,8 +601,14 @@ mod writers {
             println!("        .Ok(())\n    }}\n}}");
         }
         if let Some((tr, wrapper)) = seek {
+            // Seek's default stream_position calls seek(Current(0)).
+            // Sink counts that call and returns zero for non-Start seeks.
+            println!("impl {tr} for Sink {{");
+            println!("    fn stream_position(mut s: Self) -> std.Result<u64, {wrapper}> {{");
+            step(wrapper);
+            println!("        .Ok(0)\n    }}");
             println!(
-                "impl {tr} for Sink {{\n    fn seek(mut s: Self, move to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
+                "    fn seek(mut s: Self, move to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
             );
             step(wrapper);
             println!(
@@ -893,6 +899,10 @@ mod writers {
 
     fn blood_byteorder_sink() {
         println!("impl BaTrait_byteorder_lite_WriteBytesExt for Sink {{");
+        println!("    fn write_i32_byteorder_lite__LittleEndian(mut s: Self, move value: i32) -> std.Result<(), BaIoError> {{");
+        println!("        assert value >= 0");
+        println!("        BaTrait_byteorder_lite_WriteBytesExt.write_u32_byteorder_lite__LittleEndian(mut s, move value.to_u32())");
+        println!("    }}");
         println!("    fn write_u8(mut s: Self, move byte: u8) -> std.Result<(), BaIoError> {{");
         println!("        s.calls += 1");
         println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");

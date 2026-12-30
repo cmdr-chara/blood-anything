@@ -516,6 +516,15 @@ pub fn algorithms() {
             println!("    assert near{node}[{i}].field0 == {}", value.0);
         }
     }
+    for (case, (root, target)) in [(1, 1), (3, 9), (1, 3), (0, 2), (2, 9)].into_iter().enumerate() {
+        println!("    let path{case} = breadth_first_search(graph, Node_6 {{ field0: {root} }}, Node_6 {{ field0: {target} }})");
+        if let Some(history) = breadth_first_search(&graph, Node(root), Node(target)) {
+            println!("    let visited{case}: Vec<u32> = {history:?}");
+            println!("    assert match path{case} {{ .Some(v) => v == visited{case}, .None => false }}");
+        } else {
+            println!("    assert path{case} is .None");
+        }
+    }
     println!("}}\ntest \"AES byte substitution\" {{");
     for mode in [AesMode::Encryption, AesMode::Decryption] {
         let bytes: Vec<u8> = (0..=255).collect();
