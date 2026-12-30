@@ -1,10 +1,10 @@
 # Blood Anything
 
-**Blood Anything**, also known as **Tetanus**, translates Rust into [Blood](https://blood-lang.org/).
+**Blood Anything** (Tetanus) is a [Blood](https://blood-lang.org/) development and migration toolkit: a compiler-backed Rust translator, a CLI, a coding agent skill and an MCP server.
 
-Start with one function or a Cargo library. Edit the generated code and compare both versions on the same inputs.
+Port an existing function, library or app, or build something new in Blood. Compare behavior before switching callers.
 
-[Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent) · [Sponsor](https://github.com/sponsors/cmdr-chara)
+[Features](#features) · [Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent) · [Sponsor](https://github.com/sponsors/cmdr-chara)
 
 <a href="docs/assets/rust-to-blood.mp4?raw=true">
   <picture>
@@ -15,6 +15,22 @@ Start with one function or a Cargo library. Edit the generated code and compare 
 </a>
 
 [Watch with sound (30 seconds)](docs/assets/rust-to-blood.mp4?raw=true) · [Film credits](docs/assets/film-credits.md)
+
+## Features
+
+| Capability | What it does |
+| --- | --- |
+| [Rust translation](#translate-your-code) | Translate functions, crates and Cargo workspaces using Rust's compiler analysis, including expanded macros and resolved types. |
+| [Other languages](#convert-a-command-or-a-scalar-function) | Translate supported Python, JavaScript, TypeScript, Go, Ruby and C code; compare results through additional runtime adapters. |
+| [Build new applications](skills/blood-anything/references/new-app.md) | Create Blood programs from scratch, with examples and tests defined before implementation. |
+| [Verification](skills/blood-anything/references/verification.md) | Record and replay behavior, generate fresh inputs, fuzz, mutation-test, check contracts and measure function coverage. |
+| [Performance](benchmarks/README.md) | Identify Python and Node.js hotspots; compare execution time, CPU and peak memory, including native boundary overhead. |
+| [Native integration](skills/blood-anything/references/ffi.md) | Generate C ABI bindings for Rust, Python, Go, Node.js, Java, Kotlin and C#, including batch calls. |
+| [Application migration](skills/blood-anything/references/whole-app.md) | Port CLI programs, compare local HTTP services, run shadow checks, switch callers and roll back. |
+| [UI migration](skills/blood-anything/references/app.md) | Import supported stateful JSX components into a native desktop UI or a web and mobile preview with Blood-compiled actions. |
+| [Agent integration](skills/blood-anything/references/mcp.md) | Use the coding skill or MCP tools to plan, translate, test and build projects, with explicit write and execution permissions. |
+
+Build targets include native executables, WASI and Windows x64. Translation is experimental: supported syntax and runtime coverage vary by language, and HTTP replay is currently limited to read-only GET and HEAD requests.
 
 ## Run the demo
 
