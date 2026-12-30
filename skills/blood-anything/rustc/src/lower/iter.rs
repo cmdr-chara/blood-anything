@@ -1825,13 +1825,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Ok(self.sin_cos(ty, n, item.to_string()));
                     }
                     ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
-                    // Keep the numeric operand on NaN and select the right
-                    // operand on ties, including opposite signed zeroes.
+                    // Keep the numeric operand on NaN. The pinned Rust
+                    // AArch64 code uses FMINNM/FMAXNM: opposite signed zeroes
+                    // select -0 for min and +0 for max. Other targets retain
+                    // the observed right-operand tie behavior.
                     ("min" | "max", [a, b]) => {
-                        let op = if name.as_str() == "min" { "<" } else { ">" };
-                        return Ok(format!(
-                            "if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}"
-                        ));
+                        let min = name.as_str() == "min";
+                        let op = if min { "<" } else { ">" };
+                        let normal = format!("if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}");
+                        if tcx.sess.target.arch.desc() == "aarch64" {
+                            let sign = if min { ">" } else { "<" };
+                            return Ok(format!("if {a} == 0.0 && {b} == 0.0 {{ if ({a}).to_bits() {sign} ({b}).to_bits() {{ {a} }} else {{ {b} }} }} else {{ {normal} }}"));
+                        }
+                        return Ok(normal);
                     }
                     _ => {}
                 }

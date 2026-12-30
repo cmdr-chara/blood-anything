@@ -790,7 +790,7 @@ pub fn ignored<T>(loan: &mut Loan<'_>, value: &T) -> Result<(), u8> {
             (oracle / "src").mkdir(parents=True)
             (oracle / "Cargo.toml").write_text(
                 '[package]\nname = "compound-check"\nversion = "0.1.0"\nedition = "2021"\n'
-                '[dependencies]\nserde = "1"\nserde_json = { path = "' + str(JSON_ROOT) + '" }\n'
+                '[dependencies]\nserde = "1"\nserde_json = { path = "' + JSON_ROOT.as_posix() + '" }\n'
             )
             tests = "".join(generate_tests(oracle)) + "".join(generate_updates(oracle))
             tests += "".join(generate_direct_loans(oracle))

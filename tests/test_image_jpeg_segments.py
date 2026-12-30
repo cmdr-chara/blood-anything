@@ -20,7 +20,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-image = {{ path = "{IMAGE}", default-features = false, features = ["jpeg"] }}
+image = {{ path = "{IMAGE.as_posix()}", default-features = false, features = ["jpeg"] }}
 """)
     (root / "src").mkdir()
     (root / "src/main.rs").write_text("""

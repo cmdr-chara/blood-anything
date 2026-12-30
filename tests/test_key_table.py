@@ -798,7 +798,7 @@ test "resolved key projection and both consuming operations" {
         }
     }
 """
-            source.write_text(f'#[macro_use] #[path="{src / "impl_macros.rs"}"] mod macros;\n'
+            source.write_text(f'#[macro_use] #[path="{(src / "impl_macros.rs").as_posix()}"] mod macros;\n'
                               + (src / "duplicates_impl.rs").read_text().replace(
                                   "mod private {", "mod private {" + observe, 1)
                               + "\nfn main() { private::run() }\n")
@@ -1038,7 +1038,7 @@ test "nested flags and builder {index}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="table_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text(ITER_ORACLE)
             rows = subprocess.check_output(

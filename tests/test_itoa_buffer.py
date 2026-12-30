@@ -231,7 +231,7 @@ pub fn fake(x: u32) -> String { itoa::Buffer::new().format(x).to_owned() }
             root = Path(temp)
             (root / "Cargo.toml").write_text(
                 '[package]\nname="digits-check"\nversion="0.1.0"\nedition="2021"\n'
-                '[dependencies]\nserde="1"\nserde_json={path="' + str(JSON_ROOT) + '"}\n'
+                '[dependencies]\nserde="1"\nserde_json={path="' + JSON_ROOT.as_posix() + '"}\n'
             )
             (root / "src").mkdir()
             cases = "".join(f'    check("{ty}", {n}{ty});\n' for ty, n in inputs())

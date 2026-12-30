@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
@@ -308,14 +310,11 @@ fn main() {
         package.write_text(package.read_text().replace(
             "\n}", '\n    ffi: Ffi { symbols: ["construct"] }\n}'))
         (port / "bridge.blood").write_text(bridge)
-        subprocess.run(["blood", "build", "baport", "--db", root / "abi.db", "--release",
-                        "--emit", "staticlib", "-o", root / "libempty.a"],
-                       cwd=port, check=True, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
         host = root / "host.rs"
         host.write_text(source + oracle)
-        subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition", "2024", host, "-L",
-                        root, "-o", root / "host"], check=True)
-        subprocess.run([root / "host"], check=True)
+        run_host(port, root, "empty", host,
+                 ["rustc", "+" + TOOLCHAIN, "--edition", "2024", host, "-L", root, "-o", root / "host"],
+                 root / "host", root / "abi.db", env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"))
 
     def test_empty_owning_fields(self):
         source = r'''

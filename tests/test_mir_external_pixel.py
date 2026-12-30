@@ -209,6 +209,41 @@ test "{name}" {{
 
 
 class MirExternalPixel(unittest.TestCase):
+    def test_external_fused_multiply_add(self):
+        from test_typed import CLI, TOOLCHAIN
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(MANIFEST.format("fma-oracle") +
+                '[dependencies]\nnum-traits = "=0.2.19"\n')
+            (root / "src/lib.rs").write_text("""
+pub fn accum32(a: f32, b: f32, c: f32) -> u32 {
+    num_traits::MulAdd::mul_add(a, b, c).to_bits()
+}
+pub fn accum64(a: f64, b: f64, c: f64) -> u64 {
+    num_traits::MulAdd::mul_add(a, b, c).to_bits()
+}
+""")
+            (root / "src/main.rs").write_text("""
+use fma_oracle::*;
+fn main() {
+    let (a,b,c) = (1.0f32 + f32::EPSILON, 1.0f32 - f32::EPSILON, -1.0f32);
+    println!("assert accum32({a:?}f32, {b:?}f32, {c:?}f32) == {}u32", accum32(a,b,c));
+    let (a,b,c) = (1.0f64 + f64::EPSILON, 1.0f64 - f64::EPSILON, -1.0f64);
+    println!("assert accum64({a:?}f64, {b:?}f64, {c:?}f64) == {}u64", accum64(a,b,c));
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, root / "Cargo.toml", port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["blocked"], 0, report["functions"])
+            oracle = subprocess.check_output(["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True)
+            (port / "oracle.blood").write_text('namespace baport\ntest "fused oracle" {\n' + oracle + '}\n')
+            result = subprocess.run(["blood", "test", "--engine", "native"], cwd=port, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", result.stdout + result.stderr)
+
     def test_external_mir_pixel_read_and_panics(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

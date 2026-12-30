@@ -77,7 +77,7 @@ class ImageCropInPlace(unittest.TestCase):
             (root / "src/main.rs").write_text(ORACLE)
             (root / "Cargo.toml").write_text(
                 '[package]\nname="crop-oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nimage={{path="{IMAGE.resolve()}",default-features=false}}\n'
+                f'[dependencies]\nimage={{path="{IMAGE.resolve().as_posix()}",default-features=false}}\n'
             )
             expected = subprocess.check_output(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=root, text=True

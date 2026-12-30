@@ -126,7 +126,7 @@ class VecZipMut(unittest.TestCase):
 
             oracle = root / "oracle.rs"
             oracle.write_text(
-                f'include!("{source}");\nfn main() {{ for n in [-1,0,1,2,3,i32::MIN] {{ println!("{{}}|{{}}|{{}}", probe(n), left_short_probe(n), break_probe(n)); }} }}\n'
+                f'include!("{source.as_posix()}");\nfn main() {{ for n in [-1,0,1,2,3,i32::MIN] {{ println!("{{}}|{{}}|{{}}", probe(n), left_short_probe(n), break_probe(n)); }} }}\n'
             )
             binary = root / "oracle-bin"
             build = subprocess.run(

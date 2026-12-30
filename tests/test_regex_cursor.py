@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 from test_typed import CLI, ROOT, TOOLCHAIN, installed
 
 
@@ -504,13 +506,10 @@ class RegexCursor(unittest.TestCase):
             package = port / "package.blood"
             package.write_text(package.read_text().replace(
                 "\n}", '\n    ffi: Ffi { symbols: ["backing", "compare"] }\n}'))
-            subprocess.run(["blood", "build", "baport", "--db", root / "backing.db", "--release",
-                            "--emit", "staticlib", "-o", root / "libcursor.a"],
-                           check=True, cwd=port, env=env)
             main.write_text(Path(__file__).with_name("regex_cursor_backing.rs").read_text())
-            subprocess.run(["cargo", "+" + TOOLCHAIN, "rustc", "--quiet", "--", "-L", root],
-                           check=True, cwd=root, env=env)
-            subprocess.run([root / "target/debug/cursor_oracle", str(len(KINDS))], check=True)
+            run_host(port, root, "cursor", main,
+                     ["cargo", "+" + TOOLCHAIN, "rustc", "--quiet", "--", "-L", root],
+                     root / "target/debug/cursor_oracle", root / "backing.db", env=env, host_cwd=root, args=[str(len(KINDS))])
             main.unlink()
             fixture, names = wrappers()
             (root / "src/lib.rs").write_text(fixture)

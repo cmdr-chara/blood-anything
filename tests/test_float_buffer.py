@@ -285,7 +285,7 @@ impl Buffer {
             root = Path(temp)
             (root / "Cargo.toml").write_text(
                 '[package]\nname="float-check"\nversion="0.1.0"\nedition="2021"\n'
-                '[dependencies]\nserde="1"\nserde_json={path="' + str(JSON_ROOT) + '"}\n'
+                '[dependencies]\nserde="1"\nserde_json={path="' + JSON_ROOT.as_posix() + '"}\n'
             )
             (root / "src").mkdir()
             (root / "src/main.rs").write_text(RUST + oracle(32) + oracle(64) + "}\n")

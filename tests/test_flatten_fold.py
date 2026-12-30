@@ -164,7 +164,7 @@ test "custom reduction from {n}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="flatten_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text(ORACLE)
             rows = subprocess.check_output(

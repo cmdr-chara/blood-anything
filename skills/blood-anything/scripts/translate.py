@@ -223,7 +223,7 @@ bindings::{name}_batch(&[],&mut []).unwrap();""")
             check=True,
             timeout=120,
         )
-        subprocess.run([binary], cwd=pkg, check=True, timeout=30)
+        subprocess.run([binary], cwd=pkg, check=True, timeout=30, env=bridge.native_host_env(pkg))
     if bench:
         from performance import measure
 

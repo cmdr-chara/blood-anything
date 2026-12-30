@@ -140,7 +140,7 @@ class ApngAnimatableColor(unittest.TestCase):
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "apng_color_oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                f'[dependencies]\nimage = {{ path = "{IMAGE}", default-features = false }}\n'
+                f'[dependencies]\nimage = {{ path = "{IMAGE.as_posix()}", default-features = false }}\n'
             )
             rust_oracle = '''use image::{ColorType, ExtendedColorType, ImageError, ImageFormat};
 use image::error::{UnsupportedError, UnsupportedErrorKind};

@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 
 SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
 TOOLCHAIN = re.search(
@@ -827,15 +829,12 @@ pub fn transfer(id: u64, mode: i32, tag: u8) -> i32 {
         package.write_text(package.read_text().replace(
             "\n}", "\n    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n}"))
         (self.port / "bridge.blood").write_text(bridge)
-        subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
-                        "--emit", "staticlib", "-o", self.root / "libowner.a"],
-                       cwd=self.port, check=True)
         oracle = self.root / "host.rs"
         oracle.write_text(source + Path(__file__).with_name(host).read_text())
         exe = self.root / "host"
-        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
-                        "-L", self.root, "-o", exe], check=True)
-        subprocess.run([exe], check=True)
+        run_host(self.port, self.root, "owner", oracle,
+                 ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-L", self.root, "-o", exe],
+                 exe, self.root / "ffi.db")
 
     def test_thread_notification(self):
         source = r"""

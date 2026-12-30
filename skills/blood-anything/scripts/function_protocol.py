@@ -169,6 +169,10 @@ def adapter(path, name, args, output):
     runtime, script = RUNTIMES[path.suffix]
     command = [runtime, ADAPTERS / script, path, name, output]
     if runtime == "bash":
+        # MSYS Bash accepts drive-letter paths with forward slashes. Do not
+        # hand it Python's native backslash-separated path spellings.
+        command = [runtime, (ADAPTERS / script).as_posix(), path.as_posix(),
+                   name, output.as_posix()]
         for value in decode(args):
             require(
                 type(value) in (str, int, bool) and "\0" not in str(value),

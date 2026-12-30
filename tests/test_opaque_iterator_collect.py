@@ -249,7 +249,7 @@ test "serde Value from_iter opaque iterator" {
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "oracle"\nversion = "0.0.0"\nedition = "2024"\n\n'
-                '[dependencies]\nserde_json = { path = "' + str(SERDE_JSON_ROOT) + '" }\n'
+                '[dependencies]\nserde_json = { path = "' + SERDE_JSON_ROOT.as_posix() + '" }\n'
             )
             (oracle_dir / "src/main.rs").write_text(r"""struct TokenSource { start: u64 }
 struct TokenStream { index: u64 }

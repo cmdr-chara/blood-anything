@@ -12,6 +12,8 @@ from ba import execute, read, require, verify, write
 
 
 def measure(pkg, source, functions, prefix, vectors, workspace=False, edition="2024", compiler=("rustc",)):
+    from bridge import native_host_env
+
     code = [
         "mod bindings;",
         "mod original {\n" + source + "\n}",
@@ -86,7 +88,7 @@ def measure(pkg, source, functions, prefix, vectors, workspace=False, edition="2
             timeout=120,
             check=True,
         )
-        output = subprocess.check_output([binary], cwd=pkg, timeout=60, text=True)
+        output = subprocess.check_output([binary], cwd=pkg, timeout=60, text=True, env=native_host_env(pkg))
     stats = {name: {"rust": [], "blood_ffi": []} for name in functions}
     for line in output.splitlines():
         name, side, elapsed = line.split()

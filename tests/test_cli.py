@@ -92,7 +92,7 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         args = ["--entry", "probe.main", "--target", "windows-x64", "--output", str(output)]
         if os.name == "nt":
             argv = json.loads(self.call("build", *args))["blood"]
-            self.assertEqual(subprocess.check_output(argv), b"hello\\n")
+            self.assertEqual(subprocess.check_output(argv), b"hello\n")
         else:
             report = json.loads(self.call("build", *args, "--emit-ir"))
             self.assertNotIn("blood", report)

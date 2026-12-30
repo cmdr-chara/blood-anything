@@ -219,7 +219,7 @@ class JsonExpectedDynamic(unittest.TestCase):
             (oracle_crate / "src").mkdir(parents=True)
             (oracle_crate / "Cargo.toml").write_text(
                 '[package]\nname="jsonexpectedoracle"\nversion="0.1.0"\nedition="2021"\n'
-                '[dependencies]\nserde_json={path="' + str(source) + '"}\n'
+                '[dependencies]\nserde_json={path="' + source.as_posix() + '"}\n'
             )
             (oracle_crate / "src/main.rs").write_text(ORACLE)
             oracle_output = subprocess.check_output(

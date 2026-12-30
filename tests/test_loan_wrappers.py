@@ -4,6 +4,8 @@ import subprocess
 import sys
 import tempfile
 import unittest
+
+from native_ffi_host import run_host
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -446,13 +448,11 @@ pub fn visit(mode: i32, at: u32, value: i32, linked: bool) -> i32 {
             package.write_text(package.read_text().replace(
                 "\n}", '\n    ffi: Ffi { symbols: ["observe", "visit"] }\n}'))
             (out / "bridge.blood").write_text(bridge)
-            subprocess.run(["blood", "build", "baport", "--db", root / "ffi.db", "--release",
-                            "--emit", "staticlib", "-o", root / "libprobe.a"], cwd=out, check=True)
             host = root / "host.rs"
             host.write_text(source + Path(__file__).with_name("partial_loan_host.rs").read_text())
-            subprocess.run(["rustc", "+nightly-2026-10-01", "--edition=2024", host,
-                            "-L", root, "-o", root / "host"], check=True)
-            run = subprocess.run([root / "host"], capture_output=True, text=True)
+            run = run_host(out, root, "probe", host,
+                     ["rustc", "+nightly-2026-10-01", "--edition=2024", host, "-L", root, "-o", root / "host"],
+                     root / "host", root / "ffi.db", capture_output=True)
             self.assertEqual(run.returncode, 0, run.stderr)
 
     def test_writeback_exactness_against_rust(self):

@@ -166,7 +166,7 @@ class SizeOfLayout(unittest.TestCase):
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "hdr_limit_oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                f'[dependencies]\nimage = {{ path = "{IMAGE}" }}\n'
+                f'[dependencies]\nimage = {{ path = "{IMAGE.as_posix()}" }}\n'
             )
             rust_oracle = r'''
 use image::codecs::hdr::HdrDecoder;

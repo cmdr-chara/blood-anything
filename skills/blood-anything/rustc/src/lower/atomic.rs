@@ -226,6 +226,19 @@ pub(super) fn spin_hint(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if id.is_local() || tcx.def_kind(id) != DefKind::Fn {
         return false;
     }
+    // core::hint::spin_loop is an optional processor hint, not a Rust
+    // memory fence. Match the actual core item, not a user lookalike. On
+    // AArch64 its implementation calls __isb with a const argument, which
+    // deliberately does not satisfy the generic effect-free chain below.
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    if tcx.lang_items().sized_trait().is_some_and(|core| core.krate == id.krate)
+        && matches!(tcx.def_path_str(id).as_str(), "core::hint::spin_loop" | "std::hint::spin_loop")
+        && tcx.generics_of(id).count() == 0
+        && sig.inputs().is_empty() && sig.output().is_unit()
+        && !sig.safety().is_unsafe() && !sig.c_variadic()
+    {
+        return true;
+    }
     let mut current = id;
     let mut seen = HashSet::new();
     while seen.insert(current) {

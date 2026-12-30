@@ -84,7 +84,7 @@ pub fn accumulate(xs: &HashSet<u64>) -> u64 {
 '''
 
 REAL_LIPOGRAM_SOURCE = f'''
-#[path="{CHECKOUT / 'src/string/lipogram.rs'}"]
+#[path="{(CHECKOUT / 'src/string/lipogram.rs').as_posix()}"]
 mod lipogram;
 pub use lipogram::is_lipogram;
 '''

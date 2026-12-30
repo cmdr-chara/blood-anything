@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 from test_typed import CLI, ROOT, TOOLCHAIN, installed
 
 
@@ -453,13 +455,10 @@ pub fn conflict(provider: Dfa) -> u8 {{
             package = port / "package.blood"
             package.write_text(package.read_text().replace(
                 "\n}", '\n    ffi: Ffi { symbols: ["inspect_query", "inspect_text", "compare", "sizing", "inspect_flags", "inspect_match", "inspect_retained", "inspect_locations", "metadata_seen", "same"] }\n}'))
-            subprocess.run(["blood", "build", "baport", "--db", root / "backing.db", "--release",
-                            "--emit", "staticlib", "-o", root / "libquery.a"],
-                           check=True, cwd=port, env=env)
             main.write_text(fixture("backing.rs"))
-            subprocess.run([*cargo, "rustc", "--quiet", "--", "-L", root],
-                           check=True, cwd=root, env=env)
-            subprocess.run([root / "target/debug/query_oracle"], check=True)
+            run_host(port, root, "query", main,
+                     [*cargo, "rustc", "--quiet", "--", "-L", root],
+                     root / "target/debug/query_oracle", root / "backing.db", env=env, host_cwd=root)
             main.unlink()
             negative, names = wrappers()
             fills, outputs = fill_wrappers()

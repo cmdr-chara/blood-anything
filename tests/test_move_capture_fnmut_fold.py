@@ -379,8 +379,8 @@ class MoveCaptureFnMutFold(unittest.TestCase):
         key = "<adaptors::map::MapSpecialCase<I, R> as std::iter::Iterator>::fold"
         self.assertIsNone(items[key]["todo"])
         self.assertIsNone(items[key.replace("Iterator>::fold", "DoubleEndedIterator>::rfold")]["todo"])
-        source = REAL_ORACLE.replace("IMPL_MACROS", str(CHECKOUT / "src/impl_macros.rs"))
-        source = source.replace("MAP_SOURCE", str(CHECKOUT / "src/adaptors/map.rs"))
+        source = REAL_ORACLE.replace("IMPL_MACROS", (CHECKOUT / "src/impl_macros.rs").as_posix())
+        source = source.replace("MAP_SOURCE", (CHECKOUT / "src/adaptors/map.rs").as_posix())
         results = self.rust_oracle(source, "").splitlines()
         self.assertEqual(len(results), 42)
         cases = []

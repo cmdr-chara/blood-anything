@@ -198,7 +198,7 @@ test "direct generic loop break values" {
             (oracle / "src").mkdir(parents=True)
             (oracle / "Cargo.toml").write_text(
                 '[package]\nname="oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nthe_algorithms_rust={{ path="{ALGORITHMS}" }}\n'
+                f'[dependencies]\nthe_algorithms_rust={{ path="{ALGORITHMS.as_posix()}" }}\n'
             )
             lines = ["use the_algorithms_rust::math::cipolla;", "fn main() {"]
             for index, (a, p, seed) in enumerate(CASES):

@@ -5179,7 +5179,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         ty: self.local_ty(destination.local),
                         shape: MirShape::FormatArgumentsText,
                     }
-                } else if self.tcx().is_intrinsic(id, sym::saturating_sub) {
+                } else if self.tcx().is_intrinsic(id, sym::saturating_sub)
+                    || self.tcx().is_intrinsic(id, sym::fmaf32)
+                    || self.tcx().is_intrinsic(id, sym::fmaf64)
+                {
                     self.machine_call(id, nested_args, inputs, self.local_ty(destination.local))?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
@@ -8614,6 +8617,16 @@ baMelemVec }}",
             // Pure arithmetic intrinsics the optimiser substitutes for the
             // generic std wrappers: render the operation directly.
             let name = intrinsic.name.as_str();
+            // Fused multiplication and addition has one rounding, unlike
+            // separate multiply/add. Preserve the actual compiler intrinsic
+            // reached through a dependency's forwarding trait implementation.
+            if ((name == "fmaf32" && dest_ty == self.tcx().types.f32)
+                || (name == "fmaf64" && dest_ty == self.tcx().types.f64))
+                && let [a, b, c] = inputs.as_slice()
+                && [a, b, c].iter().all(|v| v.ty == dest_ty && !Self::shape_has_address(&v.shape))
+            {
+                return Ok(self.value(format!("({}).fma({}, {})", a.text, b.text, c.text), dest_ty));
+            }
             if self.effect_machine
                 && let [base] = inputs.as_slice()
                 && base.ty == dest_ty

@@ -53,7 +53,7 @@ fn main() {
 class TypedLocation(unittest.TestCase):
     def test_location_fields_and_caller_counterexample(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             oracle_src = root / "oracle.rs"
             oracle_src.write_text(ORACLE)
             oracle_bin = root / "oracle-bin"

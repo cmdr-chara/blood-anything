@@ -246,7 +246,7 @@ class JsonMapKeyBool(unittest.TestCase):
             (oracle_crate / "src").mkdir(parents=True)
             (oracle_crate / "Cargo.toml").write_text(
                 '[package]\nname="mapkeyoracle"\nversion="0.1.0"\nedition="2021"\n'
-                '[dependencies]\nserde_json={path="' + str(source) + '"}\n'
+                '[dependencies]\nserde_json={path="' + source.as_posix() + '"}\n'
             )
             (oracle_crate / "src/main.rs").write_text(
                 "fn main() { serde_json::ba_probe_run(); }\n"

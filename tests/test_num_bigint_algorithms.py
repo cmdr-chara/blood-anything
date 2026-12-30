@@ -439,7 +439,7 @@ class NumBigIntAlgorithms(unittest.TestCase):
             (oracle / "src").mkdir(parents=True)
             (oracle / "Cargo.toml").write_text(
                 '[package]\nname="bigoracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nthe_algorithms_rust={{path="{ALGORITHMS}",features=["big-math"]}}\n'
+                f'[dependencies]\nthe_algorithms_rust={{path="{ALGORITHMS.as_posix()}",features=["big-math"]}}\n'
                 'num-bigint="=0.4.8"\nnum-traits="=0.2.19"\n'
             )
             (oracle / "src/main.rs").write_text(r'''
@@ -638,7 +638,7 @@ impl std::ops::Div for BigInt {
             (probe / "Cargo.toml").write_text(
                 '[package]\nname="homonymprobe"\nversion="0.1.0"\nedition="2021"\n'
                 '[lib]\npath="src/lib.rs"\n[dependencies]\n'
-                f'num-bigint={{path="{homonym}"}}\nnum-traits="=0.2.19"\n'
+                f'num-bigint={{path="{homonym.as_posix()}"}}\nnum-traits="=0.2.19"\n'
             )
             (probe / "src/lib.rs").write_text(r"""
 use num_bigint::BigInt;

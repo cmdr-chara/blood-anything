@@ -84,6 +84,19 @@ class Bridges(unittest.TestCase):
                     ["cc", "host.c", "generated/libba_bridge.a", "-lm", "-o", "c"], ["./c"]]:
             subprocess.run(cmd, check=True, cwd=self.root)
 
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("blood")
+                         and shutil.which("rustc"), "requires native Windows tools")
+    def test_windows_dynamic_rust_host(self):
+        bridge.generate(MATH / "math.blood", self.dest)
+        built = bridge.build(self.dest)
+        self.assertEqual(built["libraries"], ["ba_bridge.lib", "ba_bridge_shared.dll"])
+        host = self.dest / "host.rs"
+        host.write_text('mod bindings; fn main() { assert_eq!(bindings::add(19,23), Ok(42)); }')
+        binary = self.root / "host.exe"
+        subprocess.run(["rustc", "--edition=2024", host, "-L", self.dest, "-o", binary],
+                       check=True)
+        subprocess.run([binary], check=True, env=bridge.native_host_env(self.dest))
+
     def test_wrong_abi(self):
         header = """extern int32_t blood_thread_enter(void);
 extern void blood_thread_leave(void);

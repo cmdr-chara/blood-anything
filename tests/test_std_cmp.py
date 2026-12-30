@@ -539,10 +539,10 @@ test "veb insert out of range" {
         self.assertIn("failed=1", blood.stdout + blood.stderr)
 
         oracle = Path(tmp.name) / "veb_panic_oracle.rs"
-        probe_path = str(PROBES / "box_probe.rs")
+        probe_path = PROBES / "box_probe.rs"
         oracle.write_text(
             'mod oracle {\n'
-            f'    include!("{probe_path}");\n'
+            f'    include!("{probe_path.as_posix()}");\n'
             '    pub fn run() { veb::insert_out_of_range() }\n'
             '}\n'
             'fn main() { oracle::run() }\n'

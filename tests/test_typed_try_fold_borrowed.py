@@ -101,7 +101,7 @@ name = "pointer-oracle"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-serde_json = {{ path = "{serde_json}" }}
+serde_json = {{ path = "{serde_json.as_posix()}" }}
 """)
             (oracle / "src/main.rs").write_text(r"""use serde_json::json;
 fn main() {

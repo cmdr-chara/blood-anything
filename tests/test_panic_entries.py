@@ -350,7 +350,7 @@ test "second panic" { let _ = two_panics(false) }
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "rect_panic_oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                f'[dependencies]\nimage = {{ path = "{IMAGE}" }}\n'
+                f'[dependencies]\nimage = {{ path = "{IMAGE.as_posix()}" }}\n'
             )
             (oracle_dir / "src/main.rs").write_text(r'''
 use image::{GenericImageView, RgbaImage};

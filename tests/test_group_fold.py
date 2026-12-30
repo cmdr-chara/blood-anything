@@ -342,7 +342,7 @@ fn main() {
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="group_list"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::Itertools;
@@ -522,7 +522,7 @@ test "wrapping {operation}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="project_order"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::Itertools;
@@ -646,7 +646,7 @@ fn main() {
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="group_ops"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::Itertools;

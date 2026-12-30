@@ -197,7 +197,7 @@ test "receiver and rng effects preserve Rust evaluation order" {
                 root,
                 "homonymoususer",
                 HOMONYMOUS_USER,
-                f'rand={{ path="{fake}" }}',
+                f'rand={{ path="{fake.as_posix()}" }}',
             )
             out = root / "port"
             report = translate(probe / "Cargo.toml", out)

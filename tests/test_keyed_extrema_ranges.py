@@ -201,7 +201,7 @@ fn main() {
             rust_negative.write_text(
                 rust_negative.read_text().replace(
                     'include!(concat!(env!("OVERRIDE_SOURCE")));',
-                    f'include!("{source}");',
+                    f'include!("{source.as_posix()}");',
                 )
             )
             negative_binary = root / "negative-rust"

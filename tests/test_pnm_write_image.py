@@ -209,7 +209,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
-image = {{ path = "{oracle_image}", default-features = false, features = ["pnm"] }}
+image = {{ path = "{oracle_image.as_posix()}", default-features = false, features = ["pnm"] }}
 ''')
     lines = []
     for label, kind, samples8, samples16, width, mode, fail_at in CASES:

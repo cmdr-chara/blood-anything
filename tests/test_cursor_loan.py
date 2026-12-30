@@ -218,7 +218,7 @@ class CursorLoanTest(unittest.TestCase):
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="rc_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::rciter;
@@ -776,7 +776,7 @@ test "deque index {start}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="multipeek_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::{multipeek, PeekingNext};
@@ -946,7 +946,7 @@ test "extend and filter {n}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="peek_nth_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text("""
 use itertools::{peek_nth, PeekingNext};
@@ -1293,7 +1293,7 @@ fn main() {
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="heap_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text(oracle)
             rows = iter(subprocess.check_output(
@@ -1351,7 +1351,7 @@ test "heap predicate {i}" {{
             (root / "src").mkdir()
             (root / "Cargo.toml").write_text(
                 '[package]\nname="loan_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve()}"}}\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
             )
             (root / "src/main.rs").write_text(ORACLE)
             rows = iter(subprocess.check_output(

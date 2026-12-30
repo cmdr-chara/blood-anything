@@ -424,7 +424,7 @@ fn main() {
             manifest = cargo / "Cargo.toml"
             manifest.write_text(
                 manifest.read_text()
-                + f'\nserde_json = {{ path = "{SERDE_JSON_ROOT}" }}\n'
+                + f'\nserde_json = {{ path = "{SERDE_JSON_ROOT.as_posix()}" }}\n'
             )
             (cargo / "src/main.rs").write_text(oracle.read_text())
             output = subprocess.check_output(["cargo", "run", "--quiet"], cwd=cargo, text=True)

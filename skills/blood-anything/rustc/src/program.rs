@@ -12271,7 +12271,7 @@ pub fn libm_symbol(symbol: &str, output: Ty<'_>, arity: usize) -> bool {
     })
 }
 
-fn libm_service() -> String {
+fn libm_service(msvc: bool) -> String {
     let mut service = String::from("extern service BaFfi {\n");
     for (ty, suffix) in [("f64", ""), ("f32", "f")] {
         for name in LIBM_UNARY.iter().chain(LIBM_BINARY) {
@@ -12281,7 +12281,9 @@ fn libm_service() -> String {
                 _ => format!("x: {ty}"),
             };
             let symbol = format!("{name}{suffix}");
-            service.push_str(&format!("    fn {symbol}({args}) -> {ty} = \"{symbol}\"\n"));
+            // Rust's MSVC std uses the underscored UCRT hypot symbols.
+            let link_name = if msvc && *name == "hypot" { format!("_{symbol}") } else { symbol.clone() };
+            service.push_str(&format!("    fn {symbol}({args}) -> {ty} = \"{link_name}\"\n"));
         }
     }
     service.push('}');
@@ -16059,7 +16061,7 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
     );
     if used_external.contains("BaFfi.") {
         // typed.py lists these symbols in the package manifest.
-        definitions.insert(0, libm_service());
+        definitions.insert(0, libm_service(tcx.sess.target.env.desc() == "msvc"));
     }
     // A clock consumer can inspect only is_ok(), leaving both payload
     // types implicit in the body but required by the service signature.

@@ -52,7 +52,7 @@ class CrossAccessors(unittest.TestCase):
             (app / "src").mkdir(parents=True)
             (app / "Cargo.toml").write_text(
                 '[package]\nname = "crossprobe"\nversion = "0.1.0"\nedition = "2021"\n'
-                f'[dependencies]\nimage = {{ path = "{IMAGE}", default-features = false }}\n'
+                f'[dependencies]\nimage = {{ path = "{IMAGE.as_posix()}", default-features = false }}\n'
             )
             shutil.copy(ROOT / "benchmarks/cross_accessors_probe.rs", app / "src/lib.rs")
             (app / "src/main.rs").write_text(r'''

@@ -6,6 +6,8 @@ import sys
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 from test_typed import CLI, TOOLCHAIN, installed
 
 
@@ -345,15 +347,12 @@ class RcIdentity(unittest.TestCase):
         package.write_text(package.read_text().replace(
             "\n}", '\n    ffi: Ffi { symbols: ["lookup", "resolve"] }\n}'))
         (self.port / "bridge.blood").write_text(bridge)
-        subprocess.run(["blood", "build", "baport", "--db", self.root / "ffi.db", "--release",
-                        "--emit", "staticlib", "-o", self.root / "libaddress.a"],
-                       cwd=self.port, check=True)
         oracle = self.root / "oracle.rs"
         oracle.write_text(SOURCE + ADDRESS + PROJECTED + Path(__file__).with_name("rc_address_host.rs").read_text())
         binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
-        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
-                        "-L", self.root, "-o", binary], check=True)
-        subprocess.run([binary], check=True)
+        run_host(self.port, self.root, "address", oracle,
+                 ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle, "-L", self.root, "-o", binary],
+                 binary, self.root / "ffi.db")
 
     def test_reject_other_uses_and_effectful_projections(self):
         todos = self.translate(REJECTED)

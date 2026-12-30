@@ -114,7 +114,7 @@ class EulerianDeque(unittest.TestCase):
             )
 
             oracle = root / "oracle.rs"
-            oracle.write_text(f'include!("{source}");\nfn main() {{ for n in [-1,0,1,2,42] {{ println!("{{}}", concrete_probe(n)); }} }}\n')
+            oracle.write_text(f'include!("{source.as_posix()}");\nfn main() {{ for n in [-1,0,1,2,42] {{ println!("{{}}", concrete_probe(n)); }} }}\n')
             binary = root / "oracle-bin"
             build = subprocess.run(
                 ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],

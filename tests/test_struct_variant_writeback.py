@@ -139,7 +139,7 @@ name = "serialize-map-oracle"
 version = "0.1.0"
 edition = "2021"
 [dependencies]
-serde_json = {{ path = "{serde_json}" }}
+serde_json = {{ path = "{serde_json.as_posix()}" }}
 serde = {{ version = "1", features = ["derive"] }}
 """)
             (oracle / "src/main.rs").write_text(r"""use serde::Serialize;

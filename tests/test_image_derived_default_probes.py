@@ -161,7 +161,7 @@ class ImageDerivedDefaultProbes(unittest.TestCase):
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "image_default_oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                f'[dependencies]\nimage = {{ path = "{image}" }}\n'
+                f'[dependencies]\nimage = {{ path = "{image.as_posix()}" }}\n'
             )
             (oracle_dir / "src/main.rs").write_text(ORACLE)
             oracle_build = subprocess.run(

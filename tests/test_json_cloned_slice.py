@@ -63,7 +63,7 @@ test "value from cloned str slice" {
             (oracle_root / "src").mkdir(parents=True)
             (oracle_root / "Cargo.toml").write_text(
                 '[package]\nname = "jsoncloned-oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                '[dependencies]\nserde_json = { path = "' + str(SERDE_JSON_ROOT) + '" }\n'
+                '[dependencies]\nserde_json = { path = "' + SERDE_JSON_ROOT.as_posix() + '" }\n'
             )
             (oracle_root / "src/main.rs").write_text(r"""fn main() {
     let input = ["a", "bc"];

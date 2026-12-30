@@ -299,7 +299,7 @@ class PositionFoldRoutingRealPort(unittest.TestCase):
         (oracle_crate / "src" / "bin").mkdir(parents=True)
         (oracle_crate / "Cargo.toml").write_text(
             '[package]\nname = "poracle"\nversion = "0.1.0"\nedition = "2021"\n'
-            f'[dependencies]\nitertools = {{ path = "{ITERTOOLS}" }}\n[workspace]\n')
+            f'[dependencies]\nitertools = {{ path = "{ITERTOOLS.as_posix()}" }}\n[workspace]\n')
         (oracle_crate / "src" / "main.rs").write_text(ORACLE_MAIN)
         run = subprocess.run(
             ["rustup", "run", "nightly-2026-10-01", "cargo", "run", "--quiet"],

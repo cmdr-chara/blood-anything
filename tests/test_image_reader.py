@@ -6,6 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
+from native_ffi_host import run_host
+
 from test_image_resize_dimensions import CLI, IMAGE, TOOLCHAIN, installed
 
 METHODS = {
@@ -143,8 +145,6 @@ def run(root, port):
     package = port / "package.blood"
     symbols = ["run_reader", "project_reader", "invoke_reader", "read_output", "check_output"]
     package.write_text(package.read_text().replace("symbols: [", "symbols: [" + json.dumps(symbols)[1:-1] + ", "))
-    subprocess.run(["blood", "build", "baport", "--db", root / "ffi.db", "--release",
-                    "--emit", "staticlib", "-o", root / "libreader.a"], cwd=port, check=True)
     hooks = (IMAGE / "src/hooks.rs").read_text()
     source = "use std::io::{BufRead, BufReader, Read, Seek};\n"
     source += hooks[hooks.index("trait ReadSeek"):hooks.index("/// Stores ascii")]
@@ -152,9 +152,9 @@ def run(root, port):
     host = root / "host.rs"
     host.write_text(source + Path(__file__).with_name("image_reader_host.rs").read_text())
     exe = root / "host"
-    subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", host,
-                    "-L", root, "-o", exe], check=True)
-    subprocess.run([exe], check=True)
+    run_host(port, root, "reader", host,
+             ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", host, "-L", root, "-o", exe],
+             exe, root / "ffi.db")
 
 
 @unittest.skipUnless(installed(), "requires pinned image and Blood")

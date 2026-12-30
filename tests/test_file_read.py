@@ -39,7 +39,13 @@ fn main() {
     #[cfg(unix)] {
         use std::os::unix::ffi::OsStringExt;
         let name = std::ffi::OsString::from_vec(vec![0xff]);
-        fs::write(&name, [1, 0]).unwrap();
+        // APFS rejects invalid UTF-8 filenames (EILSEQ); the read is still
+        // tested against the real Rust result, including that error.
+        match fs::write(&name, [1, 0]) {
+            Ok(()) => (),
+            Err(e) if cfg!(target_os = "macos") && e.raw_os_error() == Some(92) => (),
+            Err(e) => panic!("cannot prepare byte-path fixture: {e}"),
+        }
         cases.push(name.into());
         use std::os::unix::fs::PermissionsExt;
         fs::write("denied", []).unwrap();

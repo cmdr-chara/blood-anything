@@ -418,7 +418,7 @@ test "serde direct map extend sorted duplicate keys" {
             (oracle_dir / "src").mkdir(parents=True)
             (oracle_dir / "Cargo.toml").write_text(
                 '[package]\nname = "oracle"\nversion = "0.0.0"\nedition = "2024"\n\n'
-                '[dependencies]\nserde_json = { path = "' + str(SERDE_JSON_ROOT) + '" }\n'
+                '[dependencies]\nserde_json = { path = "' + SERDE_JSON_ROOT.as_posix() + '" }\n'
             )
             (oracle_dir / "src/main.rs").write_text(r"""#[derive(Clone, Copy)]
 struct CopyKey(u64);

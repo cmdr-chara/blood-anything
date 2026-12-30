@@ -360,7 +360,7 @@ test "direct key equality and specialized insertion" {
 
         oracle = self.port.parent / "oracle.rs"
         oracle.write_text(
-            f'include!("{self.source}");\nfn main() {{ println!("{{}}", trap_probe()); }}\n'
+            f'include!("{self.source.as_posix()}");\nfn main() {{ println!("{{}}", trap_probe()); }}\n'
         )
         binary = self.port.parent / "oracle"
         compile_oracle = subprocess.run(

@@ -139,7 +139,7 @@ def original(args, root, arity):
     if source.suffix != ".c":
         # Pass the file, function and inputs as data, never as shell text.
         script = 'file=$1; fn=$2; shift 2; source "$file" && declare -F "$fn" >/dev/null || exit 125; "$fn" "$@"'
-        return ["bash", "--noprofile", "--norc", "-c", script, "verify", source, name]
+        return ["bash", "--noprofile", "--norc", "-c", script, "verify", source.as_posix(), name]
     inputs = ", ".join(f"strtoll(argv[{i + 1}], NULL, 10)" for i in range(arity))
     harness = f"""
 #include <stdio.h>
@@ -169,7 +169,7 @@ def observe(command, case, bash_predicate):
         require(run.returncode in (0, 1) and not run.stdout, "expected silent Bash predicate")
         return run.returncode == 0
     require(
-        run.returncode == 0 and re.fullmatch(rb"-?[0-9]+\n?", run.stdout),
+        run.returncode == 0 and re.fullmatch(rb"-?[0-9]+(?:\r?\n)?", run.stdout),
         "expected successful integer output",
     )
     return int(run.stdout)

@@ -179,7 +179,7 @@ test "pinned rand increasing-uniform shuffles" {
             (oracle / "src").mkdir(parents=True)
             (oracle / "Cargo.toml").write_text(
                 '[package]\nname="rforacle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nthe_algorithms_rust={{path="{ALGORITHMS}"}}\n'
+                f'[dependencies]\nthe_algorithms_rust={{path="{ALGORITHMS.as_posix()}"}}\n'
             )
             (oracle / "src/main.rs").write_text(
                 'use the_algorithms_rust::machine_learning::random_forest;\n'

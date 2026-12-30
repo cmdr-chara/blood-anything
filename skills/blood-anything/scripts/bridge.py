@@ -3,8 +3,10 @@
 import argparse
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -87,7 +89,8 @@ def declaration(name, fn, export=False):
 
 
 RUST = """// Generated for a single Blood runtime linked into this process.
-#[link(name = "ba_bridge", kind = "static")]
+#[cfg_attr(not(windows), link(name = "ba_bridge", kind = "static"))]
+#[cfg_attr(windows, link(name = "ba_bridge", kind = "dylib"))]
 unsafe extern "C" {
     fn blood_thread_enter() -> i32;
     fn blood_thread_leave();
@@ -394,8 +397,8 @@ def regenerate(target, *, update_signatures=False):
 
 
 def native_library_names(platform):
-    # Keep the shared import library distinct from the static Rust library on
-    # Windows; macOS similarly prefers a same-name dynamic library when linking.
+    # On Windows the first name is the COFF import library, not a static
+    # Blood runtime. macOS prefers a same-name dynamic library when linking.
     names = {
         "linux": ("libba_bridge.a", "libba_bridge.so"),
         "darwin": ("libba_bridge.a", "libba_bridge_shared.dylib"),
@@ -404,6 +407,39 @@ def native_library_names(platform):
     if platform not in names:
         raise ValueError("native build helper supports Linux, macOS and Windows")
     return names[platform]
+
+
+def windows_import_library(stage, dll, lib, functions, batch=False):
+    """Build a COFF import library for the verified DLL, never a fake static archive."""
+    symbols = ["blood_thread_enter", "blood_thread_leave", "blood_last_trap_code"]
+    symbols.extend("ba_" + name for name in functions)
+    if batch:
+        symbols.extend("ba_" + name + "_batch" for name in batches(functions))
+    # Confirm the library loads and all the required symbols really exist.
+    subprocess.run([sys.executable, "-c",
+                    "import ctypes, sys; dll = ctypes.CDLL(sys.argv[1]); "
+                    "[getattr(dll, name) for name in sys.argv[2:]]",
+                    str(stage / dll), *symbols], check=True, timeout=30)
+    definition = stage / "bridge.def"
+    definition.write_text("LIBRARY " + dll + "\nEXPORTS\n"
+                          + "\n".join(symbols) + "\n", encoding="ascii")
+    linker = shutil.which("lld-link")
+    librarian = shutil.which("lib.exe")
+    if linker:
+        command = [linker, "/lib"]
+    elif librarian:
+        command = [librarian]
+    else:
+        raise ValueError("Windows bridge requires lld-link or the MSVC librarian")
+    subprocess.run([*command, "/machine:x64", "/def:" + str(definition),
+                    "/out:" + str(stage / lib)], check=True, timeout=30)
+
+
+def native_host_env(target):
+    env = os.environ.copy()
+    if sys.platform == "win32":
+        env["PATH"] = str(target.resolve()) + os.pathsep + env.get("PATH", "")
+    return env
 
 
 def build(target):
@@ -417,7 +453,11 @@ def build(target):
         raise ValueError("use a fresh directory without the old same-name dylib")
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp).resolve()
-        for kind, filename in (("staticlib", static), ("cdylib", shared)):
+        # Blood 0.0.28 has no MSVC staticlib emitter, but its DLL uses
+        # the same exported C ABI. Preserve static linking on Unix.
+        builds = (("cdylib", shared),) if sys.platform == "win32" else (
+            ("staticlib", static), ("cdylib", shared))
+        for kind, filename in builds:
             subprocess.run(
                 [
                     "blood",
@@ -438,6 +478,8 @@ def build(target):
                 check=True,
             )
             check_header((stage / "bridge.h").read_text(), info["functions"], info.get("batch"))
+        if sys.platform == "win32":
+            windows_import_library(stage, shared, static, info["functions"], info.get("batch"))
         for filename in ("bridge.h", static, shared):
             (stage / filename).replace(target / filename)
     return {
