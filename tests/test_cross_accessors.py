@@ -14,7 +14,7 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
-IMAGE = Path(os.environ.get("BA_IMAGE_CHECKOUT", "/home/ubuntu/repos/clones/image"))
+IMAGE = Path(os.environ.get("BA_IMAGE_CHECKOUT", ROOT.parent / "clones" / "image"))
 
 
 def installed():

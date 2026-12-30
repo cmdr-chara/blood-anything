@@ -4,28 +4,43 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    runs-on: ${{ matrix.platform.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
-        python: ['3.12']
-        include:
-          - os: ubuntu-24.04
-            python: '3.10'
+        platform:
+          - {os: ubuntu-24.04, python: '3.12'}
+          - {os: ubuntu-24.04, python: '3.10'}
+          - {os: macos-15, python: '3.12'}
+          - {os: windows-2022, python: '3.12'}
+        shard: [0, 1, 2, 3]
     env:
       PYTHONUTF8: '1'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      BLOOD_NO_VERDICT_CACHE: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python }}
-      - run: python -m pip install -r skills/blood-anything/requirements-mcp.txt
-      - if: matrix.python == '3.12'
-        run: python -m pip install -r skills/blood-anything/requirements-ast.txt
-      - name: Install verified Blood toolchain
-        if: runner.os != 'Windows' && matrix.python == '3.12'
+          python-version: ${{ matrix.platform.python }}
+      - run: python -m pip install -r skills/blood-anything/requirements-mcp.txt -r skills/blood-anything/requirements-ast.txt 'Pillow>=11,<14'
+      - name: Install pinned Rust compiler and private compiler libraries
+        shell: bash
+        run: |
+          set -eu
+          rustup toolchain install nightly-2026-10-01 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+          rustup run nightly-2026-10-01 rustc --version
+          rustup run nightly-2026-10-01 cargo build --locked --manifest-path skills/blood-anything/rustc/Cargo.toml --target-dir skills/blood-anything/rustc/target
+      - name: Install Linux native tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-19 lld-19 libjemalloc2
+          echo '/usr/lib/llvm-19/bin' >> "$GITHUB_PATH"
+      - name: Install verified Blood toolchain (Unix)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -eu
@@ -41,16 +56,28 @@ jobs:
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$platform.tar.gz" -o blood.tgz
           echo "$digest  blood.tgz" | shasum -a 256 -c -
-          mkdir -p blood-tools
+          mkdir blood-tools
           tar xzf blood.tgz -C blood-tools
           echo "$RUNNER_TEMP/blood-tools" >> "$GITHUB_PATH"
-          blood-tools/blood --version
-          rustc --version
-      - if: matrix.python == '3.12'
-        run: python -m pip install 'Pillow>=11,<14'
-      - if: runner.os == 'Linux' && matrix.python == '3.12'
+      - name: Install verified Blood toolchain (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libjemalloc2
-          python tests/check_heap.py
-      - run: python -m unittest discover -s tests -v
+          $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
+          $dest = Join-Path $env:RUNNER_TEMP 'blood-tools'
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -OutFile $archive
+          $expected = '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
+          if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Blood checksum mismatch' }
+          Expand-Archive $archive -DestinationPath $dest
+          $compiler = @(Get-ChildItem -Path $dest -Recurse -Filter 'blood.exe')
+          if ($compiler.Count -ne 1) { throw 'Expected a single Blood compiler' }
+          $compiler[0].Directory.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Prepare pinned integration fixtures
+        shell: bash
+        run: python tests/ci_fixtures.py "$RUNNER_TEMP/ba-fixtures" "$GITHUB_ENV"
+      - name: Verify installed toolchain
+        run: blood --version
+      - if: runner.os == 'Linux' && matrix.platform.python == '3.12' && matrix.shard == 0
+        run: python tests/check_heap.py
+      - name: Run test shard
+        run: python tests/run_ci.py --shard ${{ matrix.shard }} --shards 4

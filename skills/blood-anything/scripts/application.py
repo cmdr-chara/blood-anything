@@ -303,7 +303,10 @@ def generate(source, target, build_desktop, build_web, mobile=False):
     require(not target.exists() and not target.is_symlink(), "target exists")
     raw = source.read_bytes()
     model = inspect(raw)
-    with tempfile.TemporaryDirectory(dir=target.parent) as tmp:
+    # Keep compiler caches outside the checkout, even when output is staged
+    # alongside a relative target inside the repository.
+    with (tempfile.TemporaryDirectory(dir=target.parent) as tmp,
+          tempfile.TemporaryDirectory(prefix="ba-app-db-") as db):
         stage = Path(tmp).resolve() / "app"
         native = stage / "desktop"
         native.mkdir(parents=True)
@@ -327,7 +330,7 @@ def generate(source, target, build_desktop, build_web, mobile=False):
             # Blood 0.0.23 otherwise keeps a global store per temporary package.
             result = subprocess.run(
                 ["blood", *cmd], cwd=folder, capture_output=True, timeout=420,
-                env={**os.environ, "BLOOD_DB": str(stage.parent / (folder.name + ".db"))},
+                env={**os.environ, "BLOOD_DB": str(Path(db).resolve() / (folder.name + ".db"))},
             )
             require(
                 result.returncode == 0,

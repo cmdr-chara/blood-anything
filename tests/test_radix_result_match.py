@@ -14,8 +14,8 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
-ALGORITHM = Path("/home/ubuntu/repos/clones/Rust/src/conversions/hexadecimal_to_decimal.rs")
-BASE16 = Path("/home/ubuntu/repos/clones/Rust/src/ciphers/base16.rs")
+ALGORITHM = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", ROOT.parent / "clones" / "Rust")) / "src/conversions/hexadecimal_to_decimal.rs"
+BASE16 = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", ROOT.parent / "clones" / "Rust")) / "src/ciphers/base16.rs"
 
 PROBES = r'''
 pub fn radix_named_unused(text: &str) -> Result<u64, &'static str> {

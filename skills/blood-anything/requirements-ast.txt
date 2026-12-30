@@ -6,3 +6,4 @@ tree-sitter-ruby==0.23.1
 tree-sitter-typescript==0.23.2
 tree-sitter-python==0.25.0
 tree-sitter-bash==0.25.0
+tomli>=2,<3; python_version < "3.11"

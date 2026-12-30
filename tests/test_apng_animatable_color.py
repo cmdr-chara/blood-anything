@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SKILL = ROOT / "skills/blood-anything"
 _IMAGE_ENV = os.environ.get("BA_IMAGE_CHECKOUT")
 IMAGE = Path(_IMAGE_ENV) if _IMAGE_ENV else next(
-    (candidate for candidate in [ROOT.parent / "clones" / "image", Path("/home/ubuntu/repos/clones/image")] if (candidate / "Cargo.toml").is_file()),
+    (candidate for candidate in [ROOT.parent / "clones" / "image"] if (candidate / "Cargo.toml").is_file()),
     ROOT.parent / "clones" / "image",
 )
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]

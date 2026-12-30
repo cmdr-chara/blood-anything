@@ -9,7 +9,7 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-IMAGE = Path(os.environ.get("BA_IMAGE_CHECKOUT", "/home/ubuntu/repos/clones/image"))
+IMAGE = Path(os.environ.get("BA_IMAGE_CHECKOUT", ROOT.parent / "clones" / "image"))
 SKILL = ROOT / "skills/blood-anything"
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(

@@ -205,7 +205,10 @@ def heap(a):
 
 
 def compat(a):
-    import tomllib
+    try:
+        import tomllib
+    except ImportError:  # Python 3.10
+        import tomli as tomllib
 
     installed = subprocess.check_output(["blood", "--version"], text=True, timeout=10).strip()
     actual = re.search(r"\d+\.\d+\.\d+", installed)

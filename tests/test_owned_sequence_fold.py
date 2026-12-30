@@ -16,7 +16,7 @@ TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
 CHECKOUT = Path(os.environ["BA_ITERTOOLS_CHECKOUT"]) if os.environ.get("BA_ITERTOOLS_CHECKOUT") else next(
-    (candidate for candidate in [ROOT.parent / "clones" / "itertools", Path("/home/ubuntu/repos/clones/itertools")] if (candidate / "Cargo.toml").is_file()),
+    (candidate for candidate in [ROOT.parent / "clones" / "itertools"] if (candidate / "Cargo.toml").is_file()),
     ROOT.parent / "clones" / "itertools",
 )
 

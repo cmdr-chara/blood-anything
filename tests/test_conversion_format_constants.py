@@ -14,7 +14,7 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
-ALGORITHM = Path("/home/ubuntu/repos/clones/Rust/src/conversions/binary_to_hexadecimal.rs")
+ALGORITHM = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", ROOT.parent / "clones" / "Rust")) / "src/conversions/binary_to_hexadecimal.rs"
 
 PROBES = r'''
 pub fn zero_flag_text(s: &str) -> String { format!("{:>06}|{:<06}|{:^06}|{:06}", s, s, s, s) }

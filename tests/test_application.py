@@ -1,5 +1,7 @@
 from pathlib import Path
 import importlib.util
+import subprocess
+from unittest import mock
 import sys
 import tempfile
 import unittest
@@ -44,3 +46,24 @@ class App(unittest.TestCase):
             self.assertFalse((out / "web/index.html").exists())
             with self.assertRaises(ValueError):
                 application.generate(SAMPLE, out, False, False)
+
+    def test_build_cache_outside_checkout(self):
+        # Publishing a preview under the checkout must not also put the Blood
+        # compiler's database there. Exercise the actual app entry point with
+        # a compiler stub; the hosted app workflow exercises the real compiler.
+        with tempfile.TemporaryDirectory(dir=ROOT) as d:
+            out = Path(d) / "port"
+            observed = []
+
+            def compile_web(argv, *, cwd, capture_output, timeout, env):
+                cache = Path(env["BLOOD_DB"])
+                self.assertFalse(cache.is_relative_to(ROOT))
+                observed.append(cache)
+                (cwd / "logic.wasm").write_bytes(b"\0asm\1\0\0\0")
+                return subprocess.CompletedProcess(argv, 0, b"", b"")
+
+            with mock.patch.object(application.subprocess, "run", side_effect=compile_web):
+                result = application.generate(SAMPLE, out, False, True)
+            self.assertTrue(result["web_built"])
+            self.assertEqual(len(observed), 1)
+            self.assertFalse(observed[0].parent.exists())
