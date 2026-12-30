@@ -62,6 +62,20 @@ def run_host(port, root, name, host, command, executable, db, *, env=None,
     if "-o" in command:
         command[command.index("-o") + 1] = exe
     env["PATH"] = str(root.resolve()) + os.pathsep + env.get("PATH", "")
+
+    def invoke():
+        # Windows resolves DLLs beside the executable before system libraries
+        # and PATH. Cargo hosts live in target/debug rather than root; e.g.
+        # query.dll can collide with a system DLL if it lives only on PATH.
+        built = root / dll
+        beside = exe.parent / dll
+        if built.resolve() != beside.resolve():
+            if beside.exists() and beside.read_bytes() != built.read_bytes():
+                raise RuntimeError(f"refusing to overwrite unrelated host DLL {beside}")
+            if not beside.exists():
+                shutil.copy2(built, beside)
+        return subprocess.run([exe, *args], env=env, check=not capture_output,
+                              capture_output=capture_output, text=capture_output)
     host.write_text(original.replace(f'name = "{name}", kind = "static"',
                                     f'name = "{name}", kind = "dylib"'))
     try:
@@ -69,8 +83,7 @@ def run_host(port, root, name, host, command, executable, db, *, env=None,
             subprocess.run([*build, "--emit", "cdylib", "-o", root / dll],
                            cwd=port, env=env, check=True)
             subprocess.run(command, cwd=host_cwd, env=env, check=True)
-            return subprocess.run([exe, *args], env=env, check=not capture_output,
-                                  capture_output=capture_output, text=capture_output)
+            return invoke()
         vendor = port / "vendor" / "lib"
         vendor.mkdir(parents=True, exist_ok=True)
         callback_lib = vendor / "ba_test_host.lib"
@@ -95,8 +108,7 @@ def run_host(port, root, name, host, command, executable, db, *, env=None,
         try:
             subprocess.run([*build, "--emit", "cdylib", "-o", root / dll],
                            cwd=port, env=env, check=True)
-            return subprocess.run([exe, *args], env=env, check=not capture_output,
-                                  capture_output=capture_output, text=capture_output)
+            return invoke()
         finally:
             package.write_text(content)
     finally:

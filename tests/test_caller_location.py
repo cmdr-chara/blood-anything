@@ -54,7 +54,7 @@ pub fn main() {
 class CallerLocation(unittest.TestCase):
     def test_direct_generic_specialized_method_and_macro(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
+            root = Path(tmp).resolve()
             source = root / "sites.rs"
             port = root / "port"
             source.write_text(SOURCE)

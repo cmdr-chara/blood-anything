@@ -139,7 +139,9 @@ def original(args, root, arity):
     if source.suffix != ".c":
         # Pass the file, function and inputs as data, never as shell text.
         script = 'file=$1; fn=$2; shift 2; source "$file" && declare -F "$fn" >/dev/null || exit 125; "$fn" "$@"'
-        return ["bash", "--noprofile", "--norc", "-c", script, "verify", source.as_posix(), name]
+        bash = shutil.which("bash")
+        require(bash is not None, "Bash runtime not found")
+        return [bash, "--noprofile", "--norc", "-c", script, "verify", source.as_posix(), name]
     inputs = ", ".join(f"strtoll(argv[{i + 1}], NULL, 10)" for i in range(arity))
     harness = f"""
 #include <stdio.h>

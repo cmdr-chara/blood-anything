@@ -1120,8 +1120,16 @@ test "reject overflow" {{
             self.assertEqual(polygon[0], polygon[1])
             steps = {line for name, line in overflow_traps if name != "draw_polygon_with_mut"}
             self.assertEqual([lines[int(line) - 1].strip() for line in steps], ["this.x += baOperand43"])
-            for name in ("draw_cubic_bezier_curve__Tiny", "draw_filled_circle__Tiny", "draw_line_segment__Tiny"):
-                self.assertRegex(output, r"BresenhamLineIter_next \(\w+\)\n\s+#1 \S*\." + name + " ")
+            for test, name in (("cubic_bezier_curve", "draw_cubic_bezier_curve__Tiny"),
+                               ("filled_circle", "draw_filled_circle__Tiny"),
+                               ("line_segment", "draw_line_segment__Tiny")):
+                # The named native test invokes exactly this generated caller.
+                # Require its own overflow at the verified iterator site, even
+                # on Windows where the backtrace only contains PE offsets.
+                self.assertRegex(output, r"baport\.reject " + test
+                                 + r" overflow [^\n]*\n\s+fail cases=1: blood trap: integer_overflow in [^\n]*\.drawing__line__BresenhamLineIter_next at port\.blood:")
+                if os.name != "nt":
+                    self.assertRegex(output, r"BresenhamLineIter_next \(\w+\)\n\s+#1 \S*\." + name + " ")
             traps = re.findall(r"assertion_failed in [^ ]*?\.(\w+)(?:#[^ ]+)? at port.blood:(\d+)", output)
             self.assertCountEqual([name for name, _ in traps],
                                   ["BaTrait_drawing_canvas_Canvas_for_Ext_image__ImageBuffer_I_Pixel_Vec"] * 6

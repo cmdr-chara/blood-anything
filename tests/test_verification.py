@@ -15,6 +15,7 @@ from test_typed import installed
 SCRIPTS = Path(__file__).resolve().parents[1] / "skills/blood-anything/scripts"
 sys.path.insert(0, str(SCRIPTS))
 from verification import sites  # noqa: E402
+from body_coverage import forwarded_trap  # noqa: E402
 
 
 class MutationSites(unittest.TestCase):
@@ -30,6 +31,27 @@ pub fn p(x: i32) -> bool requires x >= 0 ensures { r => r == true } {
 test "unchanged" { assert p(0) == true }
 """
         self.assertEqual([m[0] for m in sites(code)], ["<=", "&&", "true", "||", "false"])
+
+
+class ForwardedTraps(unittest.TestCase):
+    def test_exact_forwarding_without_symbolized_caller(self):
+        path = Path("port.blood")
+        source = """namespace baport
+pub fn f(x: u64) -> u64 {
+    g(x)
+}
+pub fn g(x: u64) -> u64 {
+    assert false
+    x
+}
+"""
+        active = {name: {"name": name} for name in ("f", "g", "other")}
+        detail = "blood trap: assertion_failed in baport:baport.g at port.blood:6"
+        self.assertTrue(forwarded_trap({path: source}, active, "f", detail))
+        self.assertFalse(forwarded_trap({path: source}, active, "f", detail.replace(".g", ".other")))
+        self.assertFalse(forwarded_trap({path: source.replace("g(x)", "g(x + 1)")}, active, "f", detail))
+        self.assertFalse(forwarded_trap({path: source.replace("g(x)", "assert x != 0\n    g(x)")}, active, "f", detail))
+        self.assertFalse(forwarded_trap({path: source.replace("g(x)", "f(x)")}, active, "f", detail))
 
 
 @unittest.skipUnless(shutil.which("blood") and shutil.which("rustc"), "native tools required")

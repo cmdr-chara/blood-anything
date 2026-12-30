@@ -1319,6 +1319,11 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(functions["images::flat::FlatSamples::<Buffer>::to_vec"]["todo"])
+            for name in ("from_extension", "from_path", "from_mime_type"):
+                matches = [item for item in report["functions"]
+                           if item["name"] == f"io__format__ImageFormat_{name}"]
+                self.assertEqual(len(matches), 1, name)
+                self.assertIsNone(matches[0]["todo"], matches[0])
             blood = (port / "port.blood").read_text()
             self.assertIn("fn as_ref_T(arg0: Self) -> T from { arg0 }", blood)
             self.assertIn(

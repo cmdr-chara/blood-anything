@@ -250,8 +250,17 @@ class FromInput(unittest.TestCase):
                 ["blood", "test", "--json", "--db", root / "native.db", "--engine", "native"],
                 cwd=port, env=env, capture_output=True, text=True,
             )
-            self.assertEqual(result.returncode, 0, result.stdout[:3000] + result.stderr[:800])
-            report = json.loads(result.stdout)
+            try:
+                report = json.loads(result.stdout)
+            except json.JSONDecodeError:
+                self.fail(result.stdout[:3000] + result.stderr[:800])
+            failures = [
+                {"name": choice.get("name"), "refusal": choice.get("refusal"),
+                 "observation": choice.get("observation")}
+                for choice in report.get("choices", [])
+                if choice.get("refusal") or (choice.get("observation") or {}).get("stop") != "Complete"
+            ]
+            self.assertEqual(result.returncode, 0, json.dumps(failures, ensure_ascii=False)[:12000] + result.stderr[:800])
             self.assertEqual(report["executed"], 2 * (len(TEXTS) + len(RAW) + len(EVENTS)))
             self.assertEqual(report["passed"], report["executed"])
 

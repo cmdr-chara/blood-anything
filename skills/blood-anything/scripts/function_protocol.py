@@ -6,6 +6,7 @@ import json
 import math
 from pathlib import Path
 import re
+import shutil
 import sys
 import tempfile
 
@@ -171,7 +172,9 @@ def adapter(path, name, args, output):
     if runtime == "bash":
         # MSYS Bash accepts drive-letter paths with forward slashes. Do not
         # hand it Python's native backslash-separated path spellings.
-        command = [runtime, (ADAPTERS / script).as_posix(), path.as_posix(),
+        bash = shutil.which(runtime)
+        require(bash is not None, "Bash runtime not found")
+        command = [bash, (ADAPTERS / script).as_posix(), path.as_posix(),
                    name, output.as_posix()]
         for value in decode(args):
             require(

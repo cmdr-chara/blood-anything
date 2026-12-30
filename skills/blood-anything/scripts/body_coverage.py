@@ -58,6 +58,37 @@ def definition(files, item):
     raise ValueError(f"missing generated function {item['name']}")
 
 
+def forwarded_trap(files, active, name, detail):
+    """Recognize a trap in the sole call of an exact generated forwarder.
+
+    Some native hosts provide only addresses in the stack trace. Follow
+    plain argument forwarding only, never arbitrary expressions or other
+    calls. The measurement still independently probes the requested body.
+    """
+    seen = set()
+    while name not in seen:
+        seen.add(name)
+        try:
+            path, offset, _ = definition(files, active[name])
+        except ValueError:
+            return False
+        match = re.match(
+            r"\s*(\w+)\(\s*(?:(?:mut |move )?\w+(?:,\s*(?:mut |move )?\w+)*)?\s*\)\s*\}",
+            files[path][offset:],
+        )
+        if not match:
+            return False
+        symbol = match[1]
+        namespace, _, _ = name.rpartition(".")
+        candidate = f"{namespace}.{symbol}" if namespace else symbol
+        if candidate not in active:
+            return False
+        name = candidate
+        if re.search(rf"blood trap: [^\n]+ in \S+\.{re.escape(symbol)}(?:#\w+)? at [^\n]+", detail):
+            return True
+    return False
+
+
 def native(files, compiler):
     result = execute(files, compiler)
     require("error" not in result, result.get("error"))
@@ -254,7 +285,8 @@ def measure(args):
         for test, detail in failures.items():
             require("blood trap:" in detail, f"unexpected stop in {test}: {detail}")
             symbol = re.escape(panics[test].split(".")[-1])
-            require(re.search(rf"\.{symbol}(?:#\w+)?\b", detail),
+            require(re.search(rf"\.{symbol}(?:#\w+)?\b", detail)
+                    or forwarded_trap(files, active, panics[test], detail),
                     f"trap outside {panics[test]}: {detail}")
         if suite:
             label = f"{suite.namespace}.ba_replay"

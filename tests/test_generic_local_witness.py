@@ -97,7 +97,7 @@ test "grow {index}" {{ let p: Poly<N{index}> = grow<N{index}>({size}u32)
     @unittest.skipUnless(CHECKOUT and shutil.which("rustup"), "requires the pinned TheAlgorithms checkout")
     def test_prime_field_elements(self):
         checkout = Path(CHECKOUT)
-        rows = rust(self.root, ORACLE.replace("FIELD", str(checkout / "src/math/field.rs")))
+        rows = rust(self.root, ORACLE.replace("FIELD", (checkout / "src/math/field.rs").as_posix()))
         todo = translate(checkout / "Cargo.toml", self.port)
         name = "math__field__PrimeFieldElementsIter_P__next"
         self.assertIsNone(todo[name])

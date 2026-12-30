@@ -356,7 +356,6 @@ class JsonMapKeyBool(unittest.TestCase):
             lines.append("}")
             harness = port / "mapkey_test.blood"
             harness.write_text("\n".join(lines) + "\n")
-            shutil.copy2(harness, "/tmp/lastmapkey.blood")
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "port.blood"],

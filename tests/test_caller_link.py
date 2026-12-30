@@ -43,6 +43,7 @@ class Caller(unittest.TestCase):
         source = self.root / name
         source.write_bytes(code)
         source.chmod(0o755)
+        original_mode = source.stat().st_mode & 0o777
         command = ("activate", name, "double", "worker", "--cases", "cases")
         call = ("function", name, "double")
         self.assertEqual(self.cli(*command, "--shadow")["matched"], 3)
@@ -52,7 +53,7 @@ class Caller(unittest.TestCase):
         self.assertIn("already linked", self.cli(*command, success=False))
         self.cli("restore", name)
         self.assertEqual(source.read_bytes(), code)
-        self.assertEqual(source.stat().st_mode & 0o777, 0o755)
+        self.assertEqual(source.stat().st_mode & 0o777, original_mode)
         (self.root / "bad").write_text("[[10]]")
         self.assertIn("different", self.cli(*command[:-1], "bad", success=False))
         self.assertEqual(source.read_bytes(), code)

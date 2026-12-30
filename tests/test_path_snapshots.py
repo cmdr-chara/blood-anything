@@ -101,7 +101,7 @@ pub fn custom_root(p: &Wrapped) -> bool { p.is_absolute() }
 
 ORACLE = r"""
 fn main() {
-    let mut inputs = vec!["".into(), "/".into(), "a//../b/".into(), "λ/猫".into(), "a\0b".into()];
+    let mut inputs: Vec<PathBuf> = vec!["".into(), "/".into(), "a//../b/".into(), "λ/猫".into(), "a\0b".into()];
     #[cfg(unix)] {
         use std::os::unix::ffi::OsStringExt;
         inputs.push(PathBuf::from(std::ffi::OsString::from_vec(vec![255, 47, 128])));

@@ -3857,8 +3857,11 @@ pub fn read_rows(text: &str) -> usize {
         body = (port / "port.blood").read_text().split("pub fn read_rows", 1)[1]
         self.assertNotIn("to_owned()", body)
         self.assertNotIn("baPart8).clone()", body)
-        (port / "split_read_test.blood").write_text("""namespace baport
+        # Escape line endings in the Blood literal; Python text-mode writes
+        # on Windows otherwise turn the input itself into CRLF.
+        (port / "split_read_test.blood").write_text(r"""namespace baport
 test "read split rows" { assert read_rows("a\nbb\n") == 225 }
+test "read CRLF rows" { assert read_rows("a\r\nbb\r\n") == 245 }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

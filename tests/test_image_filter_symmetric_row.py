@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import unittest
@@ -130,6 +131,23 @@ impl BaTrait_num_traits_AsPrimitive<u32> for u8 {
 }
 impl BaTrait_imageops_filter_1d_ToStorage<u8> for u32 {
     fn to__S(move arg0: u32) -> u8 { u32_to_(arg0) }
+}
+"""
+            # The pinned image source calls MulAdd on AArch64 NEON and
+            # x86 FMA, but uses + and * on other hosts. The generic u32 test
+            # supplies the same integer witness as num-traits (with checked
+            # debug arithmetic); the specialized functions remain independent.
+            if re.search(r"pub trait BaTrait_num_traits_MulAdd<[^>]+>\s*\{\s*fn mul_add\(", blood) and (
+                "impl BaTrait_num_traits_MulAdd<u32> for u32" not in blood
+            ):
+                witnesses += r"""
+impl BaTrait_num_traits_MulAdd<u32> for u32 {
+    fn mul_add(move arg0: u32, move arg1: u32, move arg2: u32) -> u32 {
+        assert (try arg0.checked_mul(arg1)).is_err() == false
+        let product = arg0.wrapping_mul(arg1)
+        assert (try product.checked_add(arg2)).is_err() == false
+        product.wrapping_add(arg2)
+    }
 }
 """
             blood_test = oracle.stdout.replace("namespace baport", "namespace baport\n" + witnesses, 1)

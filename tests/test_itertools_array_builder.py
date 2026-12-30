@@ -77,7 +77,7 @@ class ArrayBuilder(unittest.TestCase):
                 self.assertIsNone(items[f"next_array__ArrayBuilder_T__N__{name}"]["todo"], name)
             source = root / "next_array.rs"
             source.write_text((ITERTOOLS / "src/next_array.rs").read_text() + ORACLE)
-            (root / "main.rs").write_text(RUST.replace("@SOURCE@", str(source)) + "fn main() { next_array::ba_oracle() }\n")
+            (root / "main.rs").write_text(RUST.replace("@SOURCE@", source.name) + "fn main() { next_array::ba_oracle() }\n")
             subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2021", "-Awarnings", root / "main.rs", "-o", root / "oracle"], check=True)
             cases = subprocess.check_output([root / "oracle"], text=True)
             keys = "".join(

@@ -87,7 +87,7 @@ RUN = r"""
 fn dir(d: &Dir) {
     print!("{} ", d.trie.len());
     for (k, v) in &d.trie {
-        let b = std::os::unix::ffi::OsStrExt::as_bytes(k.as_os_str());
+        let b = k.as_os_str().as_encoded_bytes();
         print!("{} ", b.len());
         for x in b { print!("{} ", x); }
         dir(v);

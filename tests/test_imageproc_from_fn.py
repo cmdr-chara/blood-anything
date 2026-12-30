@@ -50,8 +50,12 @@ fn build<P: Pixel>(w: u32, h: u32, seed: u32) -> Img<P> where P::Subpixel: Lit {
 }
 fn emit<P: Pixel>(id: &mut u32, what: &str, name: &str, setup: String, call: String, out: Img<P>) where P::Subpixel: Lit {
     *id += 1;
-    println!("test \"{what} {name} {id}\" {{\n    {setup}\n    let actual = {call}\n    same_{name}(actual, {}u32, {}u32, [{}])\n}}",
-        out.width(), out.height(), list(out.as_raw()));
+    let values = list(out.as_raw());
+    let diagnose = if name.ends_with("_f32") {
+        format!("let wanted: Vec<f32> = [{values}]\n    assert actual.data.len() == wanted.len()\n    for i in 0..wanted.len() {{ assert actual.data[i].to_bits() == wanted[i].to_bits() }}\n    ")
+    } else { String::new() };
+    println!("test \"{what} {name} {id}\" {{\n    {setup}\n    let actual = {call}\n    {diagnose}same_{name}(actual, {}u32, {}u32, [{values}])\n}}",
+        out.width(), out.height());
 }
 
 fn crops<P: Pixel>(id: &mut u32, name: &str) where P::Subpixel: Lit {
