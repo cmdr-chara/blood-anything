@@ -4124,11 +4124,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if bytes {
                     // The view borrows the copy, not a place a closure edits.
                     let copy = self.unique_local(format!("baOwned{n}"));
-                    setup.push(format!("let {copy}: str = ({}).clone()", self.expr(recv)?));
+                    // A split item is a view: clone() preserves the view,
+                    // while to_owned() copies its text into the snapshot.
+                    setup.push(format!("let {copy}: str = ({}).clone()", self.owned_text_expr(recv)?));
                     setup.push(format!("let {text}: [u8] = {copy}"));
                     return Ok((text, true));
                 }
-                setup.push(format!("let {text}: str = {}", self.expr(recv)?));
+                setup.push(format!("let {text}: str = {}", self.owned_text_expr(recv)?));
                 steps.push(format!("let {scalar}: u32 = {item}"));
                 if op.as_str() == "char_indices" {
                     self.program
@@ -12218,6 +12220,35 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
+        // IntoIterator for &mut ChunksExact advances the original cursor,
+        // never a copied slice. Advance before the body so break and continue
+        // leave its front offset at the same place as Rust.
+        if for_label.is_none()
+            && self.check.expr_ty(source) == self.check.expr_ty(head)
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, cursor) = source.kind
+            && self.expr_local(cursor).is_some()
+            && let ty::Adt(def, args) = self.check.expr_ty(cursor).kind()
+            && crate::types::is_chunks_exact(self.tcx, def.did())
+            && args.types().next().is_some_and(|element| self.plain_copy_data(element))
+            && matches!(field.pat.kind, PatKind::Wild | PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            && let E::Call(fun, [_]) = scrutinee.kind
+            && let E::Path(ref path) = fun.kind
+            && let Some(next) = self.check.qpath_res(path, fun.hir_id).opt_def_id()
+            && self.tcx.is_lang_item(next, crate::LangItem::IteratorNext)
+        {
+            let state = self.expr(cursor)?;
+            let suffix = head.hir_id.local_id.as_u32();
+            let start = self.unique_local(format!("baChunkStart{suffix}"));
+            let row = self.unique_local(format!("baChunkRow{suffix}"));
+            let mut steps = vec![
+                format!("let {start} = {state}.front"),
+                format!("{state}.front += {state}.chunk_size"),
+                format!("let {row} = {state}.v[{start}..{state}.front]"),
+            ];
+            self.bind_pattern(field.pat, &row, &mut steps)?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            return Ok(format!("while {state}.front < {state}.back {}", block(&steps)));
+        }
         if for_label.is_none()
             && matches!(self.program.functions[&self.key].map_visit, Some(MapVisit::Keys(id) | MapVisit::Entries(id)) if id == source.hir_id)
         {
