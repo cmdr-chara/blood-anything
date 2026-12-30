@@ -354,7 +354,8 @@ def regenerate(target, *, update_signatures=False):
                 str(path.relative_to(fresh)): path.read_text(encoding="utf-8")
                 for path in fresh.rglob("*") if path.is_file() and path.name != "port.blood"
             }
-        stale = ["bridge.h", "libba_bridge.a", "libba_bridge.so", "libba_bridge_shared.dylib"]
+        stale = ["bridge.h", "libba_bridge.a", "libba_bridge.so", "libba_bridge_shared.dylib",
+                 "ba_bridge.lib", "ba_bridge_shared.dll"]
     else:
         info = checked_interface(target)
         files = host_files(info["functions"], info.get("batch"), True)
@@ -392,21 +393,31 @@ def regenerate(target, *, update_signatures=False):
     return {"regenerated": list(files)}
 
 
+def native_library_names(platform):
+    # Keep the shared import library distinct from the static Rust library on
+    # Windows; macOS similarly prefers a same-name dynamic library when linking.
+    names = {
+        "linux": ("libba_bridge.a", "libba_bridge.so"),
+        "darwin": ("libba_bridge.a", "libba_bridge_shared.dylib"),
+        "win32": ("ba_bridge.lib", "ba_bridge_shared.dll"),
+    }
+    if platform not in names:
+        raise ValueError("native build helper supports Linux, macOS and Windows")
+    return names[platform]
+
+
 def build(target):
     info = checked_interface(target)
     namespace = info["namespace"]
     for filename, code in host_files(info["functions"], info.get("batch"), info.get("managed")).items():
         if (target / filename).read_text() != code:
             raise ValueError(f"{filename} changed; regenerate instead of linking stale bindings")
-    if sys.platform not in ("linux", "darwin"):
-        raise ValueError("native build helper supports Linux and macOS")
-    # Darwin's -l search can prefer a same-name dylib even for a static Rust link.
-    shared = "libba_bridge.so" if sys.platform == "linux" else "libba_bridge_shared.dylib"
+    static, shared = native_library_names(sys.platform)
     if sys.platform == "darwin" and (target / "libba_bridge.dylib").exists():
         raise ValueError("use a fresh directory without the old same-name dylib")
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp).resolve()
-        for kind, filename in (("staticlib", "libba_bridge.a"), ("cdylib", shared)):
+        for kind, filename in (("staticlib", static), ("cdylib", shared)):
             subprocess.run(
                 [
                     "blood",
@@ -427,11 +438,11 @@ def build(target):
                 check=True,
             )
             check_header((stage / "bridge.h").read_text(), info["functions"], info.get("batch"))
-        for filename in ("bridge.h", "libba_bridge.a", shared):
+        for filename in ("bridge.h", static, shared):
             (stage / filename).replace(target / filename)
     return {
         "header": "bridge.h",
-        "libraries": ["libba_bridge.a", shared],
+        "libraries": [static, shared],
     }
 
 

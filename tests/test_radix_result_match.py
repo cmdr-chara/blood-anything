@@ -142,7 +142,7 @@ class RadixResultMatch(unittest.TestCase):
             test.write_text("\n".join(lines) + "\n")
             env = {
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_CC": os.environ.get("BLOOD_CC", "clang"),
                 "BLOOD_NO_VERDICT_CACHE": "1",
             }
             result = subprocess.run(

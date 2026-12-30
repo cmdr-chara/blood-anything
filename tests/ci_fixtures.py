@@ -4,6 +4,8 @@ import argparse
 import json
 from pathlib import Path
 import subprocess
+import re
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 # Alias names are retained for existing regression tests. All revisions come
@@ -20,6 +22,37 @@ ALIASES = {
     "serde-rs/json": ("BLOOD_ANYTHING_SERDE_JSON",),
 }
 MANIFEST_ALIASES = {"BLOOD_ANYTHING_RYU", "BLOOD_ANYTHING_LOG"}
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (ROOT / "skills/blood-anything/rustc/rust-toolchain.toml").read_text()
+)[1]
+# Standalone oracle crates explicitly request these versions before their
+# first online translation. They cannot rely on another shard's Cargo cache.
+ORACLE_DEPENDENCIES = {
+    "anyhow": "=1.0.91",
+    "rand": "=0.10.5",
+    "memchr": "=2.8.4",
+    "num-bigint": "=0.4.8",
+    "num-traits": "=0.2.19",
+}
+
+
+def fetch(manifest, host):
+    subprocess.run(
+        ["rustup", "run", TOOLCHAIN, "cargo", "fetch", "--manifest-path", str(manifest),
+         "--target", host], check=True,
+    )
+
+
+def fetch_oracles(host):
+    with tempfile.TemporaryDirectory() as tmp:
+        crate = Path(tmp)
+        (crate / "src").mkdir()
+        (crate / "src/lib.rs").write_text("")
+        manifest = crate / "Cargo.toml"
+        dependencies = "".join(f'{name} = "{version}"\n' for name, version in ORACLE_DEPENDENCIES.items())
+        manifest.write_text('[package]\nname="ba-ci-oracles"\nversion="0.0.0"\nedition="2024"\n'
+                            '[dependencies]\n' + dependencies, encoding="utf-8")
+        fetch(manifest, host)
 
 
 def git(path, *args):
@@ -29,6 +62,8 @@ def git(path, *args):
 def prepare(root):
     revisions = json.loads((ROOT / "benchmarks/sources.json").read_text())
     root.mkdir(parents=True, exist_ok=True)
+    version = subprocess.check_output(["rustup", "run", TOOLCHAIN, "rustc", "-vV"], text=True)
+    host = next(line.split(": ", 1)[1] for line in version.splitlines() if line.startswith("host: "))
     env = {}
     for repo, names in ALIASES.items():
         revision = revisions[repo]
@@ -43,9 +78,13 @@ def prepare(root):
         if git(dest, "rev-parse", "HEAD") != revision:
             raise RuntimeError(f"{repo}: expected {revision}")
         print(f"{repo}: {revision}", flush=True)
+        # Populate the registry for offline Rust oracles and create any
+        # untracked fixture Cargo.lock files needed by their copied projects.
+        fetch(dest / "Cargo.toml", host)
         for name in names:
             path = dest / "Cargo.toml" if name in MANIFEST_ALIASES else dest
             env[name] = path.resolve().as_posix()
+    fetch_oracles(host)
     return env
 
 

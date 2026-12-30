@@ -22,6 +22,13 @@ class Bridges(unittest.TestCase):
         self.root = Path(temp.name)
         self.dest = self.root / "generated"
 
+    def test_native_library_names(self):
+        self.assertEqual(bridge.native_library_names("linux"), ("libba_bridge.a", "libba_bridge.so"))
+        self.assertEqual(bridge.native_library_names("darwin"), ("libba_bridge.a", "libba_bridge_shared.dylib"))
+        self.assertEqual(bridge.native_library_names("win32"), ("ba_bridge.lib", "ba_bridge_shared.dll"))
+        with self.assertRaises(ValueError):
+            bridge.native_library_names("unknown")
+
     def test_scaffold(self):
         result = bridge.generate(MATH / "math.rs", self.dest)
         self.assertTrue(result["needs_port"])
@@ -111,7 +118,7 @@ extern uint32_t ba_value(int32_t x0);"""
         with self.assertRaisesRegex(ValueError, "drift"):
             bridge.regenerate(self.dest)
 
-    @unittest.skipUnless(shutil.which("blood") and sys.platform in ("linux", "darwin"),
+    @unittest.skipUnless(shutil.which("blood") and sys.platform in ("linux", "darwin", "win32"),
                          "requires a native linker and Blood")
     def test_changed_signature_rebuilds_callers(self):
         bridge.generate(MATH / "math.blood", self.dest)
@@ -123,7 +130,7 @@ extern uint32_t ba_value(int32_t x0);"""
         subprocess.run([sys.executable, BA, "bridge", self.dest, "--regenerate",
                         "--update-signatures"], check=True)
         self.assertFalse((self.dest / "bridge.h").exists())
-        self.assertFalse((self.dest / "libba_bridge.a").exists())
+        self.assertFalse((self.dest / bridge.native_library_names(sys.platform)[0]).exists())
         self.assertEqual(source.read_text(), updated)
         library = bridge.build(self.dest)["libraries"][1]
         subprocess.run([sys.executable, "-c",

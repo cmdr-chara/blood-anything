@@ -46,7 +46,8 @@ source, name, output = ARGV
 args = wire_decode(JSON.parse(STDIN.read).fetch('args'))
 load source
 fn = method(name)
-raise 'expected a local method' unless fn.source_location&.first == source
+location = fn.source_location&.first
+raise 'expected a local method' unless location && File.identical?(location, source)
 begin
   value = fn.call(*args)
 rescue StandardError => e

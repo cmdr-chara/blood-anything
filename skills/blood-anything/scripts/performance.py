@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import statistics
 import subprocess
+import sys
 import tempfile
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
@@ -66,7 +67,7 @@ def measure(pkg, source, functions, prefix, vectors, workspace=False, edition="2
     code.append("}")
     (pkg / "timing.rs").write_text("\n".join(code) + "\n")
     with tempfile.TemporaryDirectory() as tmp:
-        binary = str(Path(tmp) / "timing")
+        binary = str(Path(tmp) / ("timing.exe" if sys.platform == "win32" else "timing"))
         subprocess.run(
             [
                 *compiler,

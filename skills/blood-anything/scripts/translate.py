@@ -6,6 +6,7 @@ from pathlib import Path
 import random
 import re
 import subprocess
+import sys
 import tempfile
 import bridge
 from ba import require
@@ -204,7 +205,7 @@ bindings::{name}_batch(&[],&mut []).unwrap();""")
     code.append("}")
     (pkg / "verify.rs").write_text("\n".join(code) + "\n")
     with tempfile.TemporaryDirectory() as tmp:
-        binary = str(Path(tmp) / "verify")
+        binary = str(Path(tmp) / ("verify.exe" if sys.platform == "win32" else "verify"))
         subprocess.run(
             [
                 *compiler,

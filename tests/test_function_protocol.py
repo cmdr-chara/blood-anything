@@ -2,6 +2,7 @@
 
 import base64
 import json
+import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -108,7 +109,9 @@ class Protocol(unittest.TestCase):
         )
         self.assertEqual(
             self.call("module.py"),
-            {"error": {"type": "ValueError", "message": "bad"}, "stdout": "YQo=", "stderr": "Ygo="},
+            {"error": {"type": "ValueError", "message": "bad"},
+             "stdout": base64.b64encode(("a" + os.linesep).encode()).decode(),
+             "stderr": base64.b64encode(("b" + os.linesep).encode()).decode()},
         )
 
     def test_wrapper(self):

@@ -21,6 +21,9 @@ jobs:
       CARGO_INCREMENTAL: '0'
       BLOOD_NO_VERDICT_CACHE: '1'
     steps:
+      - name: Preserve source line endings on Windows
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:

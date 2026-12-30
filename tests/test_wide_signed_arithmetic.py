@@ -132,7 +132,7 @@ fn main() {
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
+                env={**os.environ, "BLOOD_CC": os.environ.get("BLOOD_CC", "clang")},
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertTrue(json.loads(check.stdout)["ok"])
@@ -171,7 +171,7 @@ fn main() {
             test.write_text("\n".join(lines) + "\n")
             env = {
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_CC": os.environ.get("BLOOD_CC", "clang"),
                 "BLOOD_NO_VERDICT_CACHE": "1",
             }
             result = subprocess.run(
@@ -236,7 +236,7 @@ pub fn bad64(x: u64) -> u64 { x.to_owned() }
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+                env={**os.environ, "BLOOD_CC": os.environ.get("BLOOD_CC", "clang"), "BLOOD_NO_VERDICT_CACHE": "1"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1 passed=1", result.stdout)

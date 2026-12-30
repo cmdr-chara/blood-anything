@@ -22,7 +22,7 @@ class Conversion(unittest.TestCase):
         self.root = Path(temp.name)
 
     def source(self, name, contents):
-        (self.root / name).write_text(dedent(contents), encoding="utf-8")
+        (self.root / name).write_text(dedent(contents), encoding="utf-8", newline="\n")
 
     def native(self, assertion):
         for condition, failures in [(assertion, 0), (f"!({assertion})", 1)]:
@@ -249,6 +249,16 @@ class Conversion(unittest.TestCase):
         before = (self.root / "out/main.blood").read_bytes()
         self.cli("app", "convert", "repeat.py", "out", success=False)
         self.assertEqual(before, (self.root / "out/main.blood").read_bytes())
+
+    @unittest.skipUnless(importlib.util.find_spec("tree_sitter_python"), "Python grammar")
+    def test_python_text_newlines(self):
+        self.source("lines.py", 'import sys\nprint("é\\nB")\nsys.stderr.write("x\\r\\ny\\n")\n')
+        self.source("inputs.json", '{"cases": [{}]}')
+        self.assertEqual(self.cli("app", "convert", "lines.py", "out", "--cases", "inputs.json")["matched"], 1)
+        executable = self.root / "out" / ("run.exe" if os.name == "nt" else "run")
+        expected = subprocess.run([sys.executable, self.root / "lines.py"], capture_output=True, check=True)
+        actual = subprocess.run([executable], capture_output=True, check=True)
+        self.assertEqual((actual.stdout, actual.stderr), (expected.stdout, expected.stderr))
 
     @unittest.skipUnless(importlib.util.find_spec("tree_sitter_python"), "Python grammar")
     def test_difference_discards_staging(self):

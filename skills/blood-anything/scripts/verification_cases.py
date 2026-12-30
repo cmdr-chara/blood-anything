@@ -5,6 +5,7 @@ from itertools import product
 import random
 import re
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -99,7 +100,7 @@ def compile_oracle(stage, header, prefix, rows, functions, metadata, source):
         fmt = " ".join(["{}"] * len(expressions))
         code.append(f'println!("{fmt}", {", ".join(expressions)});')
     (stage / "oracle.rs").write_text("\n".join(code + ["}"]), encoding="utf-8")
-    binary = stage / "oracle"
+    binary = stage / ("oracle.exe" if sys.platform == "win32" else "oracle")
     run(
         [*compiler, "--edition", edition, "-C", "overflow-checks=yes", "oracle.rs", "-o", binary],
         stage,

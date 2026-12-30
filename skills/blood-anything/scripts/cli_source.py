@@ -2,6 +2,7 @@
 
 import ast
 from dataclasses import dataclass
+import os
 import re
 from textwrap import indent
 
@@ -79,6 +80,7 @@ class Program:
         self.active = set()
         self.definitions = []
         self.needs_width = False
+        self.needs_python_crlf = False
         self.signatures = {}
 
     def load(self, path):
@@ -209,6 +211,15 @@ class Program:
                     ]
                 )
             )
+        if self.needs_python_crlf:
+            self.definitions.append("""priv fn python_crlf(value: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(value.len())
+    for i in 0u64..value.len() {
+        if value[i] == 10u8 { out.push_byte(13u8) }
+        out.push_byte(value[i])
+    }
+    out
+}""")
         signature = "pub fn main() -> u8"
         if main.services:
             signature += " needs { " + ", ".join(sorted(main.services)) + " }"
@@ -379,6 +390,11 @@ class Emitter:
             if name in ("print_err", "console.error") or "stderr" in name
             else "write_out"
         )
+        # Python's text streams translate every LF on Windows, even LF in
+        # a write() argument. Blood's Stdio writes bytes without translation.
+        if self.program.python and os.linesep == "\r\n":
+            self.program.needs_python_crlf = True
+            code = f"python_crlf({code})"
         self.services.add("std.sys.Stdio")
         self.errors.add("std.sys.IoError")
         return f"std.sys.Stdio.{method}({code})?"
