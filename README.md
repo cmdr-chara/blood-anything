@@ -4,7 +4,7 @@
 
 Start with one function or a Cargo library. Edit the generated code and compare both versions on the same inputs.
 
-[Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent)
+[Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent) · [Sponsor](https://github.com/sponsors/cmdr-chara)
 
 <a href="docs/assets/rust-to-blood.mp4?raw=true">
   <picture>
