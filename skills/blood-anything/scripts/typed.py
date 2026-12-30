@@ -135,16 +135,20 @@ def analyze(source, stage, edition, workspace=False):
     if source.name == "Cargo.toml":
         # A unique extra argument invalidates Cargo's cached target even on repeated runs.
         marker = "--cfg=ba_translate_" + secrets.token_hex(8)
-        # Small dependency bodies are read from MIR. The variable would replace
-        # the flags in the crate's Cargo configuration, so only extend it.
+        # Dependency bodies are inspected as MIR, not machine code. Preserve
+        # calls to formatting and other recognized operations: inlined MIR
+        # can expose their private raw-pointer representations and make an
+        # otherwise proven operation untranslatable. This changes analysis
+        # only; Rust oracle execution keeps the caller's original flags.
+        analysis_flags = ["-Zalways-encode-mir", "-Zinline-mir=no"]
         config = []
         if "CARGO_ENCODED_RUSTFLAGS" in env:
             encoded = env["CARGO_ENCODED_RUSTFLAGS"]
-            env["CARGO_ENCODED_RUSTFLAGS"] = (encoded + "\x1f" if encoded else "") + "-Zalways-encode-mir"
+            env["CARGO_ENCODED_RUSTFLAGS"] = "\x1f".join(filter(None, [encoded, *analysis_flags]))
         elif "RUSTFLAGS" in env:
-            env["RUSTFLAGS"] += " -Zalways-encode-mir"
+            env["RUSTFLAGS"] = " ".join(filter(None, [env["RUSTFLAGS"], *analysis_flags]))
         else:
-            config = ["--config", 'build.rustflags=["-Zalways-encode-mir"]']
+            config = ["--config", "build.rustflags=" + json.dumps(analysis_flags)]
         cargo = [*rustup, "cargo", *config]
         action = ["check", "--workspace"] if workspace else ["rustc", "--lib", "--profile", "check"]
         command = [*cargo, *action, "--manifest-path", source]
