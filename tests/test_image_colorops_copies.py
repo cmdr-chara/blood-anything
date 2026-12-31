@@ -121,6 +121,7 @@ impl BaTrait_images_generic_image_GenericImageView<{item}> for {buffer} {{
 impl BaNested_images_generic_image_GenericImageView_Pixel_traits_Pixel_Subpixel<{item}, {scalar}> for {buffer} {{
     fn buffer_like(img: Self) -> Self {{ {methods.format("buffer_with_dimensions")}(img, img.width, img.height) }}
     fn buffer_with_dimensions(img: Self, move w: u32, move h: u32) -> Self {{ {methods.format("buffer_with_dimensions")}(img, w, h) }}
+    fn pixel_channels(p: {item}) -> [{scalar}] {{ p.field0[..] }}
     fn pixel_map__{nested}(p: {item}, f: {function}) -> {item} {{ assert false }}
     fn pixel_map_with_alpha__{nested}__{nested}(p: {item}, f: {function}, g: {function}) -> {item} {{ assert false }}
 }}""")
