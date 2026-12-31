@@ -1809,6 +1809,15 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Use only for declarations that explicitly require all type parameters
+    // to be Copy, even if the source method has weaker bounds.
+    pub fn is_copy_with_copy_params(&self, value: Ty<'tcx>) -> bool {
+        let saved = self.typing_env.take();
+        let copy = self.is_copy(value);
+        self.typing_env.replace(saved);
+        copy
+    }
+
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
@@ -1908,10 +1917,7 @@ impl<'tcx> Types<'tcx> {
                 if declared == ty {
                     continue;
                 }
-                let saved = self.typing_env.replace(None);
-                let copy = self.is_copy(declared);
-                self.typing_env.replace(saved);
-                if !copy {
+                if !self.is_copy_with_copy_params(declared) {
                     return false;
                 }
             }

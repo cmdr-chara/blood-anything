@@ -5449,6 +5449,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !function.callback_record.is_empty() {
             return Err("record callback requires MIR dispatch".into());
         }
+        if function.pair_loan.is_some() {
+            return Err("enum loan requires a scoped callback".into());
+        }
         if function.format_iter.is_some() {
             return Err("iterator formatter requires its mutable state and witnesses".into());
         }

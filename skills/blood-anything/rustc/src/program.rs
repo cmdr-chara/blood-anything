@@ -24,6 +24,7 @@ pub(crate) use field_slice::inert_debug as inert_debug_format;
 mod entry_fold;
 mod group_fold;
 mod format_iter;
+mod pair_loan;
 mod tuple_closure;
 mod enum_dispatch;
 pub(crate) use group_fold::some_binding;
@@ -230,6 +231,7 @@ pub struct Function<'tcx> {
     pub(super) cursor: Option<cursor::Cursor>,
     pub consuming_projection: Option<String>,
     pub format_iter: Option<format_iter::Plan>,
+    pub pair_loan: Option<pair_loan::PairLoan>,
     pub cursor_constructor: Option<String>,
     pub cursor_witness: Option<String>,
     pub cursor_loop: Option<cursor_loop::Plan>,
@@ -5558,6 +5560,10 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         types.nested_projections.borrow_mut().clear();
+        if let Some(plan) = pair_loan::prove(types, key, body, sig, self) {
+            self.pair_loan = Some(plan);
+            return Ok(());
+        }
         if let Some(plan) = format_iter::prove(types, key, body, sig, self) {
             self.format_iter = Some(plan);
             return Ok(());
@@ -9642,6 +9648,8 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(plan) = &self.functions[&key].pair_loan {
+            plan.render(self, &mut lower)
         } else if let Some(plan) = &self.functions[&key].format_iter {
             plan.render(self, &mut lower)
         } else if let Some(code) = lower.prefix_drop(body) {
