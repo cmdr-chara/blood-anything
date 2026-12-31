@@ -55,6 +55,9 @@ impl BaTrait_image_Pixel<{channel}> for {pixel} {{
     fn subpixel_into_f64(move x: {channel}) -> f64 {{ x.to_f64() }}
     fn subpixel_max_value() -> {channel} {{ {high} }}
     fn subpixel_zero() -> {channel} {{ 0 }}
+    fn to_rgba(p: Self) -> Ext_image__Rgba<{channel}> {{
+        Ext_image__Rgba<{channel}> {{ field0: [p.field0[0], p.field0[0], p.field0[0], {high}] }}
+    }}
     fn to_luma(p: Self) -> {pixel} {{ p }}
 }}
 """

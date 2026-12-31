@@ -1676,6 +1676,51 @@ fn direct_local(arg: &Operand<'_>) -> Option<mir::Local> {
 }
 
 impl<'b, 'tcx> Lower<'b, 'tcx> {
+    // A concrete snapshot is the whole transparent array only if the
+    // selected impl borrows its sole field and unsizes that same borrow.
+    // Even a shorter slice has the same Rust signature, so inspect the MIR.
+    pub(in crate::lower) fn component_array_snapshot(
+        &mut self,
+        method: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+    ) -> Code {
+        let actual = site.type_at(0);
+        let layout = super::super::transparent::transparent_array(self.tcx, actual)
+            .ok_or("component layout")?;
+        let (id, args) = self.resolved(method, site);
+        if id == method || id.is_local() || track_caller(self.tcx, id) {
+            return Err("unsupported component snapshot".into());
+        }
+        let machine = MirInline::chunk_body(self, id, args, 0)?;
+        let steps = machine.steps()?;
+        let [Step::Assign(array, Rvalue::Ref(_, mir::BorrowKind::Shared, place)),
+            Step::Assign(result, Rvalue::Cast(
+                mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _),
+                operand, _,
+            ))] = steps.as_slice()
+        else {
+            return Err("nontrivial component snapshot".into());
+        };
+        if machine.body.arg_count != 1
+            || place.local != mir::Local::from_usize(1)
+            || !matches!(place.projection.as_slice(),
+                [PlaceElem::Deref, PlaceElem::Field(index, _)] if index.as_usize() == 0)
+            || direct_local(operand) != Some(*array)
+            || *result != mir::RETURN_PLACE
+            || !matches!(machine.local_ty(*result).kind(), ty::Ref(_, t, hir::Mutability::Not)
+                if matches!(t.kind(), ty::Slice(e) if *e == layout.element))
+        {
+            return Err("unproven component array borrow".into());
+        }
+        let field = ident(layout.field);
+        let items = (0..layout.width)
+            .map(|i| format!("baValue.{field}[{i}]"))
+            .collect::<Vec<_>>().join(", ");
+        let wrapper = self.ty(actual)?;
+        let element = self.ty(layout.element)?;
+        Ok(format!("{{ (baValue: {wrapper}) -> Vec<{element}> => [{items}] }}"))
+    }
+
     // Multiple independently lowered cursors share both setup and loop
     // scope. Reserve each name before lowering the next expression.
     fn chunk_local(&self, base: &str) -> String {

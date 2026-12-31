@@ -6136,6 +6136,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 else {
                     continue;
                 };
+                // This variant takes the operations as explicit arguments.
+                // component_arguments proves each selected impl at this site.
+                if component_site.is_some() && !actual.has_non_region_param()
+                    && function.component_ops.iter().any(|op| {
+                        op.index == index && self.tcx.trait_of_assoc(op.method) == Some(owner)
+                    })
+                {
+                    continue;
+                }
                 if let Some(element) = self.slice_into_vec(key.id, owner, index, instantiation) {
                     let name = crate::types::trait_name(self.tcx, owner);
                     self.program.types.witness_declarations.borrow_mut().insert(

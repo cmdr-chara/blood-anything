@@ -19,7 +19,7 @@ pub(crate) struct ComponentOp {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    pub(super) fn component_type(&self, tr: DefId, actual: Ty<'tcx>) -> Option<ty::ParamTy> {
+    pub(super) fn component_type(&self, tr: DefId, actual: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let tcx = self.tcx;
         let ty::Adt(def, args) = *actual.kind() else {
             return None;
@@ -33,9 +33,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let elem = args[0].as_type()?;
-        let ty::Param(param) = *elem.kind() else {
+        if !matches!(elem.kind(), ty::Param(_)) && !elem.is_integral() {
             return None;
-        };
+        }
         let layout = transparent::transparent_array(tcx, actual)?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         if layout.element != elem
@@ -60,7 +60,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let normalized = tcx
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projection))
             .ok()?;
-        (normalized == elem).then_some(param)
+        (normalized == elem).then_some(elem)
     }
 
     pub(super) fn component_arg(
@@ -135,16 +135,72 @@ impl<'tcx> Lower<'_, 'tcx> {
         for op in ops {
             let tr = tcx.trait_of_assoc(op.method).ok_or("component operation")?;
             let actual = args.type_at(op.index as usize);
-            let param = self
+            let site = tcx.mk_args(&[actual.into()]);
+            let method = ident(tcx.item_name(op.method));
+            if let ty::Param(param) = actual.kind() {
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                if !self.program.functions[&self.key]
+                    .traits
+                    .contains(&(tr, param.index))
+                    || !self.trait_bound_proven(tr, actual)
+                    || !tcx.type_is_copy_modulo_regions(env, actual)
+                {
+                    return Err("unproven direct component trait".into());
+                }
+                let value = match op.kind {
+                    ComponentKind::Constant => self.constant_operation(op.method, site)?,
+                    ComponentKind::Read => {
+                        let sig = tcx.instantiate_bound_regions_with_erased(
+                            tcx.fn_sig(op.method)
+                                .instantiate(tcx, site)
+                                .skip_normalization(),
+                        );
+                        let input = tcx
+                            .try_normalize_erasing_regions(
+                                env,
+                                ty::Unnormalized::new_wip(sig.inputs()[0]),
+                            )
+                            .map_err(|_| "unproven component input")?;
+                        let wrapper = self.ty(actual)?;
+                        let tr = trait_name(tcx, tr);
+                        format!(
+                            "{{ (baInput: {}) -> {wrapper} => {tr}.{method}<{wrapper}>(baInput) }}",
+                            self.ty(input)?
+                        )
+                    }
+                    ComponentKind::Snapshot => return Err("unsupported component snapshot".into()),
+                };
+                values.push(value);
+                continue;
+            }
+            let elem = self
                 .component_type(tr, actual)
                 .ok_or("unproven component trait")?;
-            let element = type_param_name(param.name, param.index);
             let wrapper = self.ty(actual)?;
+            let ty::Param(param) = *elem.kind() else {
+                let value = match op.kind {
+                    ComponentKind::Constant => {
+                        let constant = rustc_middle::mir::UnevaluatedConst::new(op.method, site);
+                        let value = tcx
+                            .const_eval_resolve(
+                                ty::TypingEnv::fully_monomorphized(),
+                                constant,
+                                tcx.def_span(op.method),
+                            )
+                            .map_err(|_| "unevaluated component constant")?;
+                        self.render_constant(tcx.type_of(op.method).skip_binder(), value)?
+                    }
+                    ComponentKind::Snapshot => self.component_array_snapshot(op.method, site)?,
+                    ComponentKind::Read => return Err("unsupported component read".into()),
+                };
+                values.push(value);
+                continue;
+            };
+            let element = type_param_name(param.name, param.index);
             let (base, _) = wrapper.split_once('<').ok_or("component wrapper")?;
             if wrapper != format!("{base}<{element}>") {
                 return Err("erased component".into());
             }
-            let method = ident(tcx.item_name(op.method));
             let name = format!("BaComponent_{}_{}_{}", trait_name(tcx, tr), base, method);
             let (declaration, value) = match op.kind {
                 ComponentKind::Constant => (

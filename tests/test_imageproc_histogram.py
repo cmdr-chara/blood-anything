@@ -43,6 +43,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Luma<u8> {
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
     fn subpixel_max_value() -> u8 { 255u8 }
+    fn to_rgba(p: Self) -> Ext_image__Rgba<u8> { Ext_image__Rgba<u8> { field0: [p.field0[0], p.field0[0], p.field0[0], 255u8] } }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> { p }
 }
 '''

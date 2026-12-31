@@ -414,6 +414,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
     fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
     fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
     fn subpixel_max_value() -> u8 { 255u8 }
+    fn to_rgba(p: Self) -> Ext_image__Rgba<u8> { Ext_image__Rgba<u8> { field0: [p.field0[0], p.field0[1], p.field0[2], 255u8] } }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> {
         let r: u32 = p.field0[0].to_u32()
         let g: u32 = p.field0[1].to_u32()
@@ -453,6 +454,7 @@ impl BaTrait_image_Pixel<f32> for Ext_image__Rgb<f32> {
     fn subpixel_into_f32(move x: f32) -> f32 { x }
     fn subpixel_into_f64(move x: f32) -> f64 { x.to_f64() }
     fn subpixel_max_value() -> f32 { f32.from_bits(2139095039u32) }
+    fn to_rgba(p: Self) -> Ext_image__Rgba<f32> { Ext_image__Rgba<f32> { field0: [p.field0[0], p.field0[1], p.field0[2], 1.0f32] } }
     fn to_luma(p: Self) -> Ext_image__Luma<f32> {
         let r: f64 = p.field0[0].to_f64()
         let g: f64 = p.field0[1].to_f64()

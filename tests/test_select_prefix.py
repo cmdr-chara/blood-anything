@@ -164,6 +164,75 @@ test "fixed field and local Pixel" {
 """, 1)
 
     @unittest.skipUnless(installed(), "requires the pinned imageproc checkout")
+    def test_only_direct_component_array_snapshots(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "parts/src").mkdir(parents=True)
+            (root / "parts/Cargo.toml").write_text("""
+[package]
+name = "parts"
+version = "0.1.0"
+edition = "2021"
+""")
+            (root / "parts/src/lib.rs").write_text("""
+pub trait View: Copy {
+    type Element: Copy;
+    fn parts(&self) -> &[Self::Element];
+}
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Full<T>(pub [T; 2]);
+impl<T: Copy> View for Full<T> {
+    type Element = T;
+    fn parts(&self) -> &[T] { &self.0 }
+}
+#[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Tail<T>(pub [T; 2]);
+impl<T: Copy> View for Tail<T> {
+    type Element = T;
+    fn parts(&self) -> &[T] { &self.0[1..] }
+}
+""")
+            manifest = root / "Cargo.toml"
+            manifest.write_text(f"""
+[package]
+name = "component-reader"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+parts = {{ path = "parts" }}
+imageproc = {{ path = {json.dumps(str(IMAGEPROC.resolve()))}, default-features = false }}
+""")
+            (root / "src/lib.rs").write_text("""
+use imageproc::image::{ImageBuffer, Pixel};
+use parts::{Full, Tail, View};
+pub fn expand<P: Pixel, Q: View, F: Fn(P) -> Q>(
+    data: &ImageBuffer<P, Vec<P::Subpixel>>, f: F,
+) -> Vec<Q::Element> {
+    let mut out = Vec::new();
+    for pixel in data.pixels() {
+        out.extend_from_slice(f(*pixel).parts());
+    }
+    out
+}
+pub fn both<P: Pixel<Subpixel = u8>>(data: &ImageBuffer<P, Vec<u8>>) -> Vec<u8> {
+    expand(data, |_| Full([8, 9]))
+}
+pub fn tail<P: Pixel<Subpixel = u8>>(data: &ImageBuffer<P, Vec<u8>>) -> Vec<u8> {
+    expand(data, |_| Tail([8, 9]))
+}
+""")
+            port = root / "port"
+            items = translated(manifest, port)
+            self.assertIsNone(items["expand"]["todo"])
+            self.assertIsNone(items["both"]["todo"])
+            self.assertTrue(items["tail"]["todo"])
+            subprocess.run(["blood", "check", "--json", "--all-errors"], cwd=port, check=True,
+                           stdout=subprocess.DEVNULL)
+
+    @unittest.skipUnless(installed(), "requires the pinned imageproc checkout")
     def test_pinned_vertical_seams_match_rust(self):
         pinned = json.loads((ROOT / "benchmarks/sources.json").read_text())
         actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=IMAGEPROC, text=True)
@@ -183,7 +252,7 @@ imageproc = {{ path = {json.dumps(str(IMAGEPROC.resolve()))}, default-features =
 #![allow(deprecated)]
 use imageproc::image::{GrayImage, Luma};
 use imageproc::seam_carving::{
-    draw_vertical_seams, find_vertical_seams, find_vertical_seam,
+    draw_vertical_seams, draw_vertical_seams_by_energy, find_vertical_seams, find_vertical_seam,
     remove_vertical_seam, remove_vertical_seams, shrink_width,
 };
 fn main() {
@@ -213,6 +282,7 @@ fn main() {
             overlay.push(seam);
         }
         let drawn = draw_vertical_seams(&image, &overlay).into_raw();
+        let colored = draw_vertical_seams_by_energy(&image, &seams, k).into_raw();
         let reduced = if k < keys.len() {
             let removed = remove_vertical_seams(&image, &seams, k);
             assert_eq!(removed, shrink_width(&image, w - k as u32));
@@ -220,7 +290,7 @@ fn main() {
         } else {
             vec![]
         };
-        println!("{w}|{h}|{k}|{:?}|{keys:?}|{order:?}|{:?}|{reduced:?}|{drawn:?}|{paths:?}|{overlay:?}",
+        println!("{w}|{h}|{k}|{:?}|{keys:?}|{order:?}|{:?}|{reduced:?}|{drawn:?}|{colored:?}|{paths:?}|{overlay:?}",
                  image.as_raw(), seams.lowest_energy_seams(k));
     }
 }
@@ -233,14 +303,14 @@ fn main() {
             methods = translated(IMAGEPROC / "Cargo.toml", port)
             prefix = "seam_carving__VerticalSeams_"
             for name in (prefix + "lowest_energy_seams", prefix + "to_vec_lowest", "find_vertical_seam",
-                         "remove_vertical_seams", "shrink_width"):
+                         "remove_vertical_seams", "shrink_width", "draw_vertical_seams_by_energy"):
                 self.assertIsNone(methods[name]["todo"])
                 self.assertEqual(methods[name]["needs"], [SELECT])
             self.assertIsNone(methods["draw_vertical_seams"]["todo"])
             tests = [WITNESSES]
             for i, row in enumerate(rows):
                 *items, paths, overlay = row.split("|")
-                w, h, n, data, keys, partition, expected, reduced, drawn = map(json.loads, items)
+                w, h, n, data, keys, partition, expected, reduced, drawn, colored = map(json.loads, items)
                 expected_paths = re.findall(r"VerticalSeam\((\[[^]]*\])\)", paths)
                 self.assertEqual(len(expected_paths), len(expected))
                 overlay_paths = re.findall(r"VerticalSeam\((\[[^]]*\])\)", overlay)
@@ -265,6 +335,9 @@ test "vertical seams {i}" {{
                 if n == 1:
                     tests.append("        assert find_vertical_seam<Ext_image__Luma<u8>>(image).field0 == path0\n")
                 tests.append(f"""
+        let colored: Vec<u8> = {colored}
+        let energy = draw_vertical_seams_by_energy<Ext_image__Luma<u8>>(image, seams, {n})
+        assert energy.width == {w} && energy.height == {h} && energy.data == colored
         let drawn: Vec<u8> = {drawn}
         let overlay: Vec<VerticalSeam> = [{inputs}]
         let painted = draw_vertical_seams(image, overlay[..])
