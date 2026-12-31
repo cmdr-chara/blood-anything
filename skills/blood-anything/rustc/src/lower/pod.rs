@@ -5,7 +5,7 @@ use crate::LangItem;
 use crate::program::strip_trivial_hir;
 use rustc_span::Symbol;
 
-fn verified_bytemuck(tcx: TyCtxt<'_>, id: DefId, path: &str) -> bool {
+pub(super) fn verified_bytemuck(tcx: TyCtxt<'_>, id: DefId, path: &str) -> bool {
     !id.is_local()
         && tcx.def_path_str(id) == path
         && verified_definition(

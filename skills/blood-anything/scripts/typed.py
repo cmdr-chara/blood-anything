@@ -21,6 +21,7 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 
 # Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "ab_glyph": [("0.2.33", "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9", "src/scale.rs")],
     "rand_core": [("0.10.1", "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69", "src/seedable_rng.rs")],
     "chacha20": [("0.10.2", "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06", "src/lib.rs")],
     "rand_distr": [("0.6.0", "4d431c2703ccf129de4d45253c03f49ebb22b97d6ad79ee3ecfc7e3f4862c1d8", "src/normal.rs")],

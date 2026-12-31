@@ -1568,6 +1568,24 @@ const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
     out
 }"#;
 
+// Rust escape_default uses short escapes only for tabs, newlines,
+// carriage returns, both quotes and backslashes. NUL uses Unicode syntax.
+const ESCAPE_DEFAULT: &str = r#"fn baCharEscapeDefault(c: u32) -> str {
+    let out: str = ""
+    if c == 9 { out.push("\\t") }
+    else if c == 10 { out.push("\\n") }
+    else if c == 13 { out.push("\\r") }
+    else if c >= 32 && c <= 126 {
+        if c == 92 || c == 34 || c == 39 { out.push("\\") }
+        std.text.push_char(mut out, std.text.Char(c))
+    } else {
+        out.push("\\u{")
+        baFmtDebugHex(mut out, c.to_u64())
+        out.push("}")
+    }
+    out
+}"#;
+
 const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
     let quote: str = if string { "\"" } else { "'" }
     let out: str = quote.clone()
@@ -1811,6 +1829,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
+        "baCharEscapeDefault" => &[DEBUG_HEX, ESCAPE_DEFAULT],
+        "baFmtFixed64" => &[include_str!("helpers/float_fixed.blood")],
         "baFmtFloat" => &[FMT_FLOAT_DIGITS, FMT_FLOAT],
         "baFmtFloat32" => &[FMT_FLOAT_DIGITS, FMT_FLOAT32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],

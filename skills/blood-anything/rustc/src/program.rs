@@ -16,6 +16,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
+pub(crate) mod linked_projection;
 mod error_source;
 mod write_parts;
 mod input_provider;
@@ -337,10 +338,12 @@ pub struct Function<'tcx> {
     pub buffer: Option<crate::lower::Buffer>,
     pub host_field: Option<crate::lower::HostField>,
     pub split_loan: Option<crate::lower::SplitLoan>,
+    pub optional_reader: Option<crate::lower::OptionalReader>,
     pub staged_reader: Option<crate::lower::StagedReader>,
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub rc_owner: Option<crate::lower::RcOwner<'tcx>>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
+    pub tagged_pair: Option<crate::lower::TaggedPair<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
     pub rc_slots: Option<crate::lower::RcSlots<'tcx>>,
@@ -356,7 +359,7 @@ pub struct Function<'tcx> {
     pub any_type_id: Option<u128>,
     pub tuple_closure: Option<String>,
     pub(crate) enum_dispatch: Option<enum_dispatch::Dispatch>,
-    pub static_object: Option<String>,
+    pub static_object: Option<StaticObject>,
     // Rust input index of the sole trailing *mut u8 writer parameter.
     // Its Blood ABI is a mutable Option byte view followed by a by-value
     // signed cursor input.
@@ -380,6 +383,8 @@ pub struct Function<'tcx> {
     pub text_queries: BTreeSet<u32>,
     // The defining workspace crate supplies the standard Into<String> impl.
     pub imported_into_string: Option<u32>,
+    // Sole eager Into conversion of a by-value input to a shared-slice enum.
+    pub slice_variant: Option<(u32, usize, hir::HirId, Ty<'tcx>)>,
     pub imported_path_view: Option<(u32, String)>,
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
@@ -2926,6 +2931,10 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                                     .instantiate_identity()
                                     .skip_normalization()
                                     == self.tcx.types.self_param
+                                || args.len() == 2
+                                    && self.check.expr_ty(expr).is_integral()
+                                    && args[1].as_type().is_some_and(|argument|
+                                        linked_projection::output(self.tcx, tr, self_ty, argument).is_some())
                             {
                                 self.record_nested_projection(self_ty, Some(tr));
                             }
@@ -5481,6 +5490,11 @@ fn any_identity<'tcx>(
     Some(tcx.type_id_hash(actual).as_u128())
 }
 
+pub enum StaticObject {
+    Named(String),
+    Promoted(String),
+}
+
 // A shared static unit struct needs no allocation or field snapshot. Preserve
 // the static definition separately from its concrete type: distinct statics
 // of a ZST may even have the same address. The slot selects the original
@@ -5489,7 +5503,7 @@ fn static_object<'tcx>(
     types: &Types<'tcx>,
     body: &'tcx hir::Body<'tcx>,
     output: Ty<'tcx>,
-) -> Option<(String, String)> {
+) -> Option<(String, StaticObject)> {
     use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
     let tcx = types.tcx;
     let ty::Ref(region, object, hir::Mutability::Not) = *output.kind() else {
@@ -5521,16 +5535,11 @@ fn static_object<'tcx>(
         return None;
     };
     let check = tcx.typeck_body(body.id());
-    let Res::Def(DefKind::Static { .. }, item) = check.qpath_res(path, place.hir_id) else {
-        return None;
-    };
+    let resolution = check.qpath_res(path, place.hir_id);
     let ty::Adt(def, args) = *check.expr_ty(place).kind() else {
         return None;
     };
-    if !item.is_local()
-        || tcx.is_mutable_static(item)
-        || tcx.is_thread_local_static(item)
-        || !def.did().is_local()
+    if !def.did().is_local()
         || !def.is_struct()
         || !def.non_enum_variant().fields.is_empty()
         || def.has_dtor(tcx)
@@ -5552,6 +5561,30 @@ fn static_object<'tcx>(
         return None;
     }
     let concrete = types.blood(check.expr_ty(place)).ok()?;
+    // A promoted unit constructor has no named storage or destructor.
+    // Use the ordinary trait dispatch enum only for a registered concrete
+    // implementation, with no trait arguments or associated bindings.
+    if let Res::Def(DefKind::Ctor(hir::def::CtorOf::Struct, hir::def::CtorKind::Const), ctor) = resolution {
+        let tr = principal.def_id;
+        let name = types.name(tr).ok()?;
+        if tcx.parent(ctor) != def.did()
+            || !principal.args.is_empty()
+            || types.blood(object).ok()? != name
+            || !types.implementations.get(&tr)?.iter().any(|&imp| {
+                tcx.type_of(imp).instantiate_identity().skip_normalization() == check.expr_ty(place)
+            })
+        {
+            return None;
+        }
+        let value = format!("{{ {name}.As{concrete}({concrete} {{}}) }}");
+        return Some((name, StaticObject::Promoted(value)));
+    }
+    let Res::Def(DefKind::Static { .. }, item) = resolution else {
+        return None;
+    };
+    if !item.is_local() || tcx.is_mutable_static(item) || tcx.is_thread_local_static(item) {
+        return None;
+    }
     let name = format!("BaStaticTrait{}", principal.def_id.index.as_u32());
     if types.names.values().any(|other| *other == name) {
         return None;
@@ -5575,7 +5608,7 @@ fn static_object<'tcx>(
     let slot = item.index.as_u32();
     Some((
         result,
-        format!("{{ {name} {{ slot: {slot}u64, value: {concrete} {{}} }} }}"),
+        StaticObject::Named(format!("{{ {name} {{ slot: {slot}u64, value: {concrete} {{}} }} }}")),
     ))
 }
 
@@ -5632,6 +5665,7 @@ impl<'tcx> Function<'tcx> {
             && self.chunk_builders.is_empty()
             && self.map_entry.is_none()
             && self.cursor_fields.is_none()
+            && self.tagged_pair.is_none()
             && self.output_constructor.is_none()
             && self.variant_output.is_none()
             && !self.state_input && !self.state_output
@@ -6213,7 +6247,12 @@ impl<'tcx> Function<'tcx> {
             }
         }
         for (path, index) in nested {
-            self.declare_nested_projection(tcx, generics.param_at(index as usize, tcx), path)?;
+            let param = generics.param_at(index as usize, tcx);
+            if let Some(owner) = path.owner && tcx.generics_of(owner).count() == 2 {
+                self.declare_linked_projection(types, id, param, path, owner)?;
+            } else {
+                self.declare_nested_projection(tcx, param, path)?;
+            }
         }
         // A default ordering predicate can compare the nested element
         // through its own impl. Keep the explicit same-type order bound on
@@ -7062,6 +7101,14 @@ impl<'tcx> Function<'tcx> {
                         input
                     }
                     _ if index == 0 && key.is_original()
+                        && let Some(reader) = crate::lower::OptionalReader::prove(types, body, sig) =>
+                    {
+                        let input = reader.input.clone();
+                        self.erased_borrows = true;
+                        self.optional_reader = Some(reader);
+                        input
+                    }
+                    _ if index == 0 && key.is_original()
                         && let Some(reader) = crate::lower::StagedReader::prove(types, body, sig) =>
                     {
                         let input = reader.input.clone();
@@ -7320,6 +7367,19 @@ impl<'tcx> Function<'tcx> {
             }
             self.params.push((name, mapped));
         }
+        if key.is_original()
+            && let Some(plan @ (index, input, _, dest)) = crate::lower::slice_variant_param(types, body, sig)
+            && let Some((_, ty)) = self.params.get_mut(input)
+            && let Some(last) = self.generics.last()
+            && last.split(':').next() == Some(ty.as_str())
+        {
+            *ty = types.signature_type(dest)?;
+            self.generics.pop();
+            self.copies.remove(&index);
+            self.owned.remove(&input);
+            self.traits.retain(|&(_, i)| i != index);
+            self.slice_variant = Some(plan);
+        }
         if key.is_original() && self.owned.contains(&0)
             && let Some(field) = sibling_snapshot(types, body, sig)
         {
@@ -7464,6 +7524,13 @@ impl<'tcx> Function<'tcx> {
         if let Some(read) = &self.shared_read {
             self.error_value = result_parts(tcx, output).is_some();
             self.output = read.output(types)?;
+            return Ok(());
+        }
+        if key.is_original() && self.owned.contains(&0)
+            && let Some((pair, state)) = crate::lower::TaggedPair::prove(types, body, output)
+        {
+            self.output = pair.output(&self.blood_with_current_projections(types, state)?);
+            self.tagged_pair = Some(pair);
             return Ok(());
         }
         if let Some(constructor) = &self.dynamic_output {
@@ -8836,6 +8903,11 @@ impl<'tcx> Function<'tcx> {
                             && is_param(alias.args.type_at(0)))
                 }) || uses_trait_projection(tcx, ty, owner, param.index)
                     || types.uses_iterator_item_field(ty, owner, param.index)
+                    // A shared iterator pair stores its associated item in
+                    // the state of the two handles, outside the tuple itself.
+                    || matches!(ty.kind(), ty::Tuple(parts) if parts.len() == 2
+                        && parts[0] == parts[1]
+                        && types.uses_iterator_item_field(parts[0], owner, param.index))
             });
             let needed = needed_traits.contains(&(owner, param.index));
             // A local bound such as M: Map<I::Item> can reuse the item
@@ -10045,6 +10117,24 @@ impl<'tcx> Program<'tcx> {
             .map(|operation| (operation.name.clone(), operation.clone()))
             .collect();
         for operation in operations.values() {
+            // The projected size intrinsic is emitted from the concrete
+            // Rust layout. It has no translated method body to validate.
+            if operation.constant && let Some((assoc, _)) = operation.projection
+                && operation.method == assoc
+            {
+                if implemented_type(tcx, implementor_ty, assoc)
+                    .and_then(|ty| crate::lower::layout_bytes(tcx, ty)).is_none()
+                {
+                    return false;
+                }
+                continue;
+            }
+            if let Some(crate::lower::Witness::ImplOrdinal(impls)) = &operation.witness {
+                if !impls.contains(&imp) {
+                    return false;
+                }
+                continue;
+            }
             if operation.name == "into_iter_next" {
                 if !self.composite_into_iter_next_supported(operation, owner, implementor_ty) {
                         return false;
@@ -10496,7 +10586,9 @@ impl<'tcx> Program<'tcx> {
             lower.fmt_root(body.value)
         } else if let Some(mode) = self.functions[&key].format_object {
             lower.format_object_body(body, mode)
-        } else if let Some(value) = &self.functions[&key].static_object {
+        } else if let Some(StaticObject::Named(value) | StaticObject::Promoted(value)) =
+            &self.functions[&key].static_object
+        {
             Ok(value.clone())
         } else if let Some(dispatch) = &self.functions[&key].enum_dispatch {
             Ok(dispatch.render(self.types.tcx, &mut lower.operations))
@@ -10525,6 +10617,8 @@ impl<'tcx> Program<'tcx> {
             lower.field_take_body(body, take)
         } else if let Some(read) = &self.functions[&key].shared_read {
             lower.shared_read_body(body, read)
+        } else if let Some(pair) = &self.functions[&key].tagged_pair {
+            lower.tagged_pair_body(pair, body)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {
             lower.dynamic_output_body(body, constructor)
         } else if let Some(field) = &self.functions[&key].dynamic_field {
@@ -14105,6 +14199,27 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 Witness::Method(name) => (name.to_string(), true),
                 Witness::Storable => ("std.Storable".into(), false),
             };
+            // Binary operators on a linked state pass their associated Output
+            // in Blood. Preserve the equality proved by the supertrait bound.
+            if let Witness::Trait(tr) = kind
+                && writable
+                && (tcx.is_lang_item(tr, crate::LangItem::Add)
+                    || tcx.is_lang_item(tr, crate::LangItem::Sub))
+                && let Some((Some(_), state)) = program.functions[key].nested_projections.get(&self_ty)
+            {
+                if let [item] = associated_types(tcx, tr).as_slice()
+                    && args.len() == 2 && args[1].as_type() == Some(self_ty)
+                    && let projection = Ty::new_projection_from_args(tcx, ty::IsRigid::No, *item, args)
+                    && tcx.try_normalize_erasing_regions(
+                        ty::TypingEnv::post_analysis(tcx, key.id),
+                        ty::Unnormalized::new_wip(projection),
+                    ).ok() == Some(self_ty)
+                {
+                    bound = format!("{bound}<{state}>");
+                } else {
+                    writable = false;
+                }
+            }
             // Standard iterator witnesses encode the inherited Item as a
             // trait parameter in Blood even though the Rust trait itself has
             // no type parameter.
@@ -16553,6 +16668,14 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
                 }
                 if let Some(method) = crate::lower::num_cast_impl(tcx, operation, implementor_ty) {
                     methods.push(method);
+                    continue;
+                }
+                if let Some(crate::lower::Witness::ImplOrdinal(impls)) = &operation.witness {
+                    let Some(index) = impls.iter().position(|&id| id == imp) else {
+                        supported = false;
+                        break;
+                    };
+                    methods.push(format!("{} {{ {index}u32 }}", operation.declaration));
                     continue;
                 }
                 if operation.constant {

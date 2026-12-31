@@ -1833,6 +1833,7 @@ pub fn print_pixel_methods(pixel: &str, channel: &str) {
     println!("        map_with_alpha<{channel}, {pixel}>(move p, {{ (x: {channel}) -> {channel} => f(move x) }}, {{ (x: {channel}) -> {channel} => g(move x) }})");
     println!("    }}");
     println!("    fn subpixel_bitxor(move a: {channel}, move b: {channel}) -> {channel} {{ a ^ b }}");
+    println!("    fn subpixel_min_value() -> {channel} {{ 0{channel} }}");
     println!("    fn subpixel_into_u64(move a: {channel}) -> u64 {{ a.to_u64() }}");
     println!("    fn subpixel_to_f32(value: {channel}) -> Option<f32> {{ Option<f32>.Some(value.to_f32()) }}");
     println!("    fn subpixel_nearest_from_f32(move value: f32) -> {channel} {{ (value + 0.5f32).to_{channel}() }}");

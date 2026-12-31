@@ -8,10 +8,12 @@ import tempfile
 import unittest
 
 from test_pnm_bwbit_forwarding import CLI, IMAGE, TOOLCHAIN, installed
+import png_text_cases
 
 PREFIX = "codecs__png__PngDecoder_R__"
 METHODS = ("ensure_reader_and_header", "gamma_value", "is_apng", "icc_profile",
-           "exif_metadata", "prepare_image", "read_image")
+           "exif_metadata", "prepare_image", "read_image", "set_limits",
+           "xmp_metadata", "iptc_metadata")
 
 
 def oracle(root):
@@ -160,6 +162,12 @@ test "png staged reader {n}" {{
                 && match v.layout.color {{ .{color} => true, _ => false }},
             _ => false
         }}
+        let animation = try codecs__png__ApngDecoder_R__prepare_image<u8>(mut d)
+        assert match animation {{
+            .Ok(v) => v.layout.width == {w} && v.layout.height == {h}
+                && match v.layout.color {{ .{color} => true, _ => false }},
+            _ => false
+        }}
         let profile = try {PREFIX}icc_profile<u8>(mut d)
         assert match profile {{ {expected_bytes(icc)}, _ => false }}
         let metadata = try {PREFIX}exif_metadata<u8>(mut d)
@@ -220,7 +228,10 @@ class PngReader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             rows = oracle(root / "oracle")
+            text_rows = [row for row in rows if row.startswith("text|")]
+            rows = [row for row in rows if not row.startswith("text|")]
             self.assertEqual(len(rows), 8)
+            self.assertEqual(len(text_rows), 4)
             source = root / "image"
             for folder in ("src", "benches", "examples"):
                 shutil.copytree(IMAGE / folder, source / folder)
@@ -232,16 +243,20 @@ class PngReader(unittest.TestCase):
                 'default = ["rayon", "default-formats"]', 'default = ["png"]'
             ))
             with (source / "src/codecs/png.rs").open("a") as out:
-                out.write(NEGATIVES)
+                out.write(NEGATIVES + png_text_cases.NEGATIVES)
             port = root / "port"
             subprocess.run([*CLI, source / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             funcs = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(funcs["codecs__png__ApngDecoder_R__prepare_image"]["todo"])
+            self.assertTrue(funcs["codecs__png__ApngDecoder_R__through_alias"]["todo"])
             for name in METHODS:
                 self.assertIsNone(funcs[PREFIX + name]["todo"], name)
-            for name in ("alias_escapes", "moved_alias", "redirected"):
+            for name in ("alias_escapes", "moved_alias", "redirected",
+                         "source_alias", "source_redirect", "borrowed_text"):
                 self.assertTrue(funcs[PREFIX + name]["todo"], name)
-            (port / "png_reader_test.blood").write_text("\n".join(cases(rows)))
+            checks = [*cases(rows), *png_text_cases.cases(PREFIX, text_rows)]
+            (port / "png_reader_test.blood").write_text("\n".join(checks))
             run = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "db", "png_reader_test.blood"],
                 cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"),
@@ -249,7 +264,7 @@ class PngReader(unittest.TestCase):
             )
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, 0, output[:4000])
-            self.assertIn("executed=11 passed=11 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=15 passed=15 failed=0 skipped=0 refused=0", output)
 
 
 if __name__ == "__main__":

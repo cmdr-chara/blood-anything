@@ -5435,7 +5435,14 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if let Some(callback) = self.boxed_callbacks.get(&(id, field.name)) {
+                // Direct recursion through a global Vec has a finite layout.
+                // All other fields must still pass the ordinary validation.
+                let storage = if !id.is_local() && def.is_enum() && params.is_empty()
+                    && self.vec_element(ty) == Some(declared)
+                    && matches!(ty.kind(), ty::Adt(_, args) if self.global_allocator(args))
+                {
+                    format!("Vec<{name}>")
+                } else if let Some(callback) = self.boxed_callbacks.get(&(id, field.name)) {
                     callback.name.clone()
                 } else if let Some(inner) = ceded {
                     self.blood(inner)?

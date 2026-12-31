@@ -154,6 +154,23 @@ impl<'tcx> Visitor<'tcx> for ChunkUses<'_, '_, 'tcx> {
         {
             return;
         }
+        // DebugStruct::field only borrows the cursor. Keep checking
+        // earlier fields and the builder receiver for other uses.
+        if let E::MethodCall(_, receiver, [label, value], _) = expr.kind
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, field) = value.kind
+            && lower.chunk_base(field).is_some_and(|base| lower.expr_local(base).is_some())
+            && lower.check.expr_ty(field).ty_adt_def()
+                .is_some_and(|def| crate::types::is_chunks_exact_mut(lower.tcx, def.did()))
+            && let Some(method) = lower.check.type_dependent_def_id(expr.hir_id)
+            && lower.standard_debug_method(method)
+            && lower.tcx.item_name(method).as_str() == "field"
+            && crate::types::dynamic(lower.check.expr_ty_adjusted(value))
+                .is_some_and(|tr| lower.tcx.is_diagnostic_item(rustc_span::sym::Debug, tr))
+        {
+            self.visit_expr(receiver);
+            self.visit_expr(label);
+            return;
+        }
         match expr.kind {
             E::Closure(closure) => self.visit_body(lower.tcx.hir_body(closure.body)),
             E::Field(base, _) if lower.chunk_wrapper(lower.check.expr_ty_adjusted(base)) => {
@@ -978,6 +995,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn env_arg_next(&mut self, e: &Expr<'tcx>, place: &str) -> String {
+        let suffix = e.hir_id.local_id.as_u32();
+        let raw = self.unique_local(format!("baArgBytes{suffix}"));
+        let text = self.unique_local(format!("baArgText{suffix}"));
+        block(&[
+            format!("let {raw} = if {place}.at == 0 {{ std.sys.Env.arg0_bytes() }} else {{ std.sys.Env.arg_bytes({place}.at - 1) }}"),
+            format!("match {raw} {{ .None => Option<str>.None, .Some({text}) => {{
+    {place}.at += 1
+    Option<str>.Some(match (try {text}.to_str()) {{ .Ok(t) => t, .Err(_) => {{ assert false }} }})
+}} }}"),
+        ])
+    }
+
+    // Consume Args from the current cursor position. Reuse next so raw
+    // arguments are validated one at a time, including the program name.
+    pub(super) fn collect_env_args(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self.check.expr_ty(recv).ty_adt_def()
+            .is_some_and(|def| crate::types::is_std_env_args(self.tcx, def.did()))
+            || !element.ty_adt_def().is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            return Ok(None);
+        }
+        let init = self.expr(recv)?;
+        self.effects.needs.insert("std.sys.Env".into());
+        let place = self.unique_local("baArgs".into());
+        let values = self.unique_local("baArguments".into());
+        let next = self.env_arg_next(recv, &place);
+        Ok(Some(block(&[
+            format!("let {place} = {init}"),
+            format!("let {values}: Vec<str> = []"),
+            format!("loop {{ match {next} {{ .None => {{ break }}, .Some(arg) => {{ {values}.push(arg) }} }} }}"),
+            values,
+        ])))
+    }
+
     pub(super) fn sequence_cursor_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1000,16 +1056,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.ty(cursor_ty)?;
             self.effects.needs.insert("std.sys.Env".into());
             let place = self.direct_value(receiver)?;
-            let suffix = e.hir_id.local_id.as_u32();
-            let raw = self.unique_local(format!("baArgBytes{suffix}"));
-            let text = self.unique_local(format!("baArgText{suffix}"));
-            return Ok(Some(block(&[
-                format!("let {raw} = if {place}.at == 0 {{ std.sys.Env.arg0_bytes() }} else {{ std.sys.Env.arg_bytes({place}.at - 1) }}"),
-                format!("match {raw} {{ .None => Option<str>.None, .Some({text}) => {{
-    {place}.at += 1
-    Option<str>.Some(match (try {text}.to_str()) {{ .Ok(t) => t, .Err(_) => {{ assert false }} }})
-}} }}"),
-            ])));
+            return Ok(Some(self.env_arg_next(e, &place)));
         }
         let text_drain = self.program.types.string_drain(cursor_ty)
             && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut))

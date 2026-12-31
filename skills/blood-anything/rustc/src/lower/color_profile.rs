@@ -1,5 +1,5 @@
 //! Keep profile construction and edits in the translated caller. The host
-//! supplies only the three moxcms operations on the complete profile.
+//! supplies only the moxcms operations on the complete profile.
 use super::*;
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -50,6 +50,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let name = self.ty(profile)?;
         let (service, operation, call) = match (tcx.item_name(id).as_str(), args) {
+            ("update_rgb_colorimetry_from_cicp", [receiver, cicp])
+                if let [owner, value] = signature.inputs()
+                    && matches!(owner.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+                        if *inner == profile)
+                    && self.check.expr_ty(receiver) == profile
+                    && self.expr_local(receiver).is_some()
+                    && self.check.expr_ty(cicp) == *value
+                    && self.check.expr_adjustments(cicp).is_empty()
+                    && self.program.types.is_copy(*value)
+                    && output.is_bool() =>
+            {
+                let input = self.ty(*value)?;
+                let profile = self.expr(receiver)?;
+                let arg = self.expr(cicp)?;
+                (
+                    "BaColorProfileUpdateCicp",
+                    format!("update(mut profile: {name}, cicp: {input}) -> bool"),
+                    format!("update(mut {profile}, {arg})"),
+                )
+            }
             ("new_srgb", []) if output == profile && signature.inputs().is_empty() => (
                 "BaColorProfileNew",
                 format!("srgb() -> {name}"),

@@ -358,6 +358,13 @@ pub fn run() {
         for actions in ["abaaabbabbab", "bbbbbbbaaaaa", "aaaaaabbbbbb"] {
             let (mut a, mut b) = new((0..limit).map(Item));
             assert!(Rc::ptr_eq(&a.rcbuffer, &b.rcbuffer));
+            assert_eq!(Rc::strong_count(&a.rcbuffer), 2);
+            assert!(a.id && !b.id);
+            {
+                let state = a.rcbuffer.borrow_mut();
+                assert!(!state.owner && state.backlog.is_empty());
+                assert!(b.rcbuffer.try_borrow().is_err());
+            }
             for action in actions.chars() {
                 let current = if action == 'a' { &mut a } else { &mut b };
                 let value = current.next().map(|x| x.0).unwrap_or(-1);
@@ -380,25 +387,31 @@ fn main() { halves::run() }
             rows = subprocess.check_output([binary], text=True).splitlines()
             self.assertEqual(len(rows), 144)
             items = self.translate(ITERTOOLS / "Cargo.toml", root)
-            for method in ("next", "size_hint"):
-                self.assertIsNone(items["tee__Tee_I__" + method])
+            report = json.loads((root / "port/translation.json").read_text())
+            new, = [f["name"] for f in report["functions"] if f["rust"] == "tee::new"]
+            for method in (new, "tee", "tee__Tee_I__next", "tee__Tee_I__size_hint"):
+                self.assertIsNone(items[method], method)
+            self.assertEqual(next(f["calls"] for f in report["functions"] if f["name"] == "tee"), [new])
             fixtures, _ = self.group_fixtures()
             start = fixtures.index("@derive(Copy)\npub struct RangeProbe")
             probe = fixtures[start:fixtures.index("impl baport.BaTrait_std_iter_IntoIterator", start)]
             tests = probe.replace("fn item_clone(arg0: i32) -> i32 { arg0 }",
                                   "fn item_clone(arg0: i32) -> i32 { arg0 + 100 }")
+            tests += "impl BaTrait_Itertools<i32> for RangeProbe {}\n"
             for i, row in enumerate(rows):
                 limit, actions, tag, value, lo, hi, owner, at, *pending = row.split()
-                if i % len(actions) == 0:
+                step = i % len(actions)
+                if step == 0:
+                    constructor = new if actions.startswith("b") else "tee"
                     tests += f"""
 test "shared backlog {limit} {actions}" {{
-    let state = TeeBuffer<i32, RangeProbe> {{
-        iter: range_probe(0, {limit}), backlog: [], owner: false
-    }}
+    let pair = {constructor}<i32, RangeProbe>(move range_probe(0, {limit}))
+    let BaTaggedRcPair {{ state: state, first: a, second: b }} = move pair
+    assert a && !b && !state.owner && state.backlog.len() == 0u64 && state.iter.at == 0
 """
                 contents = "".join(f" && state.backlog[{j}] == {x}" for j, x in enumerate(pending))
                 tests += f"""
-    let loan{i} = Option<(TeeBuffer<i32, RangeProbe>, bool)>.Some((move state, {tag}))
+    let loan{i} = Option<(TeeBuffer<i32, RangeProbe>, bool)>.Some((move state, {actions[step]}))
     assert tee__Tee_I__next<i32, RangeProbe>(mut loan{i}) == {option(value)}
     assert tee__Tee_I__size_hint<i32, RangeProbe>(loan{i}) == ({lo}u64, Option<u64>.Some({hi}u64))
     state = match move loan{i} {{
@@ -411,6 +424,88 @@ test "shared backlog {limit} {actions}" {{
                 if (i + 1) % len(actions) == 0:
                     tests += "}\n"
             self.native(root, tests, 12)
+
+    def test_tagged_pair_transfer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "lib.rs"
+            base = """
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+
+pub struct Shared<T> { cursor: T, ready: bool }
+pub struct Half<T> { first: bool, slot: Rc<RefCell<Shared<T>>> }
+"""
+            constructor = """
+pub fn split<T>(cursor: T) -> (Half<T>, Half<T>) {
+    let value = Shared { cursor, ready: true };
+    let a = Half { first: false, slot: Rc::new(RefCell::new(value)) };
+    let b = Half { slot: a.slot.clone(), first: true };
+    (a, b)
+}
+"""
+            forward = """
+pub fn relay<T>(cursor: T) -> (Half<T>, Half<T>) { split(cursor) }
+pub fn detach<T>(cursor: T) -> bool { split(cursor).0.first }
+pub fn discarded<T>(cursor: T) { split(cursor); }
+"""
+            # Preserve the resolved identity and effects of every operation.
+            bad = {
+                "other": ("a.slot.clone()", "Rc::new(RefCell::new(Shared { cursor: a.slot.borrow().cursor.clone(), ready: false }))"),
+                "effect": ("ready: true", 'ready: { println!("created"); true }'),
+                "observe": ("first: true", "first: Rc::strong_count(&a.slot) == 1"),
+                "reborrow": ("a.slot.clone()", "{ let _g = a.slot.borrow(); a.slot.clone() }"),
+            }
+            variants = "".join(constructor.replace("fn split", "fn " + name).replace(*change)
+                               for name, change in bad.items())
+            variants = variants.replace("fn other<T>", "fn other<T: Clone>")
+            variants += """
+#[no_implicit_prelude]
+mod no_clone {
+    use super::{Shared, Half, Rc, RefCell};
+    trait Other { fn clone(&self) -> Self; }
+    impl<T> Other for Rc<RefCell<Shared<T>>> {
+        fn clone(&self) -> Self { loop {} }
+    }
+""" + constructor.replace("fn split", "fn fake") + "}"
+            variants += """
+mod drop_handle {
+    use super::*;
+    pub struct Half<T> { first: bool, slot: Rc<RefCell<Shared<T>>> }
+    impl<T> Drop for Half<T> {
+        fn drop(&mut self) { self.slot.borrow_mut().ready = false; }
+    }
+""" + constructor.replace("fn split", "fn dropped") + "}"
+            src.write_text(base + constructor + forward + variants)
+            items = self.translate(src, root)
+            for name in ("split", "relay"):
+                self.assertIsNone(items[name], items)
+            report = json.loads((root / "port/translation.json").read_text())
+            reasons = {f["rust"].split("::")[-1]: f["todo"] for f in report["functions"]}
+            for name in (*bad, "fake", "dropped", "detach", "discarded"):
+                self.assertTrue(reasons[name], name)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(base + constructor + forward + """
+fn main() {
+    let (a, b) = relay(47u32);
+    assert!(Rc::ptr_eq(&a.slot, &b.slot));
+    assert_eq!(Rc::strong_count(&a.slot), 2);
+    let s = a.slot.borrow();
+    println!("{} {} {} {}", s.cursor, s.ready, a.first, b.first);
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary],
+                           check=True)
+            cursor, ready, left, right = subprocess.check_output([binary], text=True).split()
+            self.native(root, f"""
+test "adopt a single fresh cell and two tags" {{
+    let pair = relay<u32>(move 47u32)
+    let BaTaggedRcPair {{ state: s, first: a, second: b }} = move pair
+    assert s.cursor == {cursor}u32 && s.ready == {ready} && a == {left} && b == {right}
+}}
+""", 1)
 
     def test_tagged_cursor_dispatch(self):
         with tempfile.TemporaryDirectory() as tmp:

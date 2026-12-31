@@ -1,5 +1,7 @@
 use super::*;
 
+mod mutable_chunks;
+
 impl<'tcx> Lower<'_, 'tcx> {
     // Erasing a standard Debug implementation must not erase evaluation of
     // the field itself. Admit only direct shared projections of the receiver.

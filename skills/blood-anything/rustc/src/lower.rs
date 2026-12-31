@@ -1,4 +1,5 @@
 mod any_error;
+mod glyph;
 mod ceded;
 pub(crate) use any_error::DEBUG as ANY_ERROR_DEBUG;
 mod atomic;
@@ -57,7 +58,10 @@ mod counted_loan;
 mod dynamic_field;
 pub(crate) use dynamic_field::DynamicField;
 mod drop_glue;
+mod tagged_pair;
+pub(crate) use tagged_pair::TaggedPair;
 mod dynamic_output;
+mod static_object;
 pub(crate) use dynamic_output::DynamicOutput;
 mod integer;
 mod indexed_read;
@@ -67,9 +71,12 @@ mod iter;
 mod exact_chunks;
 mod key_table;
 mod set_visit;
+mod generic_hash;
 mod map_cursor;
 mod map_read;
 mod reader_lines;
+mod bounded_copy;
+mod locked_rows;
 mod tree_cursor;
 mod tree_hash;
 mod map_projection;
@@ -80,6 +87,8 @@ mod loan_operation;
 pub(crate) use loan_operation::loan_pair_site;
 pub(crate) mod narrowed;
 mod nested_option;
+mod optional_reader;
+pub(crate) use optional_reader::OptionalReader;
 mod staged_reader;
 pub(crate) use staged_reader::StagedReader;
 mod state_loan;
@@ -101,6 +110,8 @@ mod pod;
 pub(crate) use pointer_cursor::PointerCursor;
 mod slice_order;
 mod slice_origin;
+mod slice_variant;
+pub(crate) use slice_variant::slice_variant_param;
 mod symbolic_rows;
 mod partial;
 mod range_reader;
@@ -300,6 +311,7 @@ pub struct FmtSpec {
     pub debug_hex_upper: Option<bool>,
     pub alternate: bool,
     pub width: Option<(bool, u16)>,
+    pub precision: Option<u16>,
 }
 
 // Typeck results describe the generic HIR. Rebind type-bearing queries
@@ -5951,6 +5963,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return None;
                 }
                 spec.align = ((flags >> 29) & 3) as u8;
+                // The pinned rustc omits the two count bytes for a literal
+                // zero. The precision-present flag still distinguishes .0
+                // from an unspecified precision.
+                if flags & (1 << 28) != 0 {
+                    spec.precision = Some(0);
+                }
                 has_spec = true;
             }
             if bits & 2 != 0 {
@@ -5964,10 +5982,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 at += 2;
                 has_spec = true;
             }
-            if bits & 4 != 0 {
-                // Precision applies to floats and string truncation: neither
-                // is byte-exact in this lowering yet.
-                return None;
+            if spec.precision.is_some() || bits & 4 != 0 {
+                // Accept only literal precision in the typed format/print
+                // path. Fill and alignment are inert without a width.
+                if !pretty || spec.width.is_some() || spec.sign_plus || spec.zero_pad
+                    || spec.alternate || spec.debug_hex_upper.is_some()
+                    || bits & 32 != 0
+                {
+                    return None;
+                }
+                if bits & 4 != 0 {
+                    if at + 2 > bytes.len() {
+                        return None;
+                    }
+                    spec.precision = Some(u16::from_le_bytes([bytes[at], bytes[at + 1]]));
+                    at += 2;
+                }
+                has_spec = true;
             }
             let position = if bits & 8 != 0 {
                 if at + 2 > bytes.len() {
@@ -6288,7 +6319,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         for (index, value) in operands.values.into_iter().enumerate() {
             let mut ty = self.check.expr_ty_adjusted(value).peel_refs();
             let text = if display_only[index]
-                && let Some(escaped) = self.fmt_char_escape_debug(value)?
+                && let Some(escaped) = self.fmt_char_escape(value)?
             {
                 escaped_scalars[index] = true;
                 ty = self.tcx.types.str_;
@@ -6335,7 +6366,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 FmtToken::Hole { position, spec } => {
                     let at = *position as usize;
                     let (ty, text, arg) = bound.get(at).ok_or("fmt hole count")?;
-                    // EscapeDebug writes scalars directly to the formatter,
+                    if let Some(precision) = spec.as_ref().and_then(|s| s.precision) {
+                        if ctors[at] != FmtCtor::Display
+                            || !matches!(ty.kind(), ty::Float(ty::FloatTy::F64))
+                        {
+                            return Err("fmt precision type".into());
+                        }
+                        self.helper("baFmtFixed64");
+                        lines.push(format!("baFmtFixed64(mut {buf}, {text}, {precision}u64)"));
+                        continue;
+                    }
+                    // Character escape iterators write scalars directly to the formatter,
                     // ignoring width and alignment even for a single char.
                     if escaped_scalars[operands.field_by_ctor[at]] {
                         lines.push(format!("{buf}.push({text})"));
@@ -6655,10 +6696,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    // The Display impl of char::escape_debug is exactly the concatenation of
+    // The Display impl of either char escape iterator is the concatenation of
     // the escaped scalar. Render that text directly; the iterator itself is a
     // lazy standard type with no observable state beyond the input char.
-    fn fmt_char_escape_debug(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    fn fmt_char_escape(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         let mut value = e;
         while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
             value = inner;
@@ -6669,15 +6710,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(id) = self.check.type_dependent_def_id(value.hir_id) else {
             return Ok(None);
         };
-        if self.tcx.item_name(id).as_str() != "escape_debug"
-            || !self.inherent_char_method(id)
+        let helper = match self.tcx.item_name(id).as_str() {
+            "escape_debug" => "baCharEscapeDebug",
+            "escape_default" => "baCharEscapeDefault",
+            _ => return Ok(None),
+        };
+        if !self.inherent_char_method(id)
             || !self.check.expr_ty(receiver).peel_refs().is_char()
         {
             return Ok(None);
         }
         let input = self.expr(receiver)?;
-        self.helper("baCharEscapeDebug");
-        Ok(Some(format!("baCharEscapeDebug({input})")))
+        self.helper(helper);
+        Ok(Some(format!("{helper}({input})")))
     }
 
     fn fmt_lower_hex_text(&mut self, ty: Ty<'tcx>, arg: &'tcx Expr<'tcx>, value: &str) -> Code {
@@ -7507,6 +7552,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return self.rc_debug_field(buf, inner, lines);
         }
+        if ty.ty_adt_def().is_some_and(|def| crate::types::is_chunks_exact_mut(self.tcx, def.did())) {
+            return self.fmt_debug_mutable_chunks(buf, arg, ty, lines);
+        }
         if let Some(arms) = self.fmt_parse_error_arms(ty, FmtCtor::Debug) {
             let value = self.expr(arg)?;
             lines.push(format!("{buf}.push(match ({value}).kind {{ {arms} }})"));
@@ -7951,6 +7999,14 @@ let {pair} = {value}[{at}].clone()
     // Keep its resolved Debug implementation as an explicit host obligation.
     fn fmt_byte_wrapper(&mut self, ty: ty::Ty<'tcx>, method: DefId, value: &str) -> Code {
         let ty::Adt(def, args) = *ty.kind() else { return Err("fmt debug nonlocal".into()) };
+        if self.program.functions[&self.key].optional_reader.is_some()
+            && def.did().krate == method.krate && args.is_empty() && def.is_enum()
+            && self.program.types.is_copy(ty) && optional_reader::diagnostic(self.tcx, def.did())
+        {
+            let carrier = self.ty(ty)?;
+            let service = format!("BaDebug_{}", self.program.types.external_name(def.did()));
+            return self.fmt_service(&service, &carrier, value);
+        }
         // A fieldless diagnostic tag has a complete representation, but
         // a dependency's handwritten Debug text is not the variant name.
         if !def.did().is_local()
@@ -10422,7 +10478,7 @@ let {pair} = {value}[{at}].clone()
         let tcx = self.tcx;
         let Some(method) = self.check.type_dependent_def_id(call.hir_id) else { return false };
         let Some(owner) = tcx.trait_of_assoc(method) else { return false };
-        matches!(tcx.def_path_str(owner).as_str(), "std::io::Read" | "std::io::Write")
+        (crate::program::is_io_read(tcx, owner) || tcx.def_path_str(owner) == "std::io::Write")
             && tcx.item_name(method).as_str() == "by_ref"
             && matches!(self.check.node_args(call.hir_id).type_at(0).kind(), ty::Param(_))
             && self.check.expr_ty_adjusted(receiver) == self.check.expr_ty(call)
@@ -13180,6 +13236,17 @@ let {pair} = {value}[{at}].clone()
         let mut branch_writeback: Option<(usize, String)> = None;
         let mut statements = b.stmts.iter().enumerate();
         while let Some((statement_index, stmt)) = statements.next() {
+            if let StmtKind::Let(local) = stmt.kind
+                && let Some(&key) = self.program.functions[&self.key].optional_reader.as_ref()
+                    .and_then(|reader| reader.steps.get(&local.hir_id))
+            {
+                let owner = &self.program.functions[&self.key].params[0].0;
+                let name = self.local_name(key);
+                let value = self.unique_local("baReaderToken".into());
+                let otherwise = self.statements(local.els.ok_or("reader fallback")?)?;
+                lines.push(format!("let {name}: u64 = match {owner}.reader {{ .Some({value}) => {value}, .None => {otherwise} }}"));
+                continue;
+            }
             if let Some(step) = self.program.functions[&self.key].staged_reader.as_ref()
                 .and_then(|reader| reader.step(stmt.hir_id))
             {
@@ -13194,6 +13261,10 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if let Some(set) = self.borrowed_set_local(b, local)? {
+                        lines.push(set);
+                        continue;
+                    }
                     if let Some(assignment) = self.prefixed_collect(b, statement_index, local) {
                         lines.push(assignment?);
                         statements.next();
@@ -14596,6 +14667,8 @@ let {pair} = {value}[{at}].clone()
                             && self.program.functions.get(&key).is_some_and(|f| f.field_slice.is_some())
                         {
                             view.output_type(&self.program.types, ty)?
+                        } else if let Some(font) = self.scaled_font_binding(local, ty) {
+                            font?
                         } else if let Some(storage) = self.program.functions[&self.key].link_view
                             .as_ref().and_then(|view| view.storage(ty))
                         {
@@ -14669,6 +14742,10 @@ let {pair} = {value}[{at}].clone()
                         lines.push(order);
                         continue;
                     }
+                    if let Some(update) = self.discarded_hash_update(x)? {
+                        lines.push(update);
+                        continue;
+                    }
                     if let Some(entry) = self.discarded_entry_insert(x)? {
                         lines.push(entry);
                         continue;
@@ -14732,6 +14809,7 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if let Some(code) = self.locked_rows(b)? { return Ok(code); }
         if let Some(code) = self.nested_option_tail(b)? {
             return Ok(code);
         }
@@ -16612,8 +16690,16 @@ let {pair} = {value}[{at}].clone()
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         if let Some(alias) = self.format_adapters.uses.get(&e.hir_id) { return Ok(alias.clone()); }
         let function = &self.program.functions[&self.key];
+        if let Some((_, index, site, _)) = function.slice_variant && site == e.hir_id {
+            return Ok(function.params[index].0.clone());
+        }
         if function.slice_reader.is_some() && let Some(call) = self.slice_reader_call(e) {
             return call;
+        }
+        if let Some(plan) = &function.optional_reader
+            && let Some(code) = self.optional_reader_expr(plan, e)
+        {
+            return code;
         }
         if let Some(reader) = &function.staged_reader
             && let Some(code) = self.reader_expr(reader, e)
@@ -18451,6 +18537,9 @@ let {pair} = {value}[{at}].clone()
                 let container = self.check.expr_ty(x).peel_refs();
                 if self.program.types.hash_map(container) || self.program.types.hash_set(container)
                 {
+                    if let Some(value) = self.generic_hash_index(e, x, index)? {
+                        return Ok(value);
+                    }
                     // A missing key panics in Rust after the receiver and the key.
                     let value_ty = match container.kind() {
                         ty::Adt(_, cargs) if self.program.types.concrete_hash_map(container) => {
@@ -19221,6 +19310,11 @@ let {pair} = {value}[{at}].clone()
             {
                 Ok(code)
             }
+            E::If(cond, yes, None)
+                if let Some(code) = self.generic_hash_bucket(cond, yes)? =>
+            {
+                Ok(code)
+            }
             E::If(cond, yes, no)
                 if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>
             {
@@ -19698,6 +19792,9 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if let Some((source, ctor)) = self.native_slice_fallback(e, head, arms) {
+                    return self.native_slice_snapshot(source, ctor);
+                }
                 if let Some((input, element)) = self.pod_vec_match(head, arms) {
                     if element == self.tcx.types.u8 {
                         return self.value(input);

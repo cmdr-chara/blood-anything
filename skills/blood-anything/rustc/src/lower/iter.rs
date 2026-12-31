@@ -3905,6 +3905,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if op.as_str() == "iter" && self.program.types.hash_map(ty) {
                         return self.local_hash_visit(recv, setup, steps, item);
                     }
+                    if op.as_str() == "iter" && self.local_generic_set(recv)
+                        && self.inherent_std_call(x, "iter")
+                    {
+                        return self.generic_set_visit(recv, setup, item);
+                    }
                     if op.as_str() == "iter" && self.copies_set_item(x)
                         && let Some(order) = self.set_order(recv)?
                     {
@@ -4655,7 +4660,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.iterator_callback(f, &[item], setup)?
                         };
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
-                        steps.push(format!("let {item} = {mapped}"));
+                        // An owned mapper may create an empty vector inside a
+                        // pair. Blood needs its concrete element type here.
+                        if let E::MethodCall(_, set, [], _) = recv.kind
+                            && self.local_generic_set(set)
+                            && let ty::Closure(_, args) = *self.check.expr_ty(f).kind()
+                            && let output = args.as_closure().sig().skip_binder().output()
+                            && matches!(output.kind(), ty::Tuple(parts) if parts.len() == 2
+                                && self.program.types.vec_element(parts[1]).is_some())
+                        {
+                            steps.push(format!("let {item}: {} = {mapped}", self.ty(output)?));
+                        } else {
+                            steps.push(format!("let {item} = {mapped}"));
+                        }
                     }
                     ("filter_map", [f]) => {
                         self.seal_positions(&source, steps);
@@ -5404,6 +5421,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.hash_map(ty) || self.program.types.hash_set(ty) {
             if self.hash_reduce == 0 {
                 if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, owner) = x.kind {
+                    if self.local_generic_set(owner) {
+                        return self.generic_set_visit(owner, setup, item);
+                    }
                     return self.local_hash_visit(owner, setup, steps, item);
                 }
                 return Err("hash iteration order".into());
@@ -9945,6 +9965,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return code;
         }
         if name == "collect" && self.iterator_method(e, "collect")
+            && let Some(keys) = self.filtered_key_collect(recv, out)?
+        {
+            return Ok(keys);
+        }
+        if name == "collect" && self.iterator_method(e, "collect")
             && let Some(keys) = self.collect_text_keys(recv, out)?
         {
             return Ok(keys);
@@ -9960,6 +9985,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "collect" && self.iterator_method(e, "collect")
             && let Some(element) = self.program.types.vec_element(out)
         {
+            if let ty::Adt(_, params) = out.kind()
+                && self.program.types.global_allocator(params)
+                && self.check.expr_adjustments(recv).is_empty()
+            {
+                if let Some(rows) = self.collect_text_pairs(recv, element)? {
+                    return Ok(rows);
+                }
+                if let Some(args) = self.collect_env_args(recv, element)? {
+                    return Ok(args);
+                }
+            }
             // A returned vec::IntoIter is the vector of its remaining items.
             if self.program.types.vec_into_iter_item(self.check.expr_ty(recv)) == Some(element)
                 && self.check.expr_adjustments(recv).is_empty()
@@ -11043,24 +11079,28 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         if fields.len() == 2
                             && erase(fields[0]) == erase(key)
                             && erase(fields[1]) == erase(value));
-                    // Copy insertion cannot move borrowed affine data out of
-                    // the pipeline item and has no drop or interior-mutation
-                    // effects. Wider ownership stays conservative.
-                    if !pair_matches
-                        || !self.program.types.hash_key(key)
-                        || !self.program.types.is_copy(key)
-                        || !self.program.types.is_copy(value)
-                        || !(self.program.types.snapshot_cloneable_data(key)
-                            || matches!(key.kind(), ty::Ref(_, text, hir::Mutability::Not)
-                                if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))))
-                        || !self.program.types.snapshot_cloneable_data(value)
-                    {
-                        return Err("collect hash map item".into());
+                    // The mapper has just produced an owned pair. Consume each
+                    // field exactly once, including affine keys and vectors.
+                    if pair_matches && self.generic_hash_pairs(recv, key, value)? {
+                        ("Map.new()".into(), format!("{acc}.insert(move {item}.0, move {item}.1)"))
+                    } else {
+                        // Other sources need inert Copy data for both fields.
+                        if !pair_matches
+                            || !self.program.types.hash_key(key)
+                            || !self.program.types.is_copy(key)
+                            || !self.program.types.is_copy(value)
+                            || !(self.program.types.snapshot_cloneable_data(key)
+                                || matches!(key.kind(), ty::Ref(_, text, hir::Mutability::Not)
+                                    if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))))
+                            || !self.program.types.snapshot_cloneable_data(value)
+                        {
+                            return Err("collect hash map item".into());
+                        }
+                        (
+                            "Map.new()".into(),
+                            format!("{acc}.insert(({item}.0).clone(), ({item}.1).clone())"),
+                        )
                     }
-                    (
-                        "Map.new()".into(),
-                        format!("{acc}.insert(({item}.0).clone(), ({item}.1).clone())"),
-                    )
                 } else if self.program.types.hash_set(out) {
                     // A set collect is order-independent. Keys use the exact
                     // derived/primitive hash witnesses required by every other
@@ -12956,6 +12996,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && matches!(self.program.functions[&self.key].map_visit, Some(MapVisit::Keys(id) | MapVisit::Entries(id)) if id == source.hir_id)
         {
             return self.map_visit_loop(source, head.hir_id, field.pat, some.body);
+        }
+        if for_label.is_none()
+            && let Some(code) = self.shared_generic_table(source, head.hir_id, field.pat, some.body)?
+        {
+            return Ok(code);
         }
         if for_label.is_none()
             && let Some(code) = self.boxed_map_iteration(source, head.hir_id, field.pat, some.body)?
@@ -15424,7 +15469,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     // receiver trait method from rustc's own signature before adding the
     // witness row; a trait with a different shape is not `io::Read`'s byte
     // channel, regardless of its name.
-    fn io_byte_read_operation(&mut self, owner: DefId) -> Result<String, String> {
+    pub(super) fn io_byte_read_operation(&mut self, owner: DefId) -> Result<String, String> {
         let tcx = self.tcx;
         let Some(read) = tcx
             .associated_items(owner)

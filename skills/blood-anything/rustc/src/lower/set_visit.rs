@@ -618,4 +618,53 @@ for {index} in {order} {{
         ));
         order
     }
+
+    // A locally owned map cannot lend entries to the caller. A shared
+    // pair of a scalar and immutable String has an exact owned snapshot,
+    // even when a tuple pattern bound the map returned by another routine.
+    pub(super) fn collect_text_pairs(
+        &mut self,
+        iter: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, owner, [], _) = iter.kind else { return Ok(None) };
+        let table = self.check.expr_ty(owner);
+        let ty::Adt(_, args) = *table.kind() else { return Ok(None) };
+        if !self.program.types.hash_map(table)
+            || !self.inherent_std_call(iter, "iter")
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(owner))
+            || !self.fixed_local(owner)
+        {
+            return Ok(None);
+        }
+        let Some(binding) = self.expr_local(owner) else { return Ok(None) };
+        let mut parent = self.tcx.parent_hir_node(binding);
+        if let hir::Node::Pat(tuple) = parent && matches!(tuple.kind, PatKind::Tuple(..)) {
+            parent = self.tcx.parent_hir_node(tuple.hir_id);
+        }
+        let key = args.type_at(0);
+        let text = args.type_at(1);
+        let ty::Tuple(pair) = element.kind() else { return Ok(None) };
+        let shared = |field: Ty<'tcx>, source| {
+            matches!(*field.kind(), ty::Ref(_, t, hir::Mutability::Not) if t == source)
+        };
+        if !matches!(parent, hir::Node::LetStmt(_))
+            || !(key.is_char() || key.is_bool() || key.is_integral() && !wide_int(key))
+            || !text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))
+            || pair.len() != 2 || !shared(pair[0], key) || !shared(pair[1], text)
+        {
+            return Ok(None);
+        }
+        let base = self.expr(owner)?;
+        let mut lines = Vec::new();
+        let order = self.hash_visit_order(&base, &mut lines);
+        let index = self.unique_local("baSlot".into());
+        let rows = self.unique_local("baEntries".into());
+        lines.push(format!("let {rows}: Vec<({}, str)> = []", self.ty(key)?));
+        lines.push(format!(
+            "for {index} in {order} {{ {rows}.push(({base}.keys_view()[{index}], {base}.values_view()[{index}].clone())) }}"
+        ));
+        lines.push(rows);
+        Ok(Some(block(&lines)))
+    }
 }

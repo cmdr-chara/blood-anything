@@ -287,6 +287,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.trait_of_assoc(id).is_none() {
                 return ConstantExpr::new(self.tcx, id, args)?.render(self);
             }
+            if self.key.scalar_fallback() && args.type_at(0).is_numeric()
+                && !args.has_escaping_bound_vars() && self.check.expr_ty(expr).is_numeric()
+            {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+                if let Ok(value) = self.tcx.const_eval_resolve(env, constant, expr.span) {
+                    return self.render_constant(self.check.expr_ty(expr), value);
+                }
+            }
             if args.type_at(0).is_adt() && !args.has_escaping_bound_vars() {
                 let ty = self.check.expr_ty(expr);
                 if ty.is_adt() {

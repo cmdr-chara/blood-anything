@@ -251,6 +251,9 @@ fn projected_from_source<'tcx>(
 
 #[derive(Clone)]
 pub enum Witness {
+    // A private trait with finitely many concrete implementations can
+    // dispatch an operation that needs a caller-specific object witness.
+    ImplOrdinal(Vec<DefId>),
     Named(String),
     // A direct generic receiver can share the continuation and the array
     // field implementations of an associated receiver.
@@ -1320,8 +1323,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Alias(..)
                 if let Some((Some(owner), name)) = function.nested_projections.get(&self_ty)
                     && *owner == const_trait
-                    && args.len() == 1
-                    && raw_ty == self_ty =>
+                    && ((args.len() == 1 && raw_ty == self_ty)
+                        || (args.len() == 2 && raw_ty.is_integral()
+                            && args[1].as_type().is_some_and(|argument|
+                                crate::program::linked_projection::output(tcx, const_trait, self_ty, argument).is_some()))) =>
             {
                 (const_trait, None, name.clone())
             }
@@ -3791,6 +3796,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Dependency operations use the external provider's own contract.
         if method.is_local() && track_caller(tcx, method) {
             return Err("track_caller trait operation".into());
+        }
+        if tr.is_local() && payload.is_empty() && args.first().is_some_and(|arg| {
+            crate::program::mutable_object_field(&self.check, arg).is_some()
+        }) {
+            return self.static_object(e, tr, method, site, args, capture);
         }
         if let Some(name) = self.program.functions[&self.key].shared_methods.get(&(method, site)) {
             let [receiver, input] = args else {

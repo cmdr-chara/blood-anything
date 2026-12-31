@@ -36,6 +36,22 @@ pub(super) fn sites<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx hir::Body<'tcx>, bindin
     mentions.sites
 }
 
+// Closure expressions and the enclosing function can share a HIR owner.
+// Check the actual capture before replacing a borrowed reader with a token.
+pub(super) fn captured(tcx: TyCtxt<'_>, site: hir::HirId, binding: hir::HirId) -> bool {
+    tcx.hir_parent_iter(site).any(|(_, node)| {
+        let hir::Node::Expr(e) = node else {
+            return false;
+        };
+        let E::Closure(closure) = e.kind else {
+            return false;
+        };
+        tcx.closure_captures(closure.def_id)
+            .iter()
+            .any(|capture| capture.get_root_variable() == binding)
+    })
+}
+
 struct Fields<'b, 'a, 'tcx> {
     lower: &'b Lower<'a, 'tcx>,
     replaced: bool,
