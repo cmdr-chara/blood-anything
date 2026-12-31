@@ -56,6 +56,7 @@ mod iter;
 mod key_table;
 mod set_visit;
 mod map_cursor;
+mod map_read;
 mod reader_lines;
 mod tree_cursor;
 mod tree_hash;
@@ -14146,6 +14147,11 @@ let {pair} = {value}[{at}].clone()
                         else {
                             return Err("reassignable reference".into());
                         };
+                        if mode == hir::BindingMode::MUT
+                            && self.shared_map_cursor(b, key, init, inner, &mut lines)?
+                        {
+                            continue;
+                        }
                         if self.tree_cursors.contains(&key) {
                             self.start_tree_cursor(key, inner, init, &mut lines)?;
                             continue;

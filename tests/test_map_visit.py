@@ -174,8 +174,7 @@ class MapVisit(unittest.TestCase):
             port, rows = translate_and_run(root, source() + WRAPPERS + NEGATIVE, driver())
             meta = json.loads((port / "translation.json").read_text())
             self.assertEqual({r["rust"] for r in meta["functions"] if r["todo"]},
-                             {"<data_structures::graph::DirectedGraph as DetectCycle>::detect_cycle_bfs",
-                              "local", "mutable", "indirect", "computed", "reassigned", "another", "effect",
+                             {"local", "mutable", "indirect", "computed", "reassigned", "another", "effect",
                               "callback", "borrowed", "built"})
             native(root, port, list(cases(rows, wrappers=True)))
 

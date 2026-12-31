@@ -9893,6 +9893,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         // without the original visit order. The pipeline checks the rule
         // against the iterated types before using Blood's own key order.
         let out = self.check.expr_ty(e);
+        // FromIterator<()> evaluates the entire mapped slice for its side
+        // effects. No element or accumulator is materialized in Blood.
+        if name == "collect" && out.is_unit() && self.iterator_method(e, "collect")
+            && let E::MethodCall(_, iter, [callback], _) = recv.kind
+            && self.iterator_method(recv, "map")
+            // A local item can implement a different FromIterator for ().
+            && recv_item(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id), self.check.expr_ty(recv))
+                .is_some_and(|ty| ty.is_unit())
+            && let E::MethodCall(_, _, [], _) = iter.kind
+            && self.check.type_dependent_def_id(iter.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+            && let E::Closure(closure) = callback.kind
+            && self.tcx.closure_captures(closure.def_id).iter().all(|c| c.is_by_ref())
+        {
+            let (source, _) = self.pipeline(iter, false, &mut setup, &mut steps, &mut item)?;
+            self.seal_positions(&source, &mut steps);
+            steps.push(self.iterator_callback(callback, &[&item], &mut setup)?);
+            setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if name == "collect" && let Some(code) = self.adapted_collect(e, recv) {
             return code;
         }
@@ -12892,6 +12912,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && matches!(self.program.functions[&self.key].map_visit, Some(MapVisit::Keys(id) | MapVisit::Entries(id)) if id == source.hir_id)
         {
             return self.map_visit_loop(source, head.hir_id, field.pat, some.body);
+        }
+        if for_label.is_none()
+            && let Some(code) = self.boxed_map_iteration(source, head.hir_id, field.pat, some.body)?
+        {
+            return Ok(code);
         }
         if for_label.is_none() && self.fixed_local(source)
             && self.check.expr_ty(source).ty_adt_def().is_some_and(|def|
