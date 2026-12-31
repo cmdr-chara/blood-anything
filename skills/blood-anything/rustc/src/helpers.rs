@@ -1,6 +1,11 @@
 // Blood functions emitted only when a translated body calls them. They follow
 // the standard library where the closest Blood builtin behaves differently.
 
+// A real callback keeps return and the Option residual inside the
+// successor computation, without storing a capturing closure.
+const SUCCESSOR: &str =
+    "fn baSuccessor<T>(item: T, advance: (T) -> Option<T>) -> Option<T> { advance(item) }";
+
 const OPTION_SLICE: &str =
     "fn baOptionSlice<T>(source: Option<Vec<T>>) -> Option<[T]> from { source } {
     match source { .Some(items) => .Some(items[..]), .None => .None }
@@ -1722,6 +1727,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baWideMulU128" => &[WIDE_MUL_U128],
         "baWideMulI128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128],
         "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
+        "baSuccessor" => &[SUCCESSOR],
         "baOptionSlice" => &[OPTION_SLICE],
         "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],

@@ -9066,6 +9066,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let ("find", [predicate]) = (name, args)
+            && self.iterator_method(e, "find")
+            && let Some(value) = self.range_from_find(recv, predicate)?
+        {
+            return Ok(value);
+        }
+        if name == "sum" && args.is_empty() && !self.successors.is_empty()
+            && self.iterator_method(e, "sum")
+            && let Some(value) = self.successor_sum(e, recv)?
+        {
+            return Ok(value);
+        }
         if args.is_empty() && let Some(value) = self.once_chain_reduction(e, recv, name) {
             return value;
         }

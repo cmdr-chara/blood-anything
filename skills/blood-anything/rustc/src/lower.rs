@@ -17,6 +17,7 @@ mod clock;
 mod color_profile;
 mod image_cast;
 mod mask_rows;
+mod successors;
 mod random;
 mod constants;
 mod global_objects;
@@ -595,6 +596,7 @@ pub struct Lower<'a, 'tcx> {
     raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
     chunk_starts: HashMap<hir::HirId, String>,
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
+    successors: HashMap<hir::HirId, successors::Successors>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
@@ -1167,6 +1169,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             raw_byte_slices: HashMap::new(),
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
+            successors: HashMap::new(),
             lazy_iterators: HashMap::new(),
             chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),
@@ -12828,6 +12831,9 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if self.successor_binding(local, &mut lines)? {
+                        continue;
+                    }
                     if let Some(step) = self.start_cursor(local) {
                         lines.extend(step);
                         continue;
@@ -17688,7 +17694,11 @@ let {pair} = {value}[{at}].clone()
             E::Ret(Some(value))
                 if self.in_closure
                     && self.closure_output.is_some_and(|output| {
-                        self.check.expr_ty(value) == output && result_parts(self.tcx, output).is_some()
+                        self.check.expr_ty(value) == output
+                            && (result_parts(self.tcx, output).is_some()
+                                || output.ty_adt_def().is_some_and(|d| {
+                                    self.tcx.is_lang_item(d.did(), crate::LangItem::Option)
+                                }))
                     })
                     && self.writebacks.is_empty() =>
             {

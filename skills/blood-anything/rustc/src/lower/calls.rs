@@ -20154,9 +20154,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let binder = self.unique_local(format!("baItem{n}"));
                     let mut item = binder.clone();
                     let mut steps = Vec::new();
-                    let (source, _) =
-                        self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
-                    self.seal_positions(&source, &mut steps);
+                    let header = if self.successor_loop(outer, &mut setup, &mut steps, &binder) {
+                        "loop".to_string()
+                    } else {
+                        let (source, _) =
+                            self.pipeline(outer, false, &mut setup, &mut steps, &mut item)?;
+                        self.seal_positions(&source, &mut steps);
+                        format!("for {binder} in {source}")
+                    };
                     let previous_bindings = self.bindings.clone();
                     if let Err(error) = self.bind_pattern(param.pat, &item, &mut steps) {
                         self.bindings = previous_bindings;
@@ -20180,7 +20185,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "for {inner_binder} in {inner_source} {}",
                         block(&inner_steps)
                     ));
-                    setup.push(format!("for {binder} in {source} {}", block(&steps)));
+                    setup.push(format!("{header} {}", block(&steps)));
                     return Ok(block(&setup));
                 }
                 let ty::Array(inner_element, inner_len) = inner_output.kind() else {
