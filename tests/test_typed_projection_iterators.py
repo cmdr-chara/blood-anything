@@ -1230,6 +1230,36 @@ pub fn loop_direct<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(mut store: DirectS
     store
 }
 
+pub fn loop_direct_locals<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(mut store: DirectStore<P>, mut f: F) -> DirectStore<P> {
+    for (x, y, pixel) in store.direct_pixels_mut() {
+        let mut coords = [x, y];
+        let first = coords[0];
+        coords[0] = coords[1] + 3;
+        coords[1] = first + 1;
+        let result = f(coords[0], coords[1]);
+        *pixel = result;
+    }
+    store
+}
+pub fn loop_direct_writes<P: Pix<Sub = u8>>(store: &mut DirectStore<P>, value: P) {
+    for (_x, _y, pixel) in store.direct_pixels_mut() {
+        *pixel = value;
+        *pixel = value;
+    }
+}
+pub fn loop_direct_capture<P: Pix<Sub = u8>>(store: &mut DirectStore<P>, value: P) {
+    for (_x, _y, pixel) in store.direct_pixels_mut() {
+        let _ = (|| *pixel = value)();
+        *pixel = value;
+    }
+}
+pub fn loop_direct_control<P: Pix<Sub = u8>>(store: &mut DirectStore<P>, value: P) {
+    for (x, _y, pixel) in store.direct_pixels_mut() {
+        let selected = if x == 0 { continue } else { value };
+        *pixel = selected;
+    }
+}
+
 pub fn loop_direct_borrowed<P: Pix<Sub = u8>, F: FnMut(u32, u32) -> P>(store: &mut DirectStore<P>, mut f: F) {
     for (x, y, pixel) in store.direct_pixels_mut() {
         *pixel = f(x, y);
@@ -1488,7 +1518,10 @@ fn print_direct_case(case: usize, data: &[u8], width: u32) {
             println!("    assert {prefix}_out.data[{index}] == {value}u8");
         }
     }
-    for (suffix, function) in [("direct", "loop_direct"), ("caller", "loop_direct_caller"), ("outer", "loop_direct_outer")] {
+    for (suffix, function) in [
+        ("direct", "loop_direct"), ("locals", "loop_direct_locals"),
+        ("caller", "loop_direct_caller"), ("outer", "loop_direct_outer"),
+    ] {
         let store = app::DirectStore::<u8> { data: data.to_vec(), len: data.len(), width };
         let mut count = 0u8;
         let mut f = |x: u32, y: u32| {
@@ -1497,6 +1530,7 @@ fn print_direct_case(case: usize, data: &[u8], width: u32) {
         };
         let out = match function {
             "loop_direct" => app::loop_direct(store, &mut f),
+            "loop_direct_locals" => app::loop_direct_locals(store, &mut f),
             "loop_direct_caller" => app::loop_direct_caller(store, &mut f),
             _ => app::loop_direct_outer(store, &mut f),
         };
@@ -1682,6 +1716,10 @@ dep = {{ path = {json.dumps(str(dep))} }}
             self.assertIsNone(items["map_enum_caller"]["todo"], items["map_enum_caller"]["todo"])
             self.assertIsNone(items["map_enum_outer"]["todo"], items["map_enum_outer"]["todo"])
             self.assertIsNone(items["loop_direct"]["todo"], items["loop_direct"]["todo"])
+            self.assertIsNone(items["loop_direct_locals"]["todo"], items["loop_direct_locals"]["todo"])
+            for name in ("loop_direct_writes", "loop_direct_capture"):
+                self.assertEqual(items[name]["todo"], "mutable projection loop prefix", name)
+            self.assertEqual(items["loop_direct_control"]["todo"], "mutable projection loop control")
             for name in ("fill_direct", "fill_caller", "fill_outer", "fill_order"):
                 self.assertIsNone(items[name]["todo"], items[name]["todo"])
             self.assertIsNone(items["fill_concrete"]["todo"], items["fill_concrete"]["todo"])

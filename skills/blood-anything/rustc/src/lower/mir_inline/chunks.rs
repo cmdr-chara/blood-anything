@@ -2831,6 +2831,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             return Err("enumerated mutable cursor storage".into());
         };
         let mut direct_slice = false;
+        let mut layout = None;
         let (backing, start_base, end_base, width, slice_witness, slice_len) = if cursor_is_chunk {
             let [base, _] = parts.as_slice() else {
                 return Err("enumerated mutable chunks".into());
@@ -2863,19 +2864,31 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             if factory.normalize_ty(view_target) != factory.normalize_ty(target) {
                 return Err("enumerated mutable projection target mismatch".into());
             }
-            let MirShape::MutSliceAddress { start, end, projection: Some(witness), setup: view_setup, .. } =
+            let MirShape::MutSliceAddress { element, start, end, projection: Some(witness), setup: view_setup, .. } =
                 &base.shape else {
                 return Err("enumerated mutable projection provenance".into());
             };
             if let Some(view_setup) = view_setup {
                 setup.push(view_setup.clone());
             }
-            direct_slice = true;
+            // chunk_source has already proved mutable_pack_width for a
+            // specialized slice. Its items are transparent arrays, so use
+            // the same per-lane writeback as a concrete chunk cursor.
+            let width = if factory.lower.key.args.is_some() {
+                let array = crate::lower::transparent::transparent_array(tcx, target)
+                    .filter(|array| array.element == *element)
+                    .ok_or("enumerated mutable slice layout")?;
+                layout = Some((ident(array.field), array.width));
+                format!("{}u64", array.width)
+            } else {
+                direct_slice = true;
+                String::new()
+            };
             (
                 base.text.clone(),
                 start.clone(),
                 end.clone(),
-                String::new(),
+                width,
                 Some(witness.clone()),
                 Some(len.text.clone()),
             )
@@ -2887,7 +2900,6 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let (next_impl, next_site) = self.resolved(next, tcx.mk_args(&[iterator.into()]));
         let mut outer_next = MirInline::chunk_body(self, next_impl, next_site, 0)?;
         let roles = outer_next.grid_roles(cursor_field, &scalar_fields)?;
-        let mut layout = None;
         let witness = if let Some(witness) = slice_witness {
             witness
         } else if let Some(found) = {
@@ -2931,9 +2943,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let current = self.chunk_local("baMutProjectionCurrent");
         let x_value = self.chunk_local("baMutGridXValue");
         let y_value = self.chunk_local("baMutGridYValue");
-        let width = width;
-        if direct_slice {
-            let len = slice_len.ok_or("enumerated mutable slice length")?;
+        if let Some(len) = slice_len {
             setup.push(format!("let {total}: u64 = {len}"));
         } else {
             setup.push(format!("let {total}: u64 = (({end_base}) - ({start_base})) / {width}"));
@@ -4152,6 +4162,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if !self.into_iter_identity_conversion(head, source) {
             return Ok(None);
         }
+        if let Some(code) = self.projected_array_zip(source, pattern, body)? {
+            return Ok(Some(code));
+        }
         if let E::MethodCall(_, left, [right], _) = source.kind
             && self.iterator_method(source, "zip")
             && let E::MethodCall(_, factory, [], _) = left.kind
@@ -4256,21 +4269,36 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         while let E::DropTemps(inner) | E::Use(inner, _) = tail.kind {
             tail = inner;
         }
-        let assignment = if let E::Block(hir_block, _) = tail.kind {
-            if hir_block.stmts.len() == 1 && hir_block.expr.is_none() {
-                let (StmtKind::Expr(e) | StmtKind::Semi(e)) = hir_block.stmts[0].kind else {
-                    return Err("mutable projection loop body".into());
-                };
-                e
-            } else if hir_block.stmts.is_empty()
-                && let Some(expr) = hir_block.expr
-            {
-                expr
-            } else {
-                return Err("mutable projection loop body".into());
+        let (assignment, has_prefix) = if let E::Block(hir_block, _) = tail.kind {
+            let (assignment, prefix) = match (hir_block.expr, hir_block.stmts) {
+                (Some(expr), prefix) => (expr, prefix),
+                (None, [prefix @ .., last]) => {
+                    let (StmtKind::Expr(e) | StmtKind::Semi(e)) = last.kind else {
+                        return Err("mutable projection loop body".into());
+                    };
+                    (e, prefix)
+                }
+                _ => return Err("mutable projection loop body".into()),
+            };
+            // The projected value is written back only after the block.
+            // Earlier uses (including captures) could expose a partial write
+            // on panic, and a destructor could run before that writeback.
+            if !prefix.is_empty() {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !self.single_local_use(hir_block, pixel_key)
+                    || prefix.iter().any(|stmt| match stmt.kind {
+                        StmtKind::Let(local) => local.els.is_some()
+                            || self.check.pat_ty(local.pat).needs_drop(self.tcx, env),
+                        StmtKind::Semi(expr) => !matches!(expr.kind, E::Assign(..) | E::AssignOp(..)),
+                        _ => true,
+                    })
+                {
+                    return Err("mutable projection loop prefix".into());
+                }
             }
+            (assignment, !prefix.is_empty())
         } else {
-            tail
+            (tail, false)
         };
         let rhs = self.mutable_projection_assignment_rhs(assignment, pixel_key)?;
         let projection = self.enumerated_mutable_projection(source, target)?;
@@ -4305,11 +4333,13 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             }
         }
         if actions_result.is_ok() {
-            match self.expr(rhs) {
-                Ok(text) => {
-                    let actions = actions_result.as_mut().expect("projection actions");
-                    actions.push(format!("{current} = {text}"));
-                }
+            let action = if has_prefix {
+                self.expr(tail)
+            } else {
+                self.expr(rhs).map(|text| format!("{current} = {text}"))
+            };
+            match action {
+                Ok(text) => actions_result.as_mut().expect("projection actions").push(text),
                 Err(error) => actions_result = Err(error),
             }
         }

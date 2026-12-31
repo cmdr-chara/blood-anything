@@ -689,6 +689,99 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((slot, SliceScope { end: 0, start, call })))
     }
 
+    // A generic receiver lends its mutable slice to a single zip. Keep the
+    // loop inside the loan, where reborrows cannot escape and the source
+    // array and any scalar operands are read-only captures.
+    pub(super) fn projected_array_zip(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, left, [right], _) = source.kind else { return Ok(None) };
+        let E::MethodCall(_, array, [], _) = left.kind else { return Ok(None) };
+        let Some(view) = self.mutable_zip_leaf_place(right) else { return Ok(None) };
+        let E::MethodCall(_, receiver, [], _) = view.kind else { return Ok(None) };
+        let ty::Array(input, _) = *self.check.expr_ty(array).kind() else { return Ok(None) };
+        let ty::Ref(_, target, hir::Mutability::Mut) = *self.check.expr_ty(receiver).kind()
+            else { return Ok(None) };
+        let ty::Ref(_, slice, hir::Mutability::Mut) = *self.check.expr_ty(view).kind()
+            else { return Ok(None) };
+        let ty::Slice(element) = *slice.kind() else { return Ok(None) };
+        if !self.key.is_original() || !matches!(target.kind(), ty::Param(_))
+            || !self.iterator_method(source, "zip")
+            || !self.check.type_dependent_def_id(left.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+            || !self.fixed_local(array) || !self.fixed_local(receiver)
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+            || !input.is_integral() || !element.is_integral() || wide_int(input) || wide_int(element)
+        {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(view.hir_id).ok_or("zip slice method")?;
+        let Some(owner) = tcx.trait_of_assoc(method) else { return Ok(None) };
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        if tcx.generics_of(method).count() != 1 || !self.trait_bound_proven(owner, target)
+            || self.check.node_args(view.hir_id).type_at(0) != target
+            || track_caller(tcx, method) || sig.safety().is_unsafe()
+            || !matches!((sig.inputs(), sig.output().kind()),
+                ([arg], ty::Ref(out, _, hir::Mutability::Mut)) if !out.is_static() && matches!(arg.kind(),
+                    ty::Ref(region, t, hir::Mutability::Mut) if t.is_param(0) && region == out))
+        {
+            return Ok(None);
+        }
+        let PatKind::Tuple([a, b], dots) = pattern.kind else { return Ok(None) };
+        let (PatKind::Binding(hir::BindingMode::NONE, from, _, None),
+             PatKind::Binding(hir::BindingMode::NONE, to, _, None)) = (a.kind, b.kind)
+            else { return Ok(None) };
+        let mut action = crate::program::strip_trivial_hir(body);
+        if let E::Block(block, None) = action.kind
+            && block.expr.is_none() && let [stmt] = block.stmts
+            && let StmtKind::Semi(expr) = stmt.kind
+        {
+            action = expr;
+        }
+        let mut uses = Uses::default();
+        uses.visit_expr(body);
+        let fixed_integer = |id| {
+            self.check.raw.node_type(id).is_integral()
+                && matches!(tcx.hir_node(id), hir::Node::Pat(pat)
+                    if matches!(pat.kind, PatKind::Binding(hir::BindingMode::NONE, ..)))
+        };
+        if dots.as_opt_usize().is_some() || uses.escape || uses.mutations != 1
+            || !self.zip_item_dereferenced(to, body)
+            || uses.keys.iter().any(|&id| id != from && id != to && !fixed_integer(id))
+            || !matches!(action.kind, E::Assign(lhs, ..)
+                if matches!(lhs.kind, E::Unary(UnOp::Deref, place) if self.expr_local(place) == Some(to)))
+        {
+            return Err("unsupported projected zip update".into());
+        }
+        let at = self.unique_local(format!("baZipAt{}", view.hir_id.local_id.as_u32()));
+        let input = self.expr(array)?;
+        let mut setup = Vec::new();
+        let receiver = self.exclusive_place(receiver, &mut setup)?.ok_or("zip slice receiver")?;
+        if !setup.is_empty() {
+            return Err("computed zip slice receiver".into());
+        }
+        let slot = self.unique_local(format!("baZipSlice{}", view.hir_id.local_id.as_u32()));
+        let len = self.zip_length(
+            source, &format!("{input}.len()"), &format!("{slot}.len()"), None, &mut setup,
+        )?;
+        self.bindings.insert(from, format!("{input}[{at}]"));
+        self.bindings.insert(to, format!("{slot}[{at}]"));
+        let lowered = self.expr(body);
+        self.bindings.remove(&from);
+        self.bindings.remove(&to);
+        setup.push(format!("for {at} in 0..{len} {}", lowered?));
+        let ty = self.ty(element)?;
+        let witness = self.scoped_slice_witness(owner, method, target, element);
+        Ok(Some(format!(
+            "{witness}.with_slice(mut {receiver}, {{ (mut {slot}: [{ty}]) -> () => {} }})",
+            block(&setup),
+        )))
+    }
+
     pub(super) fn projected_slice_scope(
         &mut self,
         b: &'tcx hir::Block<'tcx>,
@@ -706,17 +799,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Slice(element) = *slice.kind() else {
             return Ok(None);
         };
-        let ty::Alias(_, item) = element.kind() else {
-            return Ok(None);
-        };
-        let ty::AliasTyKind::Projection { def_id } = item.kind else {
-            return Ok(None);
-        };
         let method = self
             .check
             .type_dependent_def_id(init.hir_id)
             .ok_or("slice method")?;
         let tcx = self.tcx;
+        // A bound such as P: Buffer<Item = T> may already have normalized
+        // the element to T. Recover the projection from the selected trait
+        // signature, retaining the actual element type for the continuation.
+        let direct = self.key.args.is_none()
+            && matches!(self.check.raw.expr_ty(receiver).kind(), ty::Param(_))
+            && matches!(element.kind(), ty::Param(_));
+        let projected = if direct {
+            let args = self.check.node_args(init.hir_id);
+            let output = tcx.fn_sig(method).instantiate(tcx, args).skip_normalization()
+                .skip_binder().output();
+            let ty::Slice(item) = *output.peel_refs().kind() else { return Ok(None) };
+            item
+        } else {
+            element
+        };
+        let ty::Alias(_, item) = projected.kind() else { return Ok(None) };
+        let ty::AliasTyKind::Projection { def_id } = item.kind else { return Ok(None) };
         let owner = tcx.parent(def_id);
         let actual = self.check.expr_ty(receiver);
         let E::Path(hir::QPath::Resolved(_, path)) = receiver.kind else {
@@ -726,7 +830,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let external = !owner.is_local();
-        let local_projection = if external {
+        let local_projection = if external || direct {
             None
         } else {
             let Some((projection, root)) = NestedProjection::from_type(element) else {
@@ -737,7 +841,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             Some((projection, root))
         };
-        if external
+        if (external || direct)
             && (self.key.args.is_some()
                 || !self.trait_bound_proven(owner, self.check.raw.expr_ty(receiver))
                 || tcx.fn_sig(method).skip_binder().safety().is_unsafe())

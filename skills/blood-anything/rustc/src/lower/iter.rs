@@ -8558,7 +8558,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
-    fn zip_item_dereferenced(&self, key: hir::HirId, body: &'tcx Expr<'tcx>) -> bool {
+    pub(super) fn zip_item_dereferenced(&self, key: hir::HirId, body: &'tcx Expr<'tcx>) -> bool {
         // An iterator item may outlive the callback in Rust. Only dereference
         // it in place, never bind or pass the reference itself.
         struct Uses<'a, 'tcx> {
@@ -12653,7 +12653,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
     }
 
-    fn zip_length(
+    pub(super) fn zip_length(
         &mut self,
         source: &'tcx Expr<'tcx>,
         left_len: &str,
