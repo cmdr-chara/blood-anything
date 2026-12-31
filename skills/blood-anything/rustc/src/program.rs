@@ -75,7 +75,7 @@ pub struct Key<'tcx> {
     pub array_views: u64,
 }
 
-impl Key<'_> {
+impl<'tcx> Key<'tcx> {
     pub fn original(id: DefId) -> Self {
         Self {
             id,
@@ -90,6 +90,56 @@ impl Key<'_> {
 
     pub fn is_partial(&self) -> bool {
         self.args.is_some_and(|args| args.has_non_region_param())
+    }
+
+    // A partial instance for an adaptor's mutable cursor can keep the
+    // callee's own parameters when its only substitution is I -> Cycle<I>.
+    // The remaining bounds and method witnesses use the same indices.
+    pub(crate) fn cycle_parameter(&self, tcx: TyCtxt<'tcx>) -> Option<ty::ParamTy> {
+        let args = self.args?;
+        if args.len() < 2 || !args.has_non_region_param()
+            || args.len() != tcx.generics_of(self.id).count()
+        {
+            return None;
+        }
+        let identity = ty::GenericArgs::identity_for_item(tcx, self.id);
+        let mut cycle = None;
+        for (index, arg) in args.iter().enumerate() {
+            let actual = arg.as_type()?;
+            if arg == identity[index] {
+                continue;
+            }
+            let ty::Adt(def, inner) = actual.kind() else { return None };
+            if cycle.is_some() || def.did().krate != tcx.lang_items().iterator_trait()?.krate
+                || crate::types::std_iter_adaptor(tcx, actual) != Some("cycle")
+                || inner.len() != 1 || inner[0] != identity[index]
+            {
+                return None;
+            }
+            let ty::Param(param) = *inner.type_at(0).kind() else { return None };
+            cycle = Some(param);
+        }
+        cycle
+    }
+
+    pub(crate) fn cycle_receiver(&self, tcx: TyCtxt<'tcx>, caller: DefId) -> Option<ty::ParamTy> {
+        let cursor = self.cycle_parameter(tcx)?;
+        let identity = ty::GenericArgs::identity_for_item(tcx, self.id);
+        if identity != ty::GenericArgs::identity_for_item(tcx, caller) {
+            return None;
+        }
+        let inputs = tcx.fn_sig(self.id).skip_binder().inputs().skip_binder();
+        let [receiver] = inputs else { return None };
+        let ty::Ref(_, inner, hir::Mutability::Mut) = receiver.kind() else { return None };
+        let ty::Adt(_, fields) = inner.kind() else { return None };
+        let param = identity.type_at(cursor.index as usize);
+        let iterator = tcx.lang_items().iterator_trait()?;
+        let clone = tcx.lang_items().clone_trait()?;
+        (fields.contains(&param.into())
+            && Function::implied_trait(tcx, self.id, iterator, param)
+            && Function::implied_trait(tcx, caller, iterator, param)
+            && Function::implied_trait(tcx, caller, clone, param))
+            .then_some(cursor)
     }
 
     pub fn array_view(&self, index: usize) -> bool {
@@ -658,6 +708,16 @@ pub fn normalized_signature<'tcx>(
     key: Key<'tcx>,
 ) -> Result<ty::FnSig<'tcx>, String> {
     let id = key.id;
+    // The callee knows the original receiver's associated return type.
+    // Normalize it before inserting Cycle<I>, whose additional I: Clone
+    // constraint is established at the call site.
+    if let Some(args) = key.args && key.cycle_parameter(tcx).is_some() {
+        let sig = normalized_signature(tcx, Key::original(id))?;
+        let sig = ty::EarlyBinder::bind(tcx, sig).instantiate(tcx, args).skip_normalization();
+        if !sig.has_aliases() {
+            return Ok(sig);
+        }
+    }
     let raw = match key.args {
         Some(args) => tcx.fn_sig(id).instantiate(tcx, args),
         None => tcx.fn_sig(id).instantiate_identity(),
@@ -2098,6 +2158,16 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
                     self.edges.push((caller_param.index, target, callee_param));
                 }
             }
+        }
+        // A Cycle partial instance calls next and clone on its inner
+        // iterator. Both operations must already be visible in the caller.
+        let key = Key { id: target, args: Some(args), array_views: 0 };
+        if target.is_local() && propagates_body
+            && let Some(param) = key.cycle_receiver(self.tcx, self.owner)
+            && let Some(clone) = self.tcx.lang_items().clone_trait()
+        {
+            self.uses.insert((clone, param.index));
+            self.edges.push((param.index, target, param.index));
         }
         // External MIR may project associated types or dispatch through
         // Rust Ord. Forward contracts only for the same type parameter.
@@ -5636,6 +5706,9 @@ impl<'tcx> Function<'tcx> {
             }
         }
         types.projections.borrow_mut().clear();
+        // An equality like T::Item = I::Item belongs to this function
+        // only, including when a partial instance requests a new signature.
+        types.projection_substitutions.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         types.nested_projections.borrow_mut().clear();
         if let Some(plan) = pair_loan::prove(types, key, body, sig, self) {
@@ -5695,6 +5768,7 @@ impl<'tcx> Function<'tcx> {
             return Ok(());
         }
         let needed_traits = &uses.direct;
+        let cycle = key.cycle_parameter(tcx);
         let generics = tcx.generics_of(id);
         self.repeated_bound =
             key.args.is_none() && crate::types::repeated_parameterized_bound(types, id);
@@ -5799,6 +5873,7 @@ impl<'tcx> Function<'tcx> {
                 ty::GenericParamDefKind::Type { .. }
                     if key.args.is_some_and(|args| {
                         !matches!(args.type_at(i).kind(), ty::Param(p) if p.index == param.index)
+                            && cycle.is_none_or(|cursor| cursor.index != param.index)
                     }) => (),
                 ty::GenericParamDefKind::Type { .. }
                     if self.callback_record.iter().any(|t| t.is_param(param.index)) =>
@@ -5881,6 +5956,12 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         self.projected_traits(types, id, param, sig, needed_traits)
                     };
+                    if cycle.is_some_and(|cursor| cursor.index == param.index)
+                        && let Some(clone) = tcx.lang_items().clone_trait()
+                        && !self.traits.contains(&(clone, param.index))
+                    {
+                        traits.push_str(&self.emit_projected_trait(types, id, param, clone));
+                    }
                     if param.name == kw::SelfUpper
                         && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
                     {

@@ -2153,6 +2153,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        // The instance signature already contains Cycle<I>. Its remaining
+        // witness parameters refer to the inner I, not another Cycle<I>.
+        let args = if key.cycle_parameter(self.tcx).is_some() {
+            ty::GenericArgs::identity_for_item(self.tcx, target)
+        } else {
+            args
+        };
         self.check_ordering(checked, args)?;
         if key.args.is_none()
             && self
@@ -2290,6 +2297,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(_, fields) = receiver.kind() else {
             return None;
         };
+        let cycle_key = Key { id: target, args: Some(args), array_views: 0 };
+        if self.key.is_original()
+            && let Some(cursor) = cycle_key.cycle_receiver(tcx, self.id)
+            && let Some(iterator) = tcx.lang_items().iterator_trait()
+            && let Some(f) = self.program.functions.get(&Key::original(target))
+            && f.traits.contains(&(iterator, cursor.index))
+            && f.traits.iter().all(|&(tr, index)| index != cursor.index
+                || tr == iterator || tcx.is_diagnostic_item(sym::IntoIterator, tr))
+        {
+            return Some(cycle_key);
+        }
         // A snapshot of the concrete receiver can satisfy the operations
         // that required Copy in the generic body. Other type parameters
         // (e.g. a visitor) stay in the callee's own parameter space.
@@ -6957,6 +6975,15 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             } else {
                 format!("<{}>", self.ty(self.check.expr_ty(place))?)
             };
+        } else if key.cycle_parameter(self.tcx).is_some() {
+            let caller = &self.program.functions[&self.key];
+            let names: Vec<_> = function.generics.iter().map(|d| generic_base(d)).collect();
+            if !names.iter().all(|n| caller.generics.iter().any(|d| generic_base(d) == *n)
+                && function.projection_sources.get(*n) == caller.projection_sources.get(*n))
+            {
+                return Err("unresolved cycle parameters".into());
+            }
+            generic_suffix = format!("<{}>", names.join(", "));
         } else if key.args.is_none() && let Some(view) = &function.field_slice {
             if view.consumed() {
                 let site = instantiation.ok_or("missing holder substitution")?;
@@ -11057,8 +11084,14 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 Some(generic_args.skip_binder()),
             );
         }
-        if self.key.args.is_none()
-            && let Some(owner) = tcx.trait_of_assoc(id)
+        // A partially substituted cursor leaves the other parameters
+        // generic, so static calls on them still use their trait witnesses.
+        if let Some(owner) = tcx.trait_of_assoc(id)
+            && (self.key.args.is_none() || (self.key.cycle_parameter(tcx).is_some()
+                && generic_args.skip_binder().types().next().is_some_and(|ty| {
+                    matches!(ty.kind(), ty::Param(p) if self.program.functions[&self.key]
+                        .traits.contains(&(owner, p.index)))
+                })))
         {
             let direct = self.program.functions[&self.key]
                 .traits

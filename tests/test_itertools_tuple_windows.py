@@ -354,7 +354,11 @@ fn main() {
                 for index, slot in enumerate(remaining, 1):
                     tests.append(f"    assert it.buf.cells[{index}].unwrap_or(255u8) == {slot}u8")
                 tests.append("}")
-            self.check_buffer(root, ITERTOOLS / "Cargo.toml", "\n".join(tests), len(rows))
+            report = self.check_buffer(root, ITERTOOLS / "Cargo.toml", "\n".join(tests), len(rows))
+            items = {item["name"]: item for item in report["functions"]}
+            circular = items["tuple_impl__CircularTupleWindows_I__T__next"]
+            self.assertIsNone(circular["todo"], circular)
+            self.assertEqual(circular["mut_params"], [0])
 
     def test_buffer_forwarding_and_negatives(self):
         with tempfile.TemporaryDirectory() as temporary:

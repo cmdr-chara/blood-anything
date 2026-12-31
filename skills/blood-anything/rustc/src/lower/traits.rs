@@ -2818,6 +2818,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Some(code);
             }
+            // Cycle::next retries exactly once on a fresh clone of the
+            // original cursor, even for empty or non-fused iterators.
+            if self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                && let Some(cursor) = self.key.cycle_parameter(self.tcx)
+                && self.key.args?.type_at(cursor.index as usize) == receiver_ty
+                && self.local_field_place(receiver)
+                && self.check.node_args(e.hir_id).type_at(0) == receiver_ty
+            {
+                let place = self.direct_value(receiver).ok()?;
+                let iterator = self.iterator_next_witness(tr, method);
+                let clone = self.clone_witness()?;
+                let cycle = self.program.types.external_type(receiver_ty.ty_adt_def()?.did()).ok()?;
+                let owner = type_param_name(cursor.name, cursor.index);
+                let assoc = self.tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)?;
+                let item = self.ty(Ty::new_projection(
+                    self.tcx, ty::IsRigid::No, assoc, [receiver_ty],
+                )).ok()?;
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    "baCycleNext".into(),
+                    format!("pub fn baCycleNext<A: std.Storable, I: {iterator}<A> + {clone} + std.Storable>(mut cursor: {cycle}<I>) -> Option<A> {{
+    match {iterator}.next(mut cursor.iter) {{
+        .Some(item) => .Some(item),
+        .None => {{
+            cursor.iter = {clone}.clone_op(cursor.orig)
+            {iterator}.next(mut cursor.iter)
+        }}
+    }}
+}}"),
+                );
+                return Some(Ok(format!("baCycleNext<{item}, {owner}>(mut {place})")));
+            }
             if let Some(code) = self.peekable_iterator_operation(e, tr, method, receiver, args) {
                 return Some(code);
             }
@@ -3261,7 +3292,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         if !tr.is_local()
             || tcx.generics_of(tr).count() != 1
-            || self.key.args.is_some()
+            || (self.key.args.is_some() && self.key.cycle_parameter(tcx).is_none())
             || site.len() != 2
             || !(1..=2).contains(&args.len())
         {
@@ -3279,7 +3310,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let source = match iter.kind() {
-            ty::Adt(_, args) if crate::types::is_std_iter_fuse(tcx, iter) => args.type_at(0),
+            ty::Adt(_, args) if crate::types::is_std_iter_fuse(tcx, iter)
+                || self.key.cycle_parameter(tcx).is_some_and(|p| {
+                    self.key.args.is_some_and(|site| site.type_at(p.index as usize) == iter)
+                }) => args.type_at(0),
             _ => iter,
         };
         let ty::Param(cursor) = source.kind() else {
