@@ -55,7 +55,7 @@ mod virtual_input;
 mod object_callback;
 mod cursor;
 pub(crate) mod cursor_loop;
-pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, object_reborrow};
+pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, mutable_object_field, object_reborrow};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -453,6 +453,8 @@ pub struct Function<'tcx> {
     pub snapshot_borrows: bool,
     pub chunk_snapshot: Option<ChunkSnapshot>,
     pub snapshot_holder: Option<SnapshotHolder>,
+    pub sibling_snapshot: Option<hir::HirId>,
+    pub success_field: Option<(hir::HirId, String)>,
     pub error: Option<String>,
     // The error type depends on type parameters or borrows, so the Result is
     // a real Blood value (std.Result) instead of a fail channel.
@@ -2779,6 +2781,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.uses.insert((owner, param.index));
                     }
+                    if method.is_local()
+                        && let [first, _, ..] = call_args
+                        && let Some((owner, param, _)) = mutable_object_field(self.check, first)
+                    {
+                        self.uses.insert((owner, param.index));
+                    }
                     // The desugared head of a for loop calls
                     // IntoIterator::into_iter without method syntax. Shared
                     // ordered-map iteration still has ascending-key semantics,
@@ -3716,6 +3724,93 @@ fn parallel_snapshot<'tcx>(
         return None;
     }
     Some(lender)
+}
+
+fn snapshot_record<'tcx>(types: &Types<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(ty.kind(), ty::Adt(def, args) if def.did().is_local() && def.is_struct()
+        && !args.is_empty() && args.iter().all(|arg| arg.as_region().is_some()))
+        && !types.is_partial_view(ty)
+        && types.snapshot_borrowed_data(ty)
+        && types.snapshot_cloneable_data(ty)
+}
+
+// A fallible operation on a separate mutable object may forward one
+// immutable field on success. A single question-mark statement can only
+// short-circuit with an error. Check its operand for explicit returns.
+fn success_field<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<(hir::HirId, String)> {
+    let tcx = types.tcx;
+    let [owner, object] = sig.inputs() else { return None };
+    let (output, _) = result_parts(tcx, sig.output())?;
+    if !snapshot_record(types, *owner)
+        || !matches!(object.kind(), ty::Ref(_, inner, hir::Mutability::Mut)
+            if matches!(inner.kind(), ty::Dynamic(..)))
+        || !types.snapshot_borrowed_data(output) || !types.snapshot_cloneable_data(output)
+    {
+        return None;
+    }
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[0].pat.kind
+        else { return None };
+    let ExprKind::Block(block, _) = body.value.kind else { return None };
+    let [stmt] = block.stmts else { return None };
+    let hir::StmtKind::Semi(action) = stmt.kind else { return None };
+    let ExprKind::Match(head, _, hir::MatchSource::TryDesugar(_)) = action.kind else { return None };
+    let mut exits = HasReturn { found: false };
+    hir::intravisit::Visitor::visit_expr(&mut exits, head);
+    let ExprKind::Call(ctor, [value]) = block.expr?.kind else { return None };
+    let check = tcx.typeck_body(body.id());
+    let ty::FnDef(id, _) = *check.expr_ty(ctor).kind() else { return None };
+    let ExprKind::Field(base, name) = value.kind else { return None };
+    if exits.found || !tcx.is_lang_item(tcx.parent(id), crate::LangItem::ResultOk)
+        || loan_path_local(check, base)? != root
+        || !check.expr_adjustments(base).is_empty() || !check.expr_adjustments(value).is_empty()
+    {
+        return None;
+    }
+    Some((value.hir_id, ident(name)))
+}
+
+// A checked record may carry its consumed metadata alongside views
+// returned by calls that inspected it. Blood would tie those results to
+// a moved local. Pass the frozen metadata by read and copy it only into
+// the success record. Restrict both records to lifetime-only parameters
+// so snapshot_borrowed_data checks every instantiated field.
+fn sibling_snapshot<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<hir::HirId> {
+    let tcx = types.tcx;
+    let [owner, data] = sig.inputs() else { return None };
+    let (output, _) = result_parts(tcx, sig.output())?;
+    if !snapshot_record(types, *owner) || !snapshot_record(types, output)
+        || data.has_non_region_param() || !types.is_copy(*data)
+        || !types.snapshot_borrowed_data(*data)
+    {
+        return None;
+    }
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[0].pat.kind
+        else { return None };
+    let ExprKind::Block(block, _) = body.value.kind else { return None };
+    let ExprKind::Call(ctor, [record]) = block.expr?.kind else { return None };
+    let check = tcx.typeck_body(body.id());
+    let ty::FnDef(id, _) = *check.expr_ty(ctor).kind() else { return None };
+    let ExprKind::Struct(_, fields, hir::StructTailExpr::None) = record.kind else { return None };
+    if !tcx.is_lang_item(tcx.parent(id), crate::LangItem::ResultOk)
+        || !fields.iter().all(|f| loan_path_local(check, f.expr).is_some()
+            && check.expr_adjustments(f.expr).is_empty())
+        || fields.iter().filter(|f| check.expr_ty(f.expr).walk()
+            .any(|arg| arg.as_region().is_some())).count() < 2
+    {
+        return None;
+    }
+    let field = fields.iter().find(|f| loan_path_local(check, f.expr) == Some(root))?;
+    only_path_uses(body, root, &|id| id == field.expr.hir_id
+        || matches!(tcx.parent_hir_node(id), hir::Node::Expr(parent)
+            if matches!(parent.kind, ExprKind::Field(..)))).then_some(field.expr.hir_id)
 }
 
 // One owned cursor and scalar metadata can cross the return boundary
@@ -7189,6 +7284,18 @@ impl<'tcx> Function<'tcx> {
             }
             self.params.push((name, mapped));
         }
+        if key.is_original() && self.owned.contains(&0)
+            && let Some(field) = sibling_snapshot(types, body, sig)
+        {
+            self.owned.remove(&0);
+            self.sibling_snapshot = Some(field);
+        } else if key.is_original() && self.owned.contains(&0)
+            && !self.mutable_virtual_calls.is_empty()
+            && let Some(field) = success_field(types, body, sig)
+        {
+            self.owned.remove(&0);
+            self.success_field = Some(field);
+        }
         if !self.callback_record.is_empty() {
             let mut names = self.params.iter().map(|(name, _)| name.clone()).collect();
             for (i, field) in self.callback_record.iter().enumerate() {
@@ -7797,6 +7904,9 @@ impl<'tcx> Function<'tcx> {
         };
         if snapshot_borrow_type.is_some() {
             self.shared_view_input = None;
+        }
+        if self.success_field.is_some() {
+            self.shared_view_input = Some(0);
         }
         if let Some(cursor) = &self.cursor {
             let mut name = "baView".to_string();

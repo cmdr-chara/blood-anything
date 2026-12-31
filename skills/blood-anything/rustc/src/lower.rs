@@ -18185,6 +18185,11 @@ let {pair} = {value}[{at}].clone()
                 lines.push(exit);
                 Ok(block(&lines))
             }
+            E::Field(x, _) if let Some((site, field)) = &self.program.functions[&self.key].success_field
+                && *site == e.hir_id =>
+            {
+                Ok(format!("{}.{field}.clone()", self.expr(x)?))
+            }
             E::Field(x, field) if self.static_slice(x, field.name).is_some() => {
                 self.static_slice_read(x, field)
             }
@@ -18816,6 +18821,8 @@ let {pair} = {value}[{at}].clone()
                             continue;
                         }
                         ".None".into()
+                    } else if function.sibling_snapshot == Some(field.expr.hir_id) {
+                        format!("({}).clone()", self.direct_value(field.expr)?)
                     } else if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
                     } else if self.program.functions[&self.key].field_slice.as_ref()

@@ -5814,6 +5814,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if !function.mutable_virtual_calls.is_empty()
             && function.virtual_calls.is_empty()
             && function.getter_transforms.is_empty()
+            && payload.is_none() && bound_args.is_none()
+            && self.key.is_original()
+            && let [first, rest @ ..] = args
+            && !rest.is_empty()
+            && let Some((owner, param, place)) = crate::program::mutable_object_field(&self.check, first)
+            && self.local_field_place(place)
+            && matches!(place.kind, E::Field(base, _) if !self.program.types.is_partial_view(self.check.expr_ty(base).peel_refs()))
+            && function.mutable_virtual_calls.values().all(|&tr| tr == owner)
+            && self.program.functions[&self.key].traits.contains(&(owner, param.index))
+            && function.params.len() == args.len()
+            && function.params[0].1 == "BaObject0"
+            && rest.iter().zip(&function.params[1..]).all(|(arg, (_, expected))| {
+                let ty = self.check.expr_ty_adjusted(arg);
+                self.expr_local(arg.peel_borrows()).is_some()
+                    && crate::program::builtin_reborrow(self.check.expr_adjustments(arg))
+                    && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    && !ty.has_non_region_param()
+                    && self.program.types.slice_snapshot_element(ty.peel_refs())
+                    && !self.program.types.is_partial_view(ty.peel_refs())
+                    && self.program.types.signature_type(ty).as_ref() == Ok(expected)
+            })
+        {
+            Some((0, place))
+        } else if !function.mutable_virtual_calls.is_empty()
+            && function.virtual_calls.is_empty()
+            && function.getter_transforms.is_empty()
             && payload.is_none()
             && bound_args.is_none()
             && self.key.is_original()
@@ -7551,6 +7577,24 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
         if let Some(place) = counted_place {
             values.push(place);
+        }
+        // A generic call can conservatively lend from every input in
+        // native Blood. Keep the receiver until the operation succeeds,
+        // then take the proven projection from that same immutable value.
+        // This leaves no loan of the mutable object across its next use.
+        if let Some((_, field)) = &function.success_field
+            && let [receiver, object] = values.as_slice()
+            && matches!(args[0].kind, E::Match(_, _, hir::MatchSource::TryDesugar(_)))
+            && matches!(forwarded_object, Some((1, _)))
+            && suffix == "?" && setup.is_empty()
+            && predicate_writeback.is_none() && uninit_writebacks.is_empty()
+        {
+            let held = self.unique_local(format!("baReceiver{}", args[0].hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {held} = {receiver}"),
+                format!("{name}{generic_suffix}({held}, {object})?"),
+                format!("{held}.{field}.clone()"),
+            ]));
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
         let invocation = self.concrete_array_output(key, instantiation, function, invocation)?;
