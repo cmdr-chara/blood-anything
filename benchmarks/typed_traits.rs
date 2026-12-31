@@ -260,11 +260,12 @@ struct HeaderValues {
     fail_at: u32,
 }
 
-// Both fixtures exercise the numeric reader and bitmap header only.
+// HeaderValues supplies numeric fields without an underlying byte stream.
 // Fail immediately if the generated code dispatches to another reader.
-pub const UNUSED_HEADER_READS: &str = r#"    fn read_arbitrary_header(mut arg0: Self) -> std.Result<ArbitraryHeader, ImageError> { assert false }
+const UNUSED_HEADER_READS: &str = r#"    fn read_arbitrary_header(mut arg0: Self) -> std.Result<ArbitraryHeader, ImageError> { assert false }
     fn read_graymap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<GraymapHeader, ImageError> { assert false }
     fn read_magic_constant(mut arg0: Self) -> std.Result<[u8; 2], ImageError> { assert false }
+    fn read_next_line(mut arg0: Self) -> std.Result<str, ImageError> { assert false }
     fn read_pixmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<PixmapHeader, ImageError> { assert false }"#;
 
 impl CopiedHeaderReader for HeaderValues {
@@ -420,7 +421,7 @@ pub fn itertools_constructor_defaults() {
     println!("impl BaTrait_Itertools<(i32, i32)> for PairTestIter {{  }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (i32, i32) {{  }}");
     println!(
-        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} fn buffer_len(arg0: [Option<i32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn num_items() -> u64 {{ 2u64 }} }}"
+        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} fn buffer_len(arg0: [Option<i32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn left_shift_push(mut arg0: Self, move item: i32) {{ arg0 = (arg0.1, item) }} fn num_items() -> u64 {{ 2u64 }} }}"
     );
     println!("impl BaTrait_std_hash_BuildHasher<u8> for TestHasher {{  }}");
     println!("test \"itertools constructor default methods\" {{");
@@ -1007,7 +1008,7 @@ pub fn image_trait_defaults() {
     println!("        }}");
     println!("    }}\n}}");
     println!("test \"generic image view default methods\" {{");
-    for (case, (w, h)) in [(7, 5), (0, 4), (3, 0)].into_iter().enumerate() {
+    for (case, (w, h)) in [(7, 5), (1, 1), (0, 4), (3, 0)].into_iter().enumerate() {
         let view = TestView { w, h };
         println!("    let v{case} = TestView {{ w: {w}, h: {h} }}");
         println!(
@@ -1025,6 +1026,26 @@ pub fn image_trait_defaults() {
                 "    assert in_bounds<Rgba<u8>, TestView>(v{case}, {x}, {y}) == {}",
                 view.in_bounds(x, y)
             );
+        }
+        for (x, y) in [
+            (0.0, 0.0),
+            (0.5, 0.5),
+            (0.375, 0.75),
+            (1.0, 1.0),
+            (6.0, 4.0),
+            (-0.25, 0.0),
+        ] {
+            for (method, result) in [
+                ("interpolate_bilinear", image::imageops::interpolate_bilinear(&view, x, y)),
+                ("sample_bilinear", image::imageops::sample_bilinear(&view, x, y)),
+            ] {
+                let call = format!("{method}<u8, Rgba<u8>, TestView>(v{case}, {x:?}f32, {y:?}f32)");
+                if let Some(pixel) = result {
+                    println!("    assert match {call} {{ .Some(p) => p.field0 == {:?}, .None => false }}", pixel.0);
+                } else {
+                    println!("    assert {call}.is_none()");
+                }
+            }
         }
     }
     for (case, (w, h)) in [(2u32, 2u32), (0, 4), (3, 0)].into_iter().enumerate() {
@@ -1813,6 +1834,8 @@ pub fn print_pixel_methods(pixel: &str, channel: &str) {
     println!("    }}");
     println!("    fn subpixel_bitxor(move a: {channel}, move b: {channel}) -> {channel} {{ a ^ b }}");
     println!("    fn subpixel_into_u64(move a: {channel}) -> u64 {{ a.to_u64() }}");
+    println!("    fn subpixel_to_f32(value: {channel}) -> Option<f32> {{ Option<f32>.Some(value.to_f32()) }}");
+    println!("    fn subpixel_nearest_from_f32(move value: f32) -> {channel} {{ (value + 0.5f32).to_{channel}() }}");
     println!("    fn alpha(p: Self) -> {channel} {{");
     println!("        if BaTrait_traits_Pixel.HAS_ALPHA<{pixel}>() {{");
     println!("            let data = BaTrait_traits_Pixel.channels(p)");

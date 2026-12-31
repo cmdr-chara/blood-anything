@@ -991,8 +991,14 @@ impl Seek for Tape {
     }
 }
 impl Read for Tape {
-    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
-        unreachable!()
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.step()?;
+        let count = buf.len().min(self.data.len().saturating_sub(self.at));
+        if count != 0 {
+            buf[..count].copy_from_slice(&self.data[self.at..self.at + count]);
+            self.at += count;
+        }
+        Ok(count)
     }
     fn read_exact(&mut self, b: &mut [u8]) -> std::io::Result<()> {
         self.step()?;
@@ -1039,7 +1045,16 @@ impl BaTrait_std_io_Seek for WitnessTape {
     }
 }
 impl BaTrait_std_io_Read for WitnessTape {
-    fn read(mut arg0: Self, mut arg1: [u8]) -> std.Result<u64, BaIoError> { assert false }
+    fn read(mut t: Self, mut buf: [u8]) -> std.Result<u64, BaIoError> {
+        if tape_failure(mut t) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        let i: u64 = 0
+        while i < buf.len() && t.at < t.data.len() {
+            buf[i] = t.data[t.at]
+            i += 1
+            t.at += 1
+        }
+        .Ok(i)
+    }
     fn read_exact(mut arg0: Self, mut arg1: [u8]) -> std.Result<(), BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         if arg0.at + arg1.len() > arg0.data.len() { return .Err(BaIoError { kind: .UnexpectedEof, message: "short" }) }
@@ -1050,21 +1065,73 @@ impl BaTrait_std_io_Read for WitnessTape {
         .Ok(())
     }
 }
-impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {"#;
+fn tape_message(e: BaError0) -> str { match e.value { .IoError { field0: io } => io.message.clone(), _ => "other" } }"#;
 
-const TAPE_HEADER: &str = r#"
-    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> { .Ok(0) }
-    fn read_bitmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {
-        match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
-            .Err(e) => .Err(e),
-            .Ok(width) => match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
-                .Err(e) => .Err(e),
-                .Ok(height) => .Ok(BitmapHeader { encoding: encoding, height: height, width: width })
+// Route all PNM operations through the translated defaults on a single reader.
+fn header_reader() {
+    println!("impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {{");
+    for (name, result, encoded) in [
+        ("read_magic_constant", "[u8; 2]", false),
+        ("read_next_u32", "u32", false),
+        ("read_next_line", "str", false),
+        ("read_bitmap_header", "BitmapHeader", true),
+        ("read_graymap_header", "GraymapHeader", true),
+        ("read_pixmap_header", "PixmapHeader", true),
+        ("read_arbitrary_header", "ArbitraryHeader", false),
+    ] {
+        let (param, arg) = if encoded {
+            (", move enc: SampleEncoding", ", enc")
+        } else {
+            ("", "")
+        };
+        println!("    fn {name}(mut t: Self{param}) -> std.Result<{result}, ImageError> {{");
+        println!("        match (try {name}<WitnessTape>(mut t{arg})) {{ .Ok(v) => .Ok(v), .Err(e) => .Err(e.value) }}");
+        println!("    }}");
+    }
+    println!("}}");
+}
+
+fn pnm_headers() {
+    use image::{ImageError, codecs::pnm::PnmDecoder};
+    let pam = b"P7\n# comment\nHEIGHT 2\nWIDTH 3\nDEPTH 3\nMAXVAL 255\nTUPLTYPE RGB\nENDHDR\nraw";
+    for (data, fail) in [
+        (&b"P1\n# size\n0007 5\n0"[..], 0),
+        (b"P2\n2 3 255\n9", 0),
+        (b"P3\n2 4 255\n1", 0),
+        (b"P4\n9 2\n\xff", 0),
+        (b"P5\n2 3 65535\n\x00", 0),
+        (b"P6\n1 2 255\n\x11", 0),
+        (pam, 0),
+        (pam, 2),
+        (pam, 10),
+        (b"P1\n4294967296 1", 0),
+        (b"P1\n+1 2", 0),
+        (b"P1\n# truncated", 0),
+        (b"P7 ", 0),
+        (b"P7\nWIDTH 1\nWIDTH 2\nENDHDR\n", 0),
+    ] {
+        let (input, blood) = tape(data, fail);
+        let call = format!("codecs__pnm__decoder__PnmDecoder_R__new<WitnessTape>(move {blood})");
+        match PnmDecoder::new(input) {
+            Ok(decoder) => {
+                let (reader, header) = decoder.into_inner();
+                println!("    assert match (try {call}) {{ .Err(_) => false, .Ok(v) =>");
+                println!("        v.reader.at == {} && v.reader.calls == {} &&", reader.at, reader.calls);
+                println!("        codecs__pnm__header__PnmHeader_width(v.header) == {} &&", header.width());
+                println!("        codecs__pnm__header__PnmHeader_height(v.header) == {} }}", header.height());
+            }
+            Err(error) => {
+                let variant = match error {
+                    ImageError::IoError(_) => "IoError",
+                    ImageError::Decoding(_) => "Decoding",
+                    other => panic!("unexpected PNM error {other:?}"),
+                };
+                println!("    assert match (try {call}) {{ .Ok(_) => false, .Err(e) => e.value is .{variant} }}");
             }
         }
     }
 }
-fn tape_message(e: BaError0) -> str { match e.value { .IoError { field0: io } => io.message.clone(), _ => "other" } }"#;
+
 
 fn tape(data: &[u8], fail_at: u32) -> (Tape, String) {
     let list = data
@@ -1259,7 +1326,8 @@ fn png_xmp_metadata() {
 }
 
 pub fn image() {
-    println!("{IMAGE}\n{}{TAPE_HEADER}", crate::typed_traits::UNUSED_HEADER_READS);
+    println!("{IMAGE}");
+    header_reader();
     farbfeld_read_image();
     webp_metadata_setters();
     png_xmp_metadata();
@@ -1349,6 +1417,7 @@ pub fn image() {
         }
     }
     println!("}}\ntest \"image witness readers\" {{");
+    pnm_headers();
     let png = [0u8, 1, 137, 80, 78, 71, 13, 10, 26, 10, 5];
     for (offset, image_offset, fail) in [
         (1u64, 1u32, 0),
