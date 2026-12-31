@@ -331,7 +331,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.25% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 452 bodies (6.75%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.48% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 436 bodies (6.52%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,21 +339,23 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
 | imageproc | 504 | 467 | 37 | 92.66% | 93 |
-| itertools | 914 | 842 | 72 | 92.12% | 63 |
+| itertools | 914 | 854 | 60 | 93.44% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 1,001 | 8 | 99.21% | 621 |
-| image | 1,441 | 1,156 | 285 | 80.22% | 229 |
+| image | 1,441 | 1,160 | 281 | 80.50% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,240** | **452** | **93.25%** | **2,603** |
+| **Total** | **6,692** | **6,256** | **436** | **93.48%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 69 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 85 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 [Regex replacements](../tests/test_regex_replace.py) use the caller's match and capture cursors. The translated code peeks once, consumes matches lazily and respects the replacement limit. The 60 Rust comparisons check text and byte output, the `Cow` variant and stateful replacements. The byte literal fixture owns its buffer because the mutable replacer must satisfy `std.Storable`. The compiled search engine is still external.
 
 [Iterator formatting](../tests/test_itertools_format_cell.py) consumes the stored iterator once and stops on the first write error. The caller supplies a cursor whose `next` calls reproduce Rust's default `try_for_each` behavior, a live formatting sink with the original options and any custom callback. The 77 comparisons cover nine formatting traits, custom formatting, empty input, multibyte separators and failed writes. Three more tests check cloning with a `BaCellClone` implementation for each stored type. Formatting a consumed clone traps. A `defer` restores the original cell on structured exits. Blood traps do not unwind, so the tests make no claim about recovery from a panicking `Clone`.
+
+[Iterator ordering tests](../tests/test_iterator_slice_order.py) compare the output and callback arguments of eleven `itertools` methods in 282 cases. For a collected vector of iterator items, the caller supplies the corresponding slice sort or selection routine. It must preserve tie handling and the order of comparator and key calls. The [test implementations](../tests/slice_order.blood) cover slices of up to 16 elements on the pinned nightly. The relaxed selection loop checks the length against the original prefix limit only when the driver proves that every refill reaching that limit immediately truncates the same vector. Other capacity observations and uses of the three returned partition loans stay TODO.
 
 The [`EitherOrBoth` tests](../tests/test_pair_loan.py) exercise ten methods on all three variants. Mutable access runs inside a callback. The generated function writes the edited payloads back before returning the callback result. The caller supplies the `Deref` operations for shared reads and scoped `DerefMut` operations for edits. Payloads and projected values must be `Copy` and `std.Storable`. Escaping references, volatile transfers and extra effects in the insertion sequence remain unsupported.
 
@@ -366,6 +368,8 @@ The [grayscale mask tests](../tests/test_imageproc_mask_rows.py) compare dilatio
 Blood 0.0.28 treats a slice returned through a generic array field as read-only. For a direct mutable array field or a single element indexed by a parameter, the driver also generates a [scoped edit helper](../tests/test_array_edit.py) named `baWithMut_` followed by the translated function name. It passes the original storage to a callback and returns its result. The [pixel tests](../benchmarks/typed_merged.rs) write each channel of four pixel types this way and verify the results through both the field and the returned view. The extra helpers do not count as source bodies.
 
 The [JSON visitor tests](../tests/test_json_mapkey_bool.py) check both `variant_seed` implementations. The caller retains the original exclusive deserializer loan. The [formatter adapter](../tests/test_json_formatter_writer.py) keeps its buffer locally and sends text to a caller-provided `BaFormatterWrite` service that can report an error.
+
+The [EXIF tests](../tests/test_image_exif_cursor.py) compare orientation reads, removal and every output byte with `image` on 84 little-endian and big-endian inputs, including invalid tags, truncated entries and out-of-range offsets. A shared `Cursor<&[u8]>` reads from a byte snapshot. The driver specializes calls with the two `byteorder-lite` 0.1.0 markers before they erase to the same Blood type. A generic caller supplies `BaByteOrder`. A local writer over a mutable slice parameter updates the original bytes, including partial writes. Writers that escape, change owners or are captured by a closure stay TODO.
 
 The [BMP metadata tests](../tests/test_image_bmp_profiles.py) provide three services for `moxcms` 0.8.2, covering sRGB construction, colorimetry updates and ICC encoding. They test gamma handling and both encoding outcomes with simulated services, using the standard, strict, headerless and ICO constructors. For [direct image conversions](../tests/test_image_float_cast.py), the driver verifies `image` 0.25.9 and requires identical channel layouts. The tests compare the float bits for all 256 input bytes, color metadata and buffers with extra data.
 
@@ -695,7 +699,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 2,193 local instances under `instances`. The driver emitted 1,959 of them and recorded a TODO for 234. The driver emitted 471 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 2,195 local instances under `instances`. The driver emitted 1,961 of them and recorded a TODO for 234. The driver emitted 471 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -722,6 +726,7 @@ export BA_ITERTOOLS_CHECKOUT="$PWD/../clones/itertools" BA_IMAGEPROC_CHECKOUT="$
 export BA_REGEX_SOURCE="$PWD/../clones/regex" BLOOD_ANYTHING_SERDE_JSON="$PWD/../clones/json"
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
 PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold test_array_edit
+PYTHONPATH=tests python3 -m unittest test_iterator_slice_order test_image_exif_cursor test_byte_order test_try_for_each_byteorder test_spare_byte_cursor
 PYTHONPATH=tests python3 -m unittest test_tree_insert test_tree_delete test_tree_write test_link_push test_link_pop test_link_remove test_link_drain test_random_state test_group_fold test_key_table test_cursor_loan test_projected_moves test_input_span test_paired_enum_writeback test_typed_nested_projections test_overloaded_compound_place test_image_row_counts test_image_field_slice_views test_image_projected_pixels test_imageproc_hough test_transparent_slice_casts
 ~~~
 
@@ -969,7 +974,7 @@ Calls into dependencies can translate even though the driver never sees their Ru
 
 A function that returns `&mut` to a field or to the owner itself can return a one-element vector that the caller writes back. For an indexed element of a vector tied to one input, the caller can instead mutate a one-element slice directly. This also supports lookups that choose between two vectors on the same owner. Overlapping borrows, computed owners and loans that escape stay TODOs. The [loan probe](../benchmarks/std_cmp/loan_probe.rs) compares these bodies with Rust.
 
-`VecDeque` and `LinkedList` become `Vec`, so operations at the front take linear time. Methods whose `Vec` version behaves differently, such as `remove`, stay TODOs. `sort_by` is a stable merge sort and accepts only comparators without mutable or interior-mutable captures.
+`VecDeque` and `LinkedList` become `Vec`, so operations at the front take linear time. Methods whose `Vec` version behaves differently, such as `remove`, stay TODOs. The inline `sort_by` implementation uses stable merge sort and accepts only comparators without mutable or interior-mutable captures. Generic iterator sorts with stateful callbacks use the caller-supplied slice routines described above.
 
 A generic function that needs `Clone` can be called with primitive types. For structs and enums the call stays a TODO, because the generated `Clone` witness could skip a handwritten implementation.
 
