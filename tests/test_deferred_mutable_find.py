@@ -297,7 +297,11 @@ fn main() {{
                         f"    match {call} {{ .Some(value) => assert value.to_bits() == {bits}u64, .None => assert false }}"
                     )
             test = port / "knn_test.blood"
-            test.write_text("namespace baport\n\ntest \"real k nearest neighbors\" {\n" + "\n".join(assertions) + "\n}\n")
+            needs_ffi = "BaFfi" in items["k_nearest_neighbors"]["needs"]
+            body = "\n".join(assertions)
+            if needs_ffi:
+                body = "    provide { BaFfi } {\n" + body + "\n    }"
+            test.write_text('namespace baport\n\ntest "real k nearest neighbors" {\n' + body + "\n}\n")
             self.check_and_native(root, port, test)
 
 

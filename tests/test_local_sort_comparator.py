@@ -218,7 +218,10 @@ fn main() {
                     assertions.append(f"assert out{index}[{at}].x == {x}f64")
                     assertions.append(f"assert out{index}[{at}].y == {y}f64")
             test = port / "graham_test.blood"
-            test.write_text("namespace baport\n\ntest \"real graham scan\" {\n    " + "\n    ".join(assertions) + "\n}\n")
+            body = "\n    ".join(assertions)
+            if "BaFfi" in items["graham_scan"]["needs"]:
+                body = "provide { BaFfi } {\n        " + body + "\n    }"
+            test.write_text('namespace baport\n\ntest "real graham scan" {\n    ' + body + "\n}\n")
             self.check_and_native(root, port, test)
 
 

@@ -591,6 +591,16 @@ DRAWINGS = {
 EMPTY_TRACE = "Trace { count: 0, writes: [" + ", ".join(["0"] * 64) + "] }"
 
 
+def provide_drawing_ffi(fixture, prefixes):
+    """The MSVC math lowering needs the generated C service at the test root."""
+    def wrap(match):
+        name, body = match.groups()
+        if not name.startswith(prefixes):
+            return match.group(0)
+        return f'test "{name}" {{\n    provide {{ BaFfi }} {{\n{body}    }}\n}}'
+    return re.sub(r'^test "([^"\n]+)" \{\n(.*?)^\}', wrap, fixture, flags=re.M | re.S)
+
+
 def trace_case(kind, row):
     numbers, data = row.split(" [", 1)
     x, y, rx, ry, count = numbers.split()
@@ -902,7 +912,17 @@ class ImageprocUnitResult(unittest.TestCase):
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             subprocess.run([*CLI, manifest, port], check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            items = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
+            functions = {f["name"]: f for f in report["functions"] + report["instances"]}
+            items = {name: item["todo"] for name, item in functions.items()}
+            ffi_drawings = tuple(
+                kind for kind in ("hollow_ellipse", "filled_ellipse", "cubic_bezier_curve")
+                if any(name.startswith(f"draw_{kind}") and "BaFfi" in item.get("needs", [])
+                       for name, item in functions.items())
+            )
+            ffi_positive_prefixes = tuple(kind + " " for kind in ffi_drawings) + tuple(
+                f"writes {kind.split('_')[0]} " for kind in ffi_drawings if kind.endswith("_ellipse"))
+            ffi_negative_prefixes = tuple(f"reject {kind} overflow" for kind in ffi_drawings) + tuple(
+                f"reject {kind.split('_')[0]} overflow " for kind in ffi_drawings if kind.endswith("_ellipse"))
             for name in ("checked_copy", "draw_cross", "checked_copy__Tiny", "draw_cross__Tiny",
                          "oracle_cross", "oracle_copy", "ordered"):
                 self.assertIsNone(items[name], name)
@@ -957,7 +977,7 @@ class ImageprocUnitResult(unittest.TestCase):
             (port / "witnesses.blood").write_text(
                 "namespace baport\n" + VIEW + WITNESS + mutable_view(PIXEL, 1, "u8")
             )
-            (port / "ok.blood").write_text("namespace baport\n" + positive)
+            (port / "ok.blood").write_text("namespace baport\n" + provide_drawing_ffi(positive, ffi_positive_prefixes))
             negative = f"""
 namespace baport
 test "reject overflowing segment extent" {{
@@ -1094,7 +1114,7 @@ test "reject overflow" {{
     assert result.width == 3
 }}
 """
-            (port / "negative.blood").write_text(negative)
+            (port / "negative.blood").write_text(provide_drawing_ffi(negative, ffi_negative_prefixes))
             checked = subprocess.run(["blood", "check", "--json", "--all-errors", "--db", root / "check"],
                                      cwd=port, env=env, text=True, capture_output=True)
             self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)

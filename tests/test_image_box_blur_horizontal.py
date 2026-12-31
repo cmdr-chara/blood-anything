@@ -146,7 +146,12 @@ fn main() {
                 ["cargo", "run", "--quiet"], cwd=root, capture_output=True, text=True
             )
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
-            (port / "horizontal_blur_test.blood").write_text(oracle.stdout)
+            fixture = oracle.stdout
+            if "BaFfi" in instances["fast_blur__color__Luma_u8_"]["needs"]:
+                fixture = fixture.replace('test "fast blur end-to-end instance" {',
+                                          'test "fast blur end-to-end instance" {\n    provide { BaFfi } {', 1)
+                fixture = fixture.rstrip() + "\n}\n"
+            (port / "horizontal_blur_test.blood").write_text(fixture)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],

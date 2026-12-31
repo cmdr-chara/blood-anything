@@ -144,7 +144,7 @@ def rust_oracle():
     return "\n".join(lines + ["}"])
 
 
-def blood_case(case, expected):
+def blood_case(case, expected, needs_ffi=False):
     pixel, scalar, width, height, data = case
     buffer = f"ImageBuffer<{pixel}<{scalar}>, Vec<{scalar}>>"
     constructor = (
@@ -166,6 +166,8 @@ def blood_case(case, expected):
             f"    assert out_{call}.width == {out_width}u32 && out_{call}.height == {out_height}u32",
             f"    assert out_{call}.data == want_{call}",
         ]
+    if needs_ffi:
+        lines = lines[:1] + ["    provide { BaFfi } {"] + lines[1:] + ["    }"]
     return "\n".join(lines + ["}"])
 
 
@@ -199,12 +201,14 @@ class ImageColoropsCopies(unittest.TestCase):
                 item["rust"]: item
                 for item in json.loads((port / "translation.json").read_text())["functions"]
             }
-            for path in ("colorops::contrast", "colorops::brighten", "sample::filter3x3"):
+            paths = ("colorops::contrast", "colorops::brighten", "sample::filter3x3")
+            for path in paths:
                 self.assertIsNone(items[f"imageops::{path}"]["todo"], path)
+            needs_ffi = any("BaFfi" in items[f"imageops::{path}"]["needs"] for path in paths)
             (port / "colorops_oracle.blood").write_text(
                 "namespace baport\n\n"
                 + complete((port / "port.blood").read_text(), witnesses()) + "\n\n"
-                + "\n\n".join(blood_case(case, expected) for case in sources) + "\n"
+                + "\n\n".join(blood_case(case, expected, needs_ffi) for case in sources) + "\n"
             )
             native = subprocess.run(
                 ["blood", "--db", str(root / "db"), "test", "--engine", "native", "colorops_oracle.blood"],
