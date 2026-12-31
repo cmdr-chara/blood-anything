@@ -29,6 +29,8 @@ mod format_adapter;
 mod once_chain;
 mod iterator_query;
 mod host_field;
+mod split_loan;
+pub(crate) use split_loan::SplitLoan;
 pub(crate) use host_field::{Buffer, HostField};
 mod field_reader;
 mod slice_reader;
@@ -7872,6 +7874,27 @@ let {pair} = {value}[{at}].clone()
     // Keep its resolved Debug implementation as an explicit host obligation.
     fn fmt_byte_wrapper(&mut self, ty: ty::Ty<'tcx>, method: DefId, value: &str) -> Code {
         let ty::Adt(def, args) = *ty.kind() else { return Err("fmt debug nonlocal".into()) };
+        // A fieldless diagnostic tag has a complete representation, but
+        // a dependency's handwritten Debug text is not the variant name.
+        if !def.did().is_local()
+            && def.did().krate == method.krate
+            && def.is_enum()
+            && args.is_empty()
+            && def.variants().iter().all(|variant| variant.fields.is_empty())
+            && self.program.types.is_copy(ty)
+            && normalized_signature(self.tcx, self.key)?.inputs().iter().any(|&input| {
+                self.program.types.io_error_enum(input)
+                    && input.ty_adt_def().is_some_and(|error| {
+                        error.all_fields().any(|field| {
+                            field.ty(self.tcx, ty::GenericArgs::empty()).skip_normalization() == ty
+                        })
+                    })
+            })
+        {
+            let carrier = self.ty(ty)?;
+            let service = format!("BaDebug_{}", self.program.types.external_name(def.did()));
+            return self.fmt_service(&service, &carrier, value);
+        }
         if def.did().is_local()
             || def.did().krate != method.krate
             || !def.is_struct()
@@ -13761,6 +13784,9 @@ let {pair} = {value}[{at}].clone()
                         && let Some(init) = local.init
                         && matches!(local.pat.kind, PatKind::Tuple(..))
                     {
+                        if self.split_binding(local.pat, init, &mut lines)? {
+                            continue;
+                        }
                         if self.tuple_of_borrows(local.pat, init, &mut lines)? {
                             continue;
                         }
@@ -16497,6 +16523,11 @@ let {pair} = {value}[{at}].clone()
                 format!("assert {name} != 0"),
                 format!("{output} {{ data: {data}, width: {name}, taken: 0, reverse: {reverse} }}"),
             ]));
+        }
+        if function.split_loan.as_ref().is_some_and(|plan| plan.returned(e.hir_id))
+            && let E::Tup([_, shared]) = e.kind
+        {
+            return self.expr(shared);
         }
         if function.loan_pair == Some(e.hir_id)
             && let E::Tup([value, _]) = e.kind

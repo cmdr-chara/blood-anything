@@ -5044,6 +5044,10 @@ impl<'tcx> Types<'tcx> {
     fn owned_error_fields(&self, ty: Ty<'tcx>, open: &mut Vec<DefId>, io: &mut bool) -> bool {
         let tcx = self.tcx;
         match *ty.kind() {
+            // A static literal already owns its contents for the lifetime
+            // of a moved error. No caller-supplied loan can be stored here.
+            ty::Ref(region, inner, hir::Mutability::Not)
+                if region.is_static() && inner.is_str() => true,
             ty::Adt(def, _) if is_io_error(tcx, def.did()) => {
                 *io = true;
                 true

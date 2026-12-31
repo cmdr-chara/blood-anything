@@ -283,6 +283,7 @@ pub struct Function<'tcx> {
     pub field_dispatch: Option<crate::lower::FieldDispatch>,
     pub buffer: Option<crate::lower::Buffer>,
     pub host_field: Option<crate::lower::HostField>,
+    pub split_loan: Option<crate::lower::SplitLoan>,
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
@@ -6797,6 +6798,16 @@ impl<'tcx> Function<'tcx> {
                         self.slice_reader = Some(reader);
                         continue;
                     }
+                    _ if index == 0 && key.is_original() && self.generics.len() == 1
+                        && let Some(plan) = crate::lower::SplitLoan::prove(types, id, body, sig) =>
+                    {
+                        let input = plan.input.clone();
+                        let name = self.generics[0].split(':').next().unwrap().to_string();
+                        ensure_generic_bound(&mut self.generics, &name, &plan.bound);
+                        self.split_loan = Some(plan);
+                        self.erased_borrows = true;
+                        input
+                    }
                     _ if index == 0 && key.is_original() && self.generics.is_empty()
                         && let Some(proof) = crate::lower::HostField::formatter(types, body, sig) =>
                     {
@@ -7384,6 +7395,13 @@ impl<'tcx> Function<'tcx> {
                 self.effects.fails.insert(wrapper);
                 output = value;
             }
+        }
+        if let Some(output) = self.split_loan.as_ref().and_then(|plan| plan.output.as_ref()) {
+            if self.error.is_none() {
+                return Err("split loan needs a fail channel".into());
+            }
+            self.output = output.clone();
+            return Ok(());
         }
         if self.error.is_some() && output.is_mutable_ptr() && types.mutable_loan_output(output)
             && crate::lower::state_loan(tcx, output).is_none()

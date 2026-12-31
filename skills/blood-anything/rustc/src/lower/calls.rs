@@ -5757,6 +5757,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved callback builder reborrow".into());
             }
+        } else if let Some(loan) = &function.split_loan {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].split_loan.as_ref()
+                    .is_some_and(|caller| caller.forwards(loan, args))
+            {
+                return Err("split field requires the original lender".into());
+            }
         } else if let Some(host) = &function.host_field {
             if bound_args.is_some() || payload.is_some()
                 || !(self.program.functions[&self.key].host_field.as_ref()
@@ -16126,7 +16133,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .functions
                 .get(&key)
                 .ok_or("map_err conversion function")?;
-            if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
+            if !function.effects.fails.is_empty()
+                || !function.effects.needs.iter().all(|name| name.starts_with("BaDebug_Ext_"))
+            {
                 return Err("map_err conversion effects".into());
             }
             let name = function.name.clone();
@@ -17321,6 +17330,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(code);
             }
+        }
+        if let Some(call) = self.split_call(e, receiver, args)? {
+            return Ok(call);
         }
         if let Some(call) = self.host_field_call(e, args) {
             return call;
