@@ -6761,6 +6761,79 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(next_call))
     }
 
+    // Collect or extend a Vec of records that own projected cursors. Each
+    // mapper runs once between outer polls and moves its result into the Vec.
+    pub(super) fn nested_cursor_vec(
+        &mut self,
+        adapter: &'tcx Expr<'tcx>,
+        destination: Option<&'tcx Expr<'tcx>>,
+        output: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, source, [mapper], _) = adapter.kind else { return Ok(None) };
+        let E::Closure(closure) = mapper.kind else { return Ok(None) };
+        let ty::Adt(def, args) = output.kind() else { return Ok(None) };
+        let filter = self.iterator_method(adapter, "filter_map");
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !tcx.is_diagnostic_item(sym::Vec, def.did())
+            || !self.program.types.global_allocator(args)
+            || !(filter || self.iterator_method(adapter, "map"))
+            || !tcx.closure_captures(closure.def_id).is_empty()
+            || self.expr_local(source).is_none()
+            || !self.check.expr_adjustments(source).is_empty()
+            || recv_item(tcx, env, self.check.expr_ty(adapter)) != Some(args.type_at(0))
+            || !args.type_at(0).walk().filter_map(|arg| arg.as_type()).any(|part|
+                self.program.functions[&self.key].nested_projections.contains_key(&part)
+                    && crate::program::NestedProjection::from_type(part)
+                        .is_some_and(|(path, _)| path.into_iter(tcx)))
+        {
+            return Ok(None);
+        }
+        let cursor = self.check.expr_ty(source);
+        let owner = tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        let mut setup = Vec::new();
+        let place = if let Some(receiver) = destination {
+            self.exclusive_place(receiver, &mut setup)?.ok_or("extend receiver")?
+        } else {
+            let result = self.unique_local("baRecords".into());
+            setup.push(format!("let {result}: {} = []", self.ty(output)?));
+            result
+        };
+        let poll = match cursor.kind() {
+            ty::Param(p) if self.program.functions[&self.key].traits.contains(&(owner, p.index)) => {
+                let constructor = self.check.type_dependent_def_id(adapter.hir_id).ok_or("adapter")?;
+                self.default_reductions.insert((constructor, p.index));
+                for method in tcx.associated_items(owner).in_definition_order() {
+                    if matches!(method.name().as_str(), "try_fold" | "fold" | "size_hint" | "find_map") {
+                        self.default_reductions.insert((method.def_id, p.index));
+                    }
+                }
+                let next = tcx.lang_items().get(crate::LangItem::IteratorNext).ok_or("next")?;
+                let witness = self.iterator_next_witness(owner, next);
+                let state = self.unique_local("baOuter".into());
+                setup.push(format!("let {state} = move {}", self.expr(source)?));
+                format!("{witness}.next(mut {state})")
+            }
+            ty::Alias(_, alias) if traits::projected_into_iter(tcx, cursor) => {
+                let initial = self.expr(source)?;
+                self.opaque_iterator_state(alias.args.type_at(0), cursor, initial, source.hir_id, &mut setup)?
+                    .ok_or("opaque outer iterator")?
+            }
+            _ => return Ok(None),
+        };
+        let item = self.unique_local("baOuterItem".into());
+        let mapped = self.iterator_callback(mapper, &[&item], &mut setup)?;
+        let value = self.unique_local("baRecord".into());
+        let step = if filter {
+            format!("match move {mapped} {{ .Some({value}) => {place}.push(move {value}), .None => {{}} }}")
+        } else {
+            format!("{place}.push(move {mapped})")
+        };
+        setup.push(Self::opaque_loop(&poll, &item, &[step]));
+        setup.push(if destination.is_some() { "()".into() } else { place });
+        Ok(Some(block(&setup)))
+    }
+
     // A lazy `map` over a generic IntoIterator projection cannot be
     // represented as a Blood collection. Lower the terminal loop directly:
     // conversion to the iterator state happens once, next mutates that state

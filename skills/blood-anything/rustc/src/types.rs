@@ -3131,6 +3131,17 @@ impl<'tcx> Types<'tcx> {
         if let Some((_, name)) = self.nested_projections.borrow().get(&ty) {
             return Ok(name.clone());
         }
+        // The layout of a cursor can require a freshly reconstructed Item
+        // projection. It differs from the registered type by rustc's rigid
+        // alias flag only. Compare the complete DefId path and parameter.
+        if !self.nested_projections.borrow().is_empty()
+            && let Some((path, index)) = crate::program::NestedProjection::from_type(ty)
+            && tcx.is_diagnostic_item(sym::IntoIterator, tcx.parent(path.second()))
+            && let Some((_, (_, name))) = self.nested_projections.borrow().iter().find(|(term, _)|
+                crate::program::NestedProjection::from_type(**term) == Some((path, index)))
+        {
+            return Ok(name.clone());
+        }
         if let Some(slot) = self.map_slot_type(ty) {
             return slot;
         }

@@ -1744,6 +1744,12 @@ impl NestedProjection {
         self.second
     }
 
+    pub(crate) fn into_iter(self, tcx: TyCtxt<'_>) -> bool {
+        self.prefix.is_none() && self.owner.is_none()
+            && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(self.second))
+            && tcx.item_name(self.second).as_str() == "IntoIter"
+    }
+
     pub(crate) fn root(self, tcx: TyCtxt<'_>) -> DefId {
         tcx.parent(self.first)
     }
@@ -3273,7 +3279,13 @@ fn propagation_composite_string<'tcx>(
     arg_ty: Ty<'tcx>,
 ) -> Result<String, ()> {
     match arg_ty.kind() {
-        ty::Param(_) | ty::Alias(..) => propagation_type_string(tcx, types, arg_ty),
+        ty::Param(_) => propagation_type_string(tcx, types, arg_ty),
+        ty::Alias(_, alias) if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                if !tcx.is_impl_trait_in_trait(def_id))
+            && matches!(alias.args.type_at(0).kind(), ty::Param(_)) =>
+        {
+            propagation_type_string(tcx, types, arg_ty)
+        }
         ty::Tuple(fields) if !fields.is_empty() => {
             let mut parts = Vec::new();
             for field in fields.iter() {
@@ -5656,6 +5668,17 @@ impl<'tcx> Function<'tcx> {
         let mut nested = Vec::new();
         if key.args.is_none() {
             let mut paths: Vec<_> = uses.nested.iter().copied().collect();
+            // IntoIterator has two linked projections. The nested cursor's
+            // layout and its Iterator witness both depend on the sibling Item,
+            // even when only IntoIter occurs in the function signature.
+            for &(path, index) in &uses.nested {
+                if path.into_iter(tcx)
+                    && let Some(item) = associated_types(tcx, tcx.parent(path.second))
+                        .into_iter().find(|&id| tcx.item_name(id).as_str() == "Item")
+                {
+                    paths.push((NestedProjection { second: item, ..path }, index));
+                }
+            }
             // A constant needs the same parameter as its receiver type.
             // Process it first so the second sighting can reuse the witness.
             paths.sort_by_key(|(path, index)| {
@@ -5897,6 +5920,18 @@ impl<'tcx> Function<'tcx> {
         }
         for (path, index) in nested {
             self.declare_nested_projection(tcx, generics.param_at(index as usize, tcx), path)?;
+        }
+        // An owned cursor can be cloned before storing the original. This
+        // requirement belongs to the cursor, independently of Item: Clone.
+        if let Some(clone) = tcx.lang_items().clone_trait() {
+            for (&term, (_, name)) in &self.nested_projections {
+                if NestedProjection::from_type(term).is_some_and(|(path, _)| path.into_iter(tcx))
+                    && Self::implied_trait(tcx, id, clone, term)
+                {
+                    ensure_generic_bound(&mut self.generics, name, &trait_name(tcx, clone));
+                    self.nested_traits.insert(clone);
+                }
+            }
         }
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_projection_clause() else {
@@ -7624,6 +7659,37 @@ impl<'tcx> Function<'tcx> {
                     .get(&first_name)
                     .is_some_and(|&(_, index, item)| index == param.index && item == first)
         };
+        if path.prefix.is_none() && owner.is_none()
+            && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, middle)
+            && (tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, first)
+                || (root == middle && tcx.item_name(first).as_str() == "Item"))
+            && let [item, cursor] = associated_types(tcx, middle).as_slice()
+            && tcx.item_name(*item).as_str() == "Item"
+            && tcx.item_name(*cursor).as_str() == "IntoIter"
+            && let Some(iterator) = tcx.lang_items().iterator_trait()
+        {
+            let item_name = projection_name(tcx, &first_name, *item);
+            let cursor_name = projection_name(tcx, &first_name, *cursor);
+            if !declared_parent
+                || self.generics.iter().any(|g| g.split(':').next() == Some(&name))
+                || ![*item, *cursor].into_iter().all(|assoc| {
+                    let sibling = NestedProjection { second: assoc, ..path };
+                    self.nested_projections.keys().any(|&term|
+                        NestedProjection::from_type(term) == Some((sibling, param.index)))
+                })
+            {
+                return Err(unsupported());
+            }
+            self.generics.push(format!("{name}: std.Storable"));
+            if second == *cursor {
+                self.nested_traits.extend([middle, iterator]);
+                ensure_generic_bound(&mut self.generics, &first_name,
+                    &format!("{}<{item_name}, {cursor_name}>", trait_name(tcx, middle)));
+                ensure_generic_bound(&mut self.generics, &cursor_name,
+                    &format!("{}<{item_name}>", trait_name(tcx, iterator)));
+            }
+            return Ok(());
+        }
         if owner.is_some_and(|tr| {
             ![root, middle, tr].iter().all(|&id| id.is_local())
                 || tcx.generics_of(tr).count() != 1
@@ -13407,7 +13473,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Ok(ty) = tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::post_analysis(tcx, key.id),
                     ty::Unnormalized::new_wip(projection),
-                ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
+                ) && let Ok(value) = program.functions[key].nested_projections.get(&ty)
+                    .map(|(_, name)| Ok(name.clone()))
+                    .unwrap_or_else(|| propagation_type_string(tcx, &program.types, ty))
                     // A composite Item can introduce several parameters. Check
                     // each leaf against this signature. A nested projection
                     // needs its rustc identity, not just a matching spelling.
@@ -13452,7 +13520,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Ok(ty) = tcx.try_normalize_erasing_regions(
                     ty::TypingEnv::post_analysis(tcx, key.id),
                     ty::Unnormalized::new_wip(projection),
-                ) && let Ok(value) = propagation_type_string(tcx, &program.types, ty)
+                ) && let Ok(value) = program.functions[key].nested_projections.get(&ty)
+                    .map(|(_, name)| Ok(name.clone()))
+                    .unwrap_or_else(|| propagation_type_string(tcx, &program.types, ty))
                     && (!ty.has_non_region_param() || heads.contains(&value))
                 {
                     bound = format!("{bound}<{value}>");

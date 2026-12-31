@@ -3953,6 +3953,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.slice_store_capture(capture, body) {
                 continue;
             }
+            // A direct predicate method mutates the owned parameter itself.
+            // Keep the same slot across calls and when it is stored later.
+            if let [only] = self.tcx.closure_captures(closure.def_id)
+                && only.place.projections.is_empty()
+                && matches!(only.info.capture_kind, ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable))
+                && let ty::Param(param) = self.check.instantiate(only.place.base_ty).kind()
+                && let E::MethodCall(_, receiver, _, _) = body.value.kind
+                && self.expr_local(receiver) == Some(only.get_root_variable())
+                && let Some(method) = self.check.type_dependent_def_id(body.value.hir_id)
+                && let Some(owner) = self.tcx.trait_of_assoc(method)
+                && owner.is_local()
+                && self.program.functions[&self.key].traits.contains(&(owner, param.index))
+                && self.check.node_args(body.value.hir_id).types().skip(1)
+                    .any(|ty| self.program.functions[&self.key].nested_projections.contains_key(&ty))
+                && self.check.expr_ty(body.value).is_bool()
+            {
+                continue;
+            }
             if generic_owner_loan(capture) || self.sole_callable_capture(capture)
                 || self.shared_deref_capture(capture)
             {
@@ -7043,6 +7061,15 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                         let normalized = self.tcx.try_normalize_erasing_regions(
                             env, ty::Unnormalized::new_wip(projected),
                         ).unwrap_or(projected);
+                        // A nested conversion requires a witness on the element
+                        // itself. Concrete elements need their own specialized
+                        // body, since the outer witness cannot prove that row.
+                        if crate::program::NestedProjection::from_type(term)
+                            .is_some_and(|(path, _)| path.into_iter(self.tcx))
+                            && !self.program.functions[&self.key].nested_projections.contains_key(&normalized)
+                        {
+                            return Err("unproven nested IntoIterator witness".into());
+                        }
                         mapped.push(self.ty(normalized)?);
                     } else if let Some((object_position, place)) = forwarded_object
                         && name == format!("BaObject{object_position}")
@@ -18836,6 +18863,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.sequence_cursor_method(e, receiver, args, id, name)? {
             return Ok(code);
         }
+        // Nested cursors have a separate Iterator witness. A size query
+        // belongs to the current outer cursor, even when the element is
+        // itself an iterable with a different cursor type.
+        if args.is_empty() && self.iterator_method(e, "size_hint")
+            && !self.program.functions[&self.key].nested_projections.is_empty()
+            && let cursor = self.check.expr_ty(receiver)
+            && traits::projected_into_iter(tcx, cursor)
+            && self.expr_local(receiver).is_some()
+            && let Some(iterator) = tcx.lang_items().iterator_trait()
+        {
+            self.iterator_primitive(iterator, id, "size_hint");
+            let owner = crate::types::trait_name(tcx, iterator);
+            return Ok(format!("{owner}.size_hint({})", self.expr(receiver)?));
+        }
+        // A projected element has its own IntoIterator implementation.
+        // Dispatch the conversion on the element, never on the outer source.
+        if args.is_empty() && tcx.is_lang_item(id, LangItem::IntoIterIntoIter)
+            && self.expr_local(receiver).is_some()
+            && self.check.expr_adjustments(receiver).is_empty()
+            && let result = self.check.expr_ty(e)
+            && self.program.functions[&self.key].nested_projections.contains_key(&result)
+            && let ty::Alias(_, alias) = result.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && tcx.is_diagnostic_item(sym::IntoIterator, tcx.parent(def_id))
+            && tcx.item_name(def_id).as_str() == "IntoIter"
+            && alias.args.type_at(0) == self.check.expr_ty(receiver)
+        {
+            let (_, witness) = self.register_into_iter_witness_operation().ok_or("IntoIterator")?;
+            let element = self.ty(alias.args.type_at(0))?;
+            return Ok(format!("{witness}.into_iter<{element}>(move {})", self.expr(receiver)?));
+        }
         // `<&[T] as IntoIterator>::into_iter` is exactly the shared slice
         // iterator. Reuse the same immutable half-open snapshot as `.iter()`;
         // owned arrays/vectors cannot reach this branch because their output
@@ -19815,6 +19873,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         let extend = args.len() == 1 && crate::types::extend_method(tcx, id);
+        if !self.program.functions[&self.key].nested_projections.is_empty() {
+            if extend && let [source] = args
+                && let Some(code) = self.nested_cursor_vec(source, Some(receiver), self.check.expr_ty(receiver))?
+            {
+                return Ok(code);
+            }
+            if args.is_empty() && self.iterator_method(e, "collect")
+                && let Some(code) = self.nested_cursor_vec(receiver, None, self.check.expr_ty(e))?
+            {
+                return Ok(code);
+            }
+        }
         if extend
             && let [source] = args
             && let ty::Adt(def, params) = ty.kind()
