@@ -16428,6 +16428,17 @@ let {pair} = {value}[{at}].clone()
         if function.buffer.as_ref().is_some_and(|buffer| buffer.alternate == e.hir_id) {
             return Ok(function.params[2].0.clone());
         }
+        if let Some(&(width, reverse)) = function.chunk_builders.get(&e.hir_id) {
+            let input = function.shared_view_input.ok_or("chunk lender")?;
+            let data = &function.params[input].0;
+            let name = self.unique_local(format!("baChunkWidth{}", e.hir_id.local_id.as_u32()));
+            let output = &function.output;
+            return Ok(block(&[
+                format!("let {name}: u64 = {}", self.expr(width)?),
+                format!("assert {name} != 0"),
+                format!("{output} {{ data: {data}, width: {name}, taken: 0, reverse: {reverse} }}"),
+            ]));
+        }
         if function.loan_pair == Some(e.hir_id)
             && let E::Tup([value, _]) = e.kind
         {

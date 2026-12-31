@@ -947,7 +947,14 @@ pub(crate) fn inert_debug<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, ty: Ty<'tcx>) -> O
         return None;
     };
     let env = ty::TypingEnv::post_analysis(tcx, id);
-    if !params.is_empty() || !tcx.type_is_copy_modulo_regions(env, ty) {
+    if !tcx.type_is_copy_modulo_regions(env, ty) {
+        return None;
+    }
+    // The standard Option formatter only inspects the active payload.
+    if tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+        return inert_debug(tcx, id, params.type_at(0));
+    }
+    if !params.is_empty() {
         return None;
     }
     let tr = tcx.get_diagnostic_item(sym::Debug)?;

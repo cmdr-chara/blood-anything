@@ -43,6 +43,7 @@ pub(crate) mod map_entry;
 pub(crate) mod variant_slot;
 mod row_cursor;
 pub(crate) mod chunk_stream;
+mod directional_chunks;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -230,10 +231,11 @@ pub struct Function<'tcx> {
     pub regroup_body: Option<String>,
     pub chunk_stream_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
+    pub chunk_builders: HashMap<hir::HirId, (&'tcx Expr<'tcx>, bool)>,
     pub map_entry: Option<map_entry::MapEntry<'tcx>>,
     pub variant_slot: Option<variant_slot::VariantSlot<'tcx>>,
     pub cursor_fields: Option<(String, String)>,
-    pub stateful_reborrow: Option<(String, String, bool)>,
+    pub stateful_reborrow: Option<(String, String, String)>,
     pub reference_receivers: HashSet<hir::HirId>,
     pub(super) cursor: Option<cursor::Cursor>,
     pub consuming_projection: Option<String>,
@@ -5383,6 +5385,7 @@ impl<'tcx> Function<'tcx> {
             && self.stateful_reborrow.is_none()
             && self.regroup_body.is_none()
             && self.row_body.is_none()
+            && self.chunk_builders.is_empty()
             && self.map_entry.is_none()
             && self.cursor_fields.is_none()
             && self.output_constructor.is_none()
@@ -5504,6 +5507,15 @@ impl<'tcx> Function<'tcx> {
             self.nested_loan = Some(loan);
             return Ok(());
         }
+        if let Some((owner, path, element)) = reference_field::mutable_parameter(types, key) {
+            self.params.push(("this".into(), format!("{owner}<[{element}]>")));
+            self.generics.push(element.clone());
+            self.effects.mutable.insert(0);
+            self.output = format!("[{element}]");
+            self.shared_view_input = Some(0);
+            self.reference_field = Some(path);
+            return Ok(());
+        }
         if let Some((owner, path, output)) = reference_field::shared_record(types, key) {
             self.params.push(("this".into(), owner));
             self.output = output;
@@ -5619,6 +5631,14 @@ impl<'tcx> Function<'tcx> {
         }
         if let Some(code) = crate::lower::mutable_regroup(types, key, sig, self) {
             self.regroup_body = Some(code);
+            return Ok(());
+        }
+        if let Some((owner, row)) = directional_chunks::step(types, key, sig, body) {
+            self.params.push(("this".into(), owner));
+            self.effects.mutable.insert(0);
+            self.shared_view_input = Some(0);
+            self.output = row.output.clone();
+            self.row_body = Some(row);
             return Ok(());
         }
         if let Some(row) = row_cursor::prove(types, key, sig, body, "this") {
@@ -7380,6 +7400,9 @@ impl<'tcx> Function<'tcx> {
             self.projection_copies.insert(name);
             self.array_state = Some((binding, item));
         }
+        if directional_chunks::factory(types, key, sig, body, self).is_some() {
+            return Ok(());
+        }
         if let Some(entry) = map_entry::prove(types, key, sig, body) {
             entry.signature(self, sig.inputs()[0]);
             self.map_entry = Some(entry);
@@ -7495,6 +7518,16 @@ impl<'tcx> Function<'tcx> {
             self.cursor_fields = Some((loan, state));
             return Ok(());
         }
+        if self.params.len() == 1 && self.effects.mutable.contains(&0)
+            && let Some((view, loan, state, initial)) = record_loan::counter(types, key, sig, body)
+        {
+            let element = &mut self.params[0].1;
+            *element = format!("[{element}]");
+            self.output = view;
+            self.shared_view_input = Some(0);
+            self.stateful_reborrow = Some((loan, state, initial));
+            return Ok(());
+        }
         // A cursor with an independent flag must retain the lender, even
         // after the flag is changed. Keep an actual slice into the owner.
         if key.args.is_none()
@@ -7521,7 +7554,7 @@ impl<'tcx> Function<'tcx> {
             self.output = format!("{name}<{element}>");
             *element = format!("[{element}]");
             self.shared_view_input = Some(0);
-            self.stateful_reborrow = Some((ident(loan), ident(state), flag));
+            self.stateful_reborrow = Some((ident(loan), ident(state), flag.to_string()));
             return Ok(());
         }
         if self.error.is_some() && key.is_original()
@@ -10091,11 +10124,11 @@ impl<'tcx> Program<'tcx> {
             let payload = &f.params[1].0;
             let view = &f.output;
             Ok(format!("{{\n    assert {owner}.len() == 1\n    {view} {{ {loan}: {owner}, {state}: move {payload} }}\n}}"))
-        } else if let Some((loan, state, flag)) = &self.functions[&key].stateful_reborrow {
+        } else if let Some((loan, state, initial)) = &self.functions[&key].stateful_reborrow {
             let function = &self.functions[&key];
             let owner = &function.params[0].0;
             let output = &function.output;
-            Ok(format!("{{\n    assert {owner}.len() == 1\n    {output} {{ {loan}: {owner}, {state}: {flag} }}\n}}"))
+            Ok(format!("{{\n    assert {owner}.len() == 1\n    {output} {{ {loan}: {owner}, {state}: {initial} }}\n}}"))
         } else if self.functions[&key].wrapper_reborrow {
             let owner = &self.functions[&key].params[0].0;
             Ok(format!("{{\n    assert {owner}.len() == 1\n    {owner}\n}}"))

@@ -516,3 +516,53 @@ pub(super) fn cursor<'tcx>(
     }
     None
 }
+
+// An integer literal can initialize the independent counter without any
+// additional arguments or evaluation. Keep the lender in a unit slice.
+pub(super) fn counter<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<(String, String, String, String)> {
+    let tcx = types.tcx;
+    let [source] = sig.inputs() else { return None };
+    let ty::Ref(_, target, hir::Mutability::Mut) = *source.kind() else { return None };
+    let ty::Adt(record, args) = *sig.output().kind() else { return None };
+    let loan = types.exclusive_loan(sig.output())?;
+    if !key.is_original()
+        || sig.safety().is_unsafe()
+        || track_caller(tcx, key.id)
+        || !matches!(target.kind(), ty::Param(_))
+        || !target.is_sized(tcx, ty::TypingEnv::post_analysis(tcx, key.id))
+        || !args.types().eq([target])
+        || record.repr().packed()
+        || record.non_enum_variant().fields.len() != 2
+        || !record.all_fields().any(|f| f.name == loan && f.ty(tcx, args).skip_normalization() == *source)
+    {
+        return None;
+    }
+    let [owner] = body.params else { return None };
+    let check = tcx.typeck_body(body.id());
+    let E::Block(block, None) = body.value.kind else { return None };
+    let tail = block.expr?;
+    let E::Struct(_, [a, b], hir::StructTailExpr::None) = tail.kind else { return None };
+    let (field, state) = if a.ident.name == loan { (a, b) } else { (b, a) };
+    let E::Lit(literal) = state.expr.kind else { return None };
+    let rustc_ast::LitKind::Int(n, _) = literal.node else { return None };
+    let ty = check.expr_ty(state.expr);
+    if !block.stmts.is_empty()
+        || check.expr_ty(tail).ty_adt_def()? != record
+        || !check.expr_adjustments(tail).is_empty()
+        || !matches!(field.expr.kind, E::Path(_))
+        || loan_path_local(check, field.expr)? != entry_fold::by_value(owner.pat)?
+        || !builtin_reborrow(check.expr_adjustments(field.expr))
+        || !check.expr_adjustments(state.expr).is_empty()
+        || !ty.is_integral()
+        || wide_int(ty)
+    {
+        return None;
+    }
+    let initial = format!("{}{}", n.get(), types.blood(ty).ok()?);
+    Some((types.cursor_view(sig.output())?, ident(loan), ident(state.ident), initial))
+}

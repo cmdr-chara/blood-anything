@@ -463,6 +463,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(format!("[({}{comma}); {length}]", fields.join(", "))))
     }
 
+    // A static record of scalar fields has no shared state even when its
+    // declaration lacks Copy. Keep references, unions and Drop types out
+    // of this path and let rustc destructure the original padded storage.
+    fn scalar_static_record(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let plain = |member| self.scalar_width(member).is_some()
+            || self.scalar_static_record(member, depth + 1);
+        match *ty.kind() {
+            ty::Adt(def, args) if def.did().is_local() && def.is_struct()
+                && args.is_empty() && !def.has_dtor(self.tcx) => {
+                def.all_fields().all(|field| plain(field.ty(self.tcx, args).skip_normalization()))
+            }
+            ty::Tuple(fields) if depth > 0 => fields.iter().all(plain),
+            _ => false,
+        }
+    }
+
     // A unit variant value carries no owned payload even when other variants
     // of its type do. Duplicating that tag cannot run a destructor, move heap
     // ownership or observe an address in Blood's reference-erased semantics,
@@ -889,7 +908,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(unit) = self.unit_variant_constant(ty, value) {
                     return Ok(unit);
                 }
-                if !self.program.types.is_copy(ty) {
+                if !self.program.types.is_copy(ty) && !self.scalar_static_record(ty, 0) {
                     return Err(format!("constant type {ty}"));
                 }
                 return self.render_constant(ty, value);

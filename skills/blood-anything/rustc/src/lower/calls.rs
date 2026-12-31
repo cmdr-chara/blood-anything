@@ -5611,6 +5611,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.regroup_body.is_some() {
             return Err("mutable regroup requires indexed view operations".into());
         }
+        if !function.chunk_builders.is_empty() {
+            return Err("directed chunks require a lending consumer".into());
+        }
         if function.row_body.as_ref().is_some_and(|row| row.lends)
             || function.map_entry.as_ref().is_some_and(|entry| entry.lends)
             || function.variant_slot.is_some()

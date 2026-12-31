@@ -453,3 +453,47 @@ pub(super) fn shared_record<'tcx>(
     }
     Some((name, field, slice))
 }
+
+// A direct &mut holder.field can preserve the original field as a unit
+// slice. Only change the representation of the selected type parameter,
+// and only when it occurs in this one field.
+pub(super) fn mutable_parameter<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+) -> Option<(String, String, String)> {
+    let tcx = types.tcx;
+    if !key.is_original() || tcx.generics_of(key.id).count() != 1
+        || tcx.trait_of_assoc(key.id).is_some() || track_caller(tcx, key.id)
+    {
+        return None;
+    }
+    let sig = tcx.fn_sig(key.id).instantiate_identity().skip_normalization().skip_binder();
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(region, owner, hir::Mutability::Mut) = *input.kind() else { return None };
+    let ty::Ref(returned, target, hir::Mutability::Mut) = *sig.output().kind() else { return None };
+    let ty::Adt(def, args) = *owner.kind() else { return None };
+    let ty::Param(p) = *target.kind() else { return None };
+    if sig.safety().is_unsafe()
+        || region != returned
+        || !def.did().is_local()
+        || !def.is_struct()
+        || def.has_dtor(tcx)
+        || def.repr().packed()
+        || args.len() != 1
+        || args[0].as_type()? != target
+        || !target.is_sized(tcx, ty::TypingEnv::post_analysis(tcx, key.id))
+    {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let tail = direct_tail(body.value)?;
+    let check = tcx.typeck_body(body.id());
+    let (field, ty) = borrowed_field(tcx, key.id, hir::Mutability::Mut)?;
+    if ty != target || !builtin_reborrow(check.expr_adjustments(tail))
+        || def.all_fields().any(|f| ident(f.name) != field
+            && f.ty(tcx, args).skip_normalization().has_non_region_param())
+    {
+        return None;
+    }
+    Some((types.name(def.did()).ok()?, field, type_param_name(p.name, p.index)))
+}

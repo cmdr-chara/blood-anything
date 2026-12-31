@@ -1273,6 +1273,10 @@ impl<'tcx> Types<'tcx> {
     pub(crate) fn cursor_view(&self, ty: Ty<'tcx>) -> Option<String> {
         let ty::Adt(def, args) = *ty.kind() else { return None };
         let view = self.views.get(&def.did())?;
+        if let [loan] = view.params.as_slice() {
+            let target = args.type_at(*loan);
+            return Some(applied(&view.name, &[format!("[{}]", self.blood(target).ok()?)]));
+        }
         let [loan, state] = view.params.as_slice() else { return None };
         let target = args.type_at(*loan);
         let data = args.type_at(*state);
