@@ -3392,6 +3392,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.propagation_edges.borrow_mut().push((key, args));
         for &(tr, index) in &function.traits {
             let arg = args.get(index as usize).and_then(|a| a.as_type());
+            // Only the non-callback instance carries the trait witness.
+            // A callee using the callback type must split the same projection.
+            if let Some(ty::Alias(_, alias)) = self.program.functions[&self.key]
+                .callback_projection.map(|term| term.kind())
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && tr == self.tcx.parent(def_id)
+                && arg == Some(alias.args.type_at(0))
+            {
+                let forwarded = function.callback_projection.is_some_and(|term| {
+                    let actual = ty::EarlyBinder::bind(self.tcx, term)
+                        .instantiate(self.tcx, args).skip_normalization();
+                    matches!(actual.kind(), ty::Alias(_, other)
+                        if alias.kind == other.kind && alias.args == other.args)
+                });
+                if !forwarded && self.tcx.param_env(target).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else { return false };
+                    let bound = bound.skip_binder();
+                    bound.def_id() == tr && bound.self_ty().is_param(index)
+                        && ty::EarlyBinder::bind(self.tcx, bound.trait_ref.args)
+                            .instantiate(self.tcx, args).skip_normalization() == alias.args
+                }) {
+                    return Err("conflicting projected trait argument".into());
+                }
+            }
             let forwarded = arg.is_some_and(|arg| {
                 matches!(arg.kind(), ty::Param(p)
                     if self.program.functions[&self.key].traits.contains(&(tr, p.index)))

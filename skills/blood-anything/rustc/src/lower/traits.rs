@@ -3814,7 +3814,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(bound) = projected_bound {
             self.propagated_refs.borrow_mut().push(bound);
         }
-        let direct_bound = if tcx.is_diagnostic_item(rustc_span::sym::default_fn, method) {
+        let direct_bound = if site.len() == 1
+            && let Some(term) = self.program.functions[&self.key].callback_projection
+            && site[0].as_type() == Some(term)
+            && !method_has_receiver
+            && tcx.fn_sig(method).instantiate_identity().skip_binder().output().is_param(0)
+            && self.trait_bound_proven(tr, term)
+        {
+            Some((self.ty(term)?, ty::TraitRef::new(tcx, tr, [term])))
+        } else if tcx.is_diagnostic_item(rustc_span::sym::default_fn, method) {
             self.exact_projection_bound(tr, site)
         } else {
             self.projected_conversion_bound(tr, method, site)

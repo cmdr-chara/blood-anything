@@ -526,6 +526,93 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
+    fn scoped_slice_witness(
+        &mut self,
+        owner: DefId,
+        method: DefId,
+        source: Ty<'tcx>,
+        element: Ty<'tcx>,
+    ) -> String {
+        let tcx = self.tcx;
+        let name = format!(
+            "BaScope_{}_{}", crate::types::trait_name(tcx, owner), ident(tcx.item_name(method))
+        );
+        let args = tcx.mk_args(&[source.into(), element.into()]);
+        self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+        self.program.types.witness_declarations.borrow_mut().insert(
+            name.clone(),
+            format!("pub trait {name}<T> {{ fn with_slice(mut arg0: Self, action: (mut [T]) -> ()) -> () }}"),
+        );
+        self.guard_effects += 1;
+        name
+    }
+
+    // A tuple zip can keep the final mutable slice inside a continuation
+    // when the body only writes through its item and reads the other lanes.
+    pub(super) fn projected_zip_slice(
+        &mut self,
+        input: &'tcx Expr<'tcx>,
+        bindings: &'tcx [Pat<'tcx>],
+        body: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, Option<SliceScope>)>, String> {
+        let E::MethodCall(_, receiver, [], _) = input.kind else { return Ok(None) };
+        let source = self.check.expr_ty(receiver);
+        let Some(callback) = self.program.functions[&self.key].callback_projection else {
+            return Ok(None);
+        };
+        let (ty::Alias(_, projection), ty::Alias(_, other)) = (source.kind(), callback.kind()) else {
+            return Ok(None);
+        };
+        if projection.kind != other.kind || projection.args[0] != other.args[0] {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(input.hir_id).ok_or("zip method")?;
+        let owner = tcx.trait_of_assoc(method).ok_or("zip trait")?;
+        let ty::Ref(_, slice, mode) = *self.check.expr_ty(input).kind() else { return Ok(None) };
+        let ty::Slice(element) = *slice.kind() else { return Ok(None) };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        if owner.is_local() || tcx.generics_of(method).count() != 1
+            || self.check.node_args(input.hir_id).type_at(0) != source
+            || !self.trait_bound_proven(owner, source)
+            || track_caller(tcx, method) || sig.safety().is_unsafe()
+            || !tcx.type_is_copy_modulo_regions(env, source)
+            || !element.is_integral() || self.expr_local(receiver).is_none()
+            || !matches!((sig.inputs(), sig.output().kind()),
+                ([arg], ty::Ref(out, _, m)) if *m == mode && matches!(arg.kind(),
+                    ty::Ref(region, t, m) if *m == mode && t.is_param(0) && region == out))
+        {
+            return Err("unproven zip slice".into());
+        }
+        let parameter = self.ty(element)?;
+        let slot = self.unique_local(format!("baZipSlice{}", input.hir_id.local_id.as_u32()));
+        if mode == hir::Mutability::Not {
+            let name = format!(
+                "BaOwned_{}_{}", crate::types::trait_name(tcx, owner), ident(tcx.item_name(method))
+            );
+            let args = tcx.mk_args(&[source.into(), element.into()]);
+            self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                name.clone(), format!("pub trait {name}<T> {{ fn snapshot(arg0: Self) -> Vec<T> }}")
+            );
+            lines.push(format!("let {slot} = {name}.snapshot({})", self.expr(receiver)?));
+            return Ok(Some((slot, None)));
+        }
+        let mut uses = Uses::default();
+        uses.visit_expr(body);
+        if uses.escape || uses.mutations != 1 || uses.keys.iter().any(|&key| {
+            !bindings.iter().any(|p| matches!(p.kind, PatKind::Binding(_, id, _, _) if id == key))
+        }) {
+            return Err("projected zip capture".into());
+        }
+        let target = self.exclusive_place(receiver, lines)?.ok_or("zip owner")?;
+        let name = self.scoped_slice_witness(owner, method, source, element);
+        let call = format!("{name}.with_slice(mut {target}, {{ (mut {slot}: [{parameter}]) -> () => ");
+        Ok(Some((slot, Some(SliceScope { end: 0, start: lines.len(), call }))))
+    }
+
     pub(super) fn projected_slice_scope(
         &mut self,
         b: &'tcx hir::Block<'tcx>,
@@ -678,17 +765,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let parameter = self.ty(self.check.instantiate(element))?;
         let Some((projection, root)) = local_projection else {
-            let name = format!(
-                "BaScope_{}_{}", crate::types::trait_name(tcx, owner), ident(tcx.item_name(method))
-            );
             let source = self.check.raw.expr_ty(receiver);
-            let args = tcx.mk_args(&[source.into(), element.into()]);
-            self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
-            self.program.types.witness_declarations.borrow_mut().insert(
-                name.clone(),
-                format!("pub trait {name}<T> {{ fn with_slice(mut arg0: Self, action: (mut [T]) -> ()) -> () }}"),
-            );
-            self.guard_effects += 1;
+            let name = self.scoped_slice_witness(owner, method, source, element);
             let slot = self.local_name(key);
             let value = self.expr(receiver)?;
             let call = format!("{name}.with_slice(mut {value}, {{ (mut {slot}: [{parameter}]) -> () => ");

@@ -13662,6 +13662,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             ).is_some()
         {
             let mut length: Option<String> = None;
+            let mut scope = None;
             for (input, pat) in parts.iter().zip(bindings) {
                 let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
                     return Err("slice zip binding".into());
@@ -13669,7 +13670,17 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 if !self.zip_item_dereferenced(key, some.body) {
                     return Err("escaping tuple iterator item".into());
                 }
-                let place = if crate::types::mutable_slice(self.check.expr_ty(input)) {
+                let place = if let Some((place, continuation)) =
+                    self.projected_zip_slice(input, bindings, some.body, &mut setup)?
+                {
+                    if continuation.is_some() {
+                        if input.hir_id != parts.last().unwrap().hir_id {
+                            return Err("projected zip order".into());
+                        }
+                        scope = continuation;
+                    }
+                    place
+                } else if crate::types::mutable_slice(self.check.expr_ty(input)) {
                     let E::MethodCall(_, receiver, [], _) = input.kind else {
                         return Err("slice zip mutable input".into());
                     };
@@ -13695,6 +13706,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             let len = length.ok_or("empty slice zip")?;
             steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            if let Some(scope) = scope { scope.finish(&mut setup); }
             return Ok(block(&setup));
         }
 

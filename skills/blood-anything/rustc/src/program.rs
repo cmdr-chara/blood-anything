@@ -306,9 +306,10 @@ pub struct Function<'tcx> {
     // Owned symbolic arrays represented as vectors retain their Rust length
     // constraint through an entry assertion against the const witness.
     pub array_len_guards: BTreeMap<usize, String>,
-    // Repeated trait instances require a verified dispatch body. Never
-    // lower the generic expression with just the first instance.
+    // A repeated trait needs either a verified dispatch body or an exact
+    // second projection for the callback. Concrete callers keep specializing.
     pub(crate) repeated_bound: bool,
+    pub(crate) callback_projection: Option<Ty<'tcx>>,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
     // Type parameters for which the generated Blood signature requires Copy.
@@ -1051,6 +1052,9 @@ fn callable<'tcx>(
             let generalized = kinds.contains(&ty::ClosureKind::Fn) || owned_copy_callback
                 || ((mutable_receiver || exact_copy_projection_callback)
                     && kinds.contains(&ty::ClosureKind::FnMut));
+            if (legacy || generalized) && let Some((_, name)) = function.nested_projections.get(&inner) {
+                return Ok(name.clone());
+            }
             if legacy || generalized {
                 return Ok(projection_name(
                     tcx,
@@ -5644,7 +5648,12 @@ impl<'tcx> Function<'tcx> {
         self.repeated_bound =
             key.args.is_none() && crate::types::repeated_parameterized_bound(types, id);
         if self.repeated_bound && (tcx.def_kind(id) != DefKind::Fn || generics.count() != 1) {
-            return Err(REPEATED_BOUND.into());
+            self.callback_projection = Some(self.split_callback_projection(types, id).ok_or(REPEATED_BOUND)?);
+            // Preserve any fixed input projection in the original signature.
+            // Its scalar equality and conversion bounds travel together.
+            sig = tcx.instantiate_bound_regions_with_erased(
+                tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+            );
         }
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -5807,7 +5816,7 @@ impl<'tcx> Function<'tcx> {
                         }
                         bounds.push_str("Ord + Eq");
                     }
-                    let mut traits = if self.repeated_bound {
+                    let mut traits = if self.repeated_bound && self.callback_projection.is_none() {
                         // Only the dispatch witness is needed in the wrapper.
                         // The instances resolve all other bounds with rustc.
                         let owner = tcx.param_env(id).caller_bounds().find_map(|clause| {
@@ -6946,6 +6955,16 @@ impl<'tcx> Function<'tcx> {
                     self.owned.insert(index);
                 }
             }
+            let mapped = if self.callback_projection.is_some()
+                && ty.walk().filter_map(|arg| arg.as_type()).any(|part| self.fixed_input_projection(tcx, part))
+            {
+                let saved = types.typing_env.take();
+                let rendered = types.blood(ty);
+                types.typing_env.replace(saved);
+                rendered?
+            } else {
+                mapped
+            };
             self.params.push((name, mapped));
         }
         if !self.callback_record.is_empty() {
@@ -7897,6 +7916,75 @@ impl<'tcx> Function<'tcx> {
         self.blood_with_current_projections(types, argument).ok()
     }
 
+    fn fixed_input_projection(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+        let ty::Alias(_, alias) = ty.kind() else { return false };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
+        let ty::Param(p) = alias.args.type_at(0).kind() else { return false };
+        let name = projection_name(tcx, p.name, def_id);
+        self.callback_projection.is_some()
+            && self.projections.contains(&name)
+            && self.projection_terms.contains_key(&name)
+    }
+
+    // A type-only trait may provide a separate callback input. Keep that
+    // exact projection as a synthetic parameter, leaving the other trait
+    // instance available to generic calls.
+    fn split_callback_projection(&mut self, types: &Types<'tcx>, id: DefId) -> Option<Ty<'tcx>> {
+        let tcx = types.tcx;
+        if tcx.def_kind(id) != DefKind::Fn { return None; }
+        let mut refs = Vec::new();
+        let mut callback = None;
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else { continue };
+            let bound = bound.skip_binder();
+            let ty::Param(_) = bound.self_ty().kind() else { continue };
+            if tcx.is_lang_item(bound.def_id(), crate::LangItem::Fn)
+                && let ty::Tuple(args) = bound.trait_ref.args.type_at(1).kind()
+                && args.len() == 1
+            {
+                if callback.replace(args[0]).is_some() { return None; }
+            }
+            if types.encodes_trait_type_parameters(bound.def_id()) && bound.trait_ref.args.len() > 1 {
+                refs.push(bound.trait_ref);
+            }
+        }
+        let [a, b] = refs.as_slice() else { return None };
+        let term = callback?;
+        let ty::Alias(_, alias) = term.kind() else { return None };
+        let ty::AliasTyKind::Projection { def_id: item } = alias.kind else { return None };
+        let ty::Param(param) = alias.args.type_at(0).kind() else { return None };
+        let owner = tcx.parent(item);
+        let env = ty::TypingEnv::post_analysis(tcx, id);
+        if a.def_id != owner || b.def_id != owner || !owner.is_local()
+            || a.self_ty() != b.self_ty() || (a.args != alias.args && b.args != alias.args)
+            || tcx.associated_items(owner).in_definition_order().any(|i| i.def_id != item)
+            || ![a, b].iter().all(|tr| {
+                tr.args.len() == 2 && tr.args[1].as_type().is_some_and(|ty| ty.is_integral())
+            })
+            || !tcx.type_is_copy_modulo_regions(env, term)
+            || tcx.param_env(id).caller_bounds().any(|clause| {
+                clause.as_projection_clause().is_some_and(|clause| clause.skip_binder().def_id() == item)
+            })
+        {
+            return None;
+        }
+        let name = format!("{}_{}", projection_name(tcx, param.name, item), alias.args.type_at(1));
+        if tcx.generics_of(id).own_params.iter().any(|p| type_param_name(p.name, p.index) == name) {
+            return None;
+        }
+        let normal = tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(term)).ok()?;
+        if !matches!(normal.kind(), ty::Alias(_, resolved)
+            if alias.kind == resolved.kind && alias.args == resolved.args)
+        {
+            return None;
+        }
+        self.nested_projections.insert(term, (None, name.clone()));
+        self.nested_projections.insert(normal, (None, name.clone()));
+        self.generics.push(format!("{name}: Copy"));
+        self.projection_copies.insert(name);
+        Some(normal)
+    }
+
     fn emit_projected_trait(
         &mut self,
         types: &Types<'tcx>,
@@ -7995,6 +8083,11 @@ impl<'tcx> Function<'tcx> {
         let implementor_name = type_param_name(param.name, param.index);
         let explicit_trait = tcx.param_env(id).caller_bounds().find_map(|clause| {
             let bound = clause.as_trait_clause()?.skip_binder();
+            if let Some(ty::Alias(_, alias)) = self.callback_projection.map(|ty| ty.kind())
+                && alias.args == bound.trait_ref.args && matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if tcx.parent(def_id) == owner)
+            {
+                return None;
+            }
             (bound.def_id() == owner
                 && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == param.index))
             .then_some(bound.trait_ref)
@@ -8081,7 +8174,27 @@ impl<'tcx> Function<'tcx> {
                     _ => self.blood_with_current_projections(types, normalized).ok(),
                 };
             }
-            if let Some(term) = explicit {
+            // The input projection may need a conversion to a different
+            // target than other clients of the same scalar. Keep a generic
+            // slot with a single scalar witness instead of imposing a global
+            // Into implementation on the scalar.
+            if let Some(ty::Alias(_, alias)) = self.callback_projection.map(|ty| ty.kind())
+                && is_param(alias.args.type_at(0))
+                && let Some(&scalar) = concrete_terms.get(&item)
+                && scalar.is_integral() && !wide_int(scalar)
+                && !matches!(scalar.kind(), ty::Uint(ty::UintTy::Usize) | ty::Int(ty::IntTy::Isize))
+                && let Some(rendered) = &explicit
+            {
+                let marker = format!("BaFixed_{rendered}");
+                types.witness_declarations.borrow_mut().insert(marker.clone(), format!(
+                    "pub trait {marker} {{}}\n\nimpl {marker} for {rendered} {{}}"
+                ));
+                arguments.push(name.clone());
+                symbolic_names.push(name.clone());
+                declarations.push(format!("{name}: Copy + {marker}"));
+                self.projection_copies.insert(name.clone());
+                self.projection_terms.insert(name, scalar);
+            } else if let Some(term) = explicit {
                 arguments.push(term.clone());
                 self.projection_types.insert(name.clone(), term.clone());
                 if let Some(original) = concrete_terms.get(&item) {
@@ -8117,6 +8230,9 @@ impl<'tcx> Function<'tcx> {
                     };
                     let bound = bound.skip_binder();
                     let nested = bound.def_id();
+                    if self.callback_projection.is_some() && self.nested_projections.contains_key(&bound.self_ty()) {
+                        continue;
+                    }
                     if !matches!(
                         bound.self_ty().kind(),
                         ty::Alias(_, alias)
@@ -9762,7 +9878,7 @@ impl<'tcx> Program<'tcx> {
             lower.component_ops = Some(Vec::new());
         }
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
-        let dispatch_only = self.functions[&key].repeated_bound;
+        let dispatch_only = self.functions[&key].repeated_bound && self.functions[&key].callback_projection.is_none();
         // A cursor proof already accounts for every table use, including
         // moves on consumption and exclusive loans on short-circuit search.
         let table_uses = match self.functions[&key].entry_fold {
@@ -13194,7 +13310,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 // <&mut I as Iterator>::Item. A separate check still requires
                 // a concrete iterator witness for the borrowed receiver.
                 let caller_env = ty::TypingEnv::post_analysis(tcx, caller.id);
-                let instantiated = if matches!(kind, Witness::Method(_)) && raw_instantiated.has_aliases() {
+                let f = &program.functions[caller];
+                let instantiated = if raw_instantiated.types().any(|ty| f.fixed_input_projection(tcx, ty)) {
+                    raw_instantiated
+                } else if matches!(kind, Witness::Method(_)) && raw_instantiated.has_aliases() {
                     tcx.try_normalize_erasing_regions(
                         caller_env,
                         ty::Unnormalized::new_wip(raw_instantiated),
@@ -13432,6 +13551,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             }
             let owner = match self_ty.kind() {
+                ty::Alias(..) if let Some((_, name)) = program.functions[key].nested_projections.get(&self_ty) =>
+                    Some(name.clone()),
                 ty::Param(param) => Some(type_param_name(param.name, param.index)),
                 ty::Alias(_, alias)
                     if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
@@ -13444,10 +13565,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         assoc,
                     ))
                 }
-                ty::Alias(..) => program.functions[key]
-                    .nested_projections
-                    .get(&self_ty)
-                    .map(|(_, name)| name.clone()),
                 _ => None,
             };
             let mut writable = owner
@@ -14387,6 +14504,59 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     for (key, call) in witness_calls {
         program.functions.get_mut(&key).unwrap().calls.push(call);
     }
+    // A generic call may still determine a local conversion completely.
+    // Register the exact implementation only when every live demand for
+    // this receiver selects that same row. The normal witness validation
+    // still requires every operation to have a translated implementation.
+    let split_demands: HashSet<_> = program.functions.values()
+        .filter(|f| f.todo.is_none() && f.callback_projection.is_some())
+        .flat_map(|f| f.concrete_witnesses.iter().copied())
+        .collect();
+    let mut scalar_impls = HashMap::<_, HashSet<_>>::new();
+    for &(caller, callee, args) in &edge_list {
+        let f = &program.functions[&caller];
+        if f.todo.is_some() || !f.calls.iter().any(|call| call.target == callee) {
+            continue;
+        }
+        for &(owner, actual) in &f.concrete_witnesses {
+            if !split_demands.contains(&(owner, actual))
+                || !owner.is_local() || !actual.is_integral() || wide_int(actual)
+                || tcx.generics_of(owner).count() != 2 || !program.types.encodes_trait_type_parameters(owner)
+                || !associated_types(tcx, owner).is_empty()
+            {
+                continue;
+            }
+            for clause in tcx.param_env(callee.id).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else { continue };
+                if bound.def_id() != owner { continue; }
+                let site = ty::EarlyBinder::bind(tcx, bound.trait_ref.args)
+                    .instantiate(tcx, args).skip_normalization();
+                if site.type_at(0) == actual {
+                    scalar_impls.entry((owner, actual)).or_default().insert(site);
+                }
+            }
+        }
+    }
+    for ((owner, _), sites) in scalar_impls {
+        if sites.len() != 1 { continue; }
+        let site = sites.into_iter().next().unwrap();
+        if !site[1].as_type().is_some_and(|ty| ty.is_integral() && !wide_int(ty))
+            || !tcx.associated_items(owner).in_definition_order().all(|item| {
+                item.is_fn() && tcx.generics_of(item.def_id).count() == 2 && {
+                    let sig = tcx.fn_sig(item.def_id).instantiate_identity().skip_binder();
+                    matches!(sig.inputs(), [arg] if arg.is_param(1)) && sig.output().is_param(0)
+                }
+            })
+        {
+            continue;
+        }
+        if let Some(imp) = tcx.all_impls(owner).find(|&imp| {
+            imp.is_local() && tcx.generics_of(imp).count() == 0
+                && tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().args == site
+        }) {
+            program.types.trait_implementations.entry(owner).or_default().push(imp);
+        }
+    }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses, &supplied);
     // A generic call can fix a numeric parameter while its other arguments
     // remain generic. Resolve each required external constructor with rustc
@@ -14403,7 +14573,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 continue;
             };
             if owner.is_local() || tcx.is_diagnostic_item(rustc_span::sym::Default, owner)
-                || !matches!(scalar.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
+                || !(matches!(scalar.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
+                    || (f.callback_projection.is_some() && scalar.is_integral() && !wide_int(scalar)))
                 || tcx.generics_of(owner).count() != 1 || !associated_types(tcx, owner).is_empty()
             {
                 continue;
@@ -14987,7 +15158,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
         if params.is_empty() && !operations.is_empty() {
-            for scalar in [tcx.types.f32, tcx.types.f64] {
+            let mut scalars: Vec<_> = scalar_constructors.keys().map(|&(_, ty)| ty).collect();
+            scalars.sort_by_key(|ty| ty.to_string());
+            scalars.dedup();
+            for scalar in scalars {
                 let methods = operations.values().map(|op| {
                     let value = scalar_constructors.get(&(op.method, scalar))?.as_ref()?;
                     Some(format!("fn {}() -> Self {{ {value} }}", op.name))
