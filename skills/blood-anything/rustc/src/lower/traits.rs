@@ -2644,6 +2644,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let terminal_name = self.tcx.item_name(method);
+        if terminal_name.as_str() == "try_for_each"
+            && self.projected_reborrow(e, receiver).is_some()
+        {
+            return Some(self.reduce(e, receiver, terminal_name.as_str(), args));
+        }
         if self.program.functions[&self.key].result_loan.is_some_and(|(_, site)| site == e.hir_id) {
             return Some(self.reduce(e, receiver, terminal_name.as_str(), args));
         }

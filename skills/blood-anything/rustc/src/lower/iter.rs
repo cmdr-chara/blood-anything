@@ -5714,6 +5714,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         site: hir::HirId,
         setup: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
+        let suffix = site.local_id.as_u32();
+        let state = self.unique_local(format!("baOpaqueIterator{suffix}"));
+        let Some(next) = self.projected_iterator_poll(source_ty, iterator_ty, &state)? else {
+            return Ok(None);
+        };
+        let state_ty = self.ty(iterator_ty)?;
+        setup.push(format!("let {state}: {state_ty} = {initial}"));
+        Ok(Some(next))
+    }
+
+    // Reborrow the same projected cursor. The into_iter_next witness
+    // admits only Iterator impls with no provided method overrides, so
+    // by_ref, try_for_each and try_fold all have their default semantics.
+    pub(super) fn projected_reborrow(
+        &self,
+        call: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::MethodCall(_, base, [], _) = recv.kind else { return None };
+        let ty = self.check.expr_ty(base);
+        let ty::Alias(_, alias) = ty.kind() else { return None };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else { return None };
+        let owner = self.tcx.parent(def_id);
+        let ty::Param(source) = alias.args.type_at(0).kind() else { return None };
+        // The blanket IntoIterator witness supplies into_iter_next only
+        // alongside into_iter. A projected parameter alone proves neither.
+        let key = self.expr_local(base)?;
+        let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(key) else { return None };
+        let init = self.direct_opaque_into_call(local.init?)?;
+        (self.iterator_method(call, "try_for_each")
+            && self.iterator_method(recv, "by_ref")
+            && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, id, _, None) if id == key)
+            && self.check.expr_ty(init) == ty
+            && self.check.node_args(init.hir_id).type_at(0) == alias.args.type_at(0)
+            && self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+            && self.program.functions[&self.key].traits.contains(&(owner, source.index))
+            && self.tcx.item_name(def_id).as_str() == "IntoIter"
+            && self.check.node_args(recv.hir_id).type_at(0) == ty
+            && self.check.node_args(call.hir_id).type_at(0) == ty
+            && matches!(self.check.expr_ty(recv).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == ty))
+            .then_some((base, alias.args.type_at(0)))
+    }
+
+    fn projected_iterator_poll(
+        &mut self,
+        source_ty: Ty<'tcx>,
+        iterator_ty: Ty<'tcx>,
+        state: &str,
+    ) -> Result<Option<String>, String> {
         let ty::Param(param) = source_ty.kind() else {
             return Ok(None);
         };
@@ -5764,12 +5814,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 byte_buffer_args: Vec::new(),
             });
         }
-        let suffix = site.local_id.as_u32();
-        let state = self.unique_local(format!("baOpaqueIterator{suffix}"));
-        let state_ty = self.ty(iterator_ty)?;
         let owner_name = crate::types::trait_name(self.tcx, owner);
         let implementor = type_param_name(param.name, param.index);
-        setup.push(format!("let {state}: {state_ty} = {initial}"));
         Ok(Some(format!("{owner_name}.into_iter_next<{implementor}>(mut {state})")))
     }
 
@@ -6198,6 +6244,84 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         setup.push(acc);
         Ok(Some(block(&setup)))
+    }
+
+    // FromIterator may stop before the source is exhausted. Keep the
+    // adapter and the destination together in the iterator's contract,
+    // passing the real closure once instead of materializing a Vec.
+    fn adapted_collect(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let E::MethodCall(_, source, [adapter], _) = recv.kind else { return None };
+        let E::Field(base, _) = source.kind else { return None };
+        let (op, signature, mode, args) = if self.iterator_method(recv, "filter") {
+            ("BaIteratorFilterCollect", "<A, C>", "", "(A) -> bool")
+        } else if self.iterator_method(recv, "filter_map") {
+            ("BaIteratorFilterMapCollect", "<A, B, C>", "move ", "(move A) -> Option<B>")
+        } else if self.iterator_method(recv, "map") {
+            ("BaIteratorMapCollect", "<A, B, C>", "move ", "(move A) -> B")
+        } else {
+            return None;
+        };
+        let E::Closure(closure) = adapter.kind else { return None };
+        let [capture] = self.tcx.closure_captures(closure.def_id) else { return None };
+        let key = capture.get_root_variable();
+        let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(key) else { return None };
+        let E::Field(owner, _) = local.init?.kind else { return None };
+        let iter = self.check.expr_ty(source);
+        let target = self.check.expr_ty(call);
+        if !self.key.is_original() || !self.is_body_tail(call)
+            || !self.iterator_method(call, "collect") || !self.owned_iterator_field(source)
+            || !matches!(target.kind(), ty::Param(_))
+            || self.check.node_args(call.hir_id).type_at(0) != self.check.expr_ty(recv)
+            || self.check.node_args(recv.hir_id).type_at(0) != iter
+            || self.expr_local(base) != self.expr_local(owner)
+            || !matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, id, _, None) if id == key)
+            || !matches!(capture.place.base_ty.kind(), ty::Param(_))
+            || !capture.place.projections.is_empty()
+            || ![source, adapter, recv, local.init?].iter().all(|e| self.check.expr_adjustments(e).is_empty())
+        {
+            return None;
+        }
+        let item = self.tcx.get_diagnostic_item(sym::IteratorItem)?;
+        let input = self.normalized_item(item, iter)?;
+        let output = self.normalized_item(item, self.check.expr_ty(recv))?;
+        let body = self.tcx.hir_body(closure.body);
+        let [arg] = body.params else { return None };
+        let actual = self.check.pat_ty(arg.pat);
+        let predicate = self.iterator_method(recv, "filter");
+        if !matches!(arg.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            || self.program.types.borrowed(input) || self.program.types.borrowed(output)
+            || !self.check.expr_adjustments(body.value).is_empty()
+            || (predicate && !matches!(actual.kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == input))
+            || (!predicate && actual != input)
+        {
+            return None;
+        }
+        let witness = if predicate {
+            self.tcx.mk_args(&[iter.into(), input.into(), target.into()])
+        } else {
+            self.tcx.mk_args(&[iter.into(), input.into(), output.into(), target.into()])
+        };
+        Some((|| {
+            let item = self.unique_local("baCollectItem".into());
+            let mut setup = Vec::new();
+            let mapped = self.iterator_callback(adapter, &[&item], &mut setup)?;
+            let input = self.ty(input)?;
+            let result = self.ty(self.check.expr_ty(body.value))?;
+            let src = self.direct_value(source)?;
+            self.method_witnesses.push((rustc_span::Symbol::intern(op), witness));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                op.into(),
+                format!("pub trait {op}{signature} {{\n    fn collect(move iter: Self, f: {args}) -> C\n}}"),
+            );
+            setup.push(format!(
+                "{op}.collect(move {src}, {{ ({mode}{item}: {input}) -> {result} => {mapped} }})"
+            ));
+            Ok(block(&setup))
+        })())
     }
 
     // Map, Filter and FilterMap forward fold and rfold to the inner iterator.
@@ -9493,6 +9617,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         // order-free before reaching this pipeline). The rule number is
         // checked inside the hash iteration emission against the iterated types.
         let out = self.check.expr_ty(e);
+        if name == "collect" && let Some(code) = self.adapted_collect(e, recv) {
+            return code;
+        }
         if name == "collect" && self.iterator_method(e, "collect")
             && let Some(keys) = self.collect_text_keys(recv, out)?
         {
@@ -9572,6 +9699,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.owned_move_items.insert(recv.hir_id);
             }
             Ok(Some(next))
+        } else if name == "try_for_each"
+            && let Some((base, source)) = self.projected_reborrow(e, recv)
+        {
+            let state = self.direct_value(base)?;
+            self.projected_iterator_poll(source, self.check.expr_ty(base), &state)
         } else if name == "try_fold"
             && self.iterator_method(e, "try_fold")
             && self.expr_local(recv).is_some()
@@ -9713,8 +9845,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let owner = self.tcx.trait_of_assoc(method).ok_or("try_for_each owner")?;
             let receiver_ty = self.check.expr_ty(recv);
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-            if traits::iterator_method_overridden(self.tcx, env, method, receiver_ty)
-                || traits::iterator_try_fold_overridden(self.tcx, env, owner, receiver_ty)
+            let projected = opaque_loop.is_some() && self.projected_reborrow(e, recv).is_some();
+            if !projected && (traits::iterator_method_overridden(self.tcx, env, method, receiver_ty)
+                || traits::iterator_try_fold_overridden(self.tcx, env, owner, receiver_ty))
             {
                 return Err("iterator try_for_each witness".into());
             }

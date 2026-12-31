@@ -19370,6 +19370,37 @@ let {pair} = {value}[{at}].clone()
                         code
                     }
                 };
+                // A failed guard can return the entire Option from next.
+                // Borrow it for the predicate, then move it to the fallback
+                // only after that borrow ends. The guard may call FnMut.
+                if !result && loan_match.is_none()
+                    && let [guarded, fallback] = arms
+                    && let Some(guard) = guarded.guard
+                    && matches!(guard.kind, E::Call(..))
+                    && let Some(key) = self.some_binding(guarded.pat)
+                    && fallback.guard.is_none()
+                    && let PatKind::Binding(hir::BindingMode::NONE, whole, _, None) = fallback.pat.kind
+                    && self.iterator_method(head, "next")
+                    && let Some(payload) = self.program.types.option_payload(self.check.expr_ty(head))
+                    && !self.program.types.borrowed(payload)
+                    && self.check.node_type(key) == payload
+                {
+                    let mut scan = KeyUseScan { check: &self.check, key, found: false };
+                    intravisit::Visitor::visit_expr(&mut scan, guarded.body);
+                    if !scan.found {
+                        let value = self.local_name(whole);
+                        let item = self.local_name(key);
+                        let passed = self.unique_local(format!("baPass{}", guard.hir_id.local_id.as_u32()));
+                        let test = self.expr(guard)?;
+                        let yes = self.direct_value(guarded.body)?;
+                        let no = self.direct_value(fallback.body)?;
+                        return Ok(block(&[
+                            format!("let {value} = {subject}"),
+                            format!("let {passed} = match {value} {{ .Some({item}) => {test}, .None => false }}"),
+                            format!("if {passed} {{ {yes} }} else {{ {no} }}"),
+                        ]));
+                    }
+                }
                 if !result
                     && let [guarded, fallback] = arms
                     && let Some(guard) = guarded.guard
