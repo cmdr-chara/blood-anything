@@ -20,21 +20,23 @@ pub fn image() {
             println!("    let p = {name}<u8> {{ field0: {:?} }}", $values);
             for at in 0..count {
                 println!(
-                    "    merged_put(mut color__{name}_T__index_mut<u8>(mut p, {at}), 0, {})",
+                    "    baWithMut_color__{name}_T__index_mut<u8, ()>(mut p, {at}, {{ (mut view: [u8]) -> () => merged_put(mut view, 0, {}) }})",
                     100 + at
                 );
             }
             for (at, value) in indexed.iter().enumerate() {
                 println!("    assert p.field0[{at}] == {value}");
+                println!("    assert color__{name}_T__index_mut<u8>(mut p, {at})[0] == {value}");
             }
             for at in 0..count {
                 println!(
-                    "    merged_put(mut color__{name}_T__channels_mut<u8>(mut p), {at}, {})",
+                    "    baWithMut_color__{name}_T__channels_mut<u8, ()>(mut p, {{ (mut view: [u8]) -> () => merged_put(mut view, {at}, {}) }})",
                     200 + at
                 );
             }
             for (at, value) in pixel.0.iter().enumerate() {
                 println!("    assert p.field0[{at}] == {value}");
+                println!("    assert color__{name}_T__channels_mut<u8>(mut p)[{at}] == {value}");
             }
             println!("}}");
         }};

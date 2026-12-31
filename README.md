@@ -103,7 +103,7 @@ The translator is experimental. In Cargo projects, it marks functions it can’t
 
 The ten-library run used Blood 0.0.28. The earlier pz-rs run used Blood 0.0.23. “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
 
-| Project | Translated | TODOs | Earlier native tests passed |
+| Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
 | [Ten libraries](docs/status.md#typed-library-inventory) | 6,240 / 6,692 (93.25%) | 452 | 2,603 / 2,603 |
 | [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 14,780 / 29,796 (49.60%) | 15,016 | 4,573 / 4,573 |

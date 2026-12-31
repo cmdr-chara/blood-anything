@@ -1448,6 +1448,17 @@ mod copied_roulette_wheel {
     }
 }
 
+fn print_pair_all(item: &str) {
+    println!("    fn all_G(mut it: Self, predicate: (move {item}) -> bool) -> bool {{");
+    println!("        while it.at < 2 {{");
+    println!("            let value = it.values[it.at]");
+    println!("            it.at += 1");
+    println!("            if !predicate(move value) {{ return false }}");
+    println!("        }}");
+    println!("        true");
+    println!("    }}");
+}
+
 fn print_itertools_trait_operation_tests() {
     println!("impl BaTrait_adaptors_coalesce_DedupPredicate<i32> for DedupEq {{");
     println!("    fn dedup_pair_T(mut arg0: Self, arg1: i32, arg2: i32) -> bool {{");
@@ -1507,6 +1518,7 @@ fn print_itertools_trait_operation_tests() {
     println!("pub struct TuplePairIter {{ values: [(i32, i32); 2], at: u64 }}");
     println!("impl BaTrait_Itertools<(i32, i32)> for TuplePairIter {{  }}");
     println!("impl BaTrait_std_iter_Iterator<(i32, i32)> for TuplePairIter {{");
+    print_pair_all("(i32, i32)");
     println!("    fn item_eq(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 == b.0 && a.1 == b.1 }}");
     println!("    fn item_ne(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 != b.0 || a.1 != b.1 }}");
     println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
@@ -1697,6 +1709,7 @@ pub fn itertools() {
     }
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
+    print_pair_all("u32");
     println!("    fn item_eq(a: u32, b: u32) -> bool {{ a == b }}");
     println!("    fn item_ne(a: u32, b: u32) -> bool {{ a != b }}");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
@@ -1935,6 +1948,7 @@ pub fn imageproc() {
     println!("    fn pixels(p: Self) -> Ext_image__Pixels<TinyCanvas> {{");
     println!("        Ext_image__Pixels<TinyCanvas> {{ image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }}");
     println!("    }}");
+    println!("    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool {{ x < p.width && y < p.height }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");

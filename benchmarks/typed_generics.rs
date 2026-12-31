@@ -135,6 +135,7 @@ fn print_canvas_probe() {
     println!("    fn pixels(p: Self) -> Ext_image__Pixels<CanvasProbe> {{");
     println!("        Ext_image__Pixels<CanvasProbe> {{ image: p, x: 0u32, y: 0u32, width: 4u32, height: 4u32 }}");
     println!("    }}");
+    println!("    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool {{ x < 4 && y < 4 }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
@@ -291,6 +292,7 @@ fn canvas_projection_snapshots() {
     println!("    fn pixels(p: Self) -> Ext_image__Pixels<StarProbe> {{");
     println!("        Ext_image__Pixels<StarProbe> {{ image: p, x: 0u32, y: 0u32, width: 4u32, height: 4u32 }}");
     println!("    }}");
+    println!("    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool {{ x < 4 && y < 4 }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");

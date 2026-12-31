@@ -97,6 +97,7 @@ pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
     }}
 }}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for MutableImageProbe {{");
+    println!("    fn pixels(p: Self) -> Pixels<Self> {{ Pixels<MutableImageProbe> {{ image: p, x: 0, y: 0, width: p.width, height: p.height }} }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
@@ -980,6 +981,7 @@ pub fn image_trait_defaults() {
     println!("    ((out * 255.0f32) + 0.5f32).to_u8()");
     println!("}}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestView {{");
+    println!("    fn pixels(p: Self) -> Pixels<Self> {{ Pixels<TestView> {{ image: p, x: 0, y: 0, width: p.w, height: p.h }} }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 4u8 }}");
     println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}");
     println!("    fn width(this: Self) -> u32 {{ this.w }}");
@@ -1795,6 +1797,12 @@ pub fn json_direct_generic_option_from() {
 }
 
 pub fn print_pixel_methods(pixel: &str, channel: &str) {
+    println!("    fn map__move_Self_Subpixel_____Self_Subpixel(p: Self, f: (move {channel}) -> {channel}) -> Self {{");
+    println!("        map<{channel}, {pixel}>(move p, {{ (x: {channel}) -> {channel} => f(move x) }})");
+    println!("    }}");
+    println!("    fn map_with_alpha__move_Self_Subpixel_____Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, f: (move {channel}) -> {channel}, g: (move {channel}) -> {channel}) -> Self {{");
+    println!("        map_with_alpha<{channel}, {pixel}>(move p, {{ (x: {channel}) -> {channel} => f(move x) }}, {{ (x: {channel}) -> {channel} => g(move x) }})");
+    println!("    }}");
     println!("    fn subpixel_bitxor(move a: {channel}, move b: {channel}) -> {channel} {{ a ^ b }}");
     println!("    fn subpixel_into_u64(move a: {channel}) -> u64 {{ a.to_u64() }}");
     println!("    fn alpha(p: Self) -> {channel} {{");

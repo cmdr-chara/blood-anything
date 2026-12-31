@@ -1012,6 +1012,7 @@ const IMAGE: &str = r#"
 pub struct WitnessTape { data: Vec<u8>, at: u64, calls: u32, fail_at: u32 }
 fn tape_failure(mut t: WitnessTape) -> bool { t.calls += 1; t.calls == t.fail_at }
 impl BaTrait_std_io_Write for WitnessTape {
+    fn flush(mut t: Self) -> std.Result<(), BaIoError> { .Ok(()) }
     fn write(mut arg0: Self, arg1: [u8]) -> std.Result<u64, BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         for b in arg1 { arg0.data.push(b) }
@@ -1024,6 +1025,9 @@ impl BaTrait_std_io_Write for WitnessTape {
     }
 }
 impl BaTrait_std_io_Seek for WitnessTape {
+    fn seek_relative(mut t: Self, move offset: i64) -> std.Result<(), BaIoError> {
+        match t.seek(move Ext_std__io__SeekFrom.Current { field0: offset }) { .Ok(_) => .Ok(()), .Err(e) => .Err(e) }
+    }
     fn stream_position(mut arg0: Self) -> std.Result<u64, BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         .Ok(arg0.at)
@@ -1031,7 +1035,7 @@ impl BaTrait_std_io_Seek for WitnessTape {
     fn seek(mut arg0: Self, move arg1: Ext_std__io__SeekFrom) -> std.Result<u64, BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         match arg1 { .Start { field0: n } => { arg0.at = n
-            .Ok(n) }, _ => .Ok(0) }
+            .Ok(n) }, _ => { assert false } }
     }
 }
 impl BaTrait_std_io_Read for WitnessTape {

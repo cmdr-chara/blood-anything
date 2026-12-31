@@ -333,9 +333,9 @@ joml-port/oracle > joml-port/joml_test.blood
 
 **On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.25% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 452 bodies (6.75%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The native column records an earlier run of the main generated fixtures with Clang 19. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). The focused native tests below used Clang 20.1.8. In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
+All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
-| Library | Active bodies | Generated | Blocked | Generated share | Earlier native tests passed |
+| Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
 | imageproc | 504 | 467 | 37 | 92.66% | 93 |
@@ -362,6 +362,8 @@ The [default hash builder tests](../tests/test_default_entry_fold.py) compare `a
 The [grayscale mask tests](../tests/test_imageproc_mask_rows.py) compare dilation, erosion, opening and closing against Rust on 25 image and mask combinations. A further 25 comparisons use wrapping subtraction to detect swapped arguments or reordered operations. The driver verifies `image` 0.25.9 and `itertools` 0.15.0 before translating the grouped row loop. The loop retains the order of the horizontal offsets, clips each row independently and checks for zero width only when processing a nonempty mask.
 
 [Array tests](../tests/test_const_param_arrays.py) compare partial and complete collection, linear windows and folds after a prior read. The driver accepts the initialized prefix destructor only for `Copy` items when it can verify the slice conversion and retain its bounds check.
+
+Blood 0.0.28 treats a slice returned through a generic array field as read-only. For a direct mutable array field or a single element indexed by a parameter, the driver also generates a [scoped edit helper](../tests/test_array_edit.py) named `baWithMut_` followed by the translated function name. It passes the original storage to a callback and returns its result. The [pixel tests](../benchmarks/typed_merged.rs) write each channel of four pixel types this way and verify the results through both the field and the returned view. The extra helpers do not count as source bodies.
 
 The [JSON visitor tests](../tests/test_json_mapkey_bool.py) check both `variant_seed` implementations. The caller retains the original exclusive deserializer loan. The [formatter adapter](../tests/test_json_formatter_writer.py) keeps its buffer locally and sends text to a caller-provided `BaFormatterWrite` service that can report an error.
 
@@ -719,7 +721,7 @@ export BA_ALGORITHMS_CHECKOUT="$PWD/../clones/Rust" BA_IMAGE_CHECKOUT="$PWD/../c
 export BA_ITERTOOLS_CHECKOUT="$PWD/../clones/itertools" BA_IMAGEPROC_CHECKOUT="$PWD/../clones/imageproc"
 export BA_REGEX_SOURCE="$PWD/../clones/regex" BLOOD_ANYTHING_SERDE_JSON="$PWD/../clones/json"
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
-PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold
+PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold test_array_edit
 PYTHONPATH=tests python3 -m unittest test_tree_insert test_tree_delete test_tree_write test_link_push test_link_pop test_link_remove test_link_drain test_random_state test_group_fold test_key_table test_cursor_loan test_projected_moves test_input_span test_paired_enum_writeback test_typed_nested_projections test_overloaded_compound_place test_image_row_counts test_image_field_slice_views test_image_projected_pixels test_imageproc_hough test_transparent_slice_casts
 ~~~
 
