@@ -20,6 +20,13 @@ pub fn ordered<'a>(xs: &'a [u32], trace: &mut u32) -> &'a [u8] {
 }
 pub fn double(xs: &[f64]) -> &[u8] { bytemuck::cast_slice(xs) }
 pub fn words(xs: &[u64]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn truncated(mut xs: Vec<u16>, len: usize) -> Vec<u8> {
+    xs.truncate(len);
+    match bytemuck::allocation::try_cast_vec(xs) {
+        Ok(bytes) => bytes,
+        Err((_, raw)) => bytemuck::cast_slice(&raw).to_owned(),
+    }
+}
 pub fn chosen<'a>(wide: bool, a: &'a [u8], b: &'a [u16], trace: &mut u32) -> &'a [u8] {
     match wide {
         true => bytemuck::cast_slice({ *trace += 2; b }),
@@ -32,6 +39,18 @@ NEGATIVE = r"""
 pub fn regroup(xs: &[u16]) -> &[u32] { bytemuck::cast_slice(xs) }
 pub fn non_tail(xs: &[u16]) -> usize { bytemuck::cast_slice::<u16, u8>(xs).len() }
 pub fn signed_view(xs: &[i8]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn other_source(xs: Vec<u16>, ys: Vec<u16>) -> Vec<u8> {
+    match bytemuck::allocation::try_cast_vec(xs) {
+        Ok(bytes) => bytes,
+        Err((_, _raw)) => bytemuck::cast_slice(&ys).to_owned(),
+    }
+}
+pub fn observable(xs: Vec<u16>, trace: &mut usize) -> Vec<u8> {
+    match bytemuck::allocation::try_cast_vec(xs) {
+        Ok(bytes) => bytes,
+        Err((_, raw)) => { *trace += 1; bytemuck::cast_slice(&raw).to_owned() },
+    }
+}
 pub fn size_of_choice(a: &[u16], b: &[u32], wide: bool) -> usize {
     let view: &[u8] = match wide {
         true => bytemuck::cast_slice(b),
@@ -55,6 +74,12 @@ fn print_assertions(call: &str, values: &[u8]) {
 fn main() {
     let input = [0u8, 1, 127, 128, 255];
     println!("namespace baport");
+    for len in [0usize, 2, 5] {
+        println!("test \"vector length {len}\" {{");
+        print_assertions(&format!("truncated([513u16, 5u16, 7u16], {len}u64)"),
+                         &truncated(vec![513, 5, 7], len));
+        println!("}}");
+    }
     println!("test \"pod byte identity cast\" {{");
     print_assertions("byte_view([0u8, 1u8, 127u8, 128u8, 255u8])", byte_view(&input));
     println!("}}");
@@ -100,7 +125,7 @@ class BytemuckIdentityCast(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         port = root / "port"
-        dependency = '"=1.25.2"'
+        dependency = '{ version = "=1.25.2", features = ["extern_crate_alloc"] }'
         if local_dependency:
             dependency = '{ path = "local" }'
             local = root / "local"
@@ -134,7 +159,7 @@ bytemuck = {dependency}
         )
         self.assertEqual(oracle.returncode, 0, oracle.stderr)
         (port / "pod_test.blood").write_text(oracle.stdout)
-        self.check_native(root, port, 9)
+        self.check_native(root, port, 12)
 
     def check_native(self, root, port, expected):
         env = dict(os.environ)
@@ -163,6 +188,8 @@ bytemuck = {dependency}
         self.assertEqual(items["non_tail"]["todo"], "unsupported pod byte cast")
         self.assertEqual(items["signed_view"]["todo"], "unsupported pod byte cast")
         self.assertTrue(items["size_of_choice"]["todo"])
+        self.assertTrue(items["other_source"]["todo"])
+        self.assertTrue(items["observable"]["todo"])
 
     def test_same_named_dependency_cannot_claim_the_identity_cast(self):
         root, port, _ = self.translate(

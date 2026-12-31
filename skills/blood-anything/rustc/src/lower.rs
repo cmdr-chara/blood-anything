@@ -8686,13 +8686,15 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn some_payload(&self, pat: &'tcx Pat<'tcx>) -> Option<&'tcx Pat<'tcx>> {
+        self.variant_field(pat, crate::LangItem::OptionSome)
+    }
+
+    fn variant_field(&self, pat: &'tcx Pat<'tcx>, item: crate::LangItem) -> Option<&'tcx Pat<'tcx>> {
         let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
             return None;
         };
         let ctor = self.check.qpath_res(path, pat.hir_id).opt_def_id()?;
-        if dots.as_opt_usize().is_some()
-            || !self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
-        {
+        if dots.as_opt_usize().is_some() || !self.tcx.is_lang_item(self.tcx.parent(ctor), item) {
             return None;
         }
         Some(inner)
@@ -19478,6 +19480,13 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if let Some((input, element)) = self.pod_vec_match(head, arms) {
+                    if element == self.tcx.types.u8 {
+                        return self.value(input);
+                    }
+                    let source = self.expr(input)?;
+                    return self.pod_bytes(format!("({source})[..]"), element);
+                }
                 if let Some(code) = self.cow_payload_match(e, head, arms)? {
                     return Ok(code);
                 }

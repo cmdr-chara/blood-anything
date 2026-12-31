@@ -129,6 +129,8 @@ def verify_intrinsics(command, cwd, env):
                 continue
             if verified:
                 env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+                if name == "bytemuck":
+                    env["BA_VERIFIED_BYTEMUCK_ALLOCATION"] = str(Path(verified).with_name("allocation.rs"))
                 if name == "image":
                     env["BA_VERIFIED_IMAGE_BUFFER"] = str(Path(verified).with_name("buffer.rs"))
                     env["BA_VERIFIED_IMAGE_TRAITS"] = str(Path(verified).parents[1] / "traits.rs")
@@ -157,6 +159,7 @@ def analyze(source, stage, edition, workspace=False):
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
+    env.pop("BA_VERIFIED_BYTEMUCK_ALLOCATION", None)
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
     env.pop("BA_VERIFIED_IMAGE_BUFFER", None)
