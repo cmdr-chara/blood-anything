@@ -12452,7 +12452,7 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         Some((instance.def_id(), instance.args))
     }
 
-    fn structural_heap(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn structural_heap(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if !def.did().is_local()
                 && self.tcx.crate_name(def.did().krate).as_str() == "alloc"
@@ -12717,7 +12717,17 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
         let input = self.expr(source)?;
         let input_ty = self.ty(source_ty)?;
-        let heap = self.ty(heap_ty)?;
+        self.heap_from_items(e, element, &input, &input_ty)
+    }
+
+    pub(super) fn heap_from_items(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+        input: &str,
+        input_ty: &str,
+    ) -> Code {
+        let heap = self.ty(self.check.expr_ty(e))?;
         let n = e.hir_id.local_id.as_u32();
         let value = self.unique_local(format!("baHeapSource{n}"));
         let result = self.unique_local(format!("baHeap{n}"));

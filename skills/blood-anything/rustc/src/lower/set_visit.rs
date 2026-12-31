@@ -315,6 +315,85 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.hash_order(recv, text, "BaMapOrder", "keys_view")
     }
 
+    // A shared map yields references to both fields. Only allow the inverse
+    // projection (v.as_str(), *k): the key is copied immediately and Blood
+    // owns the immutable text. Repeated values need the exact Rust order,
+    // since collect keeps the last entry for a duplicate key.
+    fn inverse_text_pair(&self, callback: &Expr<'tcx>) -> bool {
+        let E::Closure(closure) = callback.kind else { return false };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else { return false };
+        let PatKind::Tuple([key, value], _) = param.pat.kind else { return false };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = key.kind else { return false };
+        let PatKind::Binding(hir::BindingMode::NONE, value, _, None) = value.kind else { return false };
+        let E::Tup([text, copy]) = body.value.kind else { return false };
+        matches!(copy.kind, E::Unary(UnOp::Deref, arg) if self.expr_local(arg) == Some(key))
+            && matches!(text.kind, E::MethodCall(_, arg, [], _) if self.expr_local(arg) == Some(value))
+            && self.check.type_dependent_def_id(text.hir_id).is_some_and(|id| {
+                self.inherent_string_method(id) && self.tcx.item_name(id).as_str() == "as_str"
+            })
+    }
+
+    // Visit a fixed parameter in the host's order and retrieve the actual
+    // value from the table. An owned map of scalars can use the same path
+    // as a shared one: moving the pairs out has no observable drop effects.
+    pub(super) fn ordered_map_pairs(
+        &mut self,
+        iter: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        owned: bool,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<Option<String>, String> {
+        let map = self.check.expr_ty(recv);
+        let ty::Adt(_, args) = *map.peel_refs().kind() else { return Ok(None) };
+        let key = args.type_at(0);
+        let value = args.type_at(1);
+        let scalar = |ty: Ty<'tcx>| ty.is_char() || ty.is_bool() || ty.is_integral() && !wide_int(ty);
+        if !scalar(key) || !self.fixed_local(recv) {
+            return Ok(None);
+        }
+        let hir::Node::Expr(mapped) = self.tcx.parent_hir_node(iter.hir_id) else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, source, [callback], _) = mapped.kind else { return Ok(None) };
+        let hir::Node::Expr(collect) = self.tcx.parent_hir_node(mapped.hir_id) else {
+            return Ok(None);
+        };
+        if source.hir_id != iter.hir_id
+            || !self.iterator_method(mapped, "map")
+            || !self.iterator_method(collect, "collect")
+        {
+            return Ok(None);
+        }
+        let out = self.check.expr_ty(collect);
+        if owned {
+            if !scalar(value) || !self.structural_heap(out)
+                || !self.check.expr_adjustments(recv).is_empty()
+                || !self.check.type_dependent_def_id(iter.hir_id)
+                    .is_some_and(|id| self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter))
+            {
+                return Ok(None);
+            }
+        } else if !matches!(map.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !value.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))
+            || !self.program.types.hash_map(out)
+            || !self.inverse_text_pair(callback)
+        {
+            return Ok(None);
+        }
+        let Some(order) = self.parameter_hash_order(recv, recv, key, "BaMapOrder", "keys_view")?
+        else {
+            return Ok(None);
+        };
+        let base = self.expr(recv)?;
+        let row = self.unique_local("baVisitPair".into());
+        let payload = self.unwrap_option(value, &format!("{base}.lookup({item})"))?;
+        steps.push(format!("let {row} = ({item}, {payload})"));
+        *item = row;
+        Ok(Some(order))
+    }
+
     // At a shared parameter boundary the host can supply the actual Rust
     // iterator for this invocation. The sequence belongs to the argument
     // occurrence, not to the unordered set of keys. In particular two new
@@ -333,6 +412,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
+        self.parameter_hash_order(root, recv, key, kind, view)
+    }
+
+    pub(super) fn parameter_hash_order(
+        &mut self,
+        root: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        key: Ty<'tcx>,
+        kind: &str,
+        view: &str,
+    ) -> Result<Option<String>, String> {
         let Some(local) = self.expr_local(root) else { return Ok(None) };
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
         let Some(slot) = body.params.iter().position(|p| p.pat.hir_id == local) else {

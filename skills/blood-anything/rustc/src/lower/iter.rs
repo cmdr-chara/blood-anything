@@ -3855,12 +3855,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.visit_reads.contains(&recv.hir_id) && op.as_str() == "iter" {
                 return Ok((self.expr(recv)?, true));
             }
-            // Hash map and set iteration. Blood hash containers iterate their
-            // key view directly; values are copied out through a lookup that
-            // cannot fail because the key comes from the same map. Rust does
-            // not specify hash iteration order, so order-independent shapes
-            // only are exact: keys and values are Copy scalars and the body
-            // must not mutate the container, which blood enforces statically.
+            // Rust leaves hash iteration order unspecified. Use a checked
+            // visit sequence for order-sensitive consumers. Only proven
+            // order-independent operations may use Blood's own key order.
             let into_iter_owned = op.as_str() == "into_iter"
                 && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
                     self.tcx.def_path_str(tr).ends_with("IntoIterator")
@@ -3881,6 +3878,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && let Some(order) = self.hash_order(recv, args.type_at(0), "BaMapOrder", "keys_view")?
                     {
                         return Ok((order, true));
+                    }
+                    if (op.as_str() == "iter" || into_iter_owned) && self.program.types.hash_map(ty)
+                        && let Some(order) = self.ordered_map_pairs(x, recv, into_iter_owned, steps, item)?
+                    {
+                        return Ok((order, false));
                     }
                     if op.as_str() == "iter" && self.program.types.hash_map(ty) {
                         return self.local_hash_visit(recv, setup, steps, item);
@@ -9887,10 +9889,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth" | "join") || self.captures_by_value(args);
-        // Hash container iteration is only exact when the consuming terminal
-        // cannot depend on iteration order (or when a manual loop was proved
-        // order-free before reaching this pipeline). The rule number is
-        // checked inside the hash iteration emission against the iterated types.
+        // Determine whether the terminal can consume a hash container
+        // without the original visit order. The pipeline checks the rule
+        // against the iterated types before using Blood's own key order.
         let out = self.check.expr_ty(e);
         if name == "collect" && let Some(code) = self.adapted_collect(e, recv) {
             return code;
@@ -10367,6 +10368,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.ty(found)?;
         let mut acc_ty = ty.clone();
         let mut collect_wrap = None;
+        let mut collect_heap = None;
         let mut collect_string_result = None;
         let mut collect_vec_result = None;
         let mut collect_vec_option = None;
@@ -10945,6 +10947,25 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         "[]".into(),
                         self.ordered_map_insert_step(key, value, &acc, &item, n)?,
                     )
+                } else if self.structural_heap(out)
+                    && let E::MethodCall(_, iter, [_], _) = recv.kind
+                    && let E::MethodCall(_, table, [], _) = iter.kind
+                    && self.program.types.hash_map(self.check.expr_ty(table))
+                {
+                    // BinaryHeap::from_iter first collects a Vec and then
+                    // heapifies it. Pushing one item at a time gives a
+                    // different pop order when priorities tie.
+                    let element = args.type_at(0);
+                    let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                    if !self.iterator_method(recv, "map")
+                        || recv_item(self.tcx, env, self.check.expr_ty(recv)) != Some(element)
+                        || self.program.types.borrowed(element)
+                    {
+                        return Err("collect heap item".into());
+                    }
+                    acc_ty = format!("Vec<{}>", self.ty(element)?);
+                    collect_heap = Some(element);
+                    ("[]".into(), format!("{acc}.push(move {item})"))
                 } else if self.program.types.hash_map(out) {
                     // HashMap collection is a left-to-right sequence of
                     // insertions; duplicate keys keep the later value. Blood's
@@ -11136,7 +11157,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         setup.push(format!("let {acc}: {acc_ty} = {init}"));
         setup.extend(captures);
         setup.extend(before_poll);
-        let result = if let Some((outer, field)) = collect_wrap {
+        let result = if let Some(element) = collect_heap {
+            self.heap_from_items(e, element, &acc, &acc_ty)?
+        } else if let Some((outer, field)) = collect_wrap {
             format!("{outer} {{ {field}: {acc} }}")
         } else if let Some(error_blood) = collect_string_result.as_ref() {
             format!(
