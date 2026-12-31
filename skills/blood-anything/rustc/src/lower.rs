@@ -34,6 +34,7 @@ pub(crate) use callback_builder::CallbackBuilder;
 mod field_dispatch;
 mod format_adapter;
 mod once_chain;
+mod once_tail;
 mod iterator_query;
 mod host_field;
 mod split_loan;
@@ -623,6 +624,7 @@ pub struct Lower<'a, 'tcx> {
     slice_owners: HashSet<hir::HirId>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     transparent_reference_places: HashSet<hir::HirId>,
+    once_tails: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     prefix_locals: HashMap<hir::HirId, (String, String)>,
     local_fn_closures: HashSet<hir::HirId>,
@@ -1201,6 +1203,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             slice_owners: HashSet::new(),
             aliases: HashMap::new(),
             transparent_reference_places: HashSet::new(),
+            once_tails: HashMap::new(),
             local_closures: HashMap::new(),
             prefix_locals: HashMap::new(),
             local_fn_closures: HashSet::new(),
@@ -13651,6 +13654,10 @@ let {pair} = {value}[{at}].clone()
                         }
                         return Err("loan wrapper binding of a computed borrow".into());
                         }
+                    }
+                    if let Some((key, init)) = self.once_tail(local) {
+                        self.once_tails.insert(key, init);
+                        continue;
                     }
                     if self.prepare_exact_chunks(b, local, &mut lines)? {
                         continue;

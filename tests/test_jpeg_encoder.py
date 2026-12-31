@@ -1,4 +1,4 @@
-"""Check the initial JPEG writer state and metadata against real encoded segments."""
+"""Compare JPEG state, metadata, dispatch and errors with the pinned Rust encoder."""
 import json
 import os
 from pathlib import Path
@@ -63,10 +63,63 @@ def tables(row):
     }}"""
 
 
+def writes(rows):
+    # Only the dependency call is supplied by the test. The generated wrapper
+    # decides if it runs, how to narrow the dimensions and how to wrap errors.
+    yield """
+priv struct JpegSink { w: u16, h: u16, n: u64, rgb: bool, fail: bool, allowed: bool }
+impl BaJpegEncode for JpegSink {
+    fn encode(move encoder: Ext_jpeg_encoder__Encoder<Self>, data: [u8],
+              width: u16, height: u16, color: Ext_jpeg_encoder__ColorType)
+        -> std.Result<(), Ext_jpeg_encoder__EncodingError> {
+        assert encoder.quality == 75
+        let sink = move encoder.writer.w
+        assert sink.allowed && sink.w == width && sink.h == height
+        assert match color { .Luma => !sink.rgb, .Rgb => sink.rgb, _ => false }
+        assert data.len() == sink.n
+        for i in 0u64..data.len() { assert data[i] == 47 }
+        if sink.fail {
+            return .Err(.IoError { field0: BaIoError { kind: .BrokenPipe, message: "pipe" } })
+        }
+        .Ok(())
+    }
+}"""
+    for _, w, h, color, size, fail, called, status in rows:
+        hint = "match e.format { .Exact { field0: .Jpeg } => true, _ => false }"
+        if status == "ok":
+            expected = ".Ok(_) => true, _ => false"
+        else:
+            if status == "color":
+                error = f""".Unsupported {{ field0: e }} => {hint}
+                    && match e.kind {{ .Color {{ field0: .{color} }} => true, _ => false }}"""
+            else:
+                if status == "size":
+                    source = f".AsEncoderError {{ value: .InvalidSize {{ field0: {w}, field1: {h} }} }}"
+                else:
+                    assert status == "writer"
+                    source = ".AsExt_jpeg_encoder__EncodingError { value: .IoError { field0: io } }"
+                check = "io.kind == .BrokenPipe" if status == "writer" else "true"
+                error = f""".Encoding {{ field0: e }} => {hint}
+                    && match move e.underlying {{ .Some({source}) => {check}, _ => false }}"""
+            expected = f".Err(f) => match move f.value {{ {error}, _ => false }}, _ => false"
+        yield f"""
+test "JPEG write {w} by {h} {color} {status}" {{
+    let sink = JpegSink {{ w: {int(w) % 65536}, h: {int(h) % 65536}, n: {size},
+                          rgb: {str(color == "Rgb8").lower()}, fail: {fail}, allowed: {called} }}
+    let encoder = {PREFIX}new<JpegSink>(move sink)
+    let data = Vec.filled<u8>({size}u64, 47)
+    let result = try {PREFIX}write_image<JpegSink>(move encoder, data[..], {w}, {h}, .{color})
+    assert match move result {{ {expected} }}
+}}"""
+
+
 def cases(rows):
     yield "namespace baport"
+    yield from writes([r.split() for r in rows if r.startswith("write ")])
     group = []
     for line in rows + ["image"]:
+        if line.startswith("write "):
+            continue
         key, *row = line.split()
         if key == "image":
             if group:
@@ -127,6 +180,7 @@ class JpegEncoder(unittest.TestCase):
             root = Path(temporary)
             rows = oracle(root / "oracle")
             self.assertEqual(sum(r.startswith("image ") for r in rows), 6)
+            self.assertEqual(sum(r.startswith("write ") for r in rows), 8)
             source = root / "image"
             for folder in ("src", "benches", "examples"):
                 shutil.copytree(IMAGE / folder, source / folder)
@@ -141,7 +195,8 @@ class JpegEncoder(unittest.TestCase):
             subprocess.run([*CLI, manifest, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             funcs = {f["name"]: f for f in report["functions"]}
-            for name in ("new", "new_with_quality", "set_icc_profile", "set_exif_metadata"):
+            for name in ("new", "new_with_quality", "set_icc_profile", "set_exif_metadata",
+                         "encode", "write_image"):
                 self.assertIsNone(funcs[PREFIX + name]["todo"], name)
             (port / "jpeg_test.blood").write_text("\n".join(cases(rows)))
             run = subprocess.run(
@@ -151,7 +206,7 @@ class JpegEncoder(unittest.TestCase):
             )
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, 0, output[:4000])
-            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=14 passed=14 failed=0 skipped=0 refused=0", output)
 
     def test_replaced_encoder_stays_unverified(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -174,9 +229,14 @@ version = "0.7.1"
 edition = "2021"
 """)
             (root / "other/src/lib.rs").write_text("""
+#[derive(Clone, Copy)]
+pub enum ColorType { Rgb }
 pub struct Encoder<W>(W, u8);
 impl<W> Encoder<W> {
     pub fn new(w: W, q: u8) -> Self { Self(w, q ^ std::process::id() as u8) }
+    pub fn encode(self, _: &[u8], _: u16, _: u16, _: ColorType) -> Result<(), u8> {
+        Err(std::process::id() as u8)
+    }
     pub fn add_icc_profile(&mut self, _: &[u8]) -> Result<(), u8> {
         self.1 = std::process::id() as u8;
         Ok(())
@@ -184,7 +244,13 @@ impl<W> Encoder<W> {
 }
 """)
             (root / "src/lib.rs").write_text("""
-use jpeg_encoder::Encoder;
+use jpeg_encoder::{Encoder, ColorType};
+pub struct Wrapper<W>(Encoder<W>);
+pub fn write<W>(e: Wrapper<W>, data: &[u8], w: u16, h: u16) -> Result<(), u8> {
+    let run = |c: ColorType| { e.0.encode(data, w, h, c).map_err(|_| 1) };
+    let c = ColorType::Rgb;
+    run(c)
+}
 pub fn make<W>(w: W, q: u8) -> Encoder<W> { Encoder::new(w, q) }
 pub fn add<W>(e: &mut Encoder<W>, v: Vec<u8>) -> Result<(), u8> {
     e.add_icc_profile(&v).map_err(|_| 1)
@@ -193,8 +259,8 @@ pub fn add<W>(e: &mut Encoder<W>, v: Vec<u8>) -> Result<(), u8> {
             port = root / "port"
             subprocess.run([*CLI, root / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual({f["name"] for f in report["functions"] if f["todo"]}, {"make", "add"})
-            self.assertNotIn("baJpeg", (port / "port.blood").read_text())
+            self.assertEqual({f["name"] for f in report["functions"] if f["todo"]}, {"make", "add", "write"})
+            self.assertNotIn("bajpeg", (port / "port.blood").read_text().lower())
 
 
 if __name__ == "__main__":

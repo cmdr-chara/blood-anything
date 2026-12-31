@@ -1,6 +1,6 @@
-//! Infallible setup and bounded APP1/APP2 metadata operations of the
-//! verified jpeg-encoder release. Keep the writer and the complete encoder
-//! record available to subsequent calls lowered from dependency MIR.
+//! Setup, APP1/APP2 metadata and the consuming encode operation of the
+//! verified jpeg-encoder release. Keep the complete configured writer
+//! available to dependency MIR and to the final host call.
 use super::*;
 
 const VERIFIED: &str = "BA_VERIFIED_JPEG_ENCODER";
@@ -153,6 +153,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.std_results.insert(site.hir_id);
         Ok(Some(format!(
             "baJpegMetadata<{stream}>(mut {place}, {bytes}[..], {icc})"
+        )))
+    }
+
+    // The dependency consumes the complete configured encoder and the writer
+    // inside it. The caller retains the byte slice only for this invocation.
+    pub(super) fn jpeg_encode(&mut self, site: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::MethodCall(_, enc, [data, width, height, color], _) = site.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(site.hir_id) else {
+            return Ok(None);
+        };
+        let owner = self.check.expr_ty(enc);
+        if !operation(self.tcx, id, owner)
+            || self.tcx.item_name(id).as_str() != "encode"
+            || !self.key.is_original()
+            || self.program.types.is_partial_view(owner)
+        {
+            return Ok(None);
+        }
+        let ty::Adt(_, args) = *owner.kind() else {
+            return Ok(None);
+        };
+        let ty::Adt(tag, _) = *self.check.expr_ty(color).kind() else {
+            return Ok(None);
+        };
+        if !matches!(args.type_at(0).kind(), ty::Param(_))
+            || self.tcx.def_path_str(tag.did()) != "jpeg_encoder::ColorType"
+            || tag.did().krate != id.krate
+            || !matches!(*self.check.expr_ty(data).kind(), ty::Ref(_, t, hir::Mutability::Not)
+                if matches!(*t.kind(), ty::Slice(u) if u == self.tcx.types.u8))
+            || !self.local_field_place(enc)
+            || !self.builtin_projection(enc)
+            || !self.check.expr_adjustments(enc).is_empty()
+            || self.expr_local(data).is_none()
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(data))
+            || self.check.expr_ty_adjusted(data) != self.check.expr_ty(data)
+            || ![width, height, color].iter().all(|arg| {
+                self.expr_local(arg).is_some() && self.check.expr_adjustments(arg).is_empty()
+            })
+        {
+            return Ok(None);
+        }
+        let (ok, err) =
+            result_parts(self.tcx, self.check.expr_ty(site)).ok_or("JPEG encoder result")?;
+        if !ok.is_unit() || self.program.types.is_partial_view(err) {
+            return Ok(None);
+        }
+        self.ty(owner)?;
+        let color_ty = self.ty(self.check.expr_ty(color))?;
+        let error = self.ty(err)?;
+        let witness = "BaJpegEncode";
+        let decl = format!(
+            "pub trait {witness} {{\n    fn encode(move encoder: Ext_jpeg_encoder__Encoder<Self>, data: [u8], width: u16, height: u16, color: {color_ty}) -> std.Result<(), {error}>\n}}"
+        );
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .insert(witness.into(), decl);
+        self.method_witnesses
+            .push((rustc_span::Symbol::intern(witness), args));
+        self.std_results.insert(site.hir_id);
+        Ok(Some(format!(
+            "{witness}.encode(move {}, {}, {}, {}, {})",
+            self.expr(enc)?,
+            self.expr(data)?,
+            self.expr(width)?,
+            self.expr(height)?,
+            self.expr(color)?
         )))
     }
 }

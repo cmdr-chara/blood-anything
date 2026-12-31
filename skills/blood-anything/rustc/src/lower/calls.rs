@@ -7863,6 +7863,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
     }
 
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.jpeg_encode(expr)? {
+            return Ok(code);
+        }
         if let Some(code) = self.jpeg_metadata(expr)? {
             return Ok(code);
         }
@@ -8995,6 +8998,12 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let [arg] = args
+            && let Some(key) = self.expr_local(fun)
+            && let Some(&init) = self.once_tails.get(&key)
+        {
+            return self.call_once_tail(init, arg);
+        }
         if let Some(code) = self.jpeg_constructor(e, fun, args)? {
             return Ok(code);
         }
