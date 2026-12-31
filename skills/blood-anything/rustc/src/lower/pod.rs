@@ -234,6 +234,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // A byte cast consumed by the copy cannot escape. Bind the
+    // scalar array first so a computed receiver runs exactly once.
+    pub(super) fn pod_array_copy_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if let E::Call(fun, [arg]) = source.kind
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, params) = *self.check.expr_ty(fun).kind()
+            && verified_pod_cast(self.tcx, id)
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) = arg.kind
+            && let ty::Array(element, _) = *self.check.expr_ty(array).kind()
+            && pod_byte_scalar(element)
+            && params.skip_binder().type_at(0) == element
+            && params.skip_binder().type_at(1) == self.tcx.types.u8
+        {
+            let input = self.unique_local("baCopyArray".into());
+            let ty = self.ty(self.check.expr_ty(array))?;
+            return Ok(Some(block(&[
+                format!("let {input}: {ty} = {}", self.expr(array)?),
+                self.pod_bytes(format!("{input}[..]"), element)?,
+            ])));
+        }
+        Ok(None)
+    }
+
     // Both arms must return exactly the bytes of the input vector. The
     // caller may truncate the vector first, so keep its original binding.
     // Never elide observable error handling or a custom conversion.

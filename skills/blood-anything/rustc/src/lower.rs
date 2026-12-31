@@ -4013,6 +4013,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let len = alias.length();
             return Ok(Some((alias.base.clone(), len, Some(alias.start.clone()))));
         }
+        if let Some(row) = self.mutable_slice_chunk(base) {
+            let start = row.start();
+            return Ok(Some((row.source, row.width, Some(start))));
+        }
         let mut place_setup = Vec::new();
         let Some(place) = self.exclusive_place(base, &mut place_setup)? else {
             return Ok(None);
@@ -13623,6 +13627,29 @@ let {pair} = {value}[{at}].clone()
                             self.lazy_iterators.insert(key, init);
                             continue;
                         }
+                    }
+                    // An immediately consumed exact cursor can use the same
+                    // checked window as a direct for-loop source. No statement
+                    // may run between evaluating the width and entering the loop.
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && self.direct_mutable_exact_chunks_parts(init).is_some()
+                        && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
+                            Some(StmtKind::Semi(next) | StmtKind::Expr(next)) => Some(next),
+                            Some(_) => None,
+                            None => b.expr,
+                        }
+                        .is_some_and(|mut next| {
+                            while let E::DropTemps(inner) | E::Use(inner, _) = next.kind {
+                                next = inner;
+                            }
+                            matches!(next.kind, E::Match(head, _, MatchSource::ForLoopDesugar)
+                                if matches!(head.kind, E::Call(_, [source]) if self.expr_local(source) == Some(key)))
+                        })
+                    {
+                        self.lazy_iterators.insert(key, init);
+                        continue;
                     }
                     // A borrowed byte scan with a literal seed and no
                     // captures has no construction effects to move. The

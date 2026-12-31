@@ -9820,7 +9820,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 return Err("non-scalar print formatter".into());
             }
             let buf = self.unique_local(format!("baFmtText{}", e.hir_id.local_id.as_u32()));
-            let mut lines = vec!["let ".to_string() + &buf + " = \"\".clone()"];
+            // A surrounding as_bytes() can otherwise infer a byte slice
+            // for the mutable text accumulator before formatting is done.
+            let mut lines = vec![format!("let {buf}: str = \"\".clone()")];
             self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
             if let Some(service) = stream {
                 self.program.types.witness_declarations.borrow_mut().insert(
@@ -16724,7 +16726,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok((alias.length(), format!("{}[{} + {index}]", alias.base, alias.start)));
         }
-        lines.push(format!("let {name} = {}", self.expr(source)?));
+        let value = match self.pod_array_copy_source(source)? {
+            Some(bytes) => bytes,
+            None => self.expr(source)?,
+        };
+        lines.push(format!("let {name} = {value}"));
         Ok((format!("{name}.len()"), format!("{name}[{index}]")))
     }
 
@@ -22763,7 +22769,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut lines = Vec::new();
             // A subslice destination evaluates its bounds and panics before
             // the source argument, so the destination is resolved first.
-            let subslice = self.subslice_or_alias(receiver, &mut lines)?;
+            let subslice = if let Some(chunk) = self.mutable_array_chunk_local(receiver) {
+                let start = chunk.start();
+                let end = format!("({start}) + {}", chunk.width);
+                Some((chunk.source, format!("({start})"), end))
+            } else {
+                self.subslice_or_alias(receiver, &mut lines)?
+            };
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {
                     Some(place) => Some(place),

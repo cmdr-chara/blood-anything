@@ -2288,6 +2288,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // Zip borrows its right input for just one traversal. A
+                    // later zip must resume the same cursor, including after
+                    // a short left side or a break in the body.
+                    if Some(tr) == self.tcx.lang_items().iterator_trait()
+                        && self.tcx.item_name(method).as_str() == "zip"
+                        && let [right] = args
+                        && let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, cursor) = right.kind
+                        && let ty::Param(param) = self.check.expr_ty(cursor).kind()
+                        && Function::implied_trait(self.tcx, self.owner, tr, self.check.expr_ty(cursor))
+                    {
+                        self.uses.insert((tr, param.index));
+                        self.iterator_cursors.insert(param.index);
+                    }
                     // Terminal defaults reduced to polling next consume the
                     // iterator cursor even when Item is concrete. Treating the
                     // owned input as a plain sequence would erase its actual
@@ -2677,15 +2690,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.uses.insert((clone, param.index));
                     }
-                    // The for-loop conversion on &mut I returns the very
-                    // same reference. Its implicit next records Iterator on I.
-                    // Peeling &mut and recording IntoIterator on I would demand
-                    // an unrelated consuming implementation from callers.
+                    // For a borrowed iterator or an owned exact cursor,
+                    // the blanket conversion is the identity. Its implicit
+                    // next already records Iterator on I. An additional
+                    // IntoIterator witness would have no operation to emit.
                     if self.tcx.is_lang_item(method, crate::LangItem::IntoIterIntoIter)
                         && let [source] = call_args
-                        && let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(source).kind()
-                        && matches!(inner.kind(), ty::Param(_))
                         && self.check.expr_ty(expr) == self.check.expr_ty(source)
+                        && match self.check.expr_ty(source).kind() {
+                            ty::Ref(_, inner, hir::Mutability::Mut) => matches!(inner.kind(), ty::Param(_)),
+                            ty::Param(_) => crate::types::exact_size_iterator(self.tcx)
+                                .is_some_and(|tr| Function::implied_trait(
+                                    self.tcx, self.owner, tr, self.check.expr_ty(source),
+                                )),
+                            _ => false,
+                        }
                         && matches!(self.tcx.parent_hir_node(expr.hir_id),
                             hir::Node::Expr(parent)
                                 if matches!(parent.kind, hir::ExprKind::Match(_, _, hir::MatchSource::ForLoopDesugar)))

@@ -13287,6 +13287,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // Exact chunks use symbolic write-through windows. Partial chunks
         // need a slice view of the actual (possibly shorter) final window.
         let mut chunks_source = source;
+        if let Some(key) = self.expr_local(source)
+            && let Some(&init) = self.lazy_iterators.get(&key)
+            && self.direct_mutable_exact_chunks_parts(init).is_some()
+        {
+            self.lazy_iterators.remove(&key);
+            chunks_source = init;
+        }
         let mut zipped_chunks = None;
         if let E::MethodCall(_, left, [right], _) = source.kind
             && self.iterator_method(source, "zip")
@@ -13970,8 +13977,37 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             zip_source = inner;
             zip_take = Some(limit);
         }
+        // Pure slice iterators on the left have no observable final
+        // poll. Advance the borrowed iterator on the right only after
+        // every left operand has yielded an element.
         let mut places = Vec::new();
-        if self.slice_zip_places(zip_source, field.pat, &mut places) && places.len() > 2 {
+        let cursor_zip = if let E::MethodCall(_, left, [right], _) = source.kind
+            && self.iterator_method(source, "zip")
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, cursor) = right.kind
+            && let ty::Param(param) = self.check.expr_ty(cursor).kind()
+            && self.expr_local(cursor).is_some()
+            && self.check.expr_adjustments(right).is_empty()
+            && let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+            && let Some(owner) = self.bound_trait(next, self.check.expr_ty(cursor))
+            && self.caller_param_has_trait(param.index, owner)
+            && let PatKind::Tuple([outputs, input], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = input.kind
+            && self.closed_copy(self.check.pat_ty(input))
+            && self.slice_zip_places(left, outputs, &mut places)
+        {
+            let witness = self.iterator_next_witness(owner, next);
+            let state = self.expr(cursor)?;
+            let value = self.local_name(key);
+            steps.push(format!(
+                "let {value} = match move {witness}.next(mut {state}) {{ .Some(x) => x, .None => break }}"
+            ));
+            true
+        } else {
+            places.clear();
+            false
+        };
+        if cursor_zip || self.slice_zip_places(zip_source, field.pat, &mut places) && places.len() > 2 {
             if let Some(key) = zip_head_lazy {
                 self.lazy_iterators.remove(&key);
             }
@@ -14724,9 +14760,24 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             // itself is not one of the directly representable sources.
             let local_into_iterator = source_ty != iterator_ty
                 && matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local());
-            // For &mut I where I: Iterator, IntoIterator is the identity and
-            // Iterator::next forwards to the original mutable state.
+            // IntoIterator for I: Iterator takes ownership of the cursor.
+            // A Copy input can still be read after the loop, so advance
+            // a distinct local. An &mut I instead forwards to its owner.
             let next = if source_ty == iterator_ty
+                && let ty::Param(param) = source_ty.kind()
+                && self.expr_local(source).is_some()
+                && self.stream_item(source_ty).is_none()
+                && let Some(next) = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+                && let Some(owner) = self.bound_trait(next, source_ty)
+                && self.caller_param_has_trait(param.index, owner)
+                && matches!(field.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+                && self.closed_copy(self.check.pat_ty(field.pat))
+            {
+                let witness = self.iterator_next_witness(owner, next);
+                let state = self.unique_local(format!("baIterator{}", head.hir_id.local_id.as_u32()));
+                setup.push(format!("let {state} = {}", self.expr(source)?));
+                Some(format!("{witness}.next(mut {state})"))
+            } else if source_ty == iterator_ty
                 && self.fixed_local(source)
                 && let ty::Ref(_, inner, hir::Mutability::Mut) = source_ty.kind()
                 && matches!(inner.kind(), ty::Param(_))
