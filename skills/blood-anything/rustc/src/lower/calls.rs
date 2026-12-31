@@ -3441,11 +3441,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(arg) = arg
                 && arg.has_non_region_param()
                 && (self.tcx.is_diagnostic_item(sym::IntoIterator, tr)
-                    || projected_receiver_bound(self.tcx, arg, tr))
+                    || projected_receiver_bound(self.tcx, arg, tr)
+                    || (self.named_projection(arg)
+                        && self.tcx.generics_of(tr).count() == 1
+                        && crate::types::associated_types(self.tcx, tr).is_empty()
+                        && !projection_has_trait(self.tcx, arg, tr)))
                 && self.trait_bound_proven(tr, arg)
             {
-                // Neither blanket impls nor bounds on associated types of
-                // generic traits are implicit on Blood's synthetic parameters.
+                // Blanket impls and inherited supertraits of an associated
+                // type are not implicit on Blood's synthetic parameters.
                 self.propagated_refs
                     .borrow_mut()
                     .push(ty::TraitRef::new(self.tcx, tr, [arg]));

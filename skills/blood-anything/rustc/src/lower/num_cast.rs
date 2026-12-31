@@ -249,7 +249,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // NumCast::from::<T> for T is reflexive only for the primitive
         // implementations. Preserve the operation for a caller's witness.
         let (channel, name, input, output) = if from == to
-            && matches!(from.kind(), ty::Param(_))
+            && (matches!(from.kind(), ty::Param(_)) || self.named_projection(from))
             && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), from)
         {
             (from, "baNumCastSelf", "Self", "Self")
@@ -288,9 +288,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (owner, parameter) =
             if let Some(&(Some(owner), ref parameter)) = f.nested_projections.get(&channel) {
                 (owner, parameter.clone())
-            } else if let ty::Param(_) = channel.kind() {
+            } else if matches!(channel.kind(), ty::Param(_)) || name == "baNumCastSelf" {
                 if !self.trait_bound_proven(conversion_trait, channel) {
                     return None;
+                }
+                if matches!(channel.kind(), ty::Alias(..)) {
+                    // Dispatch on the projection. The outer owner's
+                    // conversion from Self has a different input.
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(tcx, conversion_trait, [channel]));
                 }
                 (conversion_trait, self.ty(channel).ok()?)
             } else {

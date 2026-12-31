@@ -1250,6 +1250,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .contains(&(outer, param.index))
     }
 
+    // A projection that survived normalization as a distinct Blood
+    // parameter can carry its own witnesses, independently of its owner.
+    pub(super) fn named_projection(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Alias(_, alias) if alias.args.len() == 1)
+            && self.projected_receiver(ty)
+            && self.ty(ty).is_ok_and(|name| {
+                self.program.functions[&self.key].projections.contains(&name)
+            })
+    }
+
     // Blood traits have no associated constants. Represent a constant used
     // through a bounded type parameter as a zero-argument trait operation,
     // passing the implementing type explicitly at the call site.
@@ -4994,7 +5004,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             if call_mode == "move "
                 && copy_place
                 && (matches!(copy_ty.kind(), ty::Param(_))
-                    || direct_bound.is_some() && implementor == Some(copy_ty))
+                    || direct_bound.is_some() && implementor == Some(copy_ty)
+                    || projection_type == Some(copy_ty) && self.named_projection(copy_ty))
                 && self.tcx.type_is_copy_modulo_regions(
                     ty::TypingEnv::post_analysis(self.tcx, self.id),
                     copy_ty,

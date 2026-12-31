@@ -1,4 +1,4 @@
-"""Compare DynamicImage thumbnails of every pixel format against pinned image."""
+"""Compare generic and DynamicImage thumbnails of every pixel format against pinned image."""
 
 import json
 import os
@@ -7,8 +7,10 @@ import subprocess
 import tempfile
 import unittest
 
+from test_image_colorops_copies import witnesses as pixel_witnesses
 from test_image_dynamic_transforms import DYNAMIC, VARIANTS
 from test_image_resize_dimensions import CLI, IMAGE, ROOT, TOOLCHAIN, installed
+from witness_stubs import complete
 
 # Reductions average whole blocks, enlargements and uneven ratios interpolate
 # in one or both axes, and the last source needs more than 256 * 256 samples.
@@ -50,6 +52,50 @@ def rust_oracle():
     return "\n".join(lines)
 
 
+def generic_witnesses():
+    """Only the arithmetic used by the direct generic call is reachable."""
+    lines = [pixel_witnesses()]
+    for wide in ("u32", "f64"):
+        zero = "0u32" if wide == "u32" else "0.0f64"
+        lines.append(f"""
+impl BaTrait_num_traits_Bounded for {wide} {{
+}}
+impl BaTrait_num_traits_Zero for {wide} {{
+    fn is_zero(v: Self) -> bool {{ v == {zero} }}
+}}
+impl BaTrait_num_traits_ToPrimitive for {wide} {{
+    fn to_f32(v: Self) -> Option<f32> {{ .Some(v.to_f32()) }}
+}}
+impl BaTrait_num_traits_NumCast for {wide} {{
+    fn baNumCastSelf(v: Self) -> Option<Self> {{ .Some(v) }}
+    fn baNumCastFromF64(v: f64) -> Option<Self> {{ BaTrait_traits_Primitive.baNumCastFromF64<{wide}>(v) }}
+}}""")
+    for scalar, wide in (("u8", "u32"), ("u16", "u32"), ("f32", "f64")):
+        zero = "0u32" if wide == "u32" else "0.0f64"
+        count = (
+            "if n <= 4294967295u64 { .Some(n.to_u32()) } else { .None }"
+            if wide == "u32" else ".Some(n.to_f64())"
+        )
+        lines.append(f"""
+impl BaTrait_num_traits_Bounded for {scalar} {{
+}}
+impl BaTrait_primitive_sealed_NearestFrom<f32> for {scalar} {{
+    fn nearest_from_T(move v: f32) -> Self {{ {scalar}_nearest_from(v) }}
+}}
+impl BaTrait_traits_Enlargeable<{wide}> for {scalar} {{
+    fn larger_zero() -> {wide} {{ {zero} }}
+    fn larger_from_u64(move n: u64) -> Option<{wide}> {{ {count} }}
+    fn larger_from_i32(move n: i32) -> Option<{wide}> {{ BaTrait_traits_Primitive.baNumCastFromI32<{wide}>(n) }}
+    fn larger_from_Self(move n: Self) -> Option<{wide}> {{ .Some(n.to_{wide}()) }}
+    fn larger_add_assign(mut a: {wide}, move b: {wide}) -> () {{ a += b }}
+    fn larger_add(move a: {wide}, move b: {wide}) -> {wide} {{ a + b }}
+    fn larger_div(move a: {wide}, move b: {wide}) -> {wide} {{ a / b }}
+    fn larger_to_f32(v: {wide}) -> Option<f32> {{ .Some(v.to_f32()) }}
+    fn clamp_from(move v: {wide}) -> Self {{ clamp_from__{scalar}(v) }}
+}}""")
+    return "\n".join(lines)
+
+
 def blood_case(variant, source, expected):
     key, name, pixel, suffix = variant
     width, height, targets = source
@@ -79,6 +125,16 @@ def blood_case(variant, source, expected):
                 f"image.width == {out_width}u32 && image.height == {out_height}u32 "
                 f"&& image.data == [{data}], _ => false }}",
             ]
+            if method == "thumbnail_exact":
+                item = f"{pixel.split('_')[0]}<{suffix}>"
+                wide = "f64" if suffix == "f32" else "u32"
+                buffer = f"ImageBuffer<{item}, Vec<{suffix}>>"
+                lines += [
+                    f"    let generic_{w}_{h} = match original {{ .{name} {{ field0: image }} => "
+                    f"thumbnail<{buffer}, {item}, {wide}, {suffix}>(image, {w}u32, {h}u32), _ => {{ assert false }} }}",
+                    f"    assert generic_{w}_{h}.width == {w}u32 && generic_{w}_{h}.height == {h}u32",
+                    f"    assert generic_{w}_{h}.data == [{data}]",
+                ]
     return "\n".join(lines + ["}"])
 
 
@@ -113,9 +169,12 @@ class ImageThumbnail(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             for method in ("thumbnail", "thumbnail_exact"):
                 self.assertIsNone(items[f"images::dynimage::DynamicImage::{method}"]["todo"], method)
+            for method in ("thumbnail", "thumbnail_sample_block"):
+                self.assertIsNone(items[f"imageops::sample::{method}"]["todo"], method)
             cases = [blood_case(variant, size, expected) for variant in VARIANTS for size in SIZES]
             (port / "thumbnail_oracle.blood").write_text(
-                "namespace baport\n\n" + "\n\n".join(cases) + "\n"
+                "namespace baport\n\n" + complete((port / "port.blood").read_text(), generic_witnesses())
+                + "\n\n" + "\n\n".join(cases) + "\n"
             )
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             native = subprocess.run(
