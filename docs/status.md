@@ -331,7 +331,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 96.67% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 223 bodies (3.33%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 96.88% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 209 bodies (3.12%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,17 +339,17 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,316 | 21 | 98.43% | 486 |
 | imageproc | 504 | 491 | 13 | 97.42% | 93 |
-| itertools | 914 | 893 | 21 | 97.70% | 63 |
+| itertools | 914 | 895 | 19 | 97.92% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 1,009 | 0 | 100% | 621 |
-| image | 1,441 | 1,273 | 168 | 88.34% | 229 |
+| image | 1,441 | 1,285 | 156 | 89.17% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,469** | **223** | **96.67%** | **2,603** |
+| **Total** | **6,692** | **6,483** | **209** | **96.88%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 298 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 312 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 The [metadata comparisons](../tests/test_image_metadata_blocks.py) check 192 successive reads across EXIF, ICC, IPTC and XMP. The driver replaces a borrowed enum payload at the original call site. A second read sees the cached bytes, the retained format hint or the replacement error. The caller lends the metadata buffers and decoder separately. A [shared attribute view](../tests/test_object_callback.py) borrows a one-element slice of the original record. Different receivers for the query and callback and repeated uses of the same function pointer remain unsupported.
 
@@ -408,6 +408,14 @@ Both [result processors](../tests/test_result_slot.py) transfer a local result s
 The [thumbnail tests](../tests/test_image_thumbnail.py) check all 12 dynamic image formats, including 36 scenarios with direct generic calls. Accumulator conversions need the projected type's numeric operations. In [horizontal and vertical sampling](../tests/test_boxed_fn_fields.py), a private boxed kernel is represented by a tag only if all constructors select local functions without captures and all reads invoke the selected function directly. Ten [comparisons with Rust](../tests/test_image_sampling_passes.py) run both sampling passes on RGBA8 data with the five filters. The generic `resize` wrapper still depends on `copy_from`.
 
 The [PNM writer tests](../tests/test_pnm_checked_headers.py) compare output bytes and errors with Rust for 12 header and sample combinations. They call `encode_impl` on aligned samples. The checked header is available only after a successful write.
+
+The [chunk comparisons](../tests/test_shared_item_impl.py) check 75 steps through buffered iterators and clone a partially consumed queue. A concrete implementation of a higher-ranked trait over a borrowed item can use a shared entry point when the method is independent of the item's value and type. For cloning, the host must supply a live shared guard for the state, or `None` if an exclusive borrow prevents it. The caller implements the clone of the unconsumed portion of each vector iterator, including Rust's specialization for copyable elements. The index is read after the other clone operations.
+
+The [JPEG encoder tests](../tests/test_jpeg_encoder.py) compare six files produced by Rust. The driver uses jpeg-encoder 0.7.1 on 64-bit targets. It extracts the default code lengths and symbols from the verified release and generates the lookup tables in Blood. Tests compare all four tables, the quality threshold for chroma subsampling and the byte contents and size limits of ICC and Exif segments. These operations preserve the writer. Encoding the final pixel stream remains unsupported.
+
+The [AVIF configuration tests](../tests/test_avif_builder.py) compare 259 configurations with ravif 0.13.0 and cover invalid speed, quality and thread count. Each builder consumes the previous encoder. Transferring Exif requires a standard vector of bytes. The external pixel encoding operations remain unsupported.
+
+The [JPEG reader tests](../tests/test_image_jpeg_builder.py) compare the default, lenient and strict settings on a real JPEG. The host provides the dependency's default options, each option update and a constructor that takes ownership of the source and returns the initialized decoder. It then lends that decoder alongside the header state. The [PNG reader tests](../tests/test_png_reader.py) also cover constructors. The host consumes the raw source token when creating the limited decoder, returns a fresh token and configures text chunk handling on that same decoder.
 
 The [tuple conversion tests](../tests/test_multizip.py) use the pinned `multizip` constructor on six pairs of iterators. They compare both returned values and the number of polls on each side, including iteration after a missing value. A positive Rust bound `Record<T>: From<U>` permits a witness for `U: Into<Record<T>>`. The output must be a complete local struct applied to type parameters. Nested arguments, borrowed outputs and unrelated methods named `from` remain outside this conversion.
 
@@ -847,6 +855,8 @@ PYTHONPATH=tests python3 -m unittest test_image_jpeg_decoder test_png_reader tes
 PYTHONPATH=tests python3 -m unittest test_image_filter_symmetric_row test_size_of_layout test_copy_owned_argument test_slice_reader
 PYTHONPATH=tests python3 -m unittest test_imageproc_binary_descriptors test_std_rng_range test_image_thumbnail test_typed_num_cast
 PYTHONPATH=tests python3 -m unittest test_boxed_fn_fields test_image_sampling_passes test_image_colorops_copies test_image_grayscale_types
+PYTHONPATH=tests python3 -m unittest test_shared_item_impl test_avif_builder
+PYTHONPATH=tests python3 -m unittest test_jpeg_encoder test_image_jpeg_builder
 PYTHONPATH=tests python3 -m unittest test_multizip test_cursor_loan test_rc_owner test_key_table_debug
 PYTHONPATH=tests python3 -m unittest test_generic_hash_visits test_returned_scan test_huffman_demo
 PYTHONPATH=tests python3 -m unittest test_imageproc_text test_parallel_grid test_imageproc_parallel_filters
