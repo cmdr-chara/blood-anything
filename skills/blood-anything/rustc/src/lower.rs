@@ -106,6 +106,8 @@ pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
 mod projected_check;
 mod projected_update;
+mod rc_owner;
+pub(crate) use rc_owner::RcOwner;
 mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
 mod rc_slots;
@@ -7496,6 +7498,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 || self.tcx.is_diagnostic_item(sym::RefCell, def.did()))
         {
             return self.fmt_debug_cell(buf, arg, ty, def.did(), args.type_at(0), lines);
+        }
+        if self.key.is_original() && self.program.functions[&self.key].erased_borrows
+            && let E::Field(base, _) = arg.kind
+            && let Some(inner) = RcOwner::debug_payload(&self.program.types, self.id, self.check.expr_ty(base))
+        {
+            return self.rc_debug_field(buf, inner, lines);
         }
         if let Some(arms) = self.fmt_parse_error_arms(ty, FmtCtor::Debug) {
             let value = self.expr(arg)?;

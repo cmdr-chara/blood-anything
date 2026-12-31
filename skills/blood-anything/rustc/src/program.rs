@@ -338,6 +338,7 @@ pub struct Function<'tcx> {
     pub split_loan: Option<crate::lower::SplitLoan>,
     pub staged_reader: Option<crate::lower::StagedReader>,
     pub rc_projection: Option<crate::lower::RcProjection>,
+    pub rc_owner: Option<crate::lower::RcOwner<'tcx>>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
@@ -6336,6 +6337,9 @@ impl<'tcx> Function<'tcx> {
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
+        if key.is_original() && crate::lower::RcOwner::signature(types, body, sig, self)? {
+            return Ok(());
+        }
         if let Some(code) = chunk_stream::prove(types, key, body, sig, self) {
             self.chunk_stream_body = Some(code);
             return Ok(());
@@ -6885,6 +6889,13 @@ impl<'tcx> Function<'tcx> {
                 self.effects.mutable.insert(0);
                 self.owned.insert(1);
                 self.state_input = true;
+                continue;
+            }
+            if display_fmt && index == 0 && key.is_original()
+                && let Some(inner) = crate::lower::RcOwner::debug_payload(types, id, ty)
+            {
+                self.params.push((name, format!("Option<{}>", types.signature_type(inner)?)));
+                self.erased_borrows = true;
                 continue;
             }
             if display_fmt && index == 1 {
@@ -10488,6 +10499,8 @@ impl<'tcx> Program<'tcx> {
                 tag as u64,
                 tag >> 64
             ))
+        } else if let Some(plan) = &self.functions[&key].rc_owner {
+            lower.rc_owner_body(plan)
         } else if let Some(loan) = &self.functions[&key].rc_loan {
             lower.rc_loan_body(body, loan)
         } else if let Some(write) = &self.functions[&key].shared_write {
