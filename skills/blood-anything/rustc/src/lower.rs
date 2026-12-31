@@ -61,6 +61,7 @@ mod indexed_read;
 mod indexed_slice;
 pub(crate) use indexed_read::IndexedRead;
 mod iter;
+mod exact_chunks;
 mod key_table;
 mod set_visit;
 mod map_cursor;
@@ -102,6 +103,7 @@ mod partial;
 mod range_reader;
 pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
+mod projected_check;
 mod projected_update;
 mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
@@ -630,6 +632,7 @@ pub struct Lower<'a, 'tcx> {
     array_chunks: HashMap<hir::HirId, ArrayChunks>,
     mutable_array_chunks: HashMap<hir::HirId, MutableArrayChunk>,
     mutable_slice_chunks: HashMap<hir::HirId, MutableSliceChunk>,
+    prepared_chunks: HashMap<hir::HirId, (MutableSliceChunk, String)>,
     repeat_input: Option<hir::HirId>,
     directed: directional::Cursors,
     counted_loans: HashMap<hir::HirId, counted_loan::Loan>,
@@ -1201,6 +1204,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             array_chunks: HashMap::new(),
             mutable_array_chunks: HashMap::new(),
             mutable_slice_chunks: HashMap::new(),
+            prepared_chunks: HashMap::new(),
             repeat_input: None,
             directed: directional::Cursors::default(),
             counted_loans: HashMap::new(),
@@ -13546,6 +13550,9 @@ let {pair} = {value}[{at}].clone()
                         return Err("loan wrapper binding of a computed borrow".into());
                         }
                     }
+                    if self.prepare_exact_chunks(b, local, &mut lines)? {
+                        continue;
+                    }
                     // assert_eq!/assert_ne! construct a panic-only AssertKind
                     // payload. The panic call is lowered to a trap without its
                     // diagnostic payload, so this binding is dead in Blood.
@@ -19492,6 +19499,9 @@ let {pair} = {value}[{at}].clone()
                 };
                 // The desugared head is Try::branch, whose return type is
                 // ControlFlow. Check the original operand of `?` instead.
+                if let Some(inlined) = self.projected_check(value)? {
+                    return Ok(inlined);
+                }
                 if let Some(inlined) = self.inline_loan_constructor(value)? {
                     return Ok(inlined);
                 }

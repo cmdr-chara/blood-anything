@@ -8101,7 +8101,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Both for loops and for_each must evaluate the window and width once,
     // before captures, and reject width zero even for an empty receiver.
-    fn mutable_chunk_setup(
+    pub(super) fn mutable_chunk_setup(
         &mut self,
         base: &'tcx Expr<'tcx>,
         width: &'tcx Expr<'tcx>,
@@ -8149,7 +8149,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((chunk, total, bounded)))
     }
 
-    fn mutable_chunk_view(
+    pub(super) fn mutable_chunk_view(
         &mut self,
         chunk: &MutableSliceChunk,
         binder: &str,
@@ -12871,6 +12871,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
+        if let Some((chunk, total)) = self.prepared_chunks.remove(&source.hir_id) {
+            if for_label.is_some() { return Err("labeled exact chunk consumer".into()) }
+            return self.prepared_chunk_loop(head, source, field.pat, some.body, chunk, total);
+        }
         if let Some(repeated) = self.repeat_input
             && self.expr_local(source) == Some(repeated)
             && for_label.is_none()

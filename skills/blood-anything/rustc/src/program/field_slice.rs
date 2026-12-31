@@ -983,13 +983,88 @@ pub(super) fn prove<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSl
         .or_else(|| projected_iteration(types, key))
         .or_else(|| owned_prefix_call(types, key))
         .or_else(|| forward_write(types, key))
+        .or_else(|| borrowed_writer(types, key))
+}
+
+fn receiver_calls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    index: usize,
+) -> Option<Vec<&'tcx hir::Expr<'tcx>>> {
+    use hir::intravisit::{self, Visitor};
+    let body = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params.get(index)?.pat.kind else {
+        return None;
+    };
+    struct Calls<'a, 'tcx> {
+        check: &'a TypeckResults<'tcx>,
+        root: hir::HirId,
+        sites: Vec<&'tcx hir::Expr<'tcx>>,
+    }
+    impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::MethodCall(_, receiver, _, _) = expr.kind
+                && loan_path_local(self.check, receiver) == Some(self.root)
+                && builtin_reborrow(self.check.expr_adjustments(receiver))
+            {
+                self.sites.push(expr);
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let check = tcx.typeck_body(body.id());
+    let mut calls = Calls { check, root, sites: Vec::new() };
+    calls.visit_expr(body.value);
+    Some(calls.sites)
+}
+
+// A method can pass an independent source while reborrowing its receiver's
+// projected storage. Only substitute the proven lender's standard Vec. The
+// usual body lowering remains responsible for the other calls and writes.
+fn borrowed_writer<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
+    let tcx = types.tcx;
+    if !key.is_original() || !key.id.is_local() || tcx.generics_of(key.id).count() != 3
+        || tcx.trait_of_assoc(key.id).is_some()
+    {
+        return None;
+    }
+    let sig = normalized_signature(tcx, key).ok()?;
+    let [dest, source, rest @ ..] = sig.inputs() else { return None };
+    let ty::Ref(_, buffer, hir::Mutability::Mut) = *dest.kind() else { return None };
+    let ty::Adt(def, params) = *buffer.kind() else { return None };
+    if !def.did().is_local() || !def.is_struct() || def.has_dtor(tcx)
+        || params.len() != 2 || params.types().count() != 2
+        || !params.type_at(0).is_param(0) || !params.type_at(1).is_param(1)
+        || !matches!(source.kind(), ty::Ref(_, t, hir::Mutability::Not) if t.is_param(2))
+        || !rest.iter().all(|arg| arg.is_integral())
+        || !result_parts(tcx, sig.output()).is_some_and(|(v, e)| v.is_unit() && !types.borrowed(e))
+    {
+        return None;
+    }
+    let sites = receiver_calls(tcx, key.id, 0)?;
+    let check = tcx.typeck(key.id.expect_local());
+    for expr in sites {
+        let site = expr.hir_id;
+        if !matches!(expr.kind, hir::ExprKind::MethodCall(_, _, [], _))
+            || !matches!(check.expr_ty(expr).kind(), ty::Ref(_, t, hir::Mutability::Mut) if t.is_slice())
+            || check.node_args(site) != params
+        {
+            continue;
+        }
+        let target = check.type_dependent_def_id(site)?;
+        let Some(lender) = prove_view(types, Key::original(target), true) else { continue };
+        if lender.returns_slice() && lender.element.has_aliases() {
+            return bind_container(types, key, params, params.type_at(lender.container),
+                lender.element, ViewResult::ForwardWrite, site, None);
+        }
+    }
+    None
 }
 
 // Carry a writer's Vec substitution through a generic caller whose buffer
 // stores an associated type of the source. The ordinary lowering still checks
 // the body and propagates the writer's method witnesses.
 fn forward_write<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice<'tcx>> {
-    use hir::intravisit::{self, Visitor};
     let tcx = types.tcx;
     if !key.is_original() || !key.id.is_local() || tcx.generics_of(key.id).count() != 2 {
         return None;
@@ -1007,30 +1082,10 @@ fn forward_write<'tcx>(types: &Types<'tcx>, key: Key<'tcx>) -> Option<FieldSlice
     {
         return None;
     }
-    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
-    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[1].pat.kind else {
-        return None;
-    };
-    struct Calls<'a, 'tcx> {
-        check: &'a TypeckResults<'tcx>,
-        root: hir::HirId,
-        sites: Vec<hir::HirId>,
-    }
-    impl<'tcx> Visitor<'tcx> for Calls<'_, 'tcx> {
-        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            if let hir::ExprKind::MethodCall(_, receiver, _, _) = expr.kind
-                && loan_path_local(self.check, receiver) == Some(self.root)
-                && builtin_reborrow(self.check.expr_adjustments(receiver))
-            {
-                self.sites.push(expr.hir_id);
-            }
-            intravisit::walk_expr(self, expr);
-        }
-    }
-    let check = tcx.typeck_body(body.id());
-    let mut calls = Calls { check, root, sites: Vec::new() };
-    calls.visit_expr(body.value);
-    for site in calls.sites {
+    let sites = receiver_calls(tcx, key.id, 1)?;
+    let check = tcx.typeck(key.id.expect_local());
+    for expr in sites {
+        let site = expr.hir_id;
         if check.node_args(site) != params {
             continue;
         }
