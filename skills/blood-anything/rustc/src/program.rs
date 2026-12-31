@@ -5934,6 +5934,25 @@ impl<'tcx> Function<'tcx> {
         for (path, index) in nested {
             self.declare_nested_projection(tcx, generics.param_at(index as usize, tcx), path)?;
         }
+        // A default ordering predicate can compare the nested element
+        // through its own impl. Keep the explicit same-type order bound on
+        // the synthetic parameter, including in extension methods.
+        if !self.nested_projections.is_empty() {
+            for clause in tcx.param_env(id).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else { continue };
+                if tcx.is_lang_item(bound.def_id(), crate::LangItem::PartialOrd)
+                    && bound.trait_ref.args.type_at(1) == bound.self_ty()
+                    && let Ok(term) = tcx.try_normalize_erasing_regions(
+                        ty::TypingEnv::post_analysis(tcx, id),
+                        ty::Unnormalized::new_wip(bound.self_ty()),
+                    )
+                    && let Some((_, name)) = self.nested_projections.get(&term)
+                {
+                    ensure_generic_bound(&mut self.generics, name, &trait_name(tcx, bound.def_id()));
+                    self.nested_traits.insert(bound.def_id());
+                }
+            }
+        }
         // An owned cursor can be cloned before storing the original. This
         // requirement belongs to the cursor, independently of Item: Clone.
         if let Some(clone) = tcx.lang_items().clone_trait() {
@@ -13754,9 +13773,22 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if let Some(arg_ty) = arg.as_type() {
                         // Use the exact nested projection registered by the
                         // caller. Rendering the outer type alone loses its owner.
-                        let rendered = program.functions[key]
-                            .nested_projections
-                            .get(&arg_ty)
+                        // A direct call can leave a nested projection in
+                        // callee form, e.g. IntoIterator::Item on a caller
+                        // that already implements Iterator.
+                        let nested = &program.functions[key].nested_projections;
+                        let rendered = nested.get(&arg_ty).or_else(|| {
+                            if nested.is_empty() || !arg_ty.has_aliases()
+                                || arg_ty.has_escaping_bound_vars()
+                            {
+                                return None;
+                            }
+                            let normal = tcx.try_normalize_erasing_regions(
+                                ty::TypingEnv::post_analysis(tcx, key.id),
+                                ty::Unnormalized::new_wip(arg_ty),
+                            ).ok()?;
+                            nested.get(&normal)
+                        })
                             .map(|(_, name)| Ok(name.clone()))
                             .unwrap_or_else(|| propagation_type_string(tcx, &program.types, arg_ty));
                         match rendered {
@@ -14518,6 +14550,40 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    // A concrete predicate with an open trait argument needs an impl
+    // parameter. Only discharge a single, fully resolved forwarding call.
+    let mut predicate_impls = HashMap::new();
+    for &(caller, callee, args) in &edge_list {
+        let f = &program.functions[&caller];
+        if f.todo.is_some() || f.nested_projections.is_empty()
+            || !matches!(f.calls.as_slice(), [call] if call.target == callee)
+        {
+            continue;
+        }
+        let [(owner, actual)] = f.concrete_witnesses.as_slice() else { continue };
+        if !owner.is_local() || program.concrete_local_witness(*owner, *actual).is_some() {
+            continue;
+        }
+        for clause in tcx.param_env(callee.id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause().and_then(|b| b.no_bound_vars()) else { continue };
+            if bound.def_id() != *owner { continue; }
+            let site = ty::EarlyBinder::bind(tcx, bound.trait_ref)
+                .instantiate(tcx, args).skip_normalization();
+            let Ok(site) = tcx.try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(tcx, caller.id),
+                ty::Unnormalized::new_wip(site),
+            ) else { continue };
+            if site.self_ty() == *actual
+                && let Some((imp, target)) = program.ordered_predicate_impl(caller, site)
+                && supplied.insert((caller, *owner, *actual))
+            {
+                predicate_impls.insert(imp, (*owner, target));
+                witness_calls.push((caller, Call {
+                    target, handles_error: false, origins: vec![None; program.functions[&target].params.len()],
+                }));
+            }
+        }
+    }
     for (key, call) in witness_calls {
         program.functions.get_mut(&key).unwrap().calls.push(call);
     }
@@ -14578,6 +14644,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses, &supplied);
+    for (&imp, &(owner, target)) in &predicate_impls {
+        if program.functions[&target].todo.is_none() {
+            program.types.trait_implementations.entry(owner).or_default().push(imp);
+        }
+    }
     // A generic call can fix a numeric parameter while its other arguments
     // remain generic. Resolve each required external constructor with rustc
     // before accepting the caller. Emit only the operations still in use.
@@ -15872,6 +15943,13 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
             let mut trait_arguments = Vec::new();
             let mut trait_substitutions = Vec::new();
             let mut impl_substitutions = Vec::new();
+            let mut impl_generics = String::new();
+            if let Some(&(_, target)) = predicate_impls.get(&imp) {
+                let declaration = &program.functions[&target].generics[0];
+                let parameter = declaration.split(':').next().unwrap().trim().to_string();
+                impl_substitutions.push((parameter.clone(), parameter));
+                impl_generics = format!("<{declaration}>");
+            }
             let mut trait_arguments_supported = true;
             for formal in &tcx.generics_of(id).own_params {
                 if !encode_witness_parameters
@@ -16508,7 +16586,7 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
                 format!("<{}>", witness_arguments.join(", "))
             };
             let definition = format!(
-                "impl {name}{arguments} for {implementor} {{\n    {}\n}}",
+                "impl{impl_generics} {name}{arguments} for {implementor} {{\n    {}\n}}",
                 methods.join("\n    ")
             );
             if !definitions.contains(&definition) {

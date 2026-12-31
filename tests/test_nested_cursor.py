@@ -16,6 +16,11 @@ def constructors():
     product = (ITERTOOLS / "src/adaptors/multi_product.rs").read_text()
     merge = (ITERTOOLS / "src/kmerge_impl.rs").read_text()
     heap = (ITERTOOLS / "src/heap.rs").read_text()
+    lib = (ITERTOOLS / "src/lib.rs").read_text()
+    methods = []
+    for signature in ("fn kmerge(self)", "fn kmerge_by<F>(self"):
+        start = lib.index(signature)
+        methods.append(lib[start:lib.index("\n    }", start) + 6])
     return (
         "use Option::{self as State, Some as ProductInProgress};\n"
         "use Option::{self as CurrentItems, None as NotYetPopulated};\n"
@@ -25,6 +30,8 @@ def constructors():
         + merge[merge.index("struct HeadTail<"):merge.index("    /// Get the next")] + "}\n"
         + merge[merge.index("pub type KMerge<"):merge.index("impl<I, F> fmt::Debug")]
         + merge[merge.index("pub fn kmerge_by<"):merge.index("impl<I, F> Clone")]
+        + "pub trait Extensions: Iterator {\n" + "\n".join(methods) + "\n}\n"
+        + "impl<I: Iterator> Extensions for I {}\n"
     )
 
 
@@ -37,6 +44,21 @@ pub fn unrelated<H: Iterator>(_: H, x: <H::Item as Other>::IntoIter)
     -> <H::Item as Other>::IntoIter where H::Item: Other { x }
 pub fn constrained<H: Iterator>(_: H, x: <H::Item as IntoIterator>::IntoIter)
     -> <H::Item as IntoIterator>::IntoIter where H::Item: IntoIterator<Item=i32> { x }
+
+pub struct External;
+impl<V: PartialOrd> KMergePredicate<V> for External {
+    fn kmerge_pred(&mut self, a: &V, b: &V) -> bool {
+        std::process::id() != 0 && a < b
+    }
+}
+pub fn unsupported<I>(rows: I) -> KMergeBy<<I::Item as IntoIterator>::IntoIter, External>
+where
+    I: IntoIterator,
+    I::Item: IntoIterator,
+    <I::Item as IntoIterator>::Item: PartialOrd,
+{
+    kmerge_by(rows, External)
+}
 """
 
 ORACLE = """
@@ -78,6 +100,22 @@ fn main() {
             println!("{} {} {} {}", v.iter.at, v.iter_orig.at, v.iter.clones, v.iter_orig.clones);
         }
         let m = kmerge_by((0..n).map(Row), Compare { calls: 0 });
+        let free = kmerge((0..n).map(Row));
+        let extension = (0..n).map(Row).kmerge();
+        let mut calls = 0;
+        let custom = (0..n).map(Row).kmerge_by(|a, b| {
+            calls += 1;
+            a < b
+        });
+
+        let snapshot = |h: &[HeadTail<Count>]| {
+            h.iter().map(|v| (v.head, v.tail.at, v.tail.end)).collect::<Vec<_>>()
+        };
+        for heap in [&free.heap, &extension.heap, &custom.heap] {
+            assert_eq!(snapshot(heap), snapshot(&m.heap));
+        }
+        drop(custom);
+        assert_eq!(calls, m.less_than.calls);
         println!("{} {}", m.heap.len(), m.less_than.calls);
         for v in m.heap {
             println!("{} {} {}", v.head, v.tail.at, v.tail.end);
@@ -92,6 +130,7 @@ struct Row { n: i32 }
 struct Rows { at: i32, end: i32 }
 struct Count { at: i32, end: i32, clones: i32 }
 
+impl BaTrait_Extensions<Row> for Rows {}
 impl BaTrait_std_iter_Iterator<Row> for Rows {
     fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0, .None) }
     fn next(mut arg0: Self) -> Option<Row> {
@@ -156,7 +195,9 @@ class NestedCursor(unittest.TestCase):
             self.assertTrue(items["unrelated"])
             self.assertTrue(items["constrained"])
             self.assertIsNone(items["multi_cartesian_product"], items)
-            self.assertIsNone(items["kmerge_by"], items)
+            self.assertTrue(items["unsupported"], items)
+            for name in ("kmerge_by", "kmerge", "kmerge_2", "kmerge_by_2"):
+                self.assertIsNone(items[name], items)
             checks = [WITNESSES, 'test "nested cursor construction" {']
             for n in range(8):
                 call = f"multi_cartesian_product<Row, Rows, Count, i32>(Rows {{ at: 0, end: {n} }})"
@@ -170,14 +211,23 @@ class NestedCursor(unittest.TestCase):
                     checks.append(f"        assert {item}.iter.clones == {clones} && {item}.iter_orig.clones == {old}")
                 checks.append("    } }")
                 size, calls = next(rows).split()
-                merge = f"heap{n}"
-                args = f"Rows {{ at: 0, end: {n} }}, Compare {{ calls: 0 }}"
-                checks.append(f"    let {merge} = kmerge_by<Row, Rows, Rows, Compare, Count, i32>({args})")
-                checks.append(f"    assert {merge}.heap.len() == {size} && {merge}.less_than.calls == {calls}")
-                for i in range(int(size)):
-                    head, at, end = next(rows).split()
-                    item = f"{merge}.heap[{i}]"
-                    checks.append(f"    assert {item}.head == {head} && {item}.tail.at == {at} && {item}.tail.end == {end}")
+                entries = [next(rows).split() for _ in range(int(size))]
+                receiver = f"Rows {{ at: 0, end: {n} }}"
+                args = f"{receiver}, Compare {{ calls: 0 }}"
+                for prefix, invocation, custom in (
+                    ("heap", f"kmerge_by<Row, Rows, Rows, Compare, Count, i32>({args})", True),
+                    ("free", f"kmerge<Row, Rows, Rows, Count, i32>({receiver})", False),
+                    ("extension", f"kmerge_2<Row, Rows, Count, i32>({receiver})", False),
+                    ("custom", f"kmerge_by_2<Row, Rows, Compare, Count, i32>({args})", True),
+                ):
+                    merge = f"{prefix}{n}"
+                    checks.append(f"    let {merge} = {invocation}")
+                    checks.append(f"    assert {merge}.heap.len() == {size}")
+                    if custom:
+                        checks.append(f"    assert {merge}.less_than.calls == {calls}")
+                    for i, (head, at, end) in enumerate(entries):
+                        item = f"{merge}.heap[{i}]"
+                        checks.append(f"    assert {item}.head == {head} && {item}.tail.at == {at} && {item}.tail.end == {end}")
             checks.append("}")
             test = port / "cursor_test.blood"
             test.write_text("\n".join(checks) + "\n")
