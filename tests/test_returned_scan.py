@@ -118,7 +118,8 @@ fn main() {
 HOST = """
 struct Feed { data: Vec<Option<f64>>, at: u64 }
 
-impl BaTrait_std_iter_Iterator<f64> for Feed {
+impl BaTrait_std_iter_Iterator<f64> for Feed {}
+impl BaScanInput<f64> for Feed {
     fn next(mut feed: Self) -> Option<f64> {
         let before = feed.at
         feed.at += 1

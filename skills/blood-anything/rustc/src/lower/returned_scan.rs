@@ -7,7 +7,8 @@ use crate::program::{Function, local_path_binding};
 use crate::types::Types;
 
 pub(crate) struct ReturnedScan<'tcx> {
-    pub site: hir::HirId,
+    site: hir::HirId,
+    input_item: String,
     name: String,
     parameter: String,
     prefix: &'tcx [hir::Stmt<'tcx>],
@@ -126,6 +127,7 @@ impl<'tcx> ReturnedScan<'tcx> {
         let env = ty::TypingEnv::post_analysis(tcx, key.id);
         let cursor = check.expr_ty(enumerate);
         let result = types.option_payload(check.expr_ty(tcx.hir_body(step.body).value))?;
+        let input_item = iter::recv_item(tcx, env, *input)?;
         let hidden = crate::types::reveal_local_iterator(tcx, output);
         if !method(scan, "scan") || !method(enumerate, "enumerate")
             || !matches!(source.kind, E::Path(_))
@@ -136,7 +138,7 @@ impl<'tcx> ReturnedScan<'tcx> {
                 != tcx.erase_and_anonymize_regions(hidden)
             || ![scan, enumerate, source, seed, callback, value].iter()
                 .all(|e| check.expr_adjustments(e).is_empty())
-            || !scalar(iter::recv_item(tcx, env, *input)?)
+            || !scalar(input_item)
             || !scalar(check.expr_ty(seed)) || !scalar(result)
             // The inferred closure kind may reflect scan's FnMut bound.
             // Every captured root must itself be an immutable scalar slot.
@@ -177,12 +179,13 @@ impl<'tcx> ReturnedScan<'tcx> {
             || types
                 .names
                 .values()
-                .any(|other| other == &name || other == &next)
+                .any(|other| other == &name || other == &next || other == "BaScanInput")
         {
             return None;
         }
         Some(Self {
             site: tail.hir_id,
+            input_item: types.blood(input_item).ok()?,
             name,
             parameter: f.params.first()?.1.clone(),
             prefix,
@@ -194,7 +197,13 @@ impl<'tcx> ReturnedScan<'tcx> {
         })
     }
 
-    pub(crate) fn output(&self) -> String {
+    pub(crate) fn signature(&self, f: &mut Function<'tcx>) {
+        f.output = self.output();
+        f.output_constructor = Some(self.site);
+        f.generics[0].push_str(&format!(" + BaScanInput<{}>", self.input_item));
+    }
+
+    fn output(&self) -> String {
         format!("{}<{}>", self.name, self.parameter)
     }
 }
@@ -219,15 +228,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => return Err("unsupported scan statement".into()),
             }
         }
-        let owner = tcx.lang_items().iterator_trait().ok_or("Iterator")?;
-        let method = self
-            .check
-            .type_dependent_def_id(plan.enumerate.hir_id)
-            .ok_or("enumerate")?;
-        // enumerate may have been overridden by the source. Its witness
-        // constructs the real state (including the starting count) once.
-        let initial = self.call_operation(plan.enumerate, owner, method, &[plan.source], false)?;
-        let cursor = self.ty(self.check.expr_ty(plan.enumerate))?;
+        // A source can override enumerate. Keep its construction witness
+        // and next local to this adapter: adding operations to the shared
+        // Iterator marker would invalidate unrelated iterator impls.
+        let ty = self.check.expr_ty(plan.enumerate);
+        let cursor = self.ty(ty)?;
+        let enumerate = self
+            .program
+            .types
+            .external_name(ty.ty_adt_def().ok_or("enumerate cursor type")?.did());
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaScanInput".into(),
+            format!(
+                "pub trait BaScanInput<A> {{
+    fn enumerate(move source: Self) -> {enumerate}<Self>
+    fn next(mut source: Self) -> Option<A>
+}}"
+            ),
+        );
+        let source = self.expr(plan.source)?;
+        let initial = format!("BaScanInput.enumerate(move {source})");
         let local = self.unique_local("baEnumerated".into());
         lines.push(format!("let {local}: {cursor} = {initial}"));
         let seed = self.expr(plan.seed)?;
@@ -274,11 +294,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("unsupported scan callback dependency".into());
         }
         steps.push(value);
-        let next = tcx
-            .lang_items()
-            .get(crate::LangItem::IteratorNext)
-            .ok_or("Iterator::next")?;
-        let witness = self.iterator_next_witness(owner, next);
         let increment = if tcx.sess.overflow_checks() {
             format!("{this}.cursor.count += 1u64")
         } else {
@@ -292,7 +307,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let declaration = format!(
             "pub struct {name}<{parameter}> {{ {} }}\n\n\
              pub fn {step_name}<{}>(mut {this}: {output}) -> Option<{result}> {{
-    let baPulled = match {witness}.next(mut {this}.cursor.iter) {{
+    let baPulled = match BaScanInput.next(mut {this}.cursor.iter) {{
         .None => return .None,
         .Some(baValue) => baValue,
     }}

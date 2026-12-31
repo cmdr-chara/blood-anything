@@ -7725,8 +7725,7 @@ impl<'tcx> Function<'tcx> {
             self.array_state = Some((binding, item));
         }
         if let Some(scan) = crate::lower::ReturnedScan::prove(types, key, sig, body, self) {
-            self.output = scan.output();
-            self.output_constructor = Some(scan.site);
+            scan.signature(self);
             self.returned_scan = Some(scan);
             return Ok(());
         }
