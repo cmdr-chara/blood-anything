@@ -61,6 +61,7 @@ def rust_oracle():
         lines.append(f"    let mut image = DynamicImage::{variant}(ImageBuffer::new(4, 3));")
         for x, y, value in POINTS:
             lines.append(f"    image.put_pixel({x}, {y}, Rgba([{value}, {value + 1}, {value + 2}, 255]));")
+        lines.append(f'    println!("bytes_{key} {{:?}}", image.as_bytes());')
         for method in OPERATIONS + ["grayscale"]:
             lines.append(f'    show("{method}_{key}", image.{method}());')
         lines.append(f'    show("filter3x3_{key}", image.filter3x3(&{KERNEL}));')
@@ -106,6 +107,8 @@ def blood_case(key, variant, pixel, suffix, expected):
             f"    {DYNAMIC}put_pixel(mut original, {x}u32, {y}u32, "
             f"Rgba<u8> {{ field0: [{value}u8, {value + 1}u8, {value + 2}u8, 255u8] }})"
         )
+    raw = ", ".join(n + "u8" for n in expected[f"bytes_{key}"][1:-1].split(", "))
+    lines.append(f"    assert {DYNAMIC}as_bytes(original) == [{raw}]")
     for method in OPERATIONS + ["grayscale", "filter3x3"]:
         extra = f", {KERNEL}" if method == "filter3x3" else ""
         lines.append(f"    let out_{method} = {DYNAMIC}{method}(original{extra})")
@@ -161,7 +164,7 @@ image = { path = "%s", default-features = false }
             for line in run.stdout.splitlines():
                 name, payload = line.split(" ", 1)
                 expected[name] = payload
-            per_format = len(OPERATIONS) + 3 + len(ORIENTATIONS) + len(SHARPEN) + len(ADJUSTMENTS)
+            per_format = len(OPERATIONS) + 4 + len(ORIENTATIONS) + len(SHARPEN) + len(ADJUSTMENTS)
             self.assertEqual(len(expected), len(VARIANTS) * per_format)
             port = root / "port"
             result = subprocess.run(
@@ -170,7 +173,7 @@ image = { path = "%s", default-features = false }
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            methods = OPERATIONS + list(IN_PLACE) + ["invert", "grayscale", "filter3x3", "unsharpen", "apply_orientation"]
+            methods = OPERATIONS + list(IN_PLACE) + ["as_bytes", "invert", "grayscale", "filter3x3", "unsharpen", "apply_orientation"]
             methods += sorted({method for method, _ in ADJUSTMENTS})
             for method in methods:
                 self.assertIsNone(items[f"images::dynimage::DynamicImage::{method}"]["todo"], method)

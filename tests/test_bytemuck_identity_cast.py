@@ -20,12 +20,25 @@ pub fn ordered<'a>(xs: &'a [u32], trace: &mut u32) -> &'a [u8] {
 }
 pub fn double(xs: &[f64]) -> &[u8] { bytemuck::cast_slice(xs) }
 pub fn words(xs: &[u64]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn chosen<'a>(wide: bool, a: &'a [u8], b: &'a [u16], trace: &mut u32) -> &'a [u8] {
+    match wide {
+        true => bytemuck::cast_slice({ *trace += 2; b }),
+        false => bytemuck::cast_slice({ *trace += 1; a }),
+    }
+}
 """
 
 NEGATIVE = r"""
 pub fn regroup(xs: &[u16]) -> &[u32] { bytemuck::cast_slice(xs) }
 pub fn non_tail(xs: &[u16]) -> usize { bytemuck::cast_slice::<u16, u8>(xs).len() }
 pub fn signed_view(xs: &[i8]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn size_of_choice(a: &[u16], b: &[u32], wide: bool) -> usize {
+    let view: &[u8] = match wide {
+        true => bytemuck::cast_slice(b),
+        false => bytemuck::cast_slice(a),
+    };
+    view.len()
+}
 """
 
 ORACLE = r"""
@@ -67,6 +80,15 @@ fn main() {
     println!("test \"wide words\" {{");
     print_assertions("words([18364758544493064720u64])", words(&[0xfedcba9876543210]));
     println!("}}");
+    for wide in [false, true] {
+        let mut trace = 0;
+        println!("test \"byte selection {wide}\" {{");
+        println!("    let trace = 0u32");
+        print_assertions(&format!("chosen({wide}, [3u8], [513u16, 5u16], mut trace)"),
+                         chosen(wide, &[3], &[513, 5], &mut trace));
+        println!("    assert trace == {trace}u32");
+        println!("}}");
+    }
 }
 """
 
@@ -112,7 +134,7 @@ bytemuck = {dependency}
         )
         self.assertEqual(oracle.returncode, 0, oracle.stderr)
         (port / "pod_test.blood").write_text(oracle.stdout)
-        self.check_native(root, port, 7)
+        self.check_native(root, port, 9)
 
     def check_native(self, root, port, expected):
         env = dict(os.environ)
@@ -140,6 +162,7 @@ bytemuck = {dependency}
         self.assertEqual(items["regroup"]["todo"], "unsupported pod byte cast")
         self.assertEqual(items["non_tail"]["todo"], "unsupported pod byte cast")
         self.assertEqual(items["signed_view"]["todo"], "unsupported pod byte cast")
+        self.assertTrue(items["size_of_choice"]["todo"])
 
     def test_same_named_dependency_cannot_claim_the_identity_cast(self):
         root, port, _ = self.translate(

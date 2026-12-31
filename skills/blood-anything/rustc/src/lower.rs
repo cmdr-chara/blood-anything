@@ -15258,6 +15258,12 @@ let {pair} = {value}[{at}].clone()
             return Ok(result);
         }
         if self.program.functions[&self.key].snapshot_borrows {
+            if let E::Match(_, arms, MatchSource::Normal) = expr.kind
+                && calls::pod_byte_match(&self.check, expr)
+            {
+                self.return_arms.extend(arms.iter().map(|arm| arm.body.hir_id));
+                return self.direct_value(expr);
+            }
             if let Some(result) = self.pod_snapshot_return(expr)? {
                 return Ok(result);
             }

@@ -34,6 +34,33 @@ pub(super) fn pod_byte_snapshot<'tcx>(
     check: &Checked<'tcx>,
     tail: &'tcx Expr<'tcx>,
 ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+    let (source, element) = pod_byte_source(check, tail)?;
+    // Preserve the existing live view for a direct identity cast.
+    (element != check.tcx.types.u8).then_some((source, element))
+}
+
+// A match can leave each arm with an owned snapshot when every branch
+// directly returns a verified byte cast. Do not copy an intermediate cast
+// whose address, aliasing or lifetime could be observed by a consumer.
+pub(super) fn pod_byte_match<'tcx>(check: &Checked<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
+    let E::Match(_, arms, MatchSource::Normal) = expr.kind else { return false };
+    let mut wider = false;
+    for arm in arms {
+        let Some((_, element)) = pod_byte_source(check, strip_trivial_hir(arm.body)) else {
+            return false;
+        };
+        if arm.guard.is_some() || !crate::program::builtin_reborrow(check.expr_adjustments(arm.body)) {
+            return false;
+        }
+        wider |= element != check.tcx.types.u8;
+    }
+    wider
+}
+
+fn pod_byte_source<'tcx>(
+    check: &Checked<'tcx>,
+    tail: &'tcx Expr<'tcx>,
+) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
     let E::Call(fun, [input]) = tail.kind else { return None };
     let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else { return None };
     if !matches!(fun.kind, E::Path(_)) || !verified_pod_cast(check.tcx, id) {
@@ -45,7 +72,7 @@ pub(super) fn pod_byte_snapshot<'tcx>(
     let ty::Slice(element) = *slice.kind() else { return None };
     let args = args.skip_binder();
     if !matches!(element.kind(),
-        ty::Uint(ty::UintTy::U16 | ty::UintTy::U32 | ty::UintTy::U64)
+        ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32 | ty::UintTy::U64)
         | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
         || args.type_at(0) != element || args.type_at(1) != check.tcx.types.u8
         || check.expr_ty_adjusted(input).peel_refs() != slice
