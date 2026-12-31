@@ -331,25 +331,25 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 95.05% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 331 bodies (4.95%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 95.79% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 282 bodies (4.21%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,306 | 31 | 97.68% | 486 |
-| imageproc | 504 | 485 | 19 | 96.23% | 93 |
-| itertools | 914 | 878 | 36 | 96.06% | 63 |
+| Rust | 1,337 | 1,312 | 25 | 98.13% | 486 |
+| imageproc | 504 | 486 | 18 | 96.43% | 93 |
+| itertools | 914 | 883 | 31 | 96.61% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 1,009 | 0 | 100% | 621 |
-| image | 1,441 | 1,196 | 245 | 83.00% | 229 |
+| image | 1,441 | 1,233 | 208 | 85.57% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,361** | **331** | **95.05%** | **2,603** |
+| **Total** | **6,692** | **6,410** | **282** | **95.79%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 190 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 239 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 The [metadata comparisons](../tests/test_image_metadata_blocks.py) check 192 successive reads across EXIF, ICC, IPTC and XMP. The driver replaces a borrowed enum payload at the original call site. A second read sees the cached bytes, the retained format hint or the replacement error. The caller lends the metadata buffers and decoder separately. A [shared attribute view](../tests/test_object_callback.py) borrows a one-element slice of the original record. Different receivers for the query and callback and repeated uses of the same function pointer remain unsupported.
 
@@ -390,6 +390,24 @@ The [interleaving tests](../tests/test_chunk_stream.py) check complete output gr
 For [byte conversion](../tests/test_bytemuck_identity_cast.py), the driver verifies `bytemuck` 1.25.2. A direct match return snapshots the selected slice in target byte order. The owned conversion preserves truncation and accepts a failed vector cast only when the error branch copies exactly the returned buffer. Intermediate non-identity slice views and observable error handlers stay blocked. [Callback tests](../tests/test_forwarded_callbacks.py) check dispatch and preservation of the source pixel during brightness and contrast adjustments.
 
 The [BRIEF and oriented FAST tests](../tests/test_imageproc_distributions.py) compare descriptor bits, sampling pairs, corner positions, scores and orientation bits with Rust. With the verified thread RNG feature, `make_rng::<StdRng>` consumes eight little-endian words from `BaRandom`. The [distribution tests](../tests/test_rand_distributions.py) check word consumption and the `num-traits/std` requirement for `Normal<f32>`. Sampling runs in Blood with math calls through `BaFfi`.
+
+The [Huffman tests](../tests/test_huffman_compression.py) exercise ties in heap construction and repeated entries during decoding. The host supplies the original key order through `BaMapOrder_u32`. The driver checks membership, uniqueness and length before visiting the map. The [autocomplete tests](../tests/test_boxed_map_cursor.py) compare 104 queries in order. Each recursive visit needs its own permutation. A missing edge stops the lookup without cloning a node.
+
+The [circular window tests](../tests/test_cycle_collect.py) compare circular tuple windows through a single `Cycle<I>` substitution. The [merge tests](../tests/test_merge_fold.py) check nine reductions with a forwarded callback and the exhausted state of a fused iterator. A direct [shared field getter](../tests/test_typed_borrows.py) can return a view tied to its owner. Blood rejects mutation of that owner while the view remains live. Overloaded field dereferences need their own proof.
+
+The [reader probes](../tests/test_image_derived_default_probes.py) open eight paths on Unix, including a missing file, an empty extension and a non-UTF-8 extension. The host supplies `BaFileLines` with the original encoded path. The adapter retains the file handle and an owned copy of each nonempty extension. The [byte tests](../tests/test_bytemuck_identity_cast.py) check scalar bit patterns, including signed zero and NaN payloads. Generic copies need a `BaPodBytes` implementation. Unaligned reads require the exact byte count.
+
+The [JPEG tests](../tests/test_image_jpeg_decoder.py) lend the decoder separately from its cached information. The host implements the external decoder operations and the debug formatter for unsupported schemes. The [PNG tests](../tests/test_png_reader.py) track source and reader handles separately. A consuming dependency call retires its source token even if it fails. The host owns the external objects and returns a fresh reader handle on success. These checks cover adapters and error paths. They do not implement external codecs.
+
+The [BMP cursor tests](../tests/test_mutable_cursor_fields.py) exercise skipped rows, exhaustion and byte counts across errors. The [HDR tests](../tests/test_hdr_scanlines.py) check mutable chunks, trailing bytes and the position of a borrowed iterator after a zip. The [column filter](../tests/test_image_filter_symmetric_row.py) covers the 32-, 16- and 4-element paths and a three-element remainder in one row. The `BaRustSize` witness supplies Rust layout sizes for generic `Copy` arguments. The driver uses rustc's target sizes for primitive scalars. The [sample transfer tests](../tests/test_slice_reader.py) use a shared nested view and compare eight strided and out-of-bounds inputs.
+
+The [descriptor matcher](../tests/test_imageproc_binary_descriptors.py) uses a copyable descriptor and snapshots shared entries while updating candidate buckets. Ten comparisons use a custom `u32` descriptor. They leave the concrete `BriefDescriptor` implementation untested. The [range tests](../tests/test_std_rng_range.py) check the verified `rand` 0.10.5 implementation and the position of the generator after sampling.
+
+Both [result processors](../tests/test_result_slot.py) transfer a local result slot into a temporary cursor. After the single callback, the driver writes back its final error before handling the callback output. The 51 native comparisons include early stops and forwarded callbacks. A callback that can return a loan of the local slot remains unsupported.
+
+The [thumbnail tests](../tests/test_image_thumbnail.py) check all 12 dynamic image formats, including 36 scenarios with direct generic calls. Accumulator conversions need the projected type's numeric operations. In [horizontal and vertical sampling](../tests/test_boxed_fn_fields.py), a private boxed kernel is represented by a tag only if all constructors select local functions without captures and all reads invoke the selected function directly. Ten [comparisons with Rust](../tests/test_image_sampling_passes.py) run both sampling passes on RGBA8 data with the five filters. The generic `resize` wrapper still depends on `copy_from`.
+
+The [PNM writer tests](../tests/test_pnm_checked_headers.py) compare output bytes and errors with Rust for 12 header and sample combinations. They call `encode_impl` on aligned samples. The checked header is available only after a successful write.
 
 The [ndarray tests](../tests/test_ndarray.py) cover all seven methods of the support vector classifier in TheAlgorithms/Rust. The driver accepts owned one- and two-dimensional `f64` arrays from the verified `ndarray` 0.17.2 release without BLAS. Supply values in logical index order and preserve the signed vector stride. Contiguous dot products use the crate's eight-lane reduction. The 51 array comparisons check rounding, strides, broadcasting and matrix indexing. Another 22 cases check fitted coefficients, offsets, predictions, input independence and error handling. Five invalid shapes and indices must trap. Other ranks, storage types and path replacements stay unsupported.
 
@@ -753,7 +771,7 @@ At [libm 8f7436d](https://github.com/rust-lang/libm/tree/8f7436d260f000f05404254
 
 The 642 native `libm` tests run 41,795 assertions. They call generic `fma_round` directly on 72 inputs across both float widths and all four `Round` arguments, comparing result bits and status with the original Rust body. This revision ignores the rounding argument. The formatter tests compare 255 strings with Rust, including direct calls to `fmt_any_hex`, `LowerHex`, `Display` and `Debug` for scalars and pairs. They cover signed zeros, subnormals, infinities and both NaN signs.
 
-The ten reports list 2,224 local instances under `instances`. The driver emitted 2,122 of them and recorded a TODO for 102. The driver emitted 471 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The ten reports list 2,229 local instances under `instances`. The driver emitted 2,127 of them and recorded a TODO for 102. The driver emitted 471 of 516 derived methods. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -787,6 +805,12 @@ PYTHONPATH=tests python3 -m unittest test_nested_option_rows test_prefixed_colle
 PYTHONPATH=tests python3 -m unittest test_local_array_capture test_projected_array_zip test_symbolic_row_edits test_scalar_result_witness
 PYTHONPATH=tests python3 -m unittest test_chunk_stream test_mutable_cursor_fields test_io_bytes_scan test_bytemuck_identity_cast
 PYTHONPATH=tests python3 -m unittest test_forwarded_callbacks test_rand_distributions test_imageproc_distributions
+PYTHONPATH=tests python3 -m unittest test_huffman_compression test_boxed_map_cursor test_map_visit test_cycle_collect test_merge_fold
+PYTHONPATH=tests python3 -m unittest test_result_slot test_typed_borrows test_path_snapshots test_image_derived_default_probes
+PYTHONPATH=tests python3 -m unittest test_image_jpeg_decoder test_png_reader test_pnm_checked_headers test_hdr_scanlines
+PYTHONPATH=tests python3 -m unittest test_image_filter_symmetric_row test_size_of_layout test_copy_owned_argument test_slice_reader
+PYTHONPATH=tests python3 -m unittest test_imageproc_binary_descriptors test_std_rng_range test_image_thumbnail test_typed_num_cast
+PYTHONPATH=tests python3 -m unittest test_boxed_fn_fields test_image_sampling_passes test_image_colorops_copies test_image_grayscale_types
 PYTHONPATH=tests python3 -m unittest test_ndarray test_mapped_terminal test_record_sort
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
 PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold test_array_edit
