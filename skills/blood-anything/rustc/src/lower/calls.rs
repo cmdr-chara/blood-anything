@@ -5486,6 +5486,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .is_some_and(|view| view.strided() || view.projected_element() || view.checked_projection()
                 || (key.args.is_none() && view.element_range())
                 || view.projected_cursor().is_some() || view.projected_chunks().is_some())
+            && !caller_site.is_some_and(|(site, _)| self.element_consumer == Some(site))
             && !chunk_field && (key.args.is_none() || !caller_site.is_some_and(|(site, _)| {
                 matches!(self.tcx.parent_hir_node(site), hir::Node::Stmt(stmt)
                     if matches!(stmt.kind, hir::StmtKind::Semi(_)))

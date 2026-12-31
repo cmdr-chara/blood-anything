@@ -38,6 +38,7 @@ POINTS = [(0, 0, 11), (1, 0, 23), (2, 0, 37), (0, 1, 41),
           (1, 1, 53), (2, 1, 67), (3, 2, 89)]
 KERNEL = "[0.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]"
 DYNAMIC = "images__dynimage__DynamicImage_"
+SHARPEN = [(0.8, -1), (1.2, 5), (1.2, 65535)]
 
 
 def rust_oracle():
@@ -59,6 +60,8 @@ def rust_oracle():
         for method in OPERATIONS + ["grayscale"]:
             lines.append(f'    show("{method}_{key}", image.{method}());')
         lines.append(f'    show("filter3x3_{key}", image.filter3x3(&{KERNEL}));')
+        for i, (sigma, threshold) in enumerate(SHARPEN):
+            lines.append(f'    show("sharpen_{i}_{key}", image.unsharpen({sigma}, {threshold}));')
         lines.append("    let mut inverted = image.clone();")
         lines.append("    inverted.invert();")
         lines.append(f'    show("invert_{key}", inverted);')
@@ -101,6 +104,9 @@ def blood_case(key, variant, pixel, suffix, expected):
         extra = f", {KERNEL}" if method == "filter3x3" else ""
         lines.append(f"    let out_{method} = {DYNAMIC}{method}(original{extra})")
         lines.append(assertion(f"out_{method}", expected[f"{method}_{key}"], suffix))
+    for i, (sigma, threshold) in enumerate(SHARPEN):
+        lines.append(f"    let sharp{i} = provide {{ BaFfi }} {{ {DYNAMIC}unsharpen(original, {sigma}f32, {threshold}i32) }}")
+        lines.append(assertion(f"sharp{i}", expected[f"sharpen_{i}_{key}"], suffix))
     for method, result in {**IN_PLACE, "invert": "invert"}.items():
         lines.append(f"    let out_{method} = original.clone()")
         lines.append(f"    {DYNAMIC}{method}(mut out_{method})")
@@ -146,7 +152,7 @@ image = { path = "%s", default-features = false }
             for line in run.stdout.splitlines():
                 name, payload = line.split(" ", 1)
                 expected[name] = payload
-            self.assertEqual(len(expected), len(VARIANTS) * (len(OPERATIONS) + 3 + len(ORIENTATIONS)))
+            self.assertEqual(len(expected), len(VARIANTS) * (len(OPERATIONS) + 3 + len(ORIENTATIONS) + len(SHARPEN)))
             port = root / "port"
             result = subprocess.run(
                 [*CLI, IMAGE / "Cargo.toml", port], capture_output=True, text=True
@@ -154,7 +160,7 @@ image = { path = "%s", default-features = false }
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            methods = OPERATIONS + list(IN_PLACE) + ["invert", "grayscale", "filter3x3", "apply_orientation"]
+            methods = OPERATIONS + list(IN_PLACE) + ["invert", "grayscale", "filter3x3", "unsharpen", "apply_orientation"]
             for method in methods:
                 self.assertIsNone(items[f"images::dynimage::DynamicImage::{method}"]["todo"], method)
             for method in ("rotate90", "rotate180", "rotate270", "flip_horizontal", "flip_vertical"):

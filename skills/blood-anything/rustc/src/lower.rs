@@ -87,6 +87,7 @@ mod partial;
 mod range_reader;
 pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
 mod projected_slice;
+mod projected_update;
 mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
 mod rc_slots;
@@ -633,6 +634,7 @@ pub struct Lower<'a, 'tcx> {
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
     payload_stores: HashMap<hir::HirId, String>,
+    element_consumer: Option<hir::HirId>,
     loan_receivers: HashMap<hir::HirId, String>,
     tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     visit_reads: HashSet<hir::HirId>,
@@ -1189,6 +1191,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             own_text_views: false,
             writebacks: Vec::new(),
             payload_stores: HashMap::new(),
+            element_consumer: None,
             loan_receivers: HashMap::new(),
             tree_call_fields: HashMap::new(),
             visit_reads: HashSet::new(),
@@ -13838,6 +13841,9 @@ let {pair} = {value}[{at}].clone()
                             let place = self.expr(init)?;
                             self.bindings.insert(key, place);
                             self.aliases.insert(key, root);
+                            continue;
+                        }
+                        if self.projected_update(b, statement_index, &mut lines)? {
                             continue;
                         }
                         return Err("local mutable reference alias".into());

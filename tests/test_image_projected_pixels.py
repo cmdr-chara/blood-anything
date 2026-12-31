@@ -144,6 +144,19 @@ pub fn rgb_count(img: &mut RgbImage) -> usize { img.pixels_mut().len() }
 pub fn gray_at(img: &mut GrayImage, x: u32, y: u32) { img.get_pixel_mut(x, y); }
 /// Project one RGB pixel.
 pub fn rgb_at(img: &mut RgbImage, x: u32, y: u32) { img.get_pixel_mut(x, y); }
+/// A shared capture of the loan cannot be duplicated in the callback.
+pub fn captured_pixel(img: &mut GrayImage, value: Luma<u8>) {
+    let dst = img.get_pixel_mut(0, 0);
+    let next = value.map2(dst, |a, b| if a < b { dst.0[0] } else { a });
+    *dst = next;
+}
+/// Two writes need separate stores at the original assignment sites.
+pub fn twice_pixel(img: &mut GrayImage, value: Luma<u8>) {
+    let dst = img.get_pixel_mut(0, 0);
+    let next = value.map2(dst, |a, b| if a < b { b } else { a });
+    *dst = next;
+    *dst = value;
+}
 /// Project through indexing.
 pub fn indexed(img: &mut GrayImage, rgb: &mut RgbImage) {
     img.enumerate_rows_mut();
@@ -1435,6 +1448,8 @@ pub fn add_{pixel.lower()}_{ty}(src: &ImageBuffer<{pixel}<{ty}>, Vec<{ty}>>,
                     self.assertIsNone(items[f"add_{pixel.lower()}_{ty}"])
             self.assertTrue(items["side_effect"])
             self.assertTrue(items["other_channel"])
+            self.assertTrue(items["captured_pixel"])
+            self.assertTrue(items["twice_pixel"])
             self.assertTrue(items["images__buffer__ImageBuffer_P__C__custom_cursor"])
             self.assertTrue(items["images__buffer__ImageBuffer_P__C__shorter"])
             for suffix in ("__altered_bgr", "__conditional_bgr", "__altered_constructor", "__indirect_constructor"):
