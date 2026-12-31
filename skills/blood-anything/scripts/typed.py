@@ -41,6 +41,7 @@ INTRINSICS = {
     "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
     "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
+    "qoi": [("0.4.1", "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001", "src/decode.rs")],
     "ndarray": [("0.17.2", "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d", "src/lib.rs")],
     "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],
 }
@@ -129,6 +130,8 @@ def verify_intrinsics(command, cwd, env):
                 continue
             if verified:
                 env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+                if name == "qoi":
+                    env["BA_VERIFIED_QOI_ENCODE"] = str(Path(verified).with_name("encode.rs"))
                 if name == "bytemuck":
                     env["BA_VERIFIED_BYTEMUCK_ALLOCATION"] = str(Path(verified).with_name("allocation.rs"))
                 if name == "image":
@@ -160,6 +163,7 @@ def analyze(source, stage, edition, workspace=False):
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
+    env.pop("BA_VERIFIED_QOI_ENCODE", None)
     env.pop("BA_VERIFIED_BYTEMUCK_ALLOCATION", None)
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
