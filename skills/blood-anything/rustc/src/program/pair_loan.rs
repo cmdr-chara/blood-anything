@@ -8,6 +8,7 @@ use hir::{BindingMode, ExprKind as E, HirId, Mutability, Pat, StmtKind as St};
 #[derive(Clone, Copy, PartialEq)]
 enum Action {
     Borrow,
+    Project(Mutability),
     ReplaceBoth,
     Replace(usize),
     Default {
@@ -29,6 +30,7 @@ struct Proof<'tcx> {
     this: HirId,
     variants: [DefId; 3],
     method: DefId,
+    mode: Mutability,
 }
 
 fn binding(pat: &Pat<'_>) -> Option<HirId> {
@@ -46,7 +48,7 @@ impl<'tcx> Proof<'tcx> {
 
     fn deref(&self, expr: &Expr<'tcx>, id: HirId) -> bool {
         matches!(expr.kind,E::Unary(hir::UnOp::Deref,base) if self.is(base,id)
-            && matches!(self.check.expr_ty(base).kind(),ty::Ref(_,_,Mutability::Mut)))
+            && matches!(self.check.expr_ty(base).kind(),ty::Ref(_,_,mode) if *mode == self.mode))
     }
 
     fn variant(&self, res: Res) -> Option<usize> {
@@ -77,7 +79,12 @@ impl<'tcx> Proof<'tcx> {
             let PatKind::Binding(_, id, _, None) = p.kind else {
                 return None;
             };
-            if self.check.pat_binding_modes().get(id) != Some(&BindingMode::REF_MUT) {
+            let expected = if self.mode.is_mut() {
+                BindingMode::REF_MUT
+            } else {
+                BindingMode::REF
+            };
+            if self.check.pat_binding_modes().get(id) != Some(&expected) {
                 return None;
             }
             result[if tag == 2 { i } else { tag }] = Some(id);
@@ -85,20 +92,45 @@ impl<'tcx> Proof<'tcx> {
         Some(result)
     }
 
-    fn construct(&self, expr: &Expr<'tcx>, tag: usize, fields: &[HirId]) -> Option<()> {
+    fn constructor(&self, expr: &Expr<'tcx>, tag: usize) -> Option<&'tcx [Expr<'tcx>]> {
         let E::Call(fun, args) = expr.kind else {
             return None;
         };
         let E::Path(ref path) = fun.kind else {
             return None;
         };
-        (self.variant(self.check.qpath_res(path, fun.hir_id))? == tag
-            && fields.len() == args.len()
-            && args.iter().zip(fields).all(|(e, id)| self.is(e, *id)))
+        (self.variant(self.check.qpath_res(path, fun.hir_id))? == tag).then_some(args)
+    }
+
+    fn construct(&self, expr: &Expr<'tcx>, tag: usize, fields: &[HirId]) -> Option<()> {
+        let args = self.constructor(expr, tag)?;
+        (fields.len() == args.len() && args.iter().zip(fields).all(|(e, id)| self.is(e, *id)))
+            .then_some(())
+    }
+
+    // A reference to a payload is first unwrapped, then exactly one
+    // user-defined dereference runs before borrowing its target.
+    fn projected(&self, arg: &Expr<'tcx>, id: HirId) -> Option<()> {
+        use ty::adjustment::{Adjust, DerefAdjustKind};
+        let [base, deref, borrow] = self.check.expr_adjustments(arg) else {
+            return None;
+        };
+        let ty::Alias(_, alias) = *deref.target.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            return None;
+        };
+        (loan_path_local(self.check, arg)? == id
+            && matches!(base.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+            && matches!(deref.kind, Adjust::Deref(DerefAdjustKind::Overloaded(op)) if op.mutbl == self.mode)
+            && matches!(borrow.kind, Adjust::Borrow(_))
+            && self.tcx.lang_items().deref_trait() == Some(self.tcx.parent(def_id))
+            && alias.args.type_at(0) == base.target)
         .then_some(())
     }
 
-    fn borrow(&self, tail: &Expr<'tcx>) -> Option<Action> {
+    fn borrow(&self, tail: &Expr<'tcx>, project: bool) -> Option<Action> {
         let E::Match(head, arms, hir::MatchSource::Normal) = tail.kind else {
             return None;
         };
@@ -110,13 +142,23 @@ impl<'tcx> Proof<'tcx> {
                 return None;
             }
             let fields = self.pattern(arm.pat, tag)?;
-            self.construct(
-                arm.body,
-                tag,
-                &fields.into_iter().flatten().collect::<Vec<_>>(),
-            )?;
+            let args = self.constructor(arm.body, tag)?;
+            if args.len() != fields.iter().flatten().count() {
+                return None;
+            }
+            for (arg, id) in args.iter().zip(fields.into_iter().flatten()) {
+                if project {
+                    self.projected(arg, id)?;
+                } else if !self.is(arg, id) {
+                    return None;
+                }
+            }
         }
-        Some(Action::Borrow)
+        Some(if project {
+            Action::Project(self.mode)
+        } else {
+            Action::Borrow
+        })
     }
 
     fn external(&self, fun: &Expr<'tcx>, path: &str) -> Option<()> {
@@ -327,13 +369,14 @@ pub(super) fn prove<'tcx>(
         return None;
     }
     let (&receiver, rest) = sig.inputs().split_first()?;
-    let ty::Ref(_, owner, Mutability::Mut) = *receiver.kind() else {
+    let ty::Ref(_, owner, mode) = *receiver.kind() else {
         return None;
     };
     let ty::Adt(def, params) = *owner.kind() else {
         return None;
     };
-    if !def.did().is_local()
+    if (!mode.is_mut() && !rest.is_empty())
+        || !def.did().is_local()
         || !def.is_enum()
         || def.variants().len() != 3
         || def.has_dtor(tcx)
@@ -375,9 +418,24 @@ pub(super) fn prove<'tcx>(
         this: binding(body.params.first()?.pat)?,
         variants: [variants[0]?, variants[1]?, variants[2]?],
         method: key.id,
+        mode,
     };
     let slot =
         |t: Ty<'tcx>, elem| matches!(t.kind(),ty::Ref(_,inner,Mutability::Mut) if *inner==elem);
+    let projected = |t: Ty<'tcx>, elem| {
+        let ty::Ref(_, target, m) = *t.kind() else {
+            return false;
+        };
+        let ty::Alias(_, alias) = *target.kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+            return false;
+        };
+        m == mode
+            && tcx.lang_items().deref_trait() == Some(tcx.parent(def_id))
+            && alias.args.type_at(0) == elem
+    };
     let action = match (rest, sig.output().kind()) {
         ([], ty::Adt(out, args))
             if *out == def
@@ -385,7 +443,18 @@ pub(super) fn prove<'tcx>(
                 && slot(args.type_at(0), a)
                 && slot(args.type_at(1), b) =>
         {
-            scan.borrow(direct_tail(body.value)?)?
+            if !mode.is_mut() {
+                return None;
+            }
+            scan.borrow(direct_tail(body.value)?, false)?
+        }
+        ([], ty::Adt(out, args))
+            if *out == def
+                && params_tys.len() == 2
+                && projected(args.type_at(0), a)
+                && projected(args.type_at(1), b) =>
+        {
+            scan.borrow(direct_tail(body.value)?, true)?
         }
         ([x, y], ty::Tuple(t))
             if params_tys.len() == 2
@@ -421,13 +490,37 @@ pub(super) fn prove<'tcx>(
     f.generics = vec![
         "A: Copy + std.Storable".into(),
         "B: Copy + std.Storable".into(),
-        "R: std.Storable".into(),
     ];
     f.params = vec![("this".into(), format!("{owner_name}<A, B>"))];
-    f.effects.mutable.insert(0);
+    if matches!(action, Action::Project(_)) {
+        f.generics.extend([
+            "X: Copy + std.Storable".into(),
+            "Y: Copy + std.Storable".into(),
+        ]);
+    }
     f.erased_borrows = true;
-    f.output = "R".into();
+    if mode.is_mut() {
+        f.effects.mutable.insert(0);
+        f.generics.push("R: std.Storable".into());
+        f.output = "R".into();
+    }
     match action {
+        Action::Project(Mutability::Not) => {
+            f.output = format!("{owner_name}<X, Y>");
+            f.params.extend([
+                ("projectFirst".into(), "(A) -> X".into()),
+                ("projectSecond".into(), "(B) -> Y".into()),
+            ]);
+        }
+        Action::Project(Mutability::Mut) => {
+            f.params.extend([
+                ("projectFirst".into(), "(mut A, (mut X) -> R) -> R".into()),
+                ("projectSecond".into(), "(mut B, (mut Y) -> R) -> R".into()),
+                ("first".into(), "(mut X) -> R".into()),
+                ("second".into(), "(mut Y) -> R".into()),
+                ("both".into(), "(mut X, mut Y) -> R".into()),
+            ]);
+        }
         Action::Borrow => {
             f.params.extend([
                 ("first".into(), "(mut A) -> R".into()),
@@ -468,31 +561,60 @@ impl PairLoan {
         let [left, right, both] = &self.variants;
         let owner = format!("{}<A, B>", program.types.name(self.owner)?);
         match self.action {
-            Action::Borrow => Ok(format!(
-                "{{
+            Action::Project(Mutability::Not) => {
+                let target = format!("{}<X, Y>", program.types.name(self.owner)?);
+                Ok(format!(
+                    "{{
+    match this {{
+        .{left} {{ field0: x }} => {target}.{left} {{ field0: projectFirst(x) }},
+        .{right} {{ field0: y }} => {target}.{right} {{ field0: projectSecond(y) }},
+        .{both} {{ field0: x, field1: y }} => {{
+            let a = projectFirst(x)
+            let b = projectSecond(y)
+            {target}.{both} {{ field0: a, field1: b }}
+        }}
+    }}
+}}"
+                ))
+            }
+            Action::Borrow | Action::Project(Mutability::Mut) => {
+                // Nest the loans in source order. The first target stays
+                // live until the second target has been written back.
+                let (visit_left, visit_right, visit_pair) = if self.action == Action::Borrow {
+                    ("first(mut a)", "second(mut b)", "both(mut a, mut b)")
+                } else {
+                    (
+                        "projectFirst(mut a, first)",
+                        "projectSecond(mut b, second)",
+                        "projectFirst(mut a, { (mut left: X) -> R => projectSecond(mut b, { (mut right: Y) -> R => both(mut left, mut right) }) })",
+                    )
+                };
+                Ok(format!(
+                    "{{
     match this {{
         .{left} {{ field0: x }} => {{
             let a = x
-            let result = first(mut a)
+            let result = {visit_left}
             this = {owner}.{left} {{ field0: a }}
             result
         }},
         .{right} {{ field0: y }} => {{
             let b = y
-            let result = second(mut b)
+            let result = {visit_right}
             this = {owner}.{right} {{ field0: b }}
             result
         }},
         .{both} {{ field0: x, field1: y }} => {{
             let a = x
             let b = y
-            let result = both(mut a, mut b)
+            let result = {visit_pair}
             this = {owner}.{both} {{ field0: a, field1: b }}
             result
         }}
     }}
 }}"
-            )),
+                ))
+            }
             Action::ReplaceBoth => Ok(format!(
                 "{{
     let x = a
