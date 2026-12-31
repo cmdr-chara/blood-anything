@@ -331,7 +331,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.48% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 436 bodies (6.52%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.66% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 424 bodies (6.34%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,17 +339,17 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
 | imageproc | 504 | 467 | 37 | 92.66% | 93 |
-| itertools | 914 | 854 | 60 | 93.44% | 63 |
+| itertools | 914 | 858 | 56 | 93.87% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 1,001 | 8 | 99.21% | 621 |
+| json | 1,009 | 1,009 | 0 | 100% | 621 |
 | image | 1,441 | 1,160 | 281 | 80.50% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,256** | **436** | **93.48%** | **2,603** |
+| **Total** | **6,692** | **6,268** | **424** | **93.66%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 85 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 97 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 [Regex replacements](../tests/test_regex_replace.py) use the caller's match and capture cursors. The translated code peeks once, consumes matches lazily and respects the replacement limit. The 60 Rust comparisons check text and byte output, the `Cow` variant and stateful replacements. The byte literal fixture owns its buffer because the mutable replacer must satisfy `std.Storable`. The compiled search engine is still external.
 
@@ -367,7 +367,13 @@ The [grayscale mask tests](../tests/test_imageproc_mask_rows.py) compare dilatio
 
 Blood 0.0.28 treats a slice returned through a generic array field as read-only. For a direct mutable array field or a single element indexed by a parameter, the driver also generates a [scoped edit helper](../tests/test_array_edit.py) named `baWithMut_` followed by the translated function name. It passes the original storage to a callback and returns its result. The [pixel tests](../benchmarks/typed_merged.rs) write each channel of four pixel types this way and verify the results through both the field and the returned view. The extra helpers do not count as source bodies.
 
+The [nonempty reductions](../tests/test_once_chain.py) compare `sum1` and `product1` with Rust on 20 cases. The port polls once, returns `None` on empty input and gives the result type its first item and the remaining iterator in a `BaOnceChain`. A custom `Sum` or `Product` can stop after one item. Another [25 comparisons](../tests/test_iterator_query.py) check the position after a borrowed-key search and the first error from `try_collect`. The caller supplies the iterator's `any` and `collect` operations, including overrides, and the borrowed projection used by the search predicate.
+
 The [JSON visitor tests](../tests/test_json_mapkey_bool.py) check both `variant_seed` implementations. The caller retains the original exclusive deserializer loan. The [formatter adapter](../tests/test_json_formatter_writer.py) keeps its buffer locally and sends text to a caller-provided `BaFormatterWrite` service that can report an error.
+
+All 1,009 active source bodies in the pinned default build of `serde_json` now translate. Two derived `Debug` methods for mutable map iterators remain outside that count. The [JSON boundary tests](../tests/test_json_boundaries.py) compare 44 cases with Rust. For `Value` and `Map` parsing, a separate provider deserializes through the parser that checks for trailing input. The ordered map hash sends a length prefix and the sorted key and value operations to the caller's hasher. For `Error::source`, the caller supplies the original optional I/O cause alongside the input. The stored error message alone cannot identify that cause.
+
+For `collect_str`, the caller implements `BaStreamDisplay` and emits the same fragments as Rust, stopping when a write fails. The adapter escapes each fragment and saves the original I/O error. For `Value::fmt`, the caller supplies the alternate flag, a live formatter token and the two `Serialize` implementations for pretty and compact output. The port restores the buffer after serialization and flushes it only on success. The tests exercise a failure during serialization and a failure on the final flush.
 
 The [EXIF tests](../tests/test_image_exif_cursor.py) compare orientation reads, removal and every output byte with `image` on 84 little-endian and big-endian inputs, including invalid tags, truncated entries and out-of-range offsets. A shared `Cursor<&[u8]>` reads from a byte snapshot. The driver specializes calls with the two `byteorder-lite` 0.1.0 markers before they erase to the same Blood type. A generic caller supplies `BaByteOrder`. A local writer over a mutable slice parameter updates the original bytes, including partial writes. Writers that escape, change owners or are captured by a closure stay TODO.
 
@@ -726,6 +732,7 @@ export BA_ITERTOOLS_CHECKOUT="$PWD/../clones/itertools" BA_IMAGEPROC_CHECKOUT="$
 export BA_REGEX_SOURCE="$PWD/../clones/regex" BLOOD_ANYTHING_SERDE_JSON="$PWD/../clones/json"
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
 PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold test_array_edit
+PYTHONPATH=tests python3 -m unittest test_json_boundaries test_once_chain test_iterator_query
 PYTHONPATH=tests python3 -m unittest test_iterator_slice_order test_image_exif_cursor test_byte_order test_try_for_each_byteorder test_spare_byte_cursor
 PYTHONPATH=tests python3 -m unittest test_tree_insert test_tree_delete test_tree_write test_link_push test_link_pop test_link_remove test_link_drain test_random_state test_group_fold test_key_table test_cursor_loan test_projected_moves test_input_span test_paired_enum_writeback test_typed_nested_projections test_overloaded_compound_place test_image_row_counts test_image_field_slice_views test_image_projected_pixels test_imageproc_hough test_transparent_slice_casts
 ~~~
@@ -742,7 +749,7 @@ The [error probes](../benchmarks/typed_errors.rs) compare 95 results from 23 `se
 
 Plain `Display` formatting uses the stored message of `std::io::Error` and reads the text of either `Cow<str>` variant. The [formatting test](../tests/test_fmt_io_text.py) compares a generic function, its specialization and its caller with Rust. It also checks argument evaluation order when a format string uses the second argument twice.
 
-`std::io::Error` keeps its kind and `Display` text, so construction from text or an `ErrorKind`, `kind()`, `to_string()`, `map_err`, `err()` and `?` with a local `From` impl translate. Payloads that are not text, `Debug` output and OS error codes stay TODO. `from_str_radix` returns the same values as Rust and stops on a radix outside 2 to 36. Its error value cannot be read.
+`std::io::Error` keeps its kind and `Display` text, so construction from text or an `ErrorKind`, `kind()`, `to_string()`, `map_err`, `err()` and `?` with a local `From` impl translate. The driver also accepts plain local error records when rendering the message has no other observable effect. It rejects custom destructors and effectful formatting. Arbitrary payloads, `Debug` output and OS error codes stay TODO. `from_str_radix` returns the same values as Rust and stops on a radix outside 2 to 36. Its error value cannot be read.
 
 The [value probes](../benchmarks/typed_values.rs) compare 136 results from 45 `serde_json` functions. They cover scalar accessors, conversions and serialization, empty sequences and objects, serialized variants, and map insertion, size, clearing and key order. Maps are stored as key-value vectors.
 
