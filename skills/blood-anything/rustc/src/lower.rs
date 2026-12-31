@@ -82,6 +82,7 @@ pub(crate) use link_view::LinkView;
 mod tree_lookup;
 pub(crate) use tree_lookup::{PointerLookup, TreeLookup};
 mod pointer_cursor;
+mod pod;
 pub(crate) use pointer_cursor::PointerCursor;
 mod slice_order;
 mod slice_origin;
@@ -15435,7 +15436,7 @@ let {pair} = {value}[{at}].clone()
         }
         if self.program.functions[&self.key].snapshot_borrows {
             if let E::Match(_, arms, MatchSource::Normal) = expr.kind
-                && calls::pod_byte_match(&self.check, expr)
+                && pod::pod_byte_match(&self.check, expr)
             {
                 self.return_arms.extend(arms.iter().map(|arm| arm.body.hir_id));
                 return self.direct_value(expr);

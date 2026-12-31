@@ -551,6 +551,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Reading a packed scalar from a slice uses the same bit assembly as
+    // the intrinsic on [u8; N]. The caller checks the complete input size.
+    pub(super) fn scalar_from_bytes(
+        &self,
+        number: Ty<'tcx>,
+        source: &str,
+        offset: Option<&str>,
+        big_endian: bool,
+    ) -> Code {
+        let width = self.scalar_width(number).ok_or("unsupported byte width")?;
+        let ty = self.ty(number)?;
+        let mut parts = Vec::new();
+        for i in 0..width / 8 {
+            let at = match offset {
+                Some(base) => format!("{base} + {i}u64"),
+                None => i.to_string(),
+            };
+            let byte = format!("{source}[{at}]");
+            if width == 8 {
+                parts.push(byte);
+            } else {
+                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
+                parts.push(format!("({byte}.to_u{width}() << {shift})"));
+            }
+        }
+        let combined = parts.join(" | ");
+        Ok(if number.is_floating_point() {
+            format!("{ty}.from_bits({combined})")
+        } else if number.is_signed() {
+            format!("({combined}).to_{ty}()")
+        } else if width == 8 {
+            combined
+        } else {
+            format!("({combined})")
+        })
+    }
+
     pub(super) fn byte_expressions(bits: &str, width: u64, big_endian: bool) -> Vec<String> {
         let unsigned = format!("u{width}");
         (0..width / 8)

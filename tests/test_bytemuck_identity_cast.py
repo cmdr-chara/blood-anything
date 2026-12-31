@@ -6,6 +6,7 @@ import tempfile
 import unittest
 
 from test_typed import CLI, TOOLCHAIN, installed
+from test_quicksort3_rand_range import blood_test
 
 
 SOURCE = r"""
@@ -20,6 +21,12 @@ pub fn ordered<'a>(xs: &'a [u32], trace: &mut u32) -> &'a [u8] {
 }
 pub fn double(xs: &[f64]) -> &[u8] { bytemuck::cast_slice(xs) }
 pub fn words(xs: &[u64]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn copy_pod<T: bytemuck::Pod>(xs: &[T]) -> Vec<u8> {
+    bytemuck::cast_slice(xs).to_owned()
+}
+pub fn copy_words(xs: &[u16]) -> Vec<u8> { bytemuck::cast_slice(xs).to_vec() }
+pub fn rgb(xs: &[u8]) -> [f32; 3] { bytemuck::pod_read_unaligned(xs) }
+pub fn word(xs: &[u8]) -> u32 { bytemuck::pod_read_unaligned(xs) }
 pub fn truncated(mut xs: Vec<u16>, len: usize) -> Vec<u8> {
     xs.truncate(len);
     match bytemuck::allocation::try_cast_vec(xs) {
@@ -39,6 +46,8 @@ NEGATIVE = r"""
 pub fn regroup(xs: &[u16]) -> &[u32] { bytemuck::cast_slice(xs) }
 pub fn non_tail(xs: &[u16]) -> usize { bytemuck::cast_slice::<u16, u8>(xs).len() }
 pub fn signed_view(xs: &[i8]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn borrowed<T: bytemuck::Pod>(xs: &[T]) -> &[u8] { bytemuck::cast_slice(xs) }
+pub fn arbitrary<T: bytemuck::Pod>(xs: &[u8]) -> T { bytemuck::pod_read_unaligned(xs) }
 pub fn other_source(xs: Vec<u16>, ys: Vec<u16>) -> Vec<u8> {
     match bytemuck::allocation::try_cast_vec(xs) {
         Ok(bytes) => bytes,
@@ -74,6 +83,27 @@ fn print_assertions(call: &str, values: &[u8]) {
 fn main() {
     let input = [0u8, 1, 127, 128, 255];
     println!("namespace baport");
+    for (name, expected) in [
+        ("copy_pod<u16>([513u16, 65535u16])", copy_pod(&[513u16, 65535])),
+        ("copy_pod<i16>([-5i16, 9i16])", copy_pod(&[-5i16, 9])),
+        ("copy_pod<f32>([f32.from_bits(2143289345u32), -0.0f32])",
+         copy_pod(&[f32::from_bits(0x7fc00001), -0.0])),
+        ("copy_pod<u8>([])", copy_pod::<u8>(&[])),
+        ("copy_words([511u16, 2u16])", copy_words(&[511, 2])),
+    ] {
+        println!("test \"copy {name}\" {{");
+        print_assertions(name, &expected);
+        println!("}}");
+    }
+    let bytes = [99u8, 1, 0, 192, 127, 0, 0, 0, 128, 0, 0, 128, 63];
+    println!("test \"unaligned RGB and integer\" {{");
+    println!("    let data: [u8; 13] = {bytes:?}");
+    println!("    let channels = rgb(data[1..])");
+    for (i, channel) in rgb(&bytes[1..]).into_iter().enumerate() {
+        println!("    assert channels[{i}].to_bits() == {}u32", channel.to_bits());
+    }
+    println!("    assert word(data[1..5]) == {}u32", word(&bytes[1..5]));
+    println!("}}");
     for len in [0usize, 2, 5] {
         println!("test \"vector length {len}\" {{");
         print_assertions(&format!("truncated([513u16, 5u16, 7u16], {len}u64)"),
@@ -159,7 +189,14 @@ bytemuck = {dependency}
         )
         self.assertEqual(oracle.returncode, 0, oracle.stderr)
         (port / "pod_test.blood").write_text(oracle.stdout)
-        self.check_native(root, port, 12)
+        self.check_native(root, port, 18)
+        (port / "wrong_length.blood").write_text(
+            'namespace baport\ntest "short" { let x = rgb([1u8]) }\n'
+            'test "long" { let x = word([1u8, 2u8, 3u8, 4u8, 5u8]) }\n'
+        )
+        run = blood_test(port, root / "bad", "wrong_length.blood")
+        self.assertIn("executed=2 passed=0 failed=2 skipped=0 refused=0", run.stdout + run.stderr)
+        self.assertIn("blood trap:", run.stdout + run.stderr)
 
     def check_native(self, root, port, expected):
         env = dict(os.environ)
@@ -190,6 +227,8 @@ bytemuck = {dependency}
         self.assertTrue(items["size_of_choice"]["todo"])
         self.assertTrue(items["other_source"]["todo"])
         self.assertTrue(items["observable"]["todo"])
+        self.assertTrue(items["borrowed"]["todo"])
+        self.assertTrue(items["arbitrary"]["todo"])
 
     def test_same_named_dependency_cannot_claim_the_identity_cast(self):
         root, port, _ = self.translate(

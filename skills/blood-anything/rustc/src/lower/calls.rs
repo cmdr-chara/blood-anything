@@ -15,79 +15,6 @@ fn hash_width(ty: Ty<'_>) -> Option<u32> {
     }
 }
 
-fn verified_pod_cast(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    !id.is_local()
-        && tcx.def_path_str(id) == "bytemuck::cast_slice"
-        && verified_definition(
-            tcx,
-            id,
-            "BA_VERIFIED_BYTEMUCK",
-            "md5=d94d2a070fc71fa9aaa4de4c7c0b9c36",
-            "sha256=d4256f4efdfaf8ef19dbcef82777e740dcb9f3b78d44c3836fec611b26294cce",
-        )
-}
-
-// Scalar-to-byte casts preserve every bit and cannot fail due to
-// alignment or a remainder. Only replace a direct shared return, where
-// the normal slice snapshot contract owns the complete result.
-pub(super) fn pod_byte_snapshot<'tcx>(
-    check: &Checked<'tcx>,
-    tail: &'tcx Expr<'tcx>,
-) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
-    let (source, element) = pod_byte_source(check, tail)?;
-    // Preserve the existing live view for a direct identity cast.
-    (element != check.tcx.types.u8).then_some((source, element))
-}
-
-// A match can leave each arm with an owned snapshot when every branch
-// directly returns a verified byte cast. Do not copy an intermediate cast
-// whose address, aliasing or lifetime could be observed by a consumer.
-pub(super) fn pod_byte_match<'tcx>(check: &Checked<'tcx>, expr: &'tcx Expr<'tcx>) -> bool {
-    let E::Match(_, arms, MatchSource::Normal) = expr.kind else { return false };
-    let mut wider = false;
-    for arm in arms {
-        let Some((_, element)) = pod_byte_source(check, strip_trivial_hir(arm.body)) else {
-            return false;
-        };
-        if arm.guard.is_some() || !crate::program::builtin_reborrow(check.expr_adjustments(arm.body)) {
-            return false;
-        }
-        wider |= element != check.tcx.types.u8;
-    }
-    wider
-}
-
-fn pod_byte_scalar(element: Ty<'_>) -> bool {
-    matches!(element.kind(),
-        ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32 | ty::UintTy::U64)
-        | ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))
-}
-
-fn pod_byte_source<'tcx>(
-    check: &Checked<'tcx>,
-    tail: &'tcx Expr<'tcx>,
-) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
-    let E::Call(fun, [input]) = tail.kind else { return None };
-    let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else { return None };
-    if !matches!(fun.kind, E::Path(_)) || !verified_pod_cast(check.tcx, id) {
-        return None;
-    }
-    let ty::Ref(_, slice, hir::Mutability::Not) = *check.expr_ty(input).kind() else {
-        return None;
-    };
-    let ty::Slice(element) = *slice.kind() else { return None };
-    let args = args.skip_binder();
-    if !pod_byte_scalar(element)
-        || args.type_at(0) != element || args.type_at(1) != check.tcx.types.u8
-        || check.expr_ty_adjusted(input).peel_refs() != slice
-        || !crate::types::shared_slice(check.expr_ty(tail))
-    {
-        return None;
-    }
-    Some((input, element))
-}
-
-
 // A transparent loan wrapper constructor is the identity of its single
 // mutable borrow in Blood. When that borrow is already a trait-object
 // witness, forwarding the constructor's argument is the same object
@@ -8639,133 +8566,6 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
     }
 
-    // Both arms must return exactly the bytes of the input vector. The
-    // caller may truncate the vector first, so keep its original binding.
-    // Never elide observable error handling or a custom conversion.
-    pub(super) fn pod_vec_match(
-        &self,
-        head: &'tcx Expr<'tcx>,
-        arms: &'tcx [hir::Arm<'tcx>],
-    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
-        use crate::program::entry_fold::by_value;
-        let tcx = self.tcx;
-        let E::Call(fun, [input]) = head.kind else { return None };
-        let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else { return None };
-        let [ok, err] = arms else { return None };
-        if !matches!(fun.kind, E::Path(_)) || id.is_local()
-            || tcx.def_path_str(id) != "bytemuck::try_cast_vec"
-            || !verified_definition(
-                tcx, id, "BA_VERIFIED_BYTEMUCK_ALLOCATION",
-                "md5=4dbb21c2ec1f0968aeedcbe111dc4caa",
-                "sha256=423fbf8315392e5cd98eefb3102ad762723bcbe0c6109ee34eb3da0b2d2bb025",
-            )
-            || ok.guard.is_some() || err.guard.is_some()
-        {
-            return None;
-        }
-        self.expr_local(input)?;
-        let element = self.program.types.vec_element(self.check.expr_ty(input))?;
-        let args = args.skip_binder();
-        let success = by_value(self.variant_field(ok.pat, LangItem::ResultOk)?)?;
-        if !pod_byte_scalar(element) || args.type_at(0) != element || args.type_at(1) != tcx.types.u8
-            || self.expr_local(strip_trivial_hir(ok.body))? != success
-        {
-            return None;
-        }
-        let failure = self.variant_field(err.pat, LangItem::ResultErr)?;
-        let PatKind::Tuple([ignored, returned], dots) = failure.kind else { return None };
-        let fallback = strip_trivial_hir(err.body);
-        let E::MethodCall(_, cast, [], _) = fallback.kind else { return None };
-        let method = self.check.type_dependent_def_id(fallback.hir_id)?;
-        let E::Call(callee, [borrow]) = cast.kind else { return None };
-        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, raw) = borrow.kind else { return None };
-        let ty::FnDef(cast_id, params) = *self.check.expr_ty(callee).kind() else { return None };
-        let params = params.skip_binder();
-        (dots.as_opt_usize().is_none() && matches!(ignored.kind, PatKind::Wild)
-            && self.expr_local(raw)? == by_value(returned)?
-            && matches!(callee.kind, E::Path(_)) && verified_pod_cast(tcx, cast_id)
-            && params.type_at(0) == element && params.type_at(1) == tcx.types.u8
-            && !method.is_local() && matches!(tcx.def_path_str(method).as_str(),
-                "std::borrow::ToOwned::to_owned" | "alloc::borrow::ToOwned::to_owned"))
-            .then_some((input, element))
-    }
-
-    pub(super) fn pod_snapshot_return(&mut self, expr: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
-        let Some((input, element)) = pod_byte_snapshot(&self.check, strip_trivial_hir(expr)) else {
-            return Ok(None);
-        };
-        let code = self.expr(input)?;
-        self.pod_bytes(code, element).map(Some)
-    }
-
-    // Materialize each scalar once, in target byte order. Converting floats
-    // via to_bits preserves signed zero and the full NaN payload.
-    pub(super) fn pod_bytes(&mut self, code: String, element: Ty<'tcx>) -> Code {
-        let width = self.scalar_width(element).ok_or("unsupported byte width")?;
-        let source = self.unique_local("baPodSource".into());
-        let result = self.unique_local("baPodBytes".into());
-        let at = self.unique_local("baPodIndex".into());
-        let bits = self.unique_local("baPodBits".into());
-        let cast = if element.is_floating_point() { ".to_bits()" } else { "" };
-        let mut body = vec![format!("let {bits}: u{width} = {source}[{at}]{cast}")];
-        let big = self.tcx.data_layout.endian == rustc_abi::Endian::Big;
-        for byte in Self::byte_expressions(&bits, width, big) {
-            body.push(format!("{result}.push({byte})"));
-        }
-        Ok(block(&[
-            format!("let {source}: [{}] = {code}", self.ty(element)?),
-            format!("let {result}: Vec<u8> = []"),
-            format!("for {at} in 0u64..{source}.len() {}", block(&body)),
-            result,
-        ]))
-    }
-
-    // Only the identity cast can keep the original storage as a live view.
-    fn pod_slice_byte_cast(
-        &mut self,
-        e: &'tcx Expr<'tcx>,
-        id: DefId,
-        fn_args: ty::GenericArgsRef<'tcx>,
-        value: &'tcx Expr<'tcx>,
-    ) -> Result<Option<String>, String> {
-        let tcx = self.tcx;
-        if !verified_pod_cast(tcx, id) {
-            return Ok(None);
-        }
-        let sig = tcx
-            .fn_sig(id)
-            .instantiate(tcx, fn_args)
-            .skip_normalization()
-            .skip_binder();
-        let [input] = sig.inputs() else {
-            return Err("pod byte cast input".into());
-        };
-        let ty::Ref(_, input_slice, hir::Mutability::Not) = *input.kind() else {
-            return Err("pod byte cast input".into());
-        };
-        let ty::Ref(_, output_slice, hir::Mutability::Not) = *sig.output().kind() else {
-            return Err("pod byte cast output".into());
-        };
-        let ty::Slice(element) = *input_slice.kind() else {
-            return Err("pod byte cast input".into());
-        };
-        let ty::Slice(output_element) = *output_slice.kind() else {
-            return Err("pod byte cast output".into());
-        };
-        let byte = |ty: Ty<'tcx>| matches!(ty.kind(), ty::Uint(ty::UintTy::U8));
-        if !byte(element)
-            || !byte(output_element)
-            || self.check.expr_ty(e).peel_refs() != output_slice
-        {
-            return Err("unsupported pod byte cast".into());
-        }
-        let source = self.unique_local(format!("baPodBytesSrc{}", e.hir_id.local_id.as_u32()));
-        Ok(Some(block(&[
-            format!("let {source}: {} = {}", self.ty(input_slice)?, self.expr(value)?),
-            source,
-        ])))
-    }
-
     fn result_payload(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(arg);
         let value = self.expr(arg)?;
@@ -9339,9 +9139,13 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
         if let [value] = args
             && matches!(fun.kind, E::Path(_))
-            && let Some(code) = self.pod_slice_byte_cast(e, id, generic_args.skip_binder(), value)?
         {
-            return Ok(code);
+            if let Some(code) = self.pod_slice_byte_cast(e, id, generic_args.skip_binder(), value)? {
+                return Ok(code);
+            }
+            if let Some(code) = self.pod_read_unaligned(e, id, value)? {
+                return Ok(code);
+            }
         }
         if let [receiver, index] = args
             && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
@@ -10559,36 +10363,11 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         {
             let width = self.scalar_width(number).ok_or("unsupported byte width")?;
             let count = width / 8;
-            let unsigned = format!("u{width}");
-            let ty = self.ty(number)?;
             let suffix = e.hir_id.local_id.as_u32();
             let held = self.unique_local(format!("baFromBytes{suffix}"));
             let array_ty = format!("[u8; {count}]");
             let big_endian = self.big_endian_bytes(tcx.item_name(id).as_str());
-            let mut parts = Vec::new();
-            for i in 0..count {
-                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
-                let element = if width == 8 {
-                    format!("{held}[{i}]")
-                } else {
-                    format!("{held}[{i}].to_{unsigned}()")
-                };
-                if width == 8 {
-                    parts.push(element);
-                } else {
-                    parts.push(format!("({element} << {shift})"));
-                }
-            }
-            let combined = parts.join(" | ");
-            let value = if number.is_floating_point() {
-                format!("{ty}.from_bits({combined})")
-            } else if number.is_signed() {
-                format!("({combined}).to_{ty}()")
-            } else if width == 8 {
-                combined
-            } else {
-                format!("({combined})")
-            };
+            let value = self.scalar_from_bytes(number, &held, None, big_endian)?;
             return Ok(block(&[
                 format!("let {held}: {array_ty} = {}", self.expr(arg)?),
                 value,
@@ -22352,6 +22131,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Adt(_, params) if vector => (params.type_at(0), "clone"),
                 _ => return Err("custom to_vec receiver".into()),
             };
+            if element == tcx.types.u8 && let Some(code) = self.owned_pod_copy(receiver)? {
+                return Ok(code);
+            }
             if element.has_non_region_param() {
                 // A projection element clones element-wise like a parameter.
                 if matches!(element.kind(), ty::Param(_) | ty::Alias(..))
