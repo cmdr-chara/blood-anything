@@ -3875,6 +3875,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             {
                 if self.hash_reduce == 0 {
+                    if op.as_str() == "keys"
+                        && self.shared_map_projection(recv).is_some()
+                        && let ty::Adt(_, args) = ty.kind()
+                        && let Some(order) = self.hash_order(recv, args.type_at(0), "BaMapOrder", "keys_view")?
+                    {
+                        return Ok((order, true));
+                    }
+                    if op.as_str() == "iter" && self.program.types.hash_map(ty) {
+                        return self.local_hash_visit(recv, setup, steps, item);
+                    }
                     if op.as_str() == "iter" && self.copies_set_item(x)
                         && let Some(order) = self.set_order(recv)?
                     {
@@ -5363,6 +5373,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         // through the shared IntoIterator impl without naming a method.
         if self.program.types.hash_map(ty) || self.program.types.hash_set(ty) {
             if self.hash_reduce == 0 {
+                if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, owner) = x.kind {
+                    return self.local_hash_visit(owner, setup, steps, item);
+                }
                 return Err("hash iteration order".into());
             }
             let is_map = self.program.types.hash_map(ty);
@@ -10962,7 +10975,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         || !self.program.types.hash_key(key)
                         || !self.program.types.is_copy(key)
                         || !self.program.types.is_copy(value)
-                        || !self.program.types.snapshot_cloneable_data(key)
+                        || !(self.program.types.snapshot_cloneable_data(key)
+                            || matches!(key.kind(), ty::Ref(_, text, hir::Mutability::Not)
+                                if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))))
                         || !self.program.types.snapshot_cloneable_data(value)
                     {
                         return Err("collect hash map item".into());
@@ -11085,6 +11100,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if mapped_text {
                         ("[]".into(), format!("{acc}.push(move {item})"))
+                    } else if fresh && self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                        && matches!(element.kind(), ty::Ref(_, text, hir::Mutability::Not)
+                            if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String)))
+                    {
+                        ("[]".into(), format!("{acc}.push(({item}).clone())"))
                     } else if refers && !self.immutable_reference_snapshot(element) {
                         return Err("collect element".into());
                     } else if fresh

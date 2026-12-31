@@ -378,3 +378,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 }
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // A pure projection of the sole map field has the same lifetime and
+    // iteration order on repeated reads through a shared parameter.
+    pub(super) fn shared_map_projection(
+        &self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, receiver, [], _) = call.kind else { return None };
+        let ty::Ref(_, owner, hir::Mutability::Not) = *self.check.expr_ty(receiver).kind() else {
+            return None;
+        };
+        let map = MapVisit::owner_map(&self.program.types, owner)?;
+        if self.check.expr_ty(call).peel_refs() != map
+            || !builtin_reborrow(self.check.expr_adjustments(receiver))
+        {
+            return None;
+        }
+        let getter = resolved_local(self.tcx, self.check.raw, call)?;
+        MapVisit::prove_projection(self.tcx, getter, owner, map)?;
+        Some(receiver)
+    }
+}

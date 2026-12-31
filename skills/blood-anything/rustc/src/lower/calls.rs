@@ -11600,7 +11600,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 }),
                 _ => false,
             };
-        if (!core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut")) && !tree_map {
+        let hash_map = self.inherent_std_call(option, "get_mut")
+            && self.program.types.hash_map(receiver_map_ty);
+        if (!core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut")) && !tree_map && !hash_map {
             return Err("mutable reference unwrap".into());
         }
         let ty::Adt(option_def, option_args) = self.check.expr_ty(option).kind() else {
@@ -11625,6 +11627,23 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         if let Some(lines) = setup {
             lines.extend(receiver_lines);
             let n = option.hir_id.local_id.as_u32();
+            if hash_map {
+                let [key] = args else { return Err("mutable hash map lookup".into()) };
+                let ty::Adt(_, params) = receiver_map_ty.kind() else {
+                    return Err("mutable hash map lookup".into());
+                };
+                let stored = params.type_at(0);
+                if !params.type_at(1).is_usize() || !self.program.types.hash_key(stored)
+                    || !self.borrowed_key(key, stored.peel_refs())
+                {
+                    return Err("mutable hash map lookup".into());
+                }
+                let at = self.unique_local(format!("baMutMapAt{n}"));
+                let values = self.unique_local(format!("baMutMapValues{n}"));
+                lines.push(format!("let {at} = match {base}.index_of_opt({}) {{ .Some(i) => i, .None => {{ assert false }} }}", self.expr(key)?));
+                lines.push(format!("let {values} = {base}.values_view_mut()"));
+                return Ok(Some(format!("{values}[{at}]")));
+            }
             if tree_map {
                 let [key_expr] = args else {
                     return Err("mutable map lookup shape".into());
@@ -17654,13 +17673,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             let key_ty = params.type_at(0);
             let value_ty = params.type_at(1);
             let hash = self.program.types.hash_map(map_ty);
+            let text_counter = hash && value_ty.is_usize()
+                && matches!(key_ty.kind(), ty::Ref(_, text, hir::Mutability::Not)
+                    if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String)));
             if hash {
                 // Equal keys must be interchangeable on reinsertion. Avoid
                 // user Hash/Eq, borrowed keys and observable destructors.
-                if !(key_ty.is_integral() || key_ty.is_char() || key_ty.is_bool()
+                if !(text_counter || key_ty.is_integral() || key_ty.is_char() || key_ty.is_bool()
                     || key_ty.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String)))
                     || wide_int(key_ty)
-                    || self.program.types.vec_element(value_ty).is_none()
+                    || (!text_counter && self.program.types.vec_element(value_ty).is_none())
                     || self.program.types.borrowed(value_ty)
                     || !self.program.types.snapshot_cloneable_data(value_ty)
                     || !matches!(callback.kind, E::Closure(_))
@@ -17694,6 +17716,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if self.program.types.cloneable_data(capture_ty) => {}
                     ty::UpvarCapture::ByValue
                         if self.tcx.type_is_copy_modulo_regions(env, capture_ty) => {}
+                    ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable)
+                        if text_counter && capture.place.projections.is_empty()
+                            && matches!(capture_ty.kind(), ty::Adt(def, args)
+                                if self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                                    && args.type_at(0) == key_ty) => {}
                     _ => return Err("entry modifier capture".into()),
                 }
             }
@@ -17709,7 +17736,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ok = self.unique_local(format!("baModifyKey{suffix}"));
             let cur = self.unique_local(format!("baModifyValue{suffix}"));
             if hash {
-                lines.push(format!("let {ok}: {key_blood} = {}", self.direct_value(key)?));
+                let mut operand = self.direct_value(key)?;
+                if text_counter {
+                    operand = format!("({operand}).clone()");
+                }
+                lines.push(format!("let {ok}: {key_blood} = {operand}"));
                 let mut effect = vec![format!("defer {place}.insert({ok}, {cur})")];
                 let body = self.closure(callback, &[&cur], &mut effect)?;
                 effect.push(body);
@@ -17778,7 +17809,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // stays in the map, so the insertion must happen first here too.
             lines.push(format!("let {cur}: Vec<{et}> = ({map}.lookup({k})).unwrap_or([])"));
             lines.push(format!("{map}.insert({k}, {cur})"));
-            lines.push(format!("let {v}: {et} = {}", self.expr(item)?));
+            let mut operand = self.expr(item)?;
+            if matches!(elem_ty.kind(), ty::Param(_)) {
+                operand = format!("{}.copy_value({operand})", self.copy_witness(elem_ty)?);
+            }
+            lines.push(format!("let {v}: {et} = {operand}"));
             let after = self.unique_local(format!("baEntryAfter{n}"));
             lines.push(format!(
                 "let {after}: Vec<{et}> = ({map}.lookup({k})).unwrap_or([])"

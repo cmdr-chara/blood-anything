@@ -320,19 +320,20 @@ impl<'tcx> Lower<'_, 'tcx> {
     // occurrence, not to the unordered set of keys. In particular two new
     // RandomStates with equal membership can have different visit orders.
     // Reuse it for every read while this invocation holds the shared borrow.
-    fn hash_order(
+    pub(super) fn hash_order(
         &mut self,
         recv: &'tcx Expr<'tcx>,
         key: Ty<'tcx>,
         kind: &str,
         view: &str,
     ) -> Result<Option<String>, String> {
+        let root = self.shared_map_projection(recv).unwrap_or(recv);
         if !matches!(self.check.expr_ty(recv).kind(), ty::Ref(_, _, hir::Mutability::Not))
-            || !self.fixed_local(recv)
+            || !self.fixed_local(root)
         {
             return Ok(None);
         }
-        let Some(local) = self.expr_local(recv) else { return Ok(None) };
+        let Some(local) = self.expr_local(root) else { return Ok(None) };
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
         let Some(slot) = body.params.iter().position(|p| p.pat.hir_id == local) else {
             return Ok(None);
@@ -449,5 +450,75 @@ for {item} in {order} {{
             ));
         }
         Ok(())
+    }
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // A table built inside the function has no argument slot. Replay one
+    // observed Rust traversal at each dynamic visit. Indices into the current
+    // dense key view work for abstract keys too and cannot supply new data.
+    pub(super) fn local_hash_visit(
+        &mut self,
+        owner: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<(String, bool), String> {
+        let local = self.expr_local(owner).ok_or("hash iteration order")?;
+        let hir::Node::LetStmt(binding) = self.tcx.parent_hir_node(local) else {
+            return Err("hash iteration order".into());
+        };
+        let table = self.check.expr_ty(owner);
+        let ty::Adt(_, args) = *table.kind() else {
+            return Err("hash iteration order".into());
+        };
+        let key = args.type_at(0);
+        let is_map = self.program.types.hash_map(table);
+        let init = binding.init.ok_or("hash iteration order")?;
+        let constructed = match init.kind {
+            E::Call(fun, []) => matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                if self.tcx.trait_of_assoc(id).is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Default, tr))
+                    || (self.tcx.crate_name(id.krate).as_str() == "std" && self.tcx.item_name(id).as_str() == "new")),
+            E::MethodCall(_, _, [], _) => self.iterator_method(init, "collect"),
+            _ => false,
+        };
+        let text_key = matches!(key.kind(), ty::Ref(_, text, hir::Mutability::Not)
+            if text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String)));
+        if !constructed || !is_map || !args.type_at(1).is_usize()
+            || !(matches!(key.kind(), ty::Param(_)) && self.program.types.is_copy(key)
+                || key.is_integral() && !wide_int(key) || text_key)
+        {
+            return Err("hash iteration order".into());
+        }
+        let base = self.expr(owner)?;
+        let order = self.unique_local("baVisitOrder".into());
+        let index = self.unique_local("baVisitIndex".into());
+        let seen = self.unique_local("baSeen".into());
+        let row = self.unique_local("baVisitRow".into());
+        self.program.types.witness_declarations.borrow_mut().insert(
+            "BaHashVisit".into(),
+            "pub service BaHashVisit {\n    fn snapshot(size: u64) -> Vec<u64>;\n}".into(),
+        );
+        self.effects.needs.insert("BaHashVisit".into());
+        setup.push(format!(
+            "let {order} = BaHashVisit.snapshot({base}.len())
+assert {order}.len() == {base}.len()
+let {seen} = Set.new<u64>()
+for {index} in {order} {{
+    assert {index} < {base}.len() && !{seen}.contains({index})
+    {seen}.insert({index})
+}}"
+        ));
+        let access = format!("{base}.keys_view()[{item}]");
+        let copy = if text_key {
+            format!("{access}.clone()")
+        } else if matches!(key.kind(), ty::Param(_)) {
+            format!("{}.copy_value({access})", self.copy_witness(key)?)
+        } else {
+            access
+        };
+        steps.push(format!("let {row} = ({copy}, {base}.values_view()[{item}])"));
+        *item = row;
+        Ok((order, false))
     }
 }

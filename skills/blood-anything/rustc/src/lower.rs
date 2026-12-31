@@ -4511,6 +4511,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             First,
             Last,
             Index(&'tcx Expr<'tcx>),
+            Map(&'tcx Expr<'tcx>),
             Find(&'tcx Expr<'tcx>),
         }
         let (receiver, access_kind) =
@@ -4521,6 +4522,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     ("last_mut", []) => (receiver, Lookup::Last),
                     _ => return Ok(None),
                 }
+            } else if lookup.hir_id == local.init.hir_id
+                && self.inherent_std_call(lookup, "get_mut")
+                && self.program.types.hash_map(self.check.expr_ty(receiver).peel_refs())
+                && let [key] = call_args
+            {
+                (receiver, Lookup::Map(key))
             } else if (lookup.hir_id == local.init.hir_id || deferred_find)
                 && self.iterator_method(lookup, "find")
                 && let [predicate] = call_args
@@ -4579,6 +4586,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
                 args.type_at(0)
             }
+            ty::Adt(_, args) if matches!(access_kind, Lookup::Map(_)) => {
+                let key = args.type_at(0);
+                if self.check.node_args(lookup.hir_id).types().last() != Some(key)
+                    || !args.type_at(1).is_usize()
+                    || keys.len() != 1
+                {
+                    return Err("mutable hash map lookup".into());
+                }
+                if matches!(key.kind(), ty::Param(_)) {
+                    self.require_hash_bounds(key)?;
+                } else if !self.program.types.hash_key(key) {
+                    return Err("mutable hash map key".into());
+                }
+                args.type_at(1)
+            }
             _ => return Err("get_mut receiver".into()),
         };
         if wide_int(element) || !self.program.types.cloneable_data(element) {
@@ -4594,7 +4616,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let n = local.init.hir_id.local_id.as_u32();
         let at = self.unique_local(format!("baGetMutAt{n}"));
         let mut lines = Vec::new();
+        let mut owner = owner;
         let access = match access_kind {
+            Lookup::Map(key) => {
+                let query = self.expr(key)?;
+                let values = self.unique_local(format!("baGetMutValues{n}"));
+                lines.push(format!("let {at}: u64 = {owner}.index_of_opt({query}).unwrap_or({owner}.len())"));
+                lines.push(format!("let {values} = {owner}.values_view_mut()"));
+                owner = values;
+                format!("{owner}[{at}]")
+            }
             Lookup::First => format!("{owner}[0]"),
             Lookup::Last => format!("{owner}[{owner}.len() - 1]"),
             Lookup::Index(index) => {
@@ -4665,7 +4696,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ));
             return Ok(Some(block(&lines)));
         }
-        let guard = if matches!(access_kind, Lookup::Index(_) | Lookup::Find(_)) {
+        let guard = if matches!(access_kind, Lookup::Index(_) | Lookup::Find(_) | Lookup::Map(_)) {
             format!("{at} < {owner}.len()")
         } else {
             format!("{owner}.len() > 0")
