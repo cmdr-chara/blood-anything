@@ -5813,6 +5813,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("split field requires the original lender".into());
             }
+        } else if let Some(reader) = &function.staged_reader {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].staged_reader.as_ref()
+                    .is_some_and(|caller| caller.forwards(reader, args))
+            {
+                return Err("unproved reader loan".into());
+            }
         } else if let Some(host) = &function.host_field {
             if bound_args.is_some() || payload.is_some()
                 || !(self.program.functions[&self.key].host_field.as_ref()
@@ -6575,6 +6582,12 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 setup.push(format!("let {temporary}: {blood} = {default}"));
                 uninit_writebacks.push((place, blood, temporary.clone()));
                 values.push(format!("mut {temporary}"));
+                continue;
+            }
+            // The caller proved a direct reborrow of the entire adapter.
+            // Ordinary helpers receive only its visible state.
+            if index == 0 && function.staged_reader.is_some() {
+                values.push(format!("mut {}", self.program.functions[&self.key].params[0].0));
                 continue;
             }
             // IndexedRead::forwards has verified this exact argument and
@@ -22258,6 +22271,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             let (element, method) = match ty.kind() {
                 ty::Slice(elem) | ty::Array(elem, _) => (*elem, "to_vec"),
                 ty::Adt(_, params) if vector => (params.type_at(0), "clone"),
+                // Dereferencing Cow<[u8]> already clones the payload while
+                // reading the snapshot supplied by a staged reader.
+                _ if slice_copy && crate::types::cow_byte_slice(tcx, ty)
+                    && self.program.functions[&self.key].staged_reader.is_some()
+                    && matches!(self.check.expr_ty_adjusted(receiver).peel_refs().kind(),
+                        ty::Slice(u) if *u == tcx.types.u8) =>
+                {
+                    return self.expr(receiver);
+                }
                 _ => return Err("custom to_vec receiver".into()),
             };
             if element == tcx.types.u8 && let Some(code) = self.owned_pod_copy(receiver)? {

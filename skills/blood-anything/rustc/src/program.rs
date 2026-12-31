@@ -334,6 +334,7 @@ pub struct Function<'tcx> {
     pub buffer: Option<crate::lower::Buffer>,
     pub host_field: Option<crate::lower::HostField>,
     pub split_loan: Option<crate::lower::SplitLoan>,
+    pub staged_reader: Option<crate::lower::StagedReader>,
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
@@ -6889,6 +6890,14 @@ impl<'tcx> Function<'tcx> {
                         self.erased_borrows = true;
                         input
                     }
+                    _ if index == 0 && key.is_original()
+                        && let Some(reader) = crate::lower::StagedReader::prove(types, body, sig) =>
+                    {
+                        let input = reader.input.clone();
+                        self.erased_borrows = true;
+                        self.staged_reader = Some(reader);
+                        input
+                    }
                     _ if index == 0 && key.is_original() && self.generics.is_empty()
                         && let Some(proof) = crate::lower::HostField::formatter(types, body, sig) =>
                     {
@@ -7482,6 +7491,10 @@ impl<'tcx> Function<'tcx> {
                 return Err("split loan needs a fail channel".into());
             }
             self.output = output.clone();
+            return Ok(());
+        }
+        if self.error.is_some() && self.staged_reader.as_ref().is_some_and(|reader| reader.lends()) {
+            self.output = "u64".into();
             return Ok(());
         }
         if self.error.is_some() && output.is_mutable_ptr() && types.mutable_loan_output(output)

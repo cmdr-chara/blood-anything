@@ -72,6 +72,8 @@ mod loan_operation;
 pub(crate) use loan_operation::loan_pair_site;
 pub(crate) mod narrowed;
 mod nested_option;
+mod staged_reader;
+pub(crate) use staged_reader::StagedReader;
 mod state_loan;
 mod state_default;
 pub(crate) use state_loan::state_loan;
@@ -13133,6 +13135,12 @@ let {pair} = {value}[{at}].clone()
         let mut branch_writeback: Option<(usize, String)> = None;
         let mut statements = b.stmts.iter().enumerate();
         while let Some((statement_index, stmt)) = statements.next() {
+            if let Some(step) = self.program.functions[&self.key].staged_reader.as_ref()
+                .and_then(|reader| reader.step(stmt.hir_id))
+            {
+                self.reader_step(step, &mut lines)?;
+                continue;
+            }
             if scope.as_ref().is_some_and(|s| s.end == statement_index) {
                 scope.take().unwrap().finish(&mut lines);
             }
@@ -16546,6 +16554,11 @@ let {pair} = {value}[{at}].clone()
         let function = &self.program.functions[&self.key];
         if function.slice_reader.is_some() && let Some(call) = self.slice_reader_call(e) {
             return call;
+        }
+        if let Some(reader) = &function.staged_reader
+            && let Some(code) = self.reader_expr(reader, e)
+        {
+            return code;
         }
         if function.buffer.as_ref().is_some_and(|buffer| buffer.alternate == e.hir_id) {
             return Ok(function.params[2].0.clone());
