@@ -6,7 +6,13 @@ use crate::program::builtin_reborrow;
 use hir::intravisit::Visitor;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn locked_vec(&self, init: &'tcx Expr<'tcx>) -> Option<(DefId, Ty<'tcx>)> {
+    // Check the direct static and the immediate RwLock guard. The caller
+    // must prove any adjustments on the unwrapped guard.
+    pub(super) fn static_lock_payload(
+        &self,
+        init: &'tcx Expr<'tcx>,
+        access: &str,
+    ) -> Option<(DefId, Ty<'tcx>)> {
         let tcx = self.tcx;
         let E::MethodCall(_, read, [], _) = init.kind else {
             return None;
@@ -26,22 +32,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let unwrap = self.check.type_dependent_def_id(init.hir_id)?;
         if !id.is_local()
+            || tcx.is_foreign_item(id)
             || tcx.is_mutable_static(id)
             || tcx.is_thread_local_static(id)
             || def.did().is_local()
             || tcx.crate_name(def.did().krate).as_str() != "std"
             || tcx.def_path_str(def.did()) != "std::sync::RwLock"
-            || !self.inherent_std_call(read, "read")
+            || !self.inherent_std_call(read, access)
             || !builtin_reborrow(self.check.expr_adjustments(lock))
             || !self.check.expr_adjustments(read).is_empty()
-            || !self.check.expr_adjustments(init).is_empty()
             || tcx.trait_of_assoc(unwrap).is_some()
             || tcx.item_name(unwrap).as_str() != "unwrap"
             || result_parts(tcx, self.check.expr_ty(read))?.0 != self.check.expr_ty(init)
         {
             return None;
         }
-        let vec = args.type_at(0);
+        Some((id, args.type_at(0)))
+    }
+
+    fn locked_vec(&self, init: &'tcx Expr<'tcx>) -> Option<(DefId, Ty<'tcx>)> {
+        if !self.check.expr_adjustments(init).is_empty() {
+            return None;
+        }
+        let (id, vec) = self.static_lock_payload(init, "read")?;
         let ty::Adt(_, params) = *vec.kind() else {
             return None;
         };

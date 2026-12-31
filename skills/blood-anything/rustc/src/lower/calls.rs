@@ -6185,6 +6185,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.pointer_cursor.is_some() && self.program.functions[&self.key].pointer_cursor.is_none() {
             return Err("missing pointer cursor snapshot".into());
         }
+        if function.table_capacity.is_some()
+            && !matches!(args, [receiver] if self.table_inputs.get(&receiver.hir_id)
+                .is_some_and(|(target, _)| *target == key.id))
+        {
+            return Err("missing vector allocation metadata".into());
+        }
         if function.map_visit.is_some()
             && !matches!(self.program.functions[&self.key].map_visit, Some(MapVisit::Forward))
         {
@@ -6674,6 +6680,14 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         let mut read_name = None;
         let mut counted_place = None;
         for (index, &arg) in args.iter().enumerate() {
+            if index == 0 && let Some((target, table)) = self.table_inputs.get(&arg.hir_id) {
+                if *target != key.id || payload.is_some() || bound_args.is_some() {
+                    return Err("indirect locked receiver".into());
+                }
+                let mode = if function.effects.mutable.contains(&0) { "mut " } else { "" };
+                values.push(format!("{mode}{table}"));
+                continue;
+            }
             if index == 0 && let Some(local) = self.expr_local(arg)
                 && let Some(loan) = self.counted_loans.get(&local)
             {
@@ -17758,6 +17772,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(code) = self.locked_os_method(e, receiver, args)? {
+            return Ok(code);
+        }
         if let Some(code) = self.glyph_method(e, receiver, args)? {
             return Ok(code);
         }

@@ -455,6 +455,7 @@ pub struct Function<'tcx> {
     pub pointer_lookup: Option<crate::lower::PointerLookup<'tcx>>,
     pub pointer_cursor: Option<crate::lower::PointerCursor<'tcx>>,
     pub map_visit: Option<crate::lower::MapVisit>,
+    pub table_capacity: Option<crate::lower::TableCapacity>,
     // A proven two-variant branch projection `match side { V1 => &mut self.f1,
     // V2 => &mut self.f2 }` over packed tree edges. Calls lower as atomic
     // conditional open/pack operations; the value never materializes.
@@ -6617,6 +6618,17 @@ impl<'tcx> Function<'tcx> {
         if let [input] = sig.inputs()
             && let [param] = body.params
             && let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = param.pat.kind
+            && let Some(view) = crate::lower::TableCapacity::prove(types, body, *input, sig.output())
+        {
+            let owner = types.blood(input.peel_refs())?;
+            self.params.push((ident(name), format!("({owner}, u64)")));
+            self.output = types.blood(sig.output())?;
+            self.table_capacity = Some(view);
+            return Ok(());
+        }
+        if let [input] = sig.inputs()
+            && let [param] = body.params
+            && let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = param.pat.kind
             && let Some(visit) = crate::lower::MapVisit::prove(types, body, *input, sig.output())
         {
             let owner = types.blood(input.peel_refs())?;
@@ -10502,6 +10514,8 @@ impl<'tcx> Program<'tcx> {
             }
         } else if let Some(chain_next) = lower.chain_iter_next_body(body) {
             Ok(chain_next)
+        } else if let Some(view) = &self.functions[&key].table_capacity {
+            Ok(view.body(&self.functions[&key].params[0].0))
         } else if let Some(visit) = &self.functions[&key].map_visit {
             let result = lower.map_visit_body(body, visit);
             if result.is_err() {

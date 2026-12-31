@@ -80,6 +80,9 @@ mod map_read;
 mod reader_lines;
 mod bounded_copy;
 mod locked_rows;
+mod locked_os;
+mod locked_table;
+pub(crate) use locked_table::TableCapacity;
 mod tree_cursor;
 mod tree_hash;
 mod map_projection;
@@ -608,6 +611,7 @@ pub struct Lower<'a, 'tcx> {
     pattern_guards: RefCell<Vec<String>>,
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
+    table_inputs: HashMap<hir::HirId, (DefId, String)>,
     tree_constructor: Option<hir::HirId>,
     expr_substitutions: HashMap<hir::HirId, String>,
     host_drop_spans: Vec<rustc_span::Span>,
@@ -1188,6 +1192,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             inline_depth: 0,
             inline_root: id,
             bindings,
+            table_inputs: HashMap::new(),
             tree_constructor: None,
             expr_substitutions,
             host_drop_spans: Vec::new(),
@@ -14824,6 +14829,7 @@ let {pair} = {value}[{at}].clone()
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         if let Some(code) = self.locked_rows(b)? { return Ok(code); }
+        if let Some(code) = self.locked_table(b)? { return Ok(code); }
         if let Some(code) = self.nested_option_tail(b)? {
             return Ok(code);
         }
