@@ -5409,6 +5409,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if bound_args.is_none() && function.field_slice.as_ref().is_some_and(|view| view.consumed()) {
             return Err("unproven slice holder".into());
         }
+        if function.mapped_terminal.is_some() {
+            return Err("mapped iterator requires a concrete callback state".into());
+        }
         if function.thread_once.is_some() {
             return Err("thread-local FnOnce needs a proved callback transfer".into());
         }

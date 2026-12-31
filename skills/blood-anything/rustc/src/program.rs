@@ -26,6 +26,7 @@ pub(crate) mod field_slice;
 pub(crate) use field_slice::inert_debug as inert_debug_format;
 pub(crate) mod entry_fold;
 mod group_fold;
+mod mapped_terminal;
 mod format_iter;
 mod pair_loan;
 mod tuple_closure;
@@ -340,6 +341,7 @@ pub struct Function<'tcx> {
     pub nested_traits: HashSet<DefId>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, Callable>,
+    pub mapped_terminal: Option<Key<'tcx>>,
     pub callback_record: Vec<Ty<'tcx>>,
     // The body only builds a closure over its callbacks. The generated
     // function takes the closure's inputs too and returns its result.
@@ -9682,6 +9684,8 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(target) = self.functions[&key].mapped_terminal {
+            mapped_terminal::render(self, key, target, &mut lower)
         } else if let Some(plan) = &self.functions[&key].pair_loan {
             plan.render(self, &mut lower)
         } else if let Some(plan) = &self.functions[&key].format_iter {
@@ -12759,6 +12763,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         program.functions.insert(key, f);
     }
+    mapped_terminal::prepare(&mut program, &ids);
     cursor_loop::prepare(&mut program, &ids);
     for &id in &ids {
         program.component_variant(id);
@@ -14320,6 +14325,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 Some("unproven scalar constructor witness".into());
         }
     }
+    mapped_terminal::finish(&mut program, &ids);
     let mut part_helpers = HashMap::new();
     for &id in &ids {
         let f = &program.functions[&id];

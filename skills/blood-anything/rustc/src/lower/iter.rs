@@ -6703,7 +6703,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
-    pub(super) fn iterator_next_witness(&mut self, owner: DefId, next: DefId) -> String {
+    pub(crate) fn iterator_next_witness(&mut self, owner: DefId, next: DefId) -> String {
         self.operations.push(Operation {
             owner,
             method: next,
