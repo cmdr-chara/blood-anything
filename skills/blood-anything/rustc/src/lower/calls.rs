@@ -3883,6 +3883,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
     }
 
+    // A fold reducer can be called both directly and inside the tail
+    // fold. Keep the same owned FnMut slot for all of those calls.
+    fn forwarded_reducer_capture(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        capture: &ty::CapturedPlace<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+    ) -> bool {
+        let E::Closure(closure) = expr.kind else { return false };
+        let E::Call(fun, [acc, _]) = body.value.kind else { return false };
+        let [seed, _] = body.params else { return false };
+        let key = capture.get_root_variable();
+        let hir::Node::Expr(parent) = self.tcx.parent_hir_node(expr.hir_id) else { return false };
+        matches!(parent.kind, E::MethodCall(_, _, [_, callback], _) if callback.hir_id == expr.hir_id)
+            && self.iterator_method(parent, "fold")
+            && self.tcx.closure_captures(closure.def_id).len() == 1
+            && matches!(capture.info.capture_kind, ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable))
+            && capture.place.projections.is_empty()
+            && matches!(self.tcx.parent_hir_node(key), hir::Node::Param(_))
+            && matches!(self.check.expr_ty(fun).kind(), ty::Param(_))
+            && self.expr_local(fun) == Some(key)
+            && self.expr_local(acc) == Some(seed.pat.hir_id)
+            && matches!(self.check.expr_ty(acc).kind(), ty::Param(_))
+            && self.check.expr_ty(acc) == self.check.expr_ty(body.value)
+            && self.check.type_dependent_def_id(body.value.hir_id)
+                .and_then(|method| self.tcx.trait_of_assoc(method))
+                .and_then(|owner| self.tcx.fn_trait_kind_from_def_id(owner))
+                == Some(ty::ClosureKind::FnMut)
+    }
+
     fn closure_literal_shape(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -3958,6 +3988,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if generic_owner_loan(capture) || self.sole_callable_capture(capture)
                 || self.shared_deref_capture(capture)
+                || self.forwarded_reducer_capture(expr, capture, body)
             {
                 continue;
             }

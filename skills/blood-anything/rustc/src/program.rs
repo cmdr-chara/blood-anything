@@ -12296,6 +12296,50 @@ pub(crate) fn fuse_reduction_loop(
     )
 }
 
+// A fold forwarded through a generic adaptor can instantiate its cursor
+// with Fuse<I>. Keep the inner witness's source and buffered items intact.
+// Store the sources in reverse order so a second pop loop restores them.
+fn fuse_fold_implementation(fuse: &str) -> String {
+    r#"impl<A: std.Storable, I: BaIteratorFold<A> + std.Storable> BaIteratorFold<A> for FUSE<I> {
+    fn begin(move iter: Self) -> BaFoldCursor<Self, A> {
+        let inner = match move iter.iter {
+            .Some(value) => BaIteratorFold.begin<I>(move value),
+            .None => return BaFoldCursor<Self, A> { source: [FUSE<I> { iter: .None }], items: [] },
+        }
+        let source: Vec<Self> = []
+        while true {
+            match inner.source.try_pop() {
+                .Some(value) => source.push(FUSE<I> { iter: .Some(value) }),
+                .None => break,
+            }
+        }
+        BaFoldCursor<Self, A> { source: source, items: inner.items }
+    }
+    fn step(mut cursor: BaFoldCursor<Self, A>) -> Option<A> {
+        let source: Vec<I> = []
+        while true {
+            match cursor.source.try_pop() {
+                .Some(wrapper) => match move wrapper.iter {
+                    .Some(value) => source.push(move value),
+                    .None => return .None,
+                },
+                .None => break,
+            }
+        }
+        let inner = BaFoldCursor<I, A> { source: source, items: cursor.items }
+        let item = BaIteratorFold.step<I>(mut inner)
+        cursor.items = inner.items
+        while true {
+            match inner.source.try_pop() {
+                .Some(value) => cursor.source.push(FUSE<I> { iter: .Some(value) }),
+                .None => break,
+            }
+        }
+        item
+    }
+}"#.replace("FUSE", fuse)
+}
+
 fn fuse_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
@@ -13172,6 +13216,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
+    let mut fused_fold = None;
     let mut enumerate_blanket_traits = Vec::new();
     let mut fuse_blanket_users = Vec::new();
     let mut external_polls = BTreeMap::new();
@@ -13499,6 +13544,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     }))
                 } else {
                     raw_instantiated
+                };
+                // Fuse::fold delegates to the inner iterator when present.
+                // Propagate its witness, including overrides, through callers.
+                let instantiated = if matches!(kind, Witness::Method(name) if name.as_str() == "BaIteratorFold")
+                    && let ty::Adt(def, args) = instantiated.type_at(0).kind()
+                    && crate::types::is_std_iter_fuse(tcx, instantiated.type_at(0))
+                    && matches!(args.type_at(0).kind(), ty::Param(_))
+                {
+                    fused_fold = Some(program.types.external_name(def.did()));
+                    tcx.mk_args(&[args.type_at(0).into(), instantiated[1]])
+                } else {
+                    instantiated
                 };
                 // The implementation of an open local type is checked and
                 // emitted with its own bounds after this propagation.
@@ -16784,6 +16841,12 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
             witness_types.push_str(declaration);
             definitions.push(declaration.clone());
         }
+    }
+    if let Some(fuse) = fused_fold
+        && used_external.contains(&fuse)
+        && used_external.contains("BaIteratorFold")
+    {
+        definitions.push(fuse_fold_implementation(&fuse));
     }
     // Demand-registered fold witness implementations. Only impls whose
     // classification produced a sound body are emitted; a refused demand
