@@ -31,6 +31,8 @@ mod iterator_query;
 mod host_field;
 pub(crate) use host_field::{Buffer, HostField};
 mod field_reader;
+mod slice_reader;
+pub(crate) use slice_reader::SliceReader;
 pub(crate) use field_dispatch::FieldDispatch;
 mod field_take;
 pub(crate) use field_take::FieldTake;
@@ -16452,6 +16454,9 @@ let {pair} = {value}[{at}].clone()
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         if let Some(alias) = self.format_adapters.uses.get(&e.hir_id) { return Ok(alias.clone()); }
         let function = &self.program.functions[&self.key];
+        if function.slice_reader.is_some() && let Some(call) = self.slice_reader_call(e) {
+            return call;
+        }
         if function.buffer.as_ref().is_some_and(|buffer| buffer.alternate == e.hir_id) {
             return Ok(function.params[2].0.clone());
         }

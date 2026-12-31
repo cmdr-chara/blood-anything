@@ -215,6 +215,7 @@ pub struct LoanProjection<'tcx> {
 pub struct Function<'tcx> {
     pub name: String,
     pub mapped_item: Option<MappedItem<'tcx>>,
+    pub(crate) slice_reader: Option<crate::lower::SliceReader>,
     pub field_slice: Option<field_slice::FieldSlice<'tcx>>,
     pub(crate) entry_fold: Option<entry_fold::EntryFold<'tcx>>,
     pub(crate) group_fold: Option<group_fold::GroupFold>,
@@ -6768,6 +6769,15 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
+                    Err(_) if index == 1 && key.is_original()
+                        && let Some(reader) = crate::lower::SliceReader::prove(types, id, body, sig) =>
+                    {
+                        self.generics.push(reader.bound(tcx));
+                        self.params.push((name, "BaSliceReader".into()));
+                        self.erased_borrows = true;
+                        self.slice_reader = Some(reader);
+                        continue;
+                    }
                     _ if index == 0 && key.is_original() && self.generics.is_empty()
                         && let Some(proof) = crate::lower::HostField::formatter(types, body, sig) =>
                     {
