@@ -36,6 +36,8 @@ mod format_adapter;
 mod once_chain;
 mod once_tail;
 mod iterator_query;
+mod slot_terminal;
+mod bounded_heap;
 mod host_field;
 mod split_loan;
 pub(crate) use split_loan::SplitLoan;
@@ -13016,6 +13018,25 @@ let {pair} = {value}[{at}].clone()
         Ok(Some(result))
     }
 
+    // The verified cursor body has one local for the index and one for the
+    // exclusive RefCell guard. Reuse normal overflow and witness lowering.
+    pub(crate) fn cursor_increment(&mut self, add: &'tcx Expr<'tcx>) -> Code {
+        let E::Binary(_, index, _) = add.kind else {
+            return Err("cursor index".into());
+        };
+        self.expr_substitutions.insert(index.hir_id, "index".into());
+        self.expr(add)
+    }
+
+    pub(crate) fn cursor_operation(&mut self, call: &'tcx Expr<'tcx>) -> Code {
+        let E::MethodCall(_, guard, [index], _) = call.kind else {
+            return Err("cursor operation".into());
+        };
+        self.temporary_loan_roots.insert(guard.hir_id, "state".into());
+        self.expr_substitutions.insert(index.hir_id, "index".into());
+        self.expr(call)
+    }
+
     pub fn rc_loan_body(
         &mut self,
         body: &'tcx hir::Body<'tcx>,
@@ -14828,6 +14849,8 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if let Some(code) = self.slot_search(b) { return code; }
+        if let Some(code) = self.bounded_heap(b) { return code; }
         if let Some(code) = self.locked_rows(b)? { return Ok(code); }
         if let Some(code) = self.locked_table(b)? { return Ok(code); }
         if let Some(code) = self.nested_option_tail(b)? {

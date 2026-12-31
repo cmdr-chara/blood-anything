@@ -326,10 +326,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // A container escaping with an owned user destructor would lose
         // its drop glue at the boundary. Borrowed elements carry no glue.
         let output = body.return_ty();
-        // These two proofs return host-managed handles. Ownership of
-        // their Rust payloads stays with the provider until release.
+        // These proofs return host-managed handles. The buffered cursor
+        // carries its own first element and a verified destructor entry point.
         if function.thread_load.is_none()
             && function.field_take.is_none()
+            && !function.buffered.as_ref().is_some_and(|p| p.transfers_child(self.program))
             && let ty::Adt(def, args) = output.kind()
             && (self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
                 || self

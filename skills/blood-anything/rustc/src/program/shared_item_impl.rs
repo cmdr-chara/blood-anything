@@ -189,13 +189,14 @@ pub(super) fn supply<'tcx>(
     let mut rows = BTreeSet::new();
     for &(caller, callee, args) in edges {
         let f = &program.functions[&caller];
-        if f.todo.is_some()
-            || !matches!(f.calls.as_slice(), [c] if c.target == callee)
-            || !f
-                .rc_loan
+        let direct = matches!(f.calls.as_slice(), [c] if c.target == callee)
+            && f.rc_loan
                 .as_ref()
-                .is_some_and(|loan| loan.forwarded_guard.is_some())
-        {
+                .is_some_and(|loan| loan.forwarded_guard.is_some());
+        let buffered = matches!((&f.buffered,f.calls.as_slice()),
+            (Some(buffered::Plan::Parent { key: None, destructor, .. }), [c,d])
+                if c.target == callee && d.target == Key::original(*destructor));
+        if f.todo.is_some() || !(direct || buffered) {
             continue;
         }
         let [(owner, actual)] = f.concrete_witnesses.as_slice() else {

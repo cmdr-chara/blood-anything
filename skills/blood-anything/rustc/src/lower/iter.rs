@@ -9937,6 +9937,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth" | "join") || self.captures_by_value(args);
+        if name == "count" && let Some(code) = self.slot_writes(e, recv) {
+            return code;
+        }
         // Determine whether the terminal can consume a hash container
         // without the original visit order. The pipeline checks the rule
         // against the iterated types before using Blood's own key order.

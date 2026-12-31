@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
 mod shared_item_impl;
+mod buffered;
 pub(crate) mod linked_projection;
 mod error_source;
 mod write_parts;
@@ -344,6 +345,7 @@ pub struct Function<'tcx> {
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub rc_owner: Option<crate::lower::RcOwner<'tcx>>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
+    pub(crate) buffered: Option<buffered::Plan<'tcx>>,
     pub cell_clone: Option<crate::lower::CellClone<'tcx>>,
     pub tagged_pair: Option<crate::lower::TaggedPair<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
@@ -6639,6 +6641,10 @@ impl<'tcx> Function<'tcx> {
             self.map_visit = Some(visit);
             return Ok(());
         }
+        if key.is_original() && let Some(plan) = buffered::prove(types, id, sig, body, self) {
+            self.buffered = Some(plan);
+            return Ok(());
+        }
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
         // Preserve the fixed input's witness name before alias normalization.
         // Leave the conversion and the scalar equality on the same parameter.
@@ -10643,6 +10649,8 @@ impl<'tcx> Program<'tcx> {
             lower.field_take_body(body, take)
         } else if let Some(read) = &self.functions[&key].shared_read {
             lower.shared_read_body(body, read)
+        } else if let Some(plan) = &self.functions[&key].buffered {
+            plan.render(self, key, &mut lower)
         } else if let Some(plan) = &self.functions[&key].cell_clone {
             lower.cell_clone_body(plan)
         } else if let Some(pair) = &self.functions[&key].tagged_pair {
