@@ -14088,11 +14088,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.closed_copy(self.check.pat_ty(input))
             && self.slice_zip_places(left, outputs, &mut places)
         {
-            let witness = self.iterator_next_witness(owner, next);
             let state = self.expr(cursor)?;
+            let poll = self.exact_poll(param.index, owner, next, &state);
             let value = self.local_name(key);
             steps.push(format!(
-                "let {value} = match move {witness}.next(mut {state}) {{ .Some(x) => x, .None => break }}"
+                "let {value} = match move {poll} {{ .Some(x) => x, .None => break }}"
             ));
             true
         } else {
@@ -14865,10 +14865,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 && matches!(field.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
                 && self.closed_copy(self.check.pat_ty(field.pat))
             {
-                let witness = self.iterator_next_witness(owner, next);
                 let state = self.unique_local(format!("baIterator{}", head.hir_id.local_id.as_u32()));
                 setup.push(format!("let {state} = {}", self.expr(source)?));
-                Some(format!("{witness}.next(mut {state})"))
+                Some(self.exact_poll(param.index, owner, next, &state))
             } else if source_ty == iterator_ty
                 && self.fixed_local(source)
                 && let ty::Ref(_, inner, hir::Mutability::Mut) = source_ty.kind()

@@ -35,6 +35,7 @@ mod field_dispatch;
 mod format_adapter;
 mod once_chain;
 mod once_tail;
+mod mapped_exact;
 mod iterator_query;
 mod slot_terminal;
 mod bounded_heap;
@@ -643,6 +644,7 @@ pub struct Lower<'a, 'tcx> {
     chunk_starts: HashMap<hir::HirId, String>,
     chunk_origins: HashMap<hir::HirId, slice_origin::ChunkOrigin<'tcx>>,
     successors: HashMap<hir::HirId, successors::Successors>,
+    mapped_poll: Option<mapped_exact::Poll>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     chars_snapshots: HashSet<hir::HirId>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
@@ -1223,6 +1225,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             chunk_starts: HashMap::new(),
             chunk_origins: HashMap::new(),
             successors: HashMap::new(),
+            mapped_poll: None,
             lazy_iterators: HashMap::new(),
             chars_snapshots: HashSet::new(),
             char_cursors: HashMap::new(),

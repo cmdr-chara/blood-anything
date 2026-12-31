@@ -17775,6 +17775,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.locked_os_method(e, receiver, args)? {
             return Ok(code);
         }
+        if let Some(code) = self.mapped_exact_call(e, receiver, args) {
+            return code;
+        }
         if let Some(code) = self.glyph_method(e, receiver, args)? {
             return Ok(code);
         }
