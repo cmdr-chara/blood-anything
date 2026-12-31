@@ -71,6 +71,7 @@ mod state_methods;
 pub(crate) use state_methods::{LoanOperation, StateMethod, emit_state_methods, propagate_state_methods};
 mod mir_inline;
 mod num_bigint;
+mod ndarray;
 mod num_cast;
 mod owned_chain;
 mod link_view;
@@ -16664,6 +16665,9 @@ let {pair} = {value}[{at}].clone()
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if let Some(code) = self.ndarray_binary(e, op.node, x, y)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.num_bigint_binary(e, op.node.as_str(), x, y)? {
                     return Ok(code);
                 }
@@ -17133,6 +17137,11 @@ let {pair} = {value}[{at}].clone()
                         format!("{} = {} + {consumed}", alias.start, alias.start),
                         "()".into(),
                     ]));
+                }
+                if let E::Index(base, index, _) = x.kind
+                    && let Some(code) = self.ndarray_index(x, base, index, Some(y))?
+                {
+                    return Ok(code);
                 }
                 if let Some(code) = self.projected_slice_index(x, Some(y))? {
                     return Ok(code);
@@ -17718,6 +17727,9 @@ let {pair} = {value}[{at}].clone()
                 }
             }
             E::Index(x, index, _) => {
+                if let Some(code) = self.ndarray_index(e, x, index, None)? {
+                    return Ok(code);
+                }
                 if let Some(witness) = self.param_deref_witness(e, x)? {
                     // Reading an element of the deref target is exact through
                     // the witness view; mutations stay a TODO because witness

@@ -45,6 +45,7 @@ pub(crate) fn num_bigint_kind(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<NumBigIntKi
     }
 }
 
+pub(crate) mod ndarray;
 pub(crate) mod views;
 pub(crate) mod owned_chain;
 mod vector_tree;
@@ -2194,6 +2195,9 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if ndarray::rank(tcx, ty).is_some() {
+                    return true;
+                }
                 if num_bigint_kind(tcx, ty).is_some() {
                     return true;
                 }
@@ -3251,6 +3255,9 @@ impl<'tcx> Types<'tcx> {
                     self.panic_location_used.set(true);
                     return Ok("BaLocation".into());
                 }
+                if let Some(rank) = ndarray::rank(tcx, ty) {
+                    return Ok(ndarray::declare(self, rank));
+                }
                 if is_duration(tcx, id) || is_time_error(tcx, id) {
                     let mut declarations = self.witness_declarations.borrow_mut();
                     declarations.entry("BaDuration".into()).or_insert_with(||
@@ -3788,6 +3795,9 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, seen),
             ty::Adt(def, args) => {
+                if ndarray::rank(self.tcx, value).is_some() {
+                    return false;
+                }
                 if num_bigint_kind(self.tcx, value).is_some() {
                     // Clone for num-bigint is an effect-free deep copy of
                     // the mathematical integer. The pinned representation

@@ -37,6 +37,7 @@ INTRINSICS = {
     "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
     "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
+    "ndarray": [("0.17.2", "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d", "src/lib.rs")],
     "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],
 }
 
@@ -100,6 +101,11 @@ def verify_intrinsics(command, cwd, env):
         for release in releases:
             try:
                 candidates = units
+                if name == "ndarray":
+                    # BLAS may choose a different dot product reduction order.
+                    arrays = [u for u in units if u["target"]["name"] == "ndarray"]
+                    if len(arrays) != 1 or "blas" in arrays[0]["features"]:
+                        continue
                 if name == "itertools":
                     # imageproc also depends indirectly on itertools 0.14.
                     # The driver checks the defining file of each call.

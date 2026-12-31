@@ -8595,6 +8595,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(code) = self.ndarray_constructor(e, fun, args)? {
+            return Ok(code);
+        }
         if let [bytes] = args
             && let Some(code) = self.shared_cursor_new(e, fun, bytes)?
         {
@@ -17060,6 +17063,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(code) = self.ndarray_method(e, receiver, args)? {
+            return Ok(code);
+        }
         let function = &self.program.functions[&self.key];
         if let Some(cursor) = &function.cursor {
             if cursor.call == e.hir_id {
@@ -21890,6 +21896,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !element.is_bool()
                 && !element.is_char()
                 && !self.plain_copy_data(element)
+                && crate::types::ndarray::rank(tcx, element).is_none()
             {
                 return Err("to_vec element".into());
             }
@@ -22966,13 +22973,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.tree_map_equality(e, receiver, ty, args);
         }
-        // Vec may invoke both clone and clone_from on its elements. Limit the
-        // structural copy to primitive elements with the global allocator.
+        // Vec may invoke both clone and clone_from on its elements. Only
+        // allow primitive Vec contents or a verified owned f64 ndarray
+        // whose Clone copies both the values and the original layout.
         if let [source] = args
             && tcx.trait_of_assoc(id) == tcx.lang_items().clone_trait()
             && self.clone_from_method() == Some(id)
             && (self.program.types.tree_map(ty)
-                || (self.primitive_vec(ty)
+                || ((self.primitive_vec(ty) || crate::types::ndarray::rank(tcx, ty).is_some())
                     && self.check.expr_ty(receiver).peel_refs() == ty
                     && self.check.expr_ty(source).peel_refs() == ty
                     && Self::builtin_read(&self.check, receiver)

@@ -3696,6 +3696,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            if op.as_str() == "iter" && args.is_empty() && self.ndarray_inherent(id, ty) == Some(1)
+                && self.local_field_place(recv)
+            {
+                return Ok((format!("{}.data", self.expr(recv)?), true));
+            }
             if op.as_str() == "tuple_windows" && args.is_empty() && self.itertools_default(x, id) {
                 let Some(pair) = self.program.types.immutable_iterator_item(self.check.expr_ty(x)) else {
                     return Err("tuple windows item".into());
