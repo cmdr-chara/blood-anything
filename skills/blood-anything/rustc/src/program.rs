@@ -42,6 +42,7 @@ mod record_loan;
 pub(crate) mod map_entry;
 pub(crate) mod variant_slot;
 mod row_cursor;
+pub(crate) mod chunk_stream;
 mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
@@ -227,6 +228,7 @@ pub struct Function<'tcx> {
     // place. Only the visitor's value travels back over the success channel.
     pub loan_pair: Option<hir::HirId>,
     pub regroup_body: Option<String>,
+    pub chunk_stream_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
     pub map_entry: Option<map_entry::MapEntry<'tcx>>,
     pub variant_slot: Option<variant_slot::VariantSlot<'tcx>>,
@@ -6057,6 +6059,10 @@ impl<'tcx> Function<'tcx> {
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
+        if let Some(code) = chunk_stream::prove(types, key, body, sig, self) {
+            self.chunk_stream_body = Some(code);
+            return Ok(());
+        }
         // Display::fmt(&self, f: &mut Formatter) -> fmt::Result: the buffer is
         // append-only and cannot fail in memory, so the impl is exactly a
         // function from the receiver to the text it writes.
@@ -10053,6 +10059,8 @@ impl<'tcx> Program<'tcx> {
         } else if let Some(witness) = &self.functions[&key].consuming_projection {
             let root = &self.functions[&key].params[0].0;
             Ok(format!("{{ {witness}.invoke(move {root}) }}"))
+        } else if let Some(code) = &self.functions[&key].chunk_stream_body {
+            Ok(code.clone())
         } else if let Some(code) = &self.functions[&key].regroup_body {
             Ok(code.clone())
         } else if let Some(row) = &self.functions[&key].row_body {

@@ -5597,6 +5597,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.consuming_projection.is_some() {
             return Err("consuming cursor requires projected owner".into());
         }
+        let chunk_inputs;
+        let args = if function.chunk_stream_body.is_some() {
+            if bound_args.is_some() || payload.is_some() {
+                return Err("indirect chunk stream arguments".into());
+            }
+            chunk_inputs = crate::program::chunk_stream::arguments(self.tcx, &self.check, args)
+                .ok_or("unproven chunk stream arguments")?;
+            &chunk_inputs[..]
+        } else {
+            args
+        };
         if function.regroup_body.is_some() {
             return Err("mutable regroup requires indexed view operations".into());
         }
@@ -5884,7 +5895,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved mutable Rc dispatch receiver".into());
             }
-        } else if function.erased_borrows && forwarded_object.is_none() && !(
+        } else if function.erased_borrows && function.chunk_stream_body.is_none()
+            && forwarded_object.is_none() && !(
             matches!(args, [receiver] if self.program.functions[&self.key].forwarded_getter
                 == Some((key.id, receiver.hir_id)))
             && !function.getter_transforms.is_empty()
