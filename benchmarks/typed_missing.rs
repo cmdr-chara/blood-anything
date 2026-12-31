@@ -2569,6 +2569,7 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        println!("    fn baNumCastSelf(arg0: Self) -> Option<Self> {{ .Some(arg0) }}");
         for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
             println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
         }
@@ -2584,6 +2585,7 @@ pub fn image() {
     }
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        println!("    fn baNumCastSelf(arg0: Self) -> Option<Self> {{ .Some(arg0) }}");
         for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
             println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
         }
@@ -2739,6 +2741,8 @@ pub fn image() {
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
         println!("    fn larger_from_Self(move arg0: {ty}) -> Option<u32> {{ Option<u32>.Some(arg0.to_u32()) }}");
         println!("    fn larger_from_Self_Larger(move arg0: u32) -> Option<{ty}> {{ if arg0 <= {max} {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
+        println!("    fn larger_from_i32(move n: i32) -> Option<u32> {{ BaTrait_num_traits_NumCast.baNumCastFromI32<u32>(n) }}");
+        println!("    fn larger_from_u64(move n: u64) -> Option<u32> {{ if n <= 4294967295u64 {{ .Some(n.to_u32()) }} else {{ .None }} }}");
         println!("    fn larger_from_u32(move arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
         println!("    fn larger_gt(arg0: u32, arg1: u32) -> bool {{ arg0 > arg1 }}");
         println!("    fn larger_lt(arg0: u32, arg1: u32) -> bool {{ arg0 < arg1 }}");
@@ -2758,6 +2762,8 @@ pub fn image() {
     println!(
         "    fn larger_from_u32(move arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
     );
+    println!("    fn larger_from_i32(move n: i32) -> Option<u64> {{ BaTrait_num_traits_NumCast.baNumCastFromI32<u64>(n) }}");
+    println!("    fn larger_from_u64(move n: u64) -> Option<u64> {{ .Some(n) }}");
     println!("    fn larger_gt(arg0: u64, arg1: u64) -> bool {{ arg0 > arg1 }}");
     println!("    fn larger_lt(arg0: u64, arg1: u64) -> bool {{ arg0 < arg1 }}");
     println!("    fn larger_mul(move arg0: u64, move arg1: u64) -> u64 {{ arg0 * arg1 }}");
@@ -2766,6 +2772,17 @@ pub fn image() {
     println!("}}");
 
     println!("test \"missing image enlargeable defaults\" {{");
+    for ty in ["u8", "u16", "u32", "u64", "f32", "f64"] {
+        let n = if ty.starts_with('f') { "7.5" } else { "7" };
+        println!("    assert BaTrait_num_traits_NumCast.baNumCastSelf<{ty}>({n}{ty}) is .Some(v) && v == {n}{ty}");
+    }
+    for (small, large) in [("u8", "u32"), ("u16", "u32"), ("u32", "u64")] {
+        let ops = "BaTrait_traits_Enlargeable";
+        println!("    assert {ops}.larger_from_i32<{small}>(move -1i32).is_none()");
+        println!("    assert {ops}.larger_from_i32<{small}>(move 17i32) is .Some(v) && v == 17{large}");
+        println!("    assert {ops}.larger_from_u64<{small}>(move 4294967295u64) is .Some(v) && v == 4294967295{large}");
+        println!("    assert {ops}.larger_from_u64<{small}>(move 4294967296u64).is_none() == {}", large == "u32");
+    }
     for n in [0u32, 17, 255, 256, u32::MAX] {
         println!("    assert clamp_from<u32, u8>(move {n}u32) == {}u8", <u8 as CopiedEnlargeable>::clamp_from(n));
     }
