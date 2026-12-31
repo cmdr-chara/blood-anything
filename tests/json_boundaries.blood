@@ -1,0 +1,113 @@
+// Input methods receive the very same StrRead that from_trait later checks
+// for trailing input. These probes accept just the selected scalar and
+// empty-object cases, leaving all surrounding parser work to the port.
+struct Scalars {}
+struct Objects {}
+
+impl BaLoan_from_trait_deserialize<Deserializer<StrRead>, std.Result<Value, Error>> for Scalars {
+    fn invoke(mut input: Deserializer<StrRead>) -> std.Result<Value, Error> {
+        match (try probeAny<StrRead>(mut input)) {
+            .Ok(.B { field0: b }) => .Ok(.Bool { field0: b }),
+            .Ok(.N) => .Ok(.Null),
+            .Ok(.S { field0: _ }) => { assert false },
+            .Err(e) => .Err(e.value.clone())
+        }
+    }
+}
+
+impl BaLoan_from_trait_deserialize<Deserializer<StrRead>, std.Result<Map<str, Value>, Error>> for Objects {
+    fn invoke(mut input: Deserializer<StrRead>) -> std.Result<Map<str, Value>, Error> {
+        for byte in [123u8, 125u8] {
+            match (try de__Deserializer_R__parse_whitespace<StrRead>(mut input)) {
+                .Ok(.Some(b)) => { assert b == byte },
+                _ => { assert false }
+            }
+            de__Deserializer_R__eat_char<StrRead>(mut input)
+        }
+        .Ok(map__Map_alloc__string__String__value__Value__new())
+    }
+}
+
+fn scalarResult(s: str) -> str {
+    match (try value__Value_from_str<Scalars>(s)) {
+        .Ok(.Bool { field0: b }) => if b { "true" } else { "false" },
+        .Ok(.Null) => "null",
+        .Err(e) => error__Error_fmt(e.value),
+        _ => { assert false }
+    }
+}
+
+fn objectResult(s: str) -> str {
+    match (try map__Map_alloc__string__String__value__Value__from_str<Objects>(s)) {
+        .Ok(m) => { assert m.map.len() == 0; "{}" },
+        .Err(e) => error__Error_fmt(e.value)
+    }
+}
+
+struct Trace { events: Vec<u64> }
+
+impl BaTreeHash<str, Value> for Trace {
+    fn write_length_prefix(mut s: Self, n: u64) { s.events.push(1000 + n) }
+    fn hash_key(mut s: Self, key: str) {
+        s.events.push(2000)
+        let bytes: [u8] = key
+        for byte in bytes { s.events.push(byte.to_u64()) }
+    }
+    fn hash_value(mut s: Self, v: Value) {
+        match v {
+            .Null => s.events.push(3000),
+            .Bool { field0: b } => {
+                s.events.push(3001)
+                s.events.push(if b { 1u64 } else { 0u64 })
+            },
+            _ => { assert false }
+        }
+    }
+}
+
+fn hashEvents(full: bool) -> Vec<u64> {
+    let m = map__Map_alloc__string__String__value__Value__new()
+    if full {
+        let first = map__Map_alloc__string__String__value__Value__insert(mut m, "ø", move Value.Bool { field0: true })
+        let second = map__Map_alloc__string__String__value__Value__insert(mut m, "a", move Value.Null)
+        let third = map__Map_alloc__string__String__value__Value__insert(mut m, "z", move Value.Bool { field0: false })
+    }
+    let trace = Trace { events: [] }
+    map__Map_alloc__string__String__value__Value__hash<Trace>(m, mut trace)
+    move trace.events
+}
+
+fn hasCause(move value: Error, io: bool) -> bool {
+    let data: BaIoSource<Error> = BaIoSource<Error> {
+        value: move value,
+        io_source: if io { .Some(BaOpaqueError { handle: 71 }) } else { .None }
+    }
+    match error__Error_source(data) { .Some(e) => e.handle == 71, .None => false }
+}
+
+struct Pieces {}
+
+impl BaStreamDisplay for Pieces {
+    fn render(value: Self, emit: (str) -> bool) -> bool {
+        emit("head\"") && emit("") && emit("ü\nend")
+    }
+}
+
+// A long string forces a flush of its opening quote before serialization
+// finishes. Reject it here and require that no final flush follows it.
+priv layer EarlyWrite: BaFormatterWrite {
+    fn invoke(token: u64, text: str) -> std.Result<(), Ext_core__fmt__Error> {
+        assert token == 3 && text == "\""
+        .Err(Ext_core__fmt__Error {})
+    }
+}
+
+impl BaTrait_core_io_Write for BUFFER {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        provide { EarlyWrite } {
+            match (try PREFIXwrite_all(mut s, bytes)) {
+                .Ok(()) => .Ok(()), .Err(e) => .Err(e.value)
+            }
+        }
+    }
+}

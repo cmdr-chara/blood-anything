@@ -1,6 +1,11 @@
 // Blood functions emitted only when a translated body calls them. They follow
 // the standard library where the closest Blood builtin behaves differently.
 
+// A real callback keeps return and the Option residual inside the
+// successor computation, without storing a capturing closure.
+const SUCCESSOR: &str =
+    "fn baSuccessor<T>(item: T, advance: (T) -> Option<T>) -> Option<T> { advance(item) }";
+
 const OPTION_SLICE: &str =
     "fn baOptionSlice<T>(source: Option<Vec<T>>) -> Option<[T]> from { source } {
     match source { .Some(items) => .Some(items[..]), .None => .None }
@@ -1563,6 +1568,24 @@ const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
     out
 }"#;
 
+// Rust escape_default uses short escapes only for tabs, newlines,
+// carriage returns, both quotes and backslashes. NUL uses Unicode syntax.
+const ESCAPE_DEFAULT: &str = r#"fn baCharEscapeDefault(c: u32) -> str {
+    let out: str = ""
+    if c == 9 { out.push("\\t") }
+    else if c == 10 { out.push("\\n") }
+    else if c == 13 { out.push("\\r") }
+    else if c >= 32 && c <= 126 {
+        if c == 92 || c == 34 || c == 39 { out.push("\\") }
+        std.text.push_char(mut out, std.text.Char(c))
+    } else {
+        out.push("\\u{")
+        baFmtDebugHex(mut out, c.to_u64())
+        out.push("}")
+    }
+    out
+}"#;
+
 const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
     let quote: str = if string { "\"" } else { "'" }
     let out: str = quote.clone()
@@ -1639,7 +1662,55 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
     )
 }
 
+// Read exactly the two normal tables from the verified rand_distr release.
+// Cache once so proof and emission cannot observe different table contents.
+pub fn std_gaussian() -> Option<&'static String> {
+    static SOURCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let path = std::path::PathBuf::from(std::env::var_os("BA_VERIFIED_RAND_DISTR")?);
+        let tables = std::fs::read_to_string(path.with_file_name("ziggurat_tables.rs")).ok()?;
+        let mut source = include_str!("helpers/std_normal.blood").to_string();
+        for table in ["ZIG_NORM_X", "ZIG_NORM_F"] {
+            let (_, rest) = tables.split_once(&format!("pub static {table}: [f64; 257] ="))?;
+            let (values, _) = rest.split_once(';')?;
+            let values = values.trim().strip_prefix('[')?.strip_suffix(']')?;
+            let numbers = values.split(',').map(|x| x.trim().parse::<f64>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            if numbers.len() != 257 || numbers.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            source = source.replace(&format!("BA_{table}"), &format!("[{values}]"));
+        }
+        Some(source)
+    }).as_ref()
+}
+
 pub fn sources(name: &str) -> Vec<String> {
+    if matches!(name, "baStdGaussian" | "baThreadGaussian") {
+        let Some(template) = std_gaussian() else { return Vec::new() };
+        // StandardNormal samples f64, even for f32. Round the z-score
+        // before applying the caller's f32 shift and scale.
+        let (prefix, pair, params, args, effect, needs, wrapper) = if name == "baThreadGaussian" {
+            ("baThread", "baRandU64()", "", "", "needs { BaRandom }", "BaRandom, BaFfi", r#"
+priv fn baThreadGaussian(dist: (f32, f32)) -> f32 needs { BaRandom, BaFfi } {
+    dist.0 + dist.1 * baThreadZScore().to_f32()
+}
+"#)
+        } else {
+            ("baStd", "baStdPair(mut rng)", "mut rng: BaStdRng", "mut rng", "", "BaFfi", r#"
+priv fn baStdGaussian(dist: (f64, f64), mut rng: BaStdRng) -> f64 needs { BaFfi } {
+    dist.0 + dist.1 * baStdZScore(mut rng)
+}
+"#)
+        };
+        return vec![template.replace("BA_OPEN", &format!("{prefix}Open"))
+            .replace("BA_ZSCORE", &format!("{prefix}ZScore"))
+            .replace("BA_PAIR", pair)
+            .replace("BA_PARAMS", params)
+            .replace("BA_ARGS", args)
+            .replace("BA_EFFECT", effect)
+            .replace("BA_NEEDS", needs) + wrapper];
+    }
     match name {
         "baUnixPathParts" => return vec![UNIX_PATH_PARTS.to_string()],
         "baWinPathParts" | "baWinPathCmp" | "baWinPathFileName" | "baWinPathExtension" => {
@@ -1696,6 +1767,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baWideMulU128" => &[WIDE_MUL_U128],
         "baWideMulI128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128],
         "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
+        "baSuccessor" => &[SUCCESSOR],
         "baOptionSlice" => &[OPTION_SLICE],
         "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],
@@ -1757,12 +1829,15 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
+        "baCharEscapeDefault" => &[DEBUG_HEX, ESCAPE_DEFAULT],
+        "baFmtFixed64" => &[include_str!("helpers/float_fixed.blood")],
         "baFmtFloat" => &[FMT_FLOAT_DIGITS, FMT_FLOAT],
         "baFmtFloat32" => &[FMT_FLOAT_DIGITS, FMT_FLOAT32],
         "baDecimal128" => &[WIDE_NEG128, DECIMAL_DIGITS, DECIMAL_128],
         "baFloatDecimal" | "baFloatFormat" => {
             &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
         }
+        "baStdSeed" => &[include_str!("helpers/std_rng.blood")],
         "baSipNew" => &[include_str!("helpers/sip_hash.blood")],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED_RESULT, PARSE_UNSIGNED],

@@ -48,7 +48,30 @@ fn encode_png_fast_adaptive() -> Vec<u8> {
     out
 }
 
+#[cfg(unix)]
+fn open_cases() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::path::PathBuf;
+    let mut paths: Vec<PathBuf> = ["file.PNG", ".hidden", "empty.", "plain", "two.dots.pnm", "猫.jpg"]
+        .into_iter().map(PathBuf::from).collect();
+    paths.push(OsString::from_vec(b"raw.\xff".to_vec()).into());
+    for path in &paths { std::fs::write(path, b"").unwrap(); }
+    paths.push("missing.jpg".into());
+    for path in paths {
+        let bytes = path.as_os_str().as_encoded_bytes();
+        let extension = path.extension().filter(|s| !s.is_empty()).map(|s| s.as_encoded_bytes()).unwrap_or_default();
+        let result = match ImageReaderOptions::open(&path) {
+            Ok(options) => format!("{:?}", options.format()),
+            Err(e) => { assert_eq!(e.kind(), std::io::ErrorKind::NotFound); "NotFound".into() }
+        };
+        println!("open={bytes:?}|{extension:?}|{result}");
+    }
+}
+
 fn main() {
+    #[cfg(unix)]
+    open_cases();
     for format in ImageFormat::all() {
         println!("format={format:?}");
     }
@@ -135,6 +158,60 @@ def parse_attrs(stdout):
     return values
 
 
+def reader_open_probes(oracle):
+    if os.name != "posix":
+        return "", ""
+    layers = ["""
+impl BaTrait_std_convert_AsRef for str {
+    fn as_ref_std__ffi__OsStr(arg0: Self) -> Ext_std__ffi__OsStr {
+        Ext_std__ffi__OsStr { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_std__path__Path(arg0: Self) -> Ext_std__path__Path {
+        Ext_std__path__Path { encoded: { let bytes: [u8] = arg0; bytes.to_vec() } }
+    }
+    fn as_ref_str(arg0: Self) -> str { arg0.clone() }
+}
+"""]
+    steps = []
+    prefix = "io__image_reader_type__ImageReaderOptions_std__io__BufReader_std__fs__File___open"
+    for i, line in enumerate(re.findall(r"^open=(.*)$", oracle, re.M)):
+        path, ext, result = line.split("|")
+        encoded = bytes(json.loads(path))
+        try:
+            call = f'{prefix}<str>("{encoded.decode()}")'
+        except UnicodeDecodeError:
+            call = f"{prefix}_impl(Ext_std__path__Path {{ encoded: {path} }})"
+        response = ('.Err(BaIoError { kind: .NotFound, message: "missing" })' if result == "NotFound"
+                    else f".Ok(BaOpenFile {{ id: {i}u64 }})")
+        layers.append(f"""
+layer Input{i}: BaFileLines {{
+    fn open(path: [u8]) -> std.Result<BaOpenFile, BaIoError> {{
+        assert path.to_vec() == {path}
+        {response}
+    }}
+    fn next_line(file: BaOpenFile) -> Option<std.Result<str, BaIoError>> {{ assert false }}
+}}""")
+        steps.append(f"provide {{ Input{i} }} {{")
+        if result == "NotFound":
+            steps.append(f"assert match (try {call}) {{ .Err(e) => e.value.kind is .NotFound, _ => false }}")
+        else:
+            steps.append(f"let opt = match (try {call}) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}")
+            steps.append(f"assert opt.inner.id == {i}u64")
+            get_format = "io__image_reader_type__ImageReaderOptions_R__format<BaOpenFile>(opt)"
+            if result == "None":
+                steps.append(f"assert {get_format}.is_none()")
+            else:
+                variant = re.fullmatch(r"Some\((\w+)\)", result)[1]
+                steps.append(f"assert match {get_format} {{ .Some(.{variant}) => true, _ => false }}")
+            if ext == "[]":
+                steps.append("assert opt.format.is_none()")
+            else:
+                steps.append(f"assert match opt.format {{ .Some(.Extension {{ field0: s }}) => s.encoded == {ext}, _ => false }}")
+        steps.append("}")
+    assert steps
+    return "\n".join(layers), "\n    ".join(steps)
+
+
 def hint(name):
     return f"DecodedMetadataHint.{name}"
 
@@ -166,11 +243,13 @@ class ImageDerivedDefaultProbes(unittest.TestCase):
             (oracle_dir / "src/main.rs").write_text(ORACLE)
             oracle_build = subprocess.run(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "--manifest-path", str(oracle_dir / "Cargo.toml")],
+                cwd=oracle_dir,
                 capture_output=True,
                 text=True,
             )
             self.assertEqual(oracle_build.returncode, 0, oracle_build.stdout + oracle_build.stderr)
             oracle = oracle_build.stdout
+            layers, open_checks = reader_open_probes(oracle)
             formats = re.findall(r"^format=(\w+)$", oracle, re.M)
             self.assertTrue(formats)
             format_checks = "\n    ".join(
@@ -217,6 +296,7 @@ class ImageDerivedDefaultProbes(unittest.TestCase):
 
             (port / "image_default_probe_test.blood").write_text(f'''namespace baport
 
+{layers}
 pub struct ReaderProbe {{ bytes: Vec<u8>, pos: u64 }}
 pub struct WriterProbe {{ bytes: Vec<u8>, failed: bool }}
 pub struct DefaultDecoderProbe {{ marker: u8 }}
@@ -263,6 +343,7 @@ fn probe_limits() -> Limits {{
 }}
 
 test "image real constructors enum defaults and format attributes" {{
+    {open_checks}
     let formats = io__format__ImageFormat_all().it
     assert formats.1 == (0u64, {len(formats)}u64)
     assert formats.0.len() == {len(formats)}u64

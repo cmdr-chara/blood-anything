@@ -10,12 +10,77 @@ import tempfile
 import unittest
 
 from test_imageproc_edges import image
+from test_imageproc_histogram import WITNESS
 from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
+from test_imageproc_projected_view import mutable_view
 
 
 GRAY = "gradients__image__Luma_u8__F_image__Luma_u16_"
 RGB = "gradients__image__Rgb_u8__F_image__Luma_u16_"
 MAP = "sobel_gradient_map__image__Luma_u8__F_image__Luma_u16_"
+
+GENERIC = ("<Ext_image__Luma<u16>, Ext_image__Luma<i16>, u8, Ext_image__Luma<u8>, "
+           "u16, Ext_image__Luma<u16>>")
+
+
+def channel_witness(channel, low, high):
+    pixel = f"Ext_image__Luma<{channel}>"
+    return mutable_view(pixel, 1, channel) + f"""
+impl BaTrait_std_clone_Clone for {pixel} {{
+    fn clone_from(mut dst: Self, src: Self) -> () {{ dst = src }}
+    fn clone_op(p: Self) -> Self {{ p }}
+}}
+impl BaTrait_image_Pixel<{channel}> for {pixel} {{
+    fn CHANNEL_COUNT() -> u8 {{ 1u8 }}
+    fn blend(mut dst: Self, src: Self) -> () {{ dst = src }}
+    fn channels(p: Self) -> [{channel}] {{ p.field0[..] }}
+    fn from_slice(data: [{channel}]) -> Self {{
+        assert data.len() == 1
+        {pixel} {{ field0: [data[0]] }}
+    }}
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move {channel}, move {channel}) -> {channel}) -> Self {{
+        {pixel} {{ field0: [f(move p.field0[0], move b.field0[0])] }}
+    }}
+    fn map_without_alpha__move_u8_____u8(p: Self, f: (move u8) -> u8) -> Self {{
+        {pixel} {{ field0: [f(move p.field0[0].to_u8()).to_{channel}()] }}
+    }}
+    fn subpixel_as__P_Subpixel(move x: f32) -> {channel} {{
+        if x > {high}.0f32 {{ {high} }} else {{ if x < {low}.0f32 {{ {low} }} else {{ x.to_{channel}() }} }}
+    }}
+    fn subpixel_clamp_f32(move x: f32) -> {channel} {{
+        if x < {high}.0f32 {{ if x > {low}.0f32 {{ x.to_{channel}() }} else {{ {low} }} }} else {{ {high} }}
+    }}
+    fn subpixel_from_P_Subpixel(move x: {channel}) -> f32 {{ x.to_f32() }}
+    fn subpixel_into_f32(move x: {channel}) -> f32 {{ x.to_f32() }}
+    fn subpixel_into_f64(move x: {channel}) -> f64 {{ x.to_f64() }}
+    fn subpixel_max_value() -> {channel} {{ {high} }}
+    fn subpixel_zero() -> {channel} {{ 0 }}
+    fn to_rgba(p: Self) -> Ext_image__Rgba<{channel}> {{
+        Ext_image__Rgba<{channel}> {{ field0: [p.field0[0], p.field0[0], p.field0[0], {high}] }}
+    }}
+    fn to_luma(p: Self) -> {pixel} {{ p }}
+}}
+"""
+
+
+GENERIC_WITNESSES = WITNESS + channel_witness("i16", -32768, 32767) + channel_witness("u16", 0, 65535) + """
+impl BaTrait_std_convert_Into<i32> for u8 {
+    fn into_T(move x: u8) -> i32 { x.to_i32() }
+}
+impl BaProjection_BaTrait_map_WithChannel_u16<Ext_image__Luma<u16>> for Ext_image__Luma<u8> {}
+impl BaTrait_map_WithChannel<i16, Ext_image__Luma<i16>> for Ext_image__Luma<u8> {
+    fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }
+}
+impl BaOwned_BaTrait_image_Pixel_channels<u8> for Ext_image__Luma<u8> {
+    fn snapshot(p: Self) -> Vec<u8> { [p.field0[0]] }
+}
+impl BaOwned_BaTrait_image_Pixel_channels<i16> for Ext_image__Luma<i16> {
+    fn snapshot(p: Self) -> Vec<i16> { [p.field0[0]] }
+}
+impl BaScope_BaTrait_image_Pixel_channels_mut<u16> for Ext_image__Luma<u16> {
+    fn with_slice(mut p: Self, action: (mut [u16]) -> ()) -> () { action(mut p.field0) }
+}
+"""
 
 # Same signature and slice cursors as a pairwise zip, different semantics.
 # An external crate makes the verifier inspect its instantiated MIR.
@@ -40,6 +105,32 @@ impl<'a> Iterator for Pair<'a> {
 """
 
 PROBES = """
+
+/// The callback fixes one projection. The other two are still ambiguous.
+pub fn triple_projection<P, F>(f: F) -> u32
+where
+    P: Pixel<Subpixel = u8> + WithChannel<u16> + WithChannel<i16> + WithChannel<u32>,
+    ChannelMap<P, u16>: HasBlack,
+    F: Fn(ChannelMap<P, u16>) -> u32,
+{
+    f(ChannelMap::<P, u16>::black())
+}
+
+/// Writing a captured value across the scoped borrow would lose the update.
+pub fn captured_zip<P, F>(f: F, h: &[i16]) -> u32
+where
+    P: Pixel<Subpixel = u8> + WithChannel<u16> + WithChannel<i16>,
+    ChannelMap<P, u16>: HasBlack,
+    F: Fn(ChannelMap<P, u16>) -> u32,
+{
+    let mut p = ChannelMap::<P, u16>::black();
+    let mut count = 0;
+    for (x, y) in multizip((h, p.channels_mut())) {
+        *y = *x as u16;
+        count += 1;
+    }
+    f(p) + count
+}
 
 /// Test a generic callback over channels with independently bounded inputs.
 pub fn zip_channels<T: Copy, F: Fn(i16, i16, T) -> u16>(
@@ -124,7 +215,11 @@ def image_cases():
         bl = image("u8", w, h, data)
         for name in ["sobel_gradients", "prewitt_gradients", "gradient_map"]:
             yield f"{name}({rs})", f"{name}({bl})"
+        yield (f"sobel_gradient_map({rs}, |p| Luma([p[0] / 2]))",
+               f"sobel_gradient_map{GENERIC}({bl}, halve)")
         for (rx, bx), (ry, by) in pairs:
+            yield (f"gradients({rs}, {rx}, {ry}, |p| Luma([p[0] / 2]))",
+                   f"gradients{GENERIC}({bl}, {bx}, {by}, halve)")
             yield (f"gradients_grayscale({rs}, {rx}, {ry})",
                    f"gradients_grayscale({bl}, {bx}, {by})")
             yield (f"gradients({rs}, {rx}, {ry}, |p| Luma([p[0] / 2]))",
@@ -155,6 +250,8 @@ def traps():
     bl = image("u8", 1, 1, [255])
     small, large = kernels([1], 1), kernels([2147483647], 1)
     for (rx, bx), (ry, by) in [(large, small), (small, large)]:
+        yield (f"gradients({rs}, {rx}, {ry}, |p| Luma([p[0] / 2]))",
+               f"gradients{GENERIC}({bl}, {bx}, {by}, halve)", "BaTrait_std_ops_Mul_i32_for_i32")
         yield (f"gradients_grayscale({rs}, {rx}, {ry})",
                f"gradients_grayscale({bl}, {bx}, {by})", "accumulate__image__Luma_u8__i32")
     yield ("zip_channels(&[1, 32767], &[5, 0], 7, zip_combine)",
@@ -179,7 +276,7 @@ def rust_main():
 
 
 def blood_tests(rows, negative):
-    lines = ["namespace baport", """
+    lines = ["namespace baport", GENERIC_WITNESSES, """
 fn halve(p: Ext_image__Luma<u16>) -> Ext_image__Luma<u16> {
     Ext_image__Luma<u16> { field0: [p.field0[0] / 2] }
 }
@@ -239,10 +336,12 @@ class ImageprocGradients(unittest.TestCase):
             subprocess.run([*CLI, manifest, port], check=True, env=env, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             items = {f["name"]: f["todo"] for f in report["functions"] + report["instances"]}
-            for name in ["gradients_grayscale", "sobel_gradients", "prewitt_gradients",
+            for name in ["gradients", "sobel_gradient_map", "gradients_grayscale", "sobel_gradients", "prewitt_gradients",
                          "gradient_rgb", "gradient_map", MAP, GRAY, RGB, "zip_order",
                          "zip_channels", "zip_concrete", "zip_combine"]:
                 self.assertIsNone(items[name], name)
+            self.assertEqual(items["triple_projection"], "two instances of one parameterized trait")
+            self.assertEqual(items["captured_zip"], "projected zip capture")
             self.assertEqual(items["zip_escape"], "escaping tuple iterator item")
             self.assertIsNotNone(items["zip_reversed"])
             (root / "src/main.rs").write_text(rust_main())

@@ -67,6 +67,7 @@ def dynamic_probe():
         lines.append(f'println!("input={src} {{data:?}}");')
         lines.append(f"let image=DynamicImage::{variant}(ImageBuffer::from_raw(3,2,data).unwrap());")
         lines.append("image::probe_encoder(&image);")
+        lines.extend(alpha_probe(src, dtype))
         for dst, _, _, ty in VARIANTS:
             name = dst.replace("lumaa", "luma_alpha")
             for mode in ["to", "into"]:
@@ -167,6 +168,84 @@ def layout_cases(cases, rows):
 
 
 TYPES = {key: (variant, pixel, ty) for key, variant, pixel, ty in VARIANTS}
+
+
+def alpha_probe(src, dtype):
+    lines = []
+    for mask, w in [("luma8", 3), ("luma16", 3), ("luma32f", 3), ("luma8", 2), ("rgb8", 3)]:
+        variant, pixel, ty = TYPES[mask]
+        count = channels[pixel.split("_")[0]] * w * 2
+        samples = {"u8": "(n*43) as u8", "u16": "(n*12345) as u16", "f32": "(n*43) as f32 / 256.0"}[ty]
+        lines.append(f"""
+        let raw: Vec<{ty}> = (0..{count}).map(|n| {samples}).collect();
+        let mask = DynamicImage::{variant}(ImageBuffer::from_raw({w}, 2, raw.clone()).unwrap());
+        let mut dst = image.clone();
+        let status = match dst.set_alpha_channel(&mask) {{
+            Ok(()) => "Ok".to_owned(),
+            Err(image::ImageError::Parameter(e)) => format!("{{:?}}",e.kind()),
+            Err(e) => panic!("{{e}}"),
+        }};
+        """)
+        if dtype == "f32":
+            data = "dst.as_bytes().chunks_exact(4).map(|p| u32::from_ne_bytes(p.try_into().unwrap())).collect::<Vec<_>>()"
+        elif dtype == "u16":
+            data = "dst.as_bytes().chunks_exact(2).map(|p| u16::from_ne_bytes(p.try_into().unwrap())).collect::<Vec<_>>()"
+        else:
+            data = "dst.as_bytes()"
+        lines.append(f'println!("alpha={src} {mask} {w} {{status}}|{{raw:?}}|{{:?}}", {data});')
+    return lines
+
+
+def alpha_cases(cases, rows):
+    inputs = {}
+    for row in rows:
+        if row.startswith("input="):
+            key, raw = row[6:].split(" ", 1)
+            inputs[key] = raw
+        if not row.startswith("alpha="):
+            continue
+        header, mask_data, data = row[6:].split("|")
+        src, mask, width, status = header.split()
+        variant, pixel, ty = TYPES[src]
+        mask_variant, mask_pixel, mt = TYPES[mask]
+        dst = variant
+        check = "assert result.is_ok()"
+        if status == "Ok":
+            dst = variant.replace("ImageLuma", "ImageLumaA") if pixel.startswith("Luma_") else variant
+            if pixel.startswith("Rgb_"):
+                dst = variant.replace("ImageRgb", "ImageRgba")
+        else:
+            pattern = "NotAValidMask { field0: .Rgb8 }" if status == "NotAValidMask(Rgb8)" else status
+            check = f"""assert match result {{
+                .Err(err) => match err.value {{
+                    .Parameter {{ field0: p }} => match p.kind {{ .{pattern} => true, _ => false }},
+                    _ => false
+                }},
+                _ => false
+            }}"""
+        bits = "u32" if ty == "f32" else ty
+        suffix = ".to_bits()" if ty == "f32" else ""
+        cases.append(f"""test "dynamic alpha {header}" {{
+        let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}
+        let source = ImageBuffer<{pixel.replace("_", "<")}>, Vec<{ty}>> {{ width: 3u32, height: 2u32, color: color, _phantom: (), data: {inputs[src]} }}
+        let dst = DynamicImage.{variant} {{ field0: source }}
+        let channel = ImageBuffer<{mask_pixel.replace("_", "<")}>, Vec<{mt}>> {{ width: {width}u32, height: 2u32, color: color, _phantom: (), data: {mask_data} }}
+        let mask = DynamicImage.{mask_variant} {{ field0: channel }}
+        provide {{ OracleSRgb, Reserve_u8, Reserve_u16, Reserve_f32 }} {{
+            let result = try {DYNAMIC}set_alpha_channel(mut dst, mask)
+            {check}
+            let expected: Vec<{bits}> = {data}
+            match dst {{
+                .{dst} {{ field0: img }} => {{
+                    assert img.width == 3u32 && img.height == 2u32 && img.data.len() == expected.len()
+                    for i in 0u64..expected.len() {{ assert img.data[i]{suffix} == expected[i] }}
+                }},
+                _ => {{ assert false }}
+            }}
+            let original: Vec<{mt}> = {mask_data}
+            assert match mask {{ .{mask_variant} {{ field0: img }} => img.data == original, _ => false }}
+        }}
+    }}""")
 
 
 def dynamic_cases(cases, rows):
@@ -297,6 +376,7 @@ class ImageColorConversions(unittest.TestCase):
             layout_cases(cases, rows)
             dynamic_cases(cases, rows)
             encoder_cases(cases, rows)
+            alpha_cases(cases, rows)
             port = root / "port"
             subprocess.run([*CLI, IMAGE / "Cargo.toml", port], check=True, capture_output=True, text=True)
             (port / "color_test.blood").write_text(complete((port / "port.blood").read_text(), "\n".join(cases)))
@@ -308,4 +388,4 @@ class ImageColorConversions(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=648 passed=648 failed=0 skipped=0 refused=0", result.stdout)
+            self.assertIn("executed=708 passed=708 failed=0 skipped=0 refused=0", result.stdout)

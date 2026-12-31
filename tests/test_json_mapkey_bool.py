@@ -42,6 +42,9 @@ CALLER_INPUTS = [
     b'1}',
 ]
 
+VARIANT_INPUTS = [b'"true":1', b' \n "false" : 9', b'"abc":', b'"true"', b'"true"x', b'}', b'', b'1']
+UNIT_INPUTS = [b'true', b' false!', b'truX', b'']
+
 PROBE = r'''
 /// Probe.
 pub struct BaBoolVisitor;
@@ -70,8 +73,8 @@ pub fn ba_probe_keybool(input: &[u8]) -> (u8, u8, u64, u64, u64, alloc::string::
 }
 
 /// Probe.
-pub fn ba_probe_caller(input: &[u8]) -> (u8, u8, u64, u64, u64, alloc::string::String) {
-    use serde::de::MapAccess as _;
+pub fn ba_probe_caller(input: &[u8], mode: u8) -> (u8, u8, u64, u64, u64, alloc::string::String) {
+    use serde::de::{EnumAccess as _, MapAccess as _};
     struct KeySeed;
     impl<'de> serde::de::DeserializeSeed<'de> for KeySeed {
         type Value = bool;
@@ -80,9 +83,10 @@ pub fn ba_probe_caller(input: &[u8]) -> (u8, u8, u64, u64, u64, alloc::string::S
         }
     }
     let mut d = Deserializer::from_slice(input);
-    let result = {
-        let mut access = MapAccess { de: &mut d, first: true };
-        access.next_key_seed(KeySeed)
+    let result = match mode {
+        b'V' => VariantAccess::new(&mut d).variant_seed(KeySeed).map(|(v, _)| Some(v)),
+        b'U' => UnitVariantAccess::new(&mut d).variant_seed(KeySeed).map(|(v, _)| Some(v)),
+        _ => MapAccess { de: &mut d, first: true }.next_key_seed(KeySeed),
     };
     let offset = d.read.byte_offset() as u64;
     match result {
@@ -95,7 +99,7 @@ pub fn ba_probe_caller(input: &[u8]) -> (u8, u8, u64, u64, u64, alloc::string::S
 /// Probe.
 pub fn ba_probe_run() {
     let inputs: &[&[u8]] = INPUTS_RUST;
-    let caller_inputs: &[&[u8]] = CALLER_INPUTS_RUST;
+    let caller_inputs: &[(u8, &[u8])] = CALLER_INPUTS_RUST;
     for input in inputs {
         let direct = ba_probe_keybool(input);
         std::println!(
@@ -103,11 +107,11 @@ pub fn ba_probe_run() {
             direct.0, direct.1, direct.2, direct.3, direct.4, direct.5
         );
     }
-    for input in caller_inputs {
-        let caller = ba_probe_caller(input);
+    for &(mode, input) in caller_inputs {
+        let caller = ba_probe_caller(input, mode);
         std::println!(
-            "C{}|{}|{}|{}|{}|{}",
-            caller.0, caller.1, caller.2, caller.3, caller.4, caller.5
+            "{}{}|{}|{}|{}|{}|{}",
+            mode as char, caller.0, caller.1, caller.2, caller.3, caller.4, caller.5
         );
     }
 }
@@ -222,7 +226,8 @@ class JsonMapKeyBool(unittest.TestCase):
     def test_mapkey_deserialize_bool_deep(self):
         inputs = list(INPUTS)
         caller_inputs = list(CALLER_INPUTS)
-        for data in inputs + caller_inputs:
+        groups = {"C": caller_inputs, "V": VARIANT_INPUTS, "U": UNIT_INPUTS}
+        for data in inputs + caller_inputs + VARIANT_INPUTS + UNIT_INPUTS:
             self.assertLessEqual(len(data), 16, "inputs must fit the 16 byte witness lanes")
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -235,7 +240,8 @@ class JsonMapKeyBool(unittest.TestCase):
             )
             probe = PROBE.replace(
                 "CALLER_INPUTS_RUST",
-                "&[" + ", ".join(rust_vec(data) for data in caller_inputs) + "]",
+                "&[" + ", ".join(f"(b'{mode}', {rust_vec(data)})"
+                                for mode, cases in groups.items() for data in cases) + "]",
             ).replace(
                 "INPUTS_RUST",
                 "&[" + ", ".join(rust_vec(data) for data in inputs) + "]",
@@ -257,7 +263,7 @@ class JsonMapKeyBool(unittest.TestCase):
             oracle_output = subprocess.check_output(
                 ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=oracle_crate, text=True
             ).splitlines()
-            self.assertEqual(len(oracle_output), len(inputs) + len(caller_inputs))
+            self.assertEqual(len(oracle_output), len(inputs) + sum(map(len, groups.values())))
 
             def parse(line):
                 outcome, value, line_no, column, offset, message = line[1:].split("|", 5)
@@ -318,15 +324,20 @@ class JsonMapKeyBool(unittest.TestCase):
             for row in seed_rows.strip().splitlines():
                 seed_impl_lines.append(row.replace("Self_Value", "bool") + " { assert false }")
             seed_impl_lines.append("}")
-            seed_impl_lines.append(
-                "impl BaLoan_de__MapAccess__a__R__next_key_seed_deserialize_47<Deserializer<CopyBytes>, std.Result<bool, Error>> for BaKeySeed {\n"
-                "    fn invoke(move visitor: Self, mut input: Deserializer<CopyBytes>) -> std.Result<bool, Error> {\n"
-                "        match (try de__MapKey__a__R__deserialize_bool<CopyBytes, bool, BaBoolCopyVisitor>(mut input, move BaBoolCopyVisitor {})) {\n"
-                "            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)\n"
-                "        }\n"
-                "    }\n"
-                "}"
-            )
+            variants = {"V": "de__VariantAccess__a__R__variant_seed", "U": "de__UnitVariantAccess__a__R__variant_seed"}
+            for mode, method in {"C": "de__MapAccess__a__R__next_key_seed", **variants}.items():
+                self.assertIsNone(functions[method]["todo"])
+                witness, = re.findall(rf"pub trait (BaLoan_{method}_deserialize(?:_\d+)?)<", generated)
+                receiver = "_mut_de__Deserializer_R" if mode == "U" else "de__MapKey__a__R"
+                seed_impl_lines.append(
+                    f"impl {witness}<Deserializer<CopyBytes>, std.Result<bool, Error>> for BaKeySeed {{\n"
+                    "    fn invoke(move visitor: Self, mut input: Deserializer<CopyBytes>) -> std.Result<bool, Error> {\n"
+                    f"        match (try {receiver}__deserialize_bool<CopyBytes, bool, BaBoolCopyVisitor>(mut input, move BaBoolCopyVisitor {{}})) {{\n"
+                    "            .Ok(v) => .Ok(v), .Err(e) => .Err(e.value)\n"
+                    "        }\n"
+                    "    }\n"
+                    "}"
+                )
             seed_impl = "\n".join(seed_impl_lines)
 
             lines = [
@@ -356,6 +367,16 @@ class JsonMapKeyBool(unittest.TestCase):
                     f"de__MapAccess__a__R__next_key_seed<CopyBytes, bool, BaKeySeed>(mut {key}access, move {key}seed)"
                 )
                 lines.extend(self.assert_caller_case(f"caller{index}", call, expected))
+            for mode, method in variants.items():
+                expected_rows = [parse(line) for line in oracle_output if line.startswith(mode)]
+                self.assertEqual(len(expected_rows), len(groups[mode]))
+                self.assertEqual({row["outcome"] for row in expected_rows}, {0, 1})
+                for index, (data, expected) in enumerate(zip(groups[mode], expected_rows)):
+                    key = f"variant{mode}{index}"
+                    lines.append(f"    let {key} = de__Deserializer_R__new<CopyBytes>(move {lane(data)})")
+                    call = f"{method}<CopyBytes, bool, BaKeySeed>(mut {key}, move BaKeySeed {{}})"
+                    lines.extend(self.assert_case(key, call, expected))
+                    lines.append(f"    assert BaTrait_read_Read.byte_offset({key}.read) == {expected['offset']}u64")
             lines.append("}")
             harness = port / "mapkey_test.blood"
             harness.write_text("\n".join(lines) + "\n")

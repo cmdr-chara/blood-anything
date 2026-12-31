@@ -1,0 +1,51 @@
+namespace baport
+
+// A stateful FnMut. Dropping, repeating or reordering a call changes the keys.
+pub struct Project { calls: u64, visits: Vec<u64> }
+
+impl BaProjectValue<u64, u64> for Project {
+    fn project(mut state: Self, move item: u64) -> u64 {
+        assert state.visits[state.calls] == item
+        state.calls += 1
+        (state.calls * 2 + item) % 5
+    }
+}
+
+// Any operation other than next, comparison or fold is a test failure.
+impl BaTrait_std_iter_Iterator<u64> for BaMapState<Rev, Project> {
+    fn next(mut arg0: Self) -> Option<u64> {
+        let v = baMapNext<u64, Rev, u64, Project>(mut arg0)
+        if v is .None { assert arg0.project.calls == arg0.project.visits.len() }
+        v
+    }
+    fn item_cmp(arg0: u64, arg1: u64) -> Ext_std__cmp__Ordering { cmp_u64(arg0, arg1) }
+    fn item_lt(arg0: u64, arg1: u64) -> bool { arg0 < arg1 }
+    fn all_G(mut arg0: Self, arg1: (move u64) -> bool) -> bool { assert false }
+    fn count(move arg0: Self) -> u64 { assert false }
+    fn item_clone(arg0: u64) -> u64 { assert false }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u64> { assert false }
+    fn item_eq(arg0: u64, arg1: u64) -> bool { assert false }
+    fn item_ne(arg0: u64, arg1: u64) -> bool { assert false }
+    fn last(move arg0: Self) -> Option<u64> { assert false }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<u64> { assert false }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) { assert false }
+}
+
+impl BaTrait_Itertools<u64> for BaMapState<Rev, Project> {}
+
+// Rev folds its remaining elements in reverse. Keep projection lazy.
+impl BaIteratorFold<u64> for BaMapState<Rev, Project> {
+    fn begin(move iter: Self) -> BaFoldCursor<Self, u64> {
+        assert iter.project.calls == 1
+        BaFoldCursor<Self, u64> { source: [move iter], items: [] }
+    }
+    fn step(mut cursor: BaFoldCursor<Self, u64>) -> Option<u64> {
+        let n = cursor.source[0].source.data.len()
+        if n <= cursor.source[0].source.pos {
+            assert cursor.source[0].project.calls == cursor.source[0].project.visits.len()
+            return .None
+        }
+        let item = match cursor.source[0].source.data.try_pop() { .Some(x) => x, .None => { assert false } }
+        .Some(BaProjectValue.project(mut cursor.source[0].project, move item))
+    }
+}

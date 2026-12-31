@@ -64,6 +64,7 @@ impl BaNested_images_generic_image_GenericImageView_Pixel_traits_Pixel_Subpixel<
     fn buffer_with_dimensions(img: Self, move w: u32, move h: u32) -> Self {
         images__buffer__ImageBuffer_P__Container__buffer_with_dimensions__color__Rgb_u8__std__vec__Vec_u8_(img, w, h)
     }
+    fn pixel_channels(p: Rgb<u8>) -> [u8] { p.field0[..] }
     fn pixel_map__move_Self_Pixel_Subpixel_____Self_Pixel_Subpixel(p: Rgb<u8>, f: (move u8) -> u8) -> Rgb<u8> { assert false }
     fn pixel_map_with_alpha__move_Self_Pixel_Subpixel_____Self_Pixel_Subpixel__move_Self_Pixel_Subpixel_____Self_Pixel_Subpixel(p: Rgb<u8>, f: (move u8) -> u8, g: (move u8) -> u8) -> Rgb<u8> { assert false }
 }

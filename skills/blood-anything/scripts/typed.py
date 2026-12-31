@@ -21,6 +21,11 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 
 # Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "ab_glyph": [("0.2.33", "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9", "src/scale.rs")],
+    "rand_core": [("0.10.1", "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69", "src/seedable_rng.rs")],
+    "chacha20": [("0.10.2", "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06", "src/lib.rs")],
+    "rand_distr": [("0.6.0", "4d431c2703ccf129de4d45253c03f49ebb22b97d6ad79ee3ecfc7e3f4862c1d8", "src/normal.rs")],
+    "num-traits": [("0.2.19", "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841", "src/lib.rs")],
     "anyhow": [
         ("1.0.87", "10f00e1f6e58a40e807377c75c6a7f97bf9044fab57816f2414e6f5f4499d7b8", "src/lib.rs"),
         ("1.0.91", "c042108f3ed77fd83760a5fd79b53be043192bb3b9dba91d8c574c0ada7850c8", "src/lib.rs"),
@@ -32,8 +37,16 @@ INTRINSICS = {
         ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
         ("2.8.3", "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98", "src/memchr.rs"),
     ],
+    "image": [("0.25.9", "e6506c6c10786659413faa717ceebcb8f70731c0a60cbae39795fdf114519c1a", "src/images/dynimage.rs")],
+    "itertools": [("0.15.0", "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc", "src/lib.rs")],
     "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
+    "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
+    "jpeg-encoder": [("0.7.1", "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6", "src/encoder.rs")],
+    "image-webp": [("0.2.5", "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f", "src/encoder.rs")],
+    "ravif": [("0.13.0", "e52310197d971b0f5be7fe6b57530dcd27beb35c1b013f29d66c1ad73fbbcc45", "src/av1encoder.rs")],
+    "qoi": [("0.4.1", "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001", "src/decode.rs")],
+    "ndarray": [("0.17.2", "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d", "src/lib.rs")],
     "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],
 }
 
@@ -96,11 +109,42 @@ def verify_intrinsics(command, cwd, env):
     for name, releases in INTRINSICS.items():
         for release in releases:
             try:
-                verified = verified_source(units, name, *release)
+                candidates = units
+                # BlockRng's drop hook has observable zeroization semantics
+                # in this configuration. The Blood state has no such hook.
+                if name == "chacha20" and any(
+                    "zeroize" in u["features"] for u in units if u["target"]["name"] == name
+                ):
+                    continue
+                if name == "num-traits":
+                    traits = [u for u in units if u["target"]["name"] == "num_traits"]
+                    if len(traits) != 1 or "std" not in traits[0]["features"]:
+                        continue
+                if name == "ndarray":
+                    # BLAS may choose a different dot product reduction order.
+                    arrays = [u for u in units if u["target"]["name"] == "ndarray"]
+                    if len(arrays) != 1 or "blas" in arrays[0]["features"]:
+                        continue
+                if name == "itertools":
+                    # imageproc also depends indirectly on itertools 0.14.
+                    # The driver checks the defining file of each call.
+                    candidates = [u for u in units if u["pkg_id"].endswith(f"#{name}@{release[0]}")]
+                verified = verified_source(candidates, name, *release)
             except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
                 continue
             if verified:
                 env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+                if name == "image-webp":
+                    env["BA_VERIFIED_IMAGE_WEBP_DECODER"] = str(Path(verified).with_name("decoder.rs"))
+                    env["BA_VERIFIED_IMAGE_WEBP_PARAMS"] = str(Path(verified).parent / "lossless/encoder/mod.rs")
+                if name == "qoi":
+                    env["BA_VERIFIED_QOI_ENCODE"] = str(Path(verified).with_name("encode.rs"))
+                if name == "bytemuck":
+                    env["BA_VERIFIED_BYTEMUCK_ALLOCATION"] = str(Path(verified).with_name("allocation.rs"))
+                if name == "image":
+                    env["BA_VERIFIED_IMAGE_BUFFER"] = str(Path(verified).with_name("buffer.rs"))
+                    env["BA_VERIFIED_IMAGE_BUFFER_PAR"] = str(Path(verified).with_name("buffer_par.rs"))
+                    env["BA_VERIFIED_IMAGE_TRAITS"] = str(Path(verified).parents[1] / "traits.rs")
                 break
     verify_rand_config(units, env)
 
@@ -126,8 +170,15 @@ def analyze(source, stage, edition, workspace=False):
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
+    env.pop("BA_VERIFIED_IMAGE_WEBP_DECODER", None)
+    env.pop("BA_VERIFIED_IMAGE_WEBP_PARAMS", None)
+    env.pop("BA_VERIFIED_QOI_ENCODE", None)
+    env.pop("BA_VERIFIED_BYTEMUCK_ALLOCATION", None)
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
+    env.pop("BA_VERIFIED_IMAGE_BUFFER", None)
+    env.pop("BA_VERIFIED_IMAGE_BUFFER_PAR", None)
+    env.pop("BA_VERIFIED_IMAGE_TRAITS", None)
     env.pop("BA_RAND_0_10_5_BIASED", None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")

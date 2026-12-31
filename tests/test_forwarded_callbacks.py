@@ -132,6 +132,49 @@ test "function items {x}" {{
             native = self.command("blood", "test", "--engine", "native", "--db", root / "native.db", cwd=port)
             self.assertIn("listed=0 picked=3 executed=3 passed=3 failed=0 skipped=0 refused=0", native)
 
+    def test_concrete_copy_keeps_original_and_checks_receiver(self):
+        # The default calls apply twice on the first component. Its input
+        # must still be readable after two independent transformations.
+        source = SOURCE + """
+pub fn concrete(n: i32, shift: i32) -> (i32, i32, i32, i32, i32) {
+    let v = Pair(n, 7);
+    let a = v.mapped(|b| b + shift);
+    let b = v.separate(|x| x + shift, |y| y * 3);
+    (v.0, a.0, a.1, b.0, b.1)
+}
+pub fn temporary(n: i32) -> Pair<i32> {
+    Pair(n, 7).mapped(|v| v + 1)
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.translate(root, source)
+            report = json.loads((root / "port/translation.json").read_text())
+            todos = {item["rust"]: item["todo"] for item in report["functions"]}
+            self.assertIsNone(todos["concrete"])
+            self.assertEqual(todos["temporary"], "unresolved callback default witness")
+            (root / "oracle.rs").write_text(source + """
+fn main() {
+    for n in [-17, 0, 33] {
+        let (x, a, b, c, d) = concrete(n, 5);
+        println!("{n} {x} {a} {b} {c} {d}");
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            rows = self.command(root / "oracle", cwd=root).splitlines()
+            checks = ["namespace baport"]
+            for row in rows:
+                n, *values = row.split()
+                checks.append(f'test "owned callback copy {n}" {{')
+                checks.append(f'    let result = concrete({n}i32, 5i32)')
+                for index, value in enumerate(values):
+                    checks.append(f'    assert result.{index} == {value}i32')
+                checks.append("}")
+            (root / "port/concrete_test.blood").write_text("\n".join(checks) + "\n")
+            native = self.command("blood", "test", "--engine", "native", "--db", root / "db", cwd=root / "port")
+            self.assertIn("executed=3 passed=3 failed=0 skipped=0 refused=0", native)
+
     def test_direct_generic_rust_oracle(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

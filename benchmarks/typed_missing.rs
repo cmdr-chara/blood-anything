@@ -1448,6 +1448,17 @@ mod copied_roulette_wheel {
     }
 }
 
+fn print_pair_all(item: &str) {
+    println!("    fn all_G(mut it: Self, predicate: (move {item}) -> bool) -> bool {{");
+    println!("        while it.at < 2 {{");
+    println!("            let value = it.values[it.at]");
+    println!("            it.at += 1");
+    println!("            if !predicate(move value) {{ return false }}");
+    println!("        }}");
+    println!("        true");
+    println!("    }}");
+}
+
 fn print_itertools_trait_operation_tests() {
     println!("impl BaTrait_adaptors_coalesce_DedupPredicate<i32> for DedupEq {{");
     println!("    fn dedup_pair_T(mut arg0: Self, arg1: i32, arg2: i32) -> bool {{");
@@ -1507,6 +1518,7 @@ fn print_itertools_trait_operation_tests() {
     println!("pub struct TuplePairIter {{ values: [(i32, i32); 2], at: u64 }}");
     println!("impl BaTrait_Itertools<(i32, i32)> for TuplePairIter {{  }}");
     println!("impl BaTrait_std_iter_Iterator<(i32, i32)> for TuplePairIter {{");
+    print_pair_all("(i32, i32)");
     println!("    fn item_eq(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 == b.0 && a.1 == b.1 }}");
     println!("    fn item_ne(a: (i32, i32), b: (i32, i32)) -> bool {{ a.0 != b.0 || a.1 != b.1 }}");
     println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
@@ -1647,10 +1659,10 @@ pub fn itertools() {
     println!("}}");
 
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u32, u32) {{  }}");
-    println!("impl BaTrait_tuple_impl_TupleCollect<u32, [Option<u32>; 1]> for (u32, u32) {{ fn buffer_default() -> [Option<u32>; 1] {{ [Option<u32>.None] }} fn buffer_len(arg0: [Option<u32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn num_items() -> u64 {{ 2u64 }} }}");
+    println!("impl BaTrait_tuple_impl_TupleCollect<u32, [Option<u32>; 1]> for (u32, u32) {{ fn buffer_default() -> [Option<u32>; 1] {{ [Option<u32>.None] }} fn buffer_len(arg0: [Option<u32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn left_shift_push(mut arg0: Self, move item: u32) {{ arg0 = (arg0.1, item) }} fn num_items() -> u64 {{ 2u64 }} }}");
     println!("impl BaTrait_std_default_Default for [Option<u32>; 1] {{ fn default() -> Self {{ [Option<u32>.None; 1] }} }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u16, u16, u16) {{  }}");
-    println!("impl BaTrait_tuple_impl_TupleCollect<u16, [Option<u16>; 2]> for (u16, u16, u16) {{ fn buffer_default() -> [Option<u16>; 2] {{ [Option<u16>.None, Option<u16>.None] }} fn buffer_len(arg0: [Option<u16>; 2]) -> u64 {{ if arg0[0].is_none() {{ 0u64 }} else if arg0[1].is_none() {{ 1u64 }} else {{ 2u64 }} }} fn num_items() -> u64 {{ 3u64 }} }}");
+    println!("impl BaTrait_tuple_impl_TupleCollect<u16, [Option<u16>; 2]> for (u16, u16, u16) {{ fn buffer_default() -> [Option<u16>; 2] {{ [Option<u16>.None, Option<u16>.None] }} fn buffer_len(arg0: [Option<u16>; 2]) -> u64 {{ if arg0[0].is_none() {{ 0u64 }} else if arg0[1].is_none() {{ 1u64 }} else {{ 2u64 }} }} fn left_shift_push(mut arg0: Self, move item: u16) {{ arg0 = (arg0.1, arg0.2, item) }} fn num_items() -> u64 {{ 3u64 }} }}");
     println!("impl BaTrait_std_default_Default for [Option<u16>; 2] {{ fn default() -> Self {{ [Option<u16>.None; 2] }} }}");
     println!("test \"missing tuple buffer new\" {{");
     let buf2: [Option<u32>; 1] = [Some(7)];
@@ -1697,6 +1709,7 @@ pub fn itertools() {
     }
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
+    print_pair_all("u32");
     println!("    fn item_eq(a: u32, b: u32) -> bool {{ a == b }}");
     println!("    fn item_ne(a: u32, b: u32) -> bool {{ a != b }}");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
@@ -1866,6 +1879,7 @@ fn print_point_specializations() {
     crate::typed_floats::original::rotate_to_value(&mut points, key);
     println!("{}", r#"impl BaTrait_std_cmp_PartialEq for Point<i32> {
     fn eq(arg0: Self, arg1: Self) -> bool { arg0.x == arg1.x && arg0.y == arg1.y }
+    fn ne(arg0: Self, arg1: Self) -> bool { arg0.x != arg1.x || arg0.y != arg1.y }
 }
 test "generic and specialized point conversions and rotation" {
     let a = point__Point_T__new<u64>(move 2147483647u64, move 11u64)
@@ -1934,6 +1948,7 @@ pub fn imageproc() {
     println!("    fn pixels(p: Self) -> Ext_image__Pixels<TinyCanvas> {{");
     println!("        Ext_image__Pixels<TinyCanvas> {{ image: p, x: 0u32, y: 0u32, width: p.width, height: p.height }}");
     println!("    }}");
+    println!("    fn in_bounds(p: Self, move x: u32, move y: u32) -> bool {{ x < p.width && y < p.height }}");
     println!("    fn pixel_CHANNEL_COUNT() -> u8 {{ 1u8 }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
@@ -1947,6 +1962,7 @@ pub fn imageproc() {
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for TinyCanvas {{");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ BaTrait_image_GenericImageView.get_pixel(arg0, move x, move y) }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
@@ -2554,6 +2570,7 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        println!("    fn baNumCastSelf(arg0: Self) -> Option<Self> {{ .Some(arg0) }}");
         for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
             println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
         }
@@ -2569,6 +2586,7 @@ pub fn image() {
     }
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        println!("    fn baNumCastSelf(arg0: Self) -> Option<Self> {{ .Some(arg0) }}");
         for (name, from, to) in [("FromF32", "f32", ty), ("ToF32", ty, "f32"), ("ToI32", ty, "i32")] {
             println!("    fn baNumCast{name}(arg0: {from}) -> Option<{to}> {{ BaTrait_traits_Primitive.baNumCast{name}<{ty}>(arg0) }}");
         }
@@ -2724,6 +2742,8 @@ pub fn image() {
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
         println!("    fn larger_from_Self(move arg0: {ty}) -> Option<u32> {{ Option<u32>.Some(arg0.to_u32()) }}");
         println!("    fn larger_from_Self_Larger(move arg0: u32) -> Option<{ty}> {{ if arg0 <= {max} {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
+        println!("    fn larger_from_i32(move n: i32) -> Option<u32> {{ BaTrait_num_traits_NumCast.baNumCastFromI32<u32>(n) }}");
+        println!("    fn larger_from_u64(move n: u64) -> Option<u32> {{ if n <= 4294967295u64 {{ .Some(n.to_u32()) }} else {{ .None }} }}");
         println!("    fn larger_from_u32(move arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
         println!("    fn larger_gt(arg0: u32, arg1: u32) -> bool {{ arg0 > arg1 }}");
         println!("    fn larger_lt(arg0: u32, arg1: u32) -> bool {{ arg0 < arg1 }}");
@@ -2743,6 +2763,8 @@ pub fn image() {
     println!(
         "    fn larger_from_u32(move arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
     );
+    println!("    fn larger_from_i32(move n: i32) -> Option<u64> {{ BaTrait_num_traits_NumCast.baNumCastFromI32<u64>(n) }}");
+    println!("    fn larger_from_u64(move n: u64) -> Option<u64> {{ .Some(n) }}");
     println!("    fn larger_gt(arg0: u64, arg1: u64) -> bool {{ arg0 > arg1 }}");
     println!("    fn larger_lt(arg0: u64, arg1: u64) -> bool {{ arg0 < arg1 }}");
     println!("    fn larger_mul(move arg0: u64, move arg1: u64) -> u64 {{ arg0 * arg1 }}");
@@ -2751,6 +2773,17 @@ pub fn image() {
     println!("}}");
 
     println!("test \"missing image enlargeable defaults\" {{");
+    for ty in ["u8", "u16", "u32", "u64", "f32", "f64"] {
+        let n = if ty.starts_with('f') { "7.5" } else { "7" };
+        println!("    assert BaTrait_num_traits_NumCast.baNumCastSelf<{ty}>({n}{ty}) is .Some(v) && v == {n}{ty}");
+    }
+    for (small, large) in [("u8", "u32"), ("u16", "u32"), ("u32", "u64")] {
+        let ops = "BaTrait_traits_Enlargeable";
+        println!("    assert {ops}.larger_from_i32<{small}>(move -1i32).is_none()");
+        println!("    assert {ops}.larger_from_i32<{small}>(move 17i32) is .Some(v) && v == 17{large}");
+        println!("    assert {ops}.larger_from_u64<{small}>(move 4294967295u64) is .Some(v) && v == 4294967295{large}");
+        println!("    assert {ops}.larger_from_u64<{small}>(move 4294967296u64).is_none() == {}", large == "u32");
+    }
     for n in [0u32, 17, 255, 256, u32::MAX] {
         println!("    assert clamp_from<u32, u8>(move {n}u32) == {}u8", <u8 as CopiedEnlargeable>::clamp_from(n));
     }

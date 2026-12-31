@@ -91,8 +91,7 @@ impl<'tcx> Visitor<'tcx> for Scan<'_, '_, 'tcx> {
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn inherent_std_call(&self, call: &Expr<'tcx>, method: &str) -> bool {
-        self
-            .check
+        self.check
             .type_dependent_def_id(call.hir_id)
             .is_some_and(|id| {
                 !id.is_local()
@@ -100,6 +99,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && self.tcx.trait_of_assoc(id).is_none()
                     && self.tcx.item_name(id).as_str() == method
             })
+    }
+
+    pub(super) fn boxed_map_field(
+        &self,
+        node: Ty<'tcx>,
+    ) -> Option<(Ty<'tcx>, Ty<'tcx>, rustc_span::Symbol)> {
+        let ty::Adt(def, args) = *node.kind() else {
+            return None;
+        };
+        if !def.is_struct() || !def.did().is_local() || def.has_dtor(self.tcx) || !args.is_empty() {
+            return None;
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return None;
+        };
+        let map = field.ty(self.tcx, args).skip_normalization();
+        let ty::Adt(_, params) = *map.kind() else {
+            return None;
+        };
+        let types = &self.program.types;
+        if !types.concrete_hash_map(map)
+            || types.boxed_value(params.type_at(1)) != Some(node)
+            || self.tcx.visibility(field.did).is_public()
+        {
+            return None;
+        }
+        let key = params.type_at(0);
+        super::map_tree::scalar(key).then_some((map, key, field.name))
     }
 
     pub(super) fn map_cursor(
@@ -117,35 +144,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Ref(_, node, hir::Mutability::Mut) = *self.check.expr_ty(init).kind() else {
             return Ok(false);
         };
-        let ty::Adt(def, args) = *node.kind() else {
+        let Some((map, key, field)) = self.boxed_map_field(node) else {
             return Ok(false);
         };
-        if !def.is_struct()
-            || !def.did().is_local()
-            || def.has_dtor(self.tcx)
-            || !args.is_empty()
-            || !self.fixed_local(init)
+        if !self.fixed_local(init)
             || local.els.is_some()
             || self.check.pat_ty(local.pat) != self.check.expr_ty(init)
         {
-            return Ok(false);
-        }
-        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
-            return Ok(false);
-        };
-        let map = field.ty(self.tcx, args).skip_normalization();
-        let ty::Adt(_, params) = *map.kind() else {
-            return Ok(false);
-        };
-        let types = &self.program.types;
-        if !types.concrete_hash_map(map)
-            || types.boxed_value(params.type_at(1)) != Some(node)
-            || self.tcx.visibility(field.did).is_public()
-        {
-            return Ok(false);
-        }
-        let key = params.type_at(0);
-        if !(key.is_integral() || key.is_bool() || key.is_char()) || wide_int(key) {
             return Ok(false);
         }
         let root = self.expr_local(init).ok_or("map cursor owner")?;
@@ -171,7 +176,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
 
         self.effects.mutable.insert(index);
-        let field = ident(field.name);
+        let field = ident(field);
         let place = format!("{}.{field}", self.expr(init)?);
         let stack = self.unique_local("baParents".into());
         let parent = self.unique_local("baParent".into());

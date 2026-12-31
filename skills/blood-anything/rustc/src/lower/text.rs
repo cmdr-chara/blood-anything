@@ -732,7 +732,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let set = matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char());
         // scalar_test checks the predicate body for purity and totality.
         let predicate =
-            matches!(pattern.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id).is_empty());
+            matches!(pattern.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id).is_empty())
+                || matches!(pattern.kind, E::Path(_))
+                    && matches!(pat.kind(), ty::FnDef(id, _) if !id.is_local());
         if set || predicate {
             match method {
                 "starts_with" | "ends_with" => {
@@ -817,7 +819,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return self.search_text(method, receiver, pattern).map(Some);
             }
-            "trim" | "trim_start" | "trim_end" => {
+            "trim" | "trim_start" | "trim_end" | "trim_left" | "trim_right" => {
                 self.helper("baTrim");
                 let text = self.expr(receiver)?;
                 if method == "trim" {
@@ -825,7 +827,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let copy =
                     self.unique_local(format!("baTrimmed{}", receiver.hir_id.local_id.as_u32()));
-                let range = if method == "trim_start" {
+                let range = if matches!(method, "trim_start" | "trim_left") {
                     format!("baTrimStart({copy})..")
                 } else {
                     format!("0..baTrimEnd({copy})")

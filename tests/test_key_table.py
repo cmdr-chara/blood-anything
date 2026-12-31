@@ -627,6 +627,18 @@ def distinct_step(method, expected):
     return check
 
 
+def itertools_oracle(root, source):
+    (root / "Cargo.toml").write_text(
+        '[package]\nname="iterator_oracle"\nversion="0.1.0"\nedition="2021"\n'
+        f'[dependencies]\nitertools={{path={json.dumps(str(ITERTOOLS.resolve()))}}}\n'
+    )
+    (root / "src").mkdir()
+    (root / "src/main.rs").write_text(source)
+    return subprocess.check_output(
+        ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "--offline"], cwd=root, text=True
+    ).splitlines()
+
+
 def translate(source, out):
     subprocess.run(
         [*CLI, source, out],

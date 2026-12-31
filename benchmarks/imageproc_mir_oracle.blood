@@ -4,6 +4,7 @@ impl BaTrait_image_Primitive for u32 { }
 impl BaTrait_num_Bounded for u32 { }
 impl BaTrait_num_Num<()> for u32 { }
 impl BaTrait_num_NumCast for u32 {
+    fn baNumCastSelf(arg0: u32) -> Option<u32> { Option<u32>.Some(arg0) }
     fn baNumCastFromF64(arg0: f64) -> Option<u32> {
         if arg0 > -1.0f64 && arg0 < 4294967296.0f64 {
             Option<u32>.Some(arg0.to_u32())
@@ -55,6 +56,9 @@ impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
     fn subpixel_into_f64(move x: u32) -> f64 { x.to_f64() }
     fn subpixel_max_value() -> u32 { 4294967295u32 }
     fn subpixel_into_f32(move x: u32) -> f32 { x.to_f32() }
+    fn to_rgba(p: Self) -> Ext_image__Rgba<u32> {
+        Ext_image__Rgba<u32> { field0: [p.field0[0], p.field0[0], p.field0[0], 4294967295u32] }
+    }
     fn to_luma(p: Self) -> Ext_image__Luma<u32> { p }
 }
 
@@ -65,6 +69,7 @@ impl BaTrait_std_clone_Clone for Ext_image__Luma<u32> {
 
 impl BaTrait_std_cmp_PartialEq for Ext_image__Luma<u32> {
     fn eq(arg0: Self, arg1: Self) -> bool { arg0.field0 == arg1.field0 }
+    fn ne(arg0: Self, arg1: Self) -> bool { arg0.field0[0] != arg1.field0[0] }
 }
 
 impl BaTrait_integral_image_ArrayData<[u32; 1]> for Ext_image__Luma<u32> {

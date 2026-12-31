@@ -254,7 +254,8 @@ class HashRebuild(unittest.TestCase):
             self.assertIsNone(functions["stable::initialize_women"]["todo"])
             self.assertIsNone(functions["stable::finalize_matches"]["todo"])
             self.assertIsNone(functions["stable::precompute_woman_ranks"]["todo"])
-            self.assertEqual(functions["stable::initialize_men"]["todo"], "hash iteration order")
+            self.assertIsNone(functions["stable::initialize_men"]["todo"])
+            self.assertEqual(functions["stable::initialize_men"]["needs"], ["BaMapOrder_str"])
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
                 cwd=port,

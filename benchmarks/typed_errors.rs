@@ -591,9 +591,14 @@ mod writers {
             );
         };
         if let Some((tr, wrapper)) = write {
-            println!(
-                "impl {tr} for Sink {{\n    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), {wrapper}> {{"
-            );
+            println!("impl {tr} for Sink {{");
+            if tr == "BaTrait_std_io_Write" {
+                println!("    fn flush(mut s: Self) -> std.Result<(), {wrapper}> {{ .Ok(()) }}");
+                println!("    fn write(mut s: Self, bytes: [u8]) -> std.Result<u64, {wrapper}> {{");
+                println!("        match s.write_all(bytes) {{ .Ok(_) => .Ok(bytes.len()), .Err(e) => .Err(e) }}");
+                println!("    }}");
+            }
+            println!("    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), {wrapper}> {{");
             step(wrapper);
             println!(
                 "        for b in bytes {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }}"
@@ -604,6 +609,9 @@ mod writers {
             // Seek's default stream_position calls seek(Current(0)).
             // Sink counts that call and returns zero for non-Start seeks.
             println!("impl {tr} for Sink {{");
+            println!("    fn seek_relative(mut s: Self, move offset: i64) -> std.Result<(), {wrapper}> {{");
+            println!("        match s.seek(move Ext_std__io__SeekFrom.Current {{ field0: offset }}) {{ .Ok(_) => .Ok(()), .Err(e) => .Err(e) }}");
+            println!("    }}");
             println!("    fn stream_position(mut s: Self) -> std.Result<u64, {wrapper}> {{");
             step(wrapper);
             println!("        .Ok(0)\n    }}");

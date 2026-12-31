@@ -1,0 +1,41 @@
+// JPEG canonical code assignment. Each successive length doubles the
+// first code not assigned to a shorter symbol.
+priv fn baJpegTable(length: [u8; 16], move values: Vec<u8>) -> Ext_jpeg_encoder__huffman__HuffmanTable {
+    let lookup: [(u8, u16); 256] = [(0u8, 0u16); 256]
+    let at = 0u64
+    let code = 0u32
+    for i in 0u64..16u64 {
+        code = code * 2u32
+        for j in 0u64..length[i].to_u64() {
+            lookup[values[at].to_u64()] = ((i + 1u64).to_u8(), code.to_u16())
+            at += 1u64
+            code += 1u32
+        }
+    }
+    Ext_jpeg_encoder__huffman__HuffmanTable { lookup_table: lookup, length: length, values: move values }
+}
+
+priv fn baJpegStart<W>(move writer: W, quality: u8) -> Ext_jpeg_encoder__Encoder<W> {
+    let sampling = if quality < 90u8 {
+        Ext_jpeg_encoder__SamplingFactor.F_2_2
+    } else {
+        Ext_jpeg_encoder__SamplingFactor.F_1_1
+    }
+    Ext_jpeg_encoder__Encoder<W> {
+        writer: Ext_jpeg_encoder__writer__JfifWriter<W> { w: move writer, bit_buffer: 0u64, free_bits: 64i8 },
+        density: Ext_jpeg_encoder__PixelDensity { density: (1u16, 1u16), unit: .PixelAspectRatio },
+        quality: quality,
+        components: [],
+        quantization_tables: [.Default, .Default],
+        huffman_tables: [
+            (baJpegTable(LUMA_DC_LENGTHS, LUMA_DC_VALUES), baJpegTable(LUMA_AC_LENGTHS, LUMA_AC_VALUES)),
+            (baJpegTable(CHROMA_DC_LENGTHS, CHROMA_DC_VALUES), baJpegTable(CHROMA_AC_LENGTHS, CHROMA_AC_VALUES))
+        ],
+        sampling_factor: sampling,
+        chroma_subsampling_method: .Nearest,
+        progressive_scans: .None,
+        restart_interval: .None,
+        optimize_huffman_table: false,
+        app_segments: []
+    }
+}

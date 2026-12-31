@@ -4,6 +4,7 @@ mod chunks;
 mod cells;
 mod formatting;
 mod panic_format;
+mod scalar_result;
 mod unit_result;
 
 use super::*;
@@ -11266,6 +11267,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unavailable callback method".into());
             }
             let mut lower = Lower::new(self.program, self.key);
+            // The caller can require services that are unrelated to this
+            // implementation. Collect the method's own needs from scratch
+            // and reject any service use, even one the caller could provide.
+            lower.effects.needs.clear();
             lower.external_element = (!local).then_some(element);
             let mut machine = MirInline::structured(&mut lower, tcx.optimized_mir(id), resolved);
             machine.effect_machine = true;

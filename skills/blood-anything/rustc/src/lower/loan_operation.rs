@@ -1,6 +1,55 @@
 use super::*;
 use crate::program::builtin_reborrow;
 
+// A transparent wrapper returned unchanged is already represented by the
+// caller's mutable argument. Require a single success site and a fixed
+// binding. A different wrapper or a stored Result could redirect the loan.
+pub(crate) fn loan_pair_site<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<hir::HirId> {
+    let PatKind::Binding(hir::BindingMode::NONE, owner, _, None) = body.params.first()?.pat.kind
+    else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let tail = block.expr?;
+    let check = tcx.typeck_body(body.id());
+    let constructor = |e: &Expr<'tcx>, lang| {
+        if let E::Call(fun, [_]) = e.kind
+            && let E::Path(ref path) = fun.kind
+            && let Res::Def(DefKind::Ctor(..), id) = check.qpath_res(path, fun.hir_id)
+        {
+            tcx.is_lang_item(tcx.parent(id), lang)
+        } else {
+            false
+        }
+    };
+    let E::Call(_, [pair]) = tail.kind else {
+        return None;
+    };
+    let E::Tup([value, returned]) = pair.kind else {
+        return None;
+    };
+    if !constructor(tail, crate::LangItem::ResultOk)
+        || !matches!(returned.kind, E::Path(ref path)
+            if check.qpath_res(path, returned.hir_id) == Res::Local(owner))
+        || [value, returned, pair]
+            .iter()
+            .any(|e| !check.expr_adjustments(e).is_empty())
+        || result_exits(body.value).into_iter().any(|site| {
+            site != tail.hir_id
+                && site != body.value.hir_id
+                && !constructor(tcx.hir_expect_expr(site), crate::LangItem::ResultErr)
+        })
+    {
+        return None;
+    }
+    Some(pair.hir_id)
+}
+
 // Blood cannot declare a method-generic operation on a trait. When a
 // visitor consumes an exclusive loan, bind the input and result types on a
 // separate trait at the call site. The visitor still owns the dispatch.
@@ -11,7 +60,7 @@ pub struct VisitorOperation {
     pub name: Option<String>,
     pub initial_flag: Option<bool>,
     // An associated function without a receiver only borrows its input.
-    pub detached: bool,
+    pub detached: Option<DefId>,
     pub receiver: String,
     pub bound: String,
 }
@@ -95,7 +144,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             site: borrow.hir_id,
             name: None,
             initial_flag: None,
-            detached: false,
+            detached: None,
             receiver,
             bound,
         });
@@ -107,7 +156,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(call)
     }
 
-    fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
+    pub(super) fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
         let E::Path(ref path) = expr.kind else {
             return None;
         };
@@ -168,6 +217,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Field(base, name) = field.kind else {
             return None;
         };
+        let function = &self.program.functions[&self.key];
+        if function.loan_pair.is_some()
+            && self.parameter_index(base) == Some(0)
+            && crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(base)) == Some(target)
+            && matches!(self.check.expr_ty(field).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == target)
+            && [base, field, deref]
+                .iter()
+                .all(|e| self.check.expr_adjustments(e).is_empty())
+        {
+            return Some((0, function.params[0].0.clone()));
+        }
         let ty::Ref(_, owner, hir::Mutability::Mut) = *self.check.expr_ty(base).kind() else {
             return None;
         };
@@ -262,7 +323,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let operation = VisitorOperation {
             site: call.hir_id,
             initial_flag: None,
-            detached: true,
+            detached: Some(owner),
             bound: format!(
                 "{name}<{}, std.Result<{receiver}, {}>>",
                 types.signature_type(target).ok()?,
@@ -400,6 +461,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let output = normalized_signature(tcx, self.key).ok()?.output();
         let (returned, error) = result_parts(tcx, output)?;
+        let returned = if function.loan_pair.is_some() {
+            let ty::Tuple(parts) = returned.kind() else {
+                return None;
+            };
+            parts[0]
+        } else {
+            returned
+        };
         let result = self.check.expr_ty(call);
         let (value, call_error) = result_parts(tcx, result)?;
         let erase = |ty| tcx.erase_and_anonymize_regions(ty);
@@ -434,7 +503,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let operation = VisitorOperation {
             site: call.hir_id,
             initial_flag,
-            detached: false,
+            detached: None,
             receiver: type_param_name(param.name, param.index),
             bound: format!(
                 "{name}<{}, std.Result<{}, {}>>",

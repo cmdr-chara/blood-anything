@@ -1,0 +1,139 @@
+namespace baport
+
+extern service WebPHost {
+    fn encode(token: u64, data: [u8], width: u32, height: u32, color: u8,
+              icc: [u8], exif: [u8], xmp: [u8]) -> u8 = "probe_encode"
+    fn open(token: u64) -> u64 = "probe_open"
+    fn dimensions(token: u64, which: u8) -> u32 = "probe_dimensions"
+}
+
+priv struct WebPSink { token: u64 }
+impl BaWebPWriter for WebPSink {
+    fn into_host(move stream: Self) -> u64 { stream.token }
+}
+
+priv layer Encode: BaWebPEncode needs { WebPHost } {
+    fn encode(move encoder: Ext_image_webp__WebPEncoder<u64>, data: [u8], width: u32,
+              height: u32, color: Ext_image_webp__ColorType) -> std.Result<(), Ext_image_webp__EncodingError> {
+        let c: u8 = match color { .L8 => 1, .La8 => 2, .Rgb8 => 3, .Rgba8 => 4 }
+        assert encoder.params.use_predictor_transform
+        assert !encoder.params.use_lossy && encoder.params.lossy_quality == 95
+        let code = WebPHost.encode(encoder.writer, data, width, height, c,
+                                    encoder.icc_profile[..], encoder.exif_metadata[..], encoder.xmp_metadata[..])
+        if code == 1 { return .Err(.IoError { field0: BaIoError { kind: .BrokenPipe, message: "pipe" } }) }
+        if code == 2 { return .Err(.InvalidDimensions) }
+        assert code == 0
+        .Ok(())
+    }
+}
+
+@export("port_webp_encode")
+pub fn port_webp_encode(token: u64, data: [u8], width: u32, color: u8, meta: u8, direct: u8) -> u8 {
+    let sink = WebPSink { token: token }
+    let e = codecs__webp__encoder__WebPEncoder_W__new_lossless<WebPSink>(move sink)
+    if meta != 0 {
+        let icc: Vec<u8> = [2, 9]
+        let exif: Vec<u8> = [3, 5, 6]
+        let xmp: Vec<u8> = [7]
+        let i = try codecs__webp__encoder__WebPEncoder_W__set_icc_profile<WebPSink>(mut e, move icc)
+        let j = try codecs__webp__encoder__WebPEncoder_W__set_exif_metadata<WebPSink>(mut e, move exif)
+        let k = try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WebPSink>(mut e, move xmp)
+        assert match i { .Ok(_) => true, _ => false }
+        assert match j { .Ok(_) => true, _ => false }
+        assert match k { .Ok(_) => true, _ => false }
+    }
+    let c: ExtendedColorType = match color {
+        1 => .L8, 2 => .La8, 3 => .Rgb8, 4 => .Rgba8, _ => .L16
+    }
+    let result = provide { WebPHost } {
+        provide { Encode } {
+            if direct != 0 {
+                try codecs__webp__encoder__WebPEncoder_W__encode<WebPSink>(move e, data, width, 1, c)
+            } else {
+                try codecs__webp__encoder__WebPEncoder_W__write_image<WebPSink>(move e, data, width, 1, c)
+            }
+        }
+    }
+    match move result {
+        .Ok(_) => 0,
+        .Err(f) => match move f.value {
+            .IoError { field0: io } => { assert io.kind == .BrokenPipe; 1 },
+            .Encoding { field0: err } => {
+                assert match err.format { .Exact { field0: .WebP } => true, _ => false }
+                assert match move err.underlying {
+                    .Some(.AsExt_image_webp__EncodingError { value: .InvalidDimensions }) => true,
+                    _ => false
+                }
+                2
+            },
+            .Unsupported { field0: err } => {
+                assert match err.format { .Exact { field0: .WebP } => true, _ => false }
+                assert match err.kind { .Color { field0: .L16 } => true, _ => false }
+                3
+            },
+            _ => { assert false; 255 }
+        }
+    }
+}
+
+priv struct WebPSource { token: u64 }
+
+impl BaWebPReader for WebPSource {
+    fn into_host(move stream: Self) -> u64 { stream.token }
+}
+
+priv layer Open: BaWebPOpen needs { WebPHost } {
+    fn open(reader: u64) -> std.Result<u64, Ext_image_webp__DecodingError> {
+        let token = WebPHost.open(reader)
+        if token == 1 { return .Err(.IoError { field0: BaIoError { kind: .UnexpectedEof, message: "eof" } }) }
+        if token == 2 { return .Err(.ChunkHeaderInvalid { field0: [82, 73, 70, 70] }) }
+        .Ok(token)
+    }
+}
+
+priv layer Dimensions: BaHostCall_Ext_image_webp__WebPDecoder___R___dimensions needs { WebPHost } {
+    fn invoke(token: u64) -> (u32, u32) {
+        (WebPHost.dimensions(token, 0), WebPHost.dimensions(token, 1))
+    }
+}
+priv layer Alpha: BaHostCall_Ext_image_webp__WebPDecoder___R___has_alpha needs { WebPHost } {
+    fn invoke(token: u64) -> bool { WebPHost.dimensions(token, 2) != 0 }
+}
+
+@export("port_webp_open")
+pub fn port_webp_open(token: u64) -> u8 {
+    let result = provide { WebPHost } {
+        provide { Open } {
+            try codecs__webp__decoder__WebPDecoder_R__new<WebPSource>(move WebPSource { token: token })
+        }
+    }
+    match move result {
+        .Ok(d) => {
+            assert d.current == 0 && d.baHost != token
+            let prepared = provide { WebPHost } {
+                provide { Dimensions, Alpha } {
+                    try codecs__webp__decoder__WebPDecoder_R__prepare_image<WebPSource>(mut d)
+                }
+            }
+            assert match prepared {
+                .Ok(p) => p.layout.width == 2 && p.layout.height == 1
+                    && match p.layout.color { .Rgba8 => true, _ => false },
+                _ => false
+            }
+            0
+        },
+        .Err(f) => match move f.value {
+            .IoError { field0: io } => { assert io.kind == .UnexpectedEof; 1 },
+            .Decoding { field0: err } => {
+                assert match err.format { .Exact { field0: .WebP } => true, _ => false }
+                assert match move err.underlying {
+                    .Some(.AsExt_image_webp__DecodingError { value: .ChunkHeaderInvalid { field0: bytes } }) =>
+                        bytes[0] == 82 && bytes[1] == 73 && bytes[2] == 70 && bytes[3] == 70,
+                    _ => false
+                }
+                2
+            },
+            _ => { assert false; 255 }
+        }
+    }
+}

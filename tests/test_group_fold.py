@@ -588,6 +588,138 @@ test "mutable group {method} {i}" {{
                 tests += "}\n"
             native(self, out, tests, 32)
 
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_group_extrema_order(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="group_extrema"\nversion="0.1.0"\nedition="2021"\n'
+                f'[dependencies]\nitertools={{path="{ITERTOOLS.resolve().as_posix()}"}}\n'
+            )
+            (root / "src/main.rs").write_text("""
+use itertools::{Itertools, MinMaxResult::*};
+fn main() {
+    // Includes equal ranks with different values, an interior value,
+    // a new low, a new high and interleaved keys with a single item.
+    let mut stream = vec![(1,3), (0,5), (1,7), (1,1), (2,9), (1,4),
+                          (1,6), (0,8), (1,11), (0,2)].into_iter();
+    loop {
+        for mode in 0..3 {
+            let g = stream.clone().into_grouping_map();
+            let mut trace = Vec::<i32>::new();
+            let m = match mode {
+                0 => g.minmax(),
+                1 => g.minmax_by(|k,a,b| {
+                    trace.push(k*10000 + a*100 + b);
+                    (a%4).cmp(&(b%4))
+                }),
+                _ => g.minmax_by_key(|k,x| {
+                    trace.push(k*100 + x);
+                    (x + trace.len() as i32) % 4
+                })
+            };
+            let mut groups = Vec::new();
+            for k in 0..3 {
+                match m.get(&k) {
+                    None => (),
+                    Some(OneElement(x)) => groups.push((k,*x,-1)),
+                    Some(MinMax(x,y)) => groups.push((k,*x,*y)),
+                    Some(NoElements) => unreachable!(),
+                }
+            }
+            println!("{:?}|{trace:?}|{groups:?}", stream.as_slice());
+        }
+        if stream.next().is_none() { break; }
+    }
+}
+""")
+            rows = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet"], cwd=root, text=True,
+            ).splitlines()
+            self.assertEqual(len(rows), 33)
+            out = root / "port"
+            report = translate(ITERTOOLS / "Cargo.toml", out)
+            todo = {f["name"]: f["todo"] for f in report["functions"]}
+            tests = """
+impl BaGroupLess for i32 {
+    fn less(left: Self, right: Self) -> bool { left < right }
+}
+@derive(Copy)
+struct Trace { at: u64, expected: [i32; 32] }
+impl BaFnMutRR<i32, i32, i32> for Trace {
+    fn invoke(mut this: Self, k: i32, x: i32) -> i32 {
+        assert this.expected[this.at] == k * 100 + x
+        this.at += 1
+        (x + this.at.to_i32()) % 4
+    }
+}
+impl BaGroupCompare<i32, i32> for Trace {
+    fn compare(mut this: Self, k: i32, a: i32, b: i32) -> Ext_std__cmp__Ordering {
+        assert this.expected[this.at] == k * 10000 + a * 100 + b
+        this.at += 1
+        if a % 4 < b % 4 { .Less } else if a % 4 > b % 4 { .Greater } else { .Equal }
+    }
+}
+"""
+            for i, row in enumerate(rows):
+                pairs, trace, groups = map(ast.literal_eval, row.split("|"))
+                mode = i % 3
+                method = ("minmax", "minmax_by", "minmax_by_key")[mode]
+                name = f"grouping_map__GroupingMap_I__S__{method}"
+                self.assertIsNone(todo[name])
+                extra = ("", ", Trace", ", i32, Trace")[mode]
+                trace += [-1] * (32 - len(trace))
+                op = f", move Trace {{ at: 0, expected: {trace} }}" if mode else ""
+                tests += f"""
+test "group {method} {i}" {{
+    let batch = GroupingMap<Vec<(i32, i32)>, Ext_std__hash__RandomState> {{
+        iter: {pairs}, hash_builder: Ext_std__hash__RandomState {{ k0: 7, k1: 8 }}
+    }}
+    let m = {name}<i32, i32{extra}>(move batch{op})
+    assert m.len() == {len(groups)}
+"""
+                for k, x, y in groups:
+                    pat = "OneElement { field0: a }" if y == -1 else "MinMax { field0: a, field1: b }"
+                    want = f"a == {x}" if y == -1 else f"a == {x} && b == {y}"
+                    tests += f"""    assert match (try m.get({k}i32)).ok() {{
+        .Some(item) => match item {{ .{pat} => {want}, _ => false }},
+        .None => false
+    }}
+"""
+                tests += "}\n"
+            native(self, out, tests, len(rows))
+
+    @unittest.skipUnless((ITERTOOLS / "Cargo.toml").exists(), "requires pinned itertools")
+    def test_group_extrema_reject_changed_steps(self):
+        src = (ITERTOOLS / "src/grouping_map.rs").read_text()
+        start = src.index("    pub fn minmax_by<")
+        method = src[start:src.index("\n    }", start) + 6]
+        crate = """
+use std::cmp::Ordering;
+#[derive(Clone, Copy)]
+pub enum MinMaxResult<T> { NoElements, OneElement(T), MinMax(T,T) }
+""" + SOURCE
+        for name, old, new in [
+            ("valid", "", ""),
+            ("wrong_tie", "!= Ordering::Less", "== Ordering::Greater"),
+            ("swapped", "&val, &min", "&min, &val"),
+            ("wrong_high", "MinMax(min, val)", "MinMax(val, min)"),
+            ("extra", "Some(match acc", "compare(key,&val,&val); Some(match acc"),
+        ]:
+            variant = method.replace("minmax_by", name).replace("self.aggregate", "self.accumulate")
+            self.assertIn(old, variant)
+            crate = crate.replace("    pub fn combine<", variant.replace(old, new) + "\n    pub fn combine<")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            source.write_text(crate)
+            report = translate(source, root / "port")
+            items = {f["rust"].split("::")[-1]: f["todo"] for f in report["functions"]}
+            self.assertIsNone(items["valid"])
+            for name in ("wrong_tie", "swapped", "wrong_high", "extra"):
+                self.assertTrue(items[name])
+
     def test_binary_dispatch(self):
         source = self.binary_source()
         with tempfile.TemporaryDirectory() as tmp:

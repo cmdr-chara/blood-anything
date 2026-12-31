@@ -7,6 +7,7 @@ enum Storage {
     Loan,
     Owned,
     Writeback,
+    Buffered(usize),
 }
 
 // A dependency can accept a generic by-value argument instantiated with
@@ -25,6 +26,15 @@ pub(crate) struct LoanOperation {
 impl LoanOperation {
     pub(super) fn writeback_for(&self, receiver: &str) -> bool {
         self.storage == Storage::Writeback && self.receiver == receiver
+    }
+
+    // A buffered formatter can invoke the same operation on distinct
+    // carriers. Blood allows a trait only once per generic parameter.
+    pub(crate) fn provider(&self) -> String {
+        match self.storage {
+            Storage::Buffered(i) => format!("BaProvider{i}"),
+            _ => "BaProvider".into(),
+        }
     }
 
     pub(crate) fn dispatch_bound(&self) -> String {
@@ -519,7 +529,7 @@ pub(crate) fn emit_state_methods<'tcx>(
                     "fn {name}_owned<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> std.Result<(), E> {{\n    {name}.run<P>(value, mut local)\n}}"
                 ));
             }
-            if operation.storage == Storage::Writeback && owned.insert(name) {
+            if matches!(operation.storage, Storage::Writeback | Storage::Buffered(_)) && owned.insert(name) {
                 definitions.push(format!(
                     "fn {name}_restore<V, L, E, P: {name}<V, L, E>>(value: V, move local: L) -> (L, std.Result<(), E>) {{\n    let result = {name}.run<P>(value, mut local)\n    (move local, move result)\n}}"
                 ));

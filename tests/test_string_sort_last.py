@@ -10,6 +10,15 @@ from test_typed import CLI, TOOLCHAIN, installed
 
 CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", Path(__file__).resolve().parents[2] / "clones" / "Rust"))
 SORT_LAST_SOURCE = r'''
+pub fn rotate_probe(n: u64) -> u64 {
+    let input = "aé猫";
+    let i = match n % 4 { 0 => 0, 1 => 1, 2 => 3, _ => 6 };
+    let mut table = Vec::new();
+    table.push(input[i..].to_owned() + &input[..i]);
+    let mut out = 0u64;
+    for byte in table[0].bytes() { out = out * 256 + byte as u64; }
+    out
+}
 pub fn string_sort_probe(n: i32) -> u64 {
     let mut values = vec![
         String::from("z"),
@@ -114,6 +123,7 @@ class StringSortLast(unittest.TestCase):
             self.assertEqual(
                 report["verified_symbols"],
                 [
+                    "rotate_probe",
                     "string_sort_probe",
                     "string_sort_unstable_probe",
                     "chars_last_probe",
@@ -121,7 +131,7 @@ class StringSortLast(unittest.TestCase):
                     "override_last",
                 ],
             )
-            self.assertEqual(report["verified_samples"], 160)
+            self.assertEqual(report["verified_samples"], 192)
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["custom_string_sort_probe"]["todo"], "sort of a non-scalar element")
             self.assertIsNotNone(functions["last_drop_probe"]["todo"])

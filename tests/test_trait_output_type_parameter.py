@@ -29,6 +29,21 @@ where
     x.as_()
 }
 
+pub fn relay<T, F, I>(x: T, _spare: F) -> I
+where T: Copy + AsPrimitive<F> + AsPrimitive<I>, F: Copy + 'static, I: Copy + 'static {
+    asp::<T, I>(x)
+}
+
+pub fn both<T, F, I>(x: T) -> (F, I)
+where T: Copy + AsPrimitive<F> + AsPrimitive<I>, F: Copy + 'static, I: Copy + 'static {
+    (asp::<T, F>(x), asp::<T, I>(x))
+}
+
+pub fn mixed<T, F, I>(x: T) -> (F, I)
+where T: Copy + AsPrimitive<F> + AsPrimitive<I>, F: Copy + 'static, I: Copy + 'static {
+    (x.as_(), asp::<T, I>(x))
+}
+
 pub fn caller(x: u8) -> u32 {
     asp::<u8, u32>(x)
 }
@@ -47,6 +62,8 @@ fn main() {
     assert_eq!(outprobe::asp::<u8, u32>(9), 9);
     assert_eq!(outprobe::asp::<u8, u16>(9), 9);
     assert_eq!(outprobe::asp::<outprobe::Measured, u32>(outprobe::Measured(9)), 16);
+    assert_eq!(outprobe::relay::<u8, f32, u32>(9, 0.), 9);
+    assert_eq!(outprobe::relay::<u8, f32, u16>(9, 0.), 9);
     assert_eq!(outprobe::caller(9), 9);
     assert_eq!(outprobe::caller_wide(9), 9);
     assert_eq!(outprobe::custom(outprobe::Measured(9)), 16);
@@ -81,8 +98,10 @@ num-traits = "0.2.19"
             subprocess.run([*CLI, crate / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["asp", "caller", "caller_wide", "custom"]:
+            for name in ["asp", "relay", "caller", "caller_wide", "custom"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
+            for name in ("both", "mixed"):
+                self.assertEqual(items[name]["todo"], "two instances of one parameterized trait")
             implementation = next(item for item in report["functions"] if item["rust"] == "<Measured as num_traits::AsPrimitive<u32>>::as_")
             self.assertIsNone(implementation["todo"], implementation["todo"])
             blood = (port / "port.blood").read_text()
@@ -107,6 +126,7 @@ impl BaTrait_num_traits_AsPrimitive<u32> for Measured {
 
 test "trait output type parameter" {
     assert asp<u8, TARGET>(9u8) == 9TARGET
+    assert relay<u8, f32, TARGET>(9u8, 0.0f32) == 9TARGET
     assert asp<Measured, u32>(Measured { field0: 9u8 }) == 16u32
     assert asp__u8_u32(9u8) == 9u32
     assert asp__u8_u16(9u8) == 9u16

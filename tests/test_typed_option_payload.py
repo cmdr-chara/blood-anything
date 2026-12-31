@@ -557,10 +557,10 @@ pub fn indirect(n: &mut u32, e: Fault) -> Failure {
 """)
         output = self.root / "port"
         report, items = self.translate(source, output)
-        for name in ["wrap", "ordered"]:
+        for name in ["pack", "wrap", "ordered"]:
             self.assertIsNone(items[name]["todo"], name)
         self.assertIn("pack__Fault", [i["name"] for i in report["instances"] if not i["todo"]])
-        for name in ["pack", "custom", "delegated", "inherent", "resource", "borrowed", "indirect"]:
+        for name in ["custom", "delegated", "inherent", "resource", "borrowed", "indirect"]:
             self.assertIsNotNone(items[name]["todo"], name)
         (output / "cause_test.blood").write_text("""namespace baport
 fn offset(move failure: Failure, code: u32) -> u32 {
@@ -607,7 +607,7 @@ pub fn indirect(bytes: Vec<u8>) -> Result<String, Failure> { forward(bytes) }
         report, items = self.translate(source, output)
         for name in ("decode", "forward", "indirect"):
             self.assertIsNone(items[name]["todo"], name)
-        self.assertIsNotNone(items["pack"]["todo"])
+        self.assertIsNone(items["pack"]["todo"])
         instance, = [i["name"] for i in report["instances"] if not i["todo"]]
         error = instance.removeprefix("pack__")
         self.assertTrue(error.endswith("__FromUtf8Error"))
@@ -672,7 +672,7 @@ mod shadow {
         report, items = self.translate(source, output)
         for name in ["wrap", "forward", "nested", "direct", "literal"]:
             self.assertIsNone(items[name]["todo"], name)
-        self.assertIsNotNone(items["pack"]["todo"])
+        self.assertIsNone(items["pack"]["todo"])
         self.assertIsNotNone(next(f for f in report["functions"] if f["rust"] == "shadow::custom")["todo"])
         (output / "message_test.blood").write_text("""namespace baport
 priv fn message(move failure: Failure) -> str {
@@ -768,9 +768,9 @@ fn main() {
         self.assertEqual(len(cases), 3)
         output = self.root / "port"
         report, items = self.translate(source, output)
-        for name in ["wrap", "forward", "choose", "run", "relay"]:
+        for name in ["pack", "wrap", "forward", "choose", "run", "relay"]:
             self.assertIsNone(items[name]["todo"], name)
-        for name in ["pack", "observed", "other"]:
+        for name in ["observed", "other"]:
             self.assertIsNotNone(items[name]["todo"], name)
         instances = {i["name"] for i in report["instances"] if not i["todo"]}
         self.assertTrue({"pack__Problem", "choose__u32"} <= instances)

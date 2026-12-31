@@ -287,6 +287,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.trait_of_assoc(id).is_none() {
                 return ConstantExpr::new(self.tcx, id, args)?.render(self);
             }
+            if self.key.scalar_fallback() && args.type_at(0).is_numeric()
+                && !args.has_escaping_bound_vars() && self.check.expr_ty(expr).is_numeric()
+            {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+                if let Ok(value) = self.tcx.const_eval_resolve(env, constant, expr.span) {
+                    return self.render_constant(self.check.expr_ty(expr), value);
+                }
+            }
             if args.type_at(0).is_adt() && !args.has_escaping_bound_vars() {
                 let ty = self.check.expr_ty(expr);
                 if ty.is_adt() {
@@ -461,6 +470,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         }).collect::<Result<Vec<_>, String>>()?;
         let comma = if fields.len() == 1 { "," } else { "" };
         Ok(Some(format!("[({}{comma}); {length}]", fields.join(", "))))
+    }
+
+    // A static record of scalar fields has no shared state even when its
+    // declaration lacks Copy. Keep references, unions and Drop types out
+    // of this path and let rustc destructure the original padded storage.
+    fn scalar_static_record(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        let plain = |member| self.scalar_width(member).is_some()
+            || self.scalar_static_record(member, depth + 1);
+        match *ty.kind() {
+            ty::Adt(def, args) if def.did().is_local() && def.is_struct()
+                && args.is_empty() && !def.has_dtor(self.tcx) => {
+                def.all_fields().all(|field| plain(field.ty(self.tcx, args).skip_normalization()))
+            }
+            ty::Tuple(fields) if depth > 0 => fields.iter().all(plain),
+            _ => false,
+        }
     }
 
     // A unit variant value carries no owned payload even when other variants
@@ -889,7 +917,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(unit) = self.unit_variant_constant(ty, value) {
                     return Ok(unit);
                 }
-                if !self.program.types.is_copy(ty) {
+                if !self.program.types.is_copy(ty) && !self.scalar_static_record(ty, 0) {
                     return Err(format!("constant type {ty}"));
                 }
                 return self.render_constant(ty, value);

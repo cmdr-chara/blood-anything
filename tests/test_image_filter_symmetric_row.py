@@ -1,4 +1,4 @@
-"""Direct Rust/Blood comparison for the pinned symmetric row filter."""
+"""Direct Rust/Blood comparison for the pinned symmetric row and column filters."""
 
 import json
 import os
@@ -22,6 +22,10 @@ class ImageFilterSymmetricRow(unittest.TestCase):
         trait_start = source.index("trait ToStorage<S>")
         trait_end = source.index("\n/// Performs column convolution", trait_start)
         storage = source[trait_start:trait_end].strip()
+        size_start = source.index("#[derive(Debug, Clone, Copy)]\npub(crate) struct FilterImageSize")
+        size = source[size_start:source.index("\n/// Pads an image row", size_start)]
+        column_start = source.index("fn filter_symmetric_column<T, F>")
+        column = source[column_start:source.index("\n/// Performs horizontal", column_start)]
         row_start = source.index("fn filter_symmetric_row<T, F, const N: usize>")
         row_end = source.index("\ntrait KernelTransformer", row_start)
         row_body = source[row_start:row_end].strip()
@@ -42,6 +46,8 @@ class ImageFilterSymmetricRow(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["filter_symmetric_row"]["todo"], items["filter_symmetric_row"]["todo"])
+            self.assertIsNone(items["filter_symmetric_column"]["todo"])
+            self.assertIsNone(items["filter_2d_separable_ring_queue"]["todo"])
             blood = (port / "port.blood").read_text()
             for instance in [
                 "filter_symmetric_row__u8_u32_1",
@@ -63,10 +69,11 @@ num-traits = "0.2.19"
             (root / "src/main.rs").write_text('''
 use num_traits::{AsPrimitive, MulAdd};
 use std::ops::{Add, Mul};
+use std::mem::size_of;
 
 ''' + multiply_accumulate_source + '''
 
-''' + storage + "\n\n" + row_body + r'''
+''' + size + "\n" + storage + "\n\n" + column + "\n\n" + row_body + r'''
 
 fn print_u8s(name: &str, values: &[u8]) {
     println!("    assert {name} == [{}]", values.iter().map(|x| format!("{x}u8")).collect::<Vec<_>>().join(", "));
@@ -92,6 +99,12 @@ fn main() {
     let mut out2 = [0u16; 6];
     filter_symmetric_row::<u16, u32, 3>(&arena3, &mut out2, &kernel3);
 
+    // Hit the 32-, 16-, and 4-wide paths and the scalar remainder in one row.
+    let mut column = [0u8; 55];
+    filter_symmetric_column::<u8, u32>(
+        &[&arena1, &arena2, &arena1], &mut column, FilterImageSize { width: 55, height: 3 }, &kernel3, 1
+    );
+
     println!("namespace baport");
     println!("test \u{22}symmetric row pinned instances\u{22} {{");
     println!("    let arena0 = [{}]", blood_vec(&arena1, "u8"));
@@ -111,6 +124,10 @@ fn main() {
     println!("    filter_symmetric_row<u8, u32, K2>(arena1, mut generic1, kernel1)");
     print_u8s("generic0", &out0);
     print_u8s("generic1", &out1);
+    println!("    let rows: Vec<[u8]> = [arena0[..], arena1[..], arena0[..]]");
+    println!("    let column = [0u8; 55]");
+    println!("    filter_symmetric_column<u8, u32>(rows, mut column, FilterImageSize {{ width: 55u64, height: 3u64 }}, kernel0, 1u64)");
+    print_u8s("column", &column);
     print_u8s("out0", &out0);
     print_u8s("out1", &out1);
     print_u16s("out2", &out2);
@@ -126,6 +143,7 @@ struct K1 {}
 struct K2 {}
 impl BaConst_usize for K2 { fn value() -> u64 { 2u64 } }
 impl BaConst_usize for K1 { fn value() -> u64 { 1u64 } }
+impl BaTrait_std_default_Default for u32 { fn default() -> u32 { 0u32 } }
 impl BaTrait_num_traits_AsPrimitive<u32> for u8 {
     fn as__T(move arg0: u8) -> u32 { (arg0).to_u32() }
 }

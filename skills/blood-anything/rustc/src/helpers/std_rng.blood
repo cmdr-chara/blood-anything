@@ -1,0 +1,126 @@
+// rand 0.10.5 StdRng, seeded via rand_core 0.10.1 PCG32. A single
+// ChaCha12 block suffices because the supported consumers pull whole words.
+pub struct BaStdRng {
+    state: [u32; 16],
+    words: [u32; 16],
+    at: u64,
+}
+
+priv fn baStdFromKey(key: [u32; 8]) -> BaStdRng {
+    let s: [u32; 16] = [0u32; 16]
+    s[0] = 0x61707865u32
+    s[1] = 0x3320646eu32
+    s[2] = 0x79622d32u32
+    s[3] = 0x6b206574u32
+    for i in 0u64..8u64 { s[i + 4u64] = key[i] }
+    BaStdRng { state: s, words: [0u32; 16], at: 16u64 }
+}
+
+priv fn baStdSeed(seed: u64) -> BaStdRng {
+    let v: u64 = seed
+    let key: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 {
+        v = v.wrapping_mul(0x5851f42d4c957f2du64).wrapping_add(0xa17654e46fbe17f3u64)
+        let x: u32 = ((((v >> 18u64) ^ v) >> 27u64) & 0xffffffffu64).to_u32()
+        key[i] = x.rotate_right((v >> 59u64).to_u32())
+    }
+    baStdFromKey(key)
+}
+
+priv fn baStdQuarter(mut x: [u32; 16], a: u64, b: u64, c: u64, d: u64) {
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(16u32)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(12u32)
+    x[a] = x[a].wrapping_add(x[b])
+    x[d] = (x[d] ^ x[a]).rotate_left(8u32)
+    x[c] = x[c].wrapping_add(x[d])
+    x[b] = (x[b] ^ x[c]).rotate_left(7u32)
+}
+
+priv fn baStdWord(mut rng: BaStdRng) -> u32 {
+    if rng.at == 16u64 {
+        rng.words = rng.state
+        for round in 0u64..6u64 {
+            for i in 0u64..4u64 {
+                baStdQuarter(mut rng.words, i, 4u64 + i, 8u64 + i, 12u64 + i)
+            }
+            for i in 0u64..4u64 {
+                baStdQuarter(mut rng.words, i, 4u64 + ((i + 1u64) % 4u64), 8u64 + ((i + 2u64) % 4u64), 12u64 + ((i + 3u64) % 4u64))
+            }
+        }
+        for i in 0u64..16u64 {
+            rng.words[i] = rng.words[i].wrapping_add(rng.state[i])
+        }
+        rng.state[12] = rng.state[12].wrapping_add(1u32)
+        if rng.state[12] == 0u32 { rng.state[13] = rng.state[13].wrapping_add(1u32) }
+        rng.at = 0u64
+    }
+    let word: u32 = rng.words[rng.at]
+    rng.at += 1u64
+    word
+}
+
+priv fn baStdPair(mut rng: BaStdRng) -> u64 {
+    let low: u64 = baStdWord(mut rng).to_u64()
+    let high: u64 = baStdWord(mut rng).to_u64()
+    low | (high << 32u64)
+}
+
+priv fn baStdUniform(low: f64, high: f64) -> (f64, f64) {
+    assert low < high
+    let scale: f64 = high - low
+    assert scale.to_bits() < 0x7ff0000000000000u64
+    while scale * 0.9999999999999998f64 + low > high {
+        scale = f64.from_bits(scale.to_bits() - 1u64)
+    }
+    (low, scale)
+}
+
+priv fn baStdSample(dist: (f64, f64), mut rng: BaStdRng) -> f64 {
+    let bits: u64 = baStdPair(mut rng) >> 12u64
+    (f64.from_bits(bits | 0x3ff0000000000000u64) - 1.0f64) * dist.1 + dist.0
+}
+
+priv fn baStdNormal(mean: f64, sigma: f64) -> (f64, f64) {
+    assert (sigma.to_bits() & 0x7ff0000000000000u64) != 0x7ff0000000000000u64
+    (mean, sigma)
+}
+
+priv fn baStdNormalF32(mean: f32, sigma: f32) -> (f32, f32) {
+    assert (sigma.to_bits() & 0x7f800000u32) != 0x7f800000u32
+    (mean, sigma)
+}
+
+priv fn baStdUniformU32(low: u32, high: u32) -> (u32, u32) {
+    assert low < high
+    (low, high - low)
+}
+
+// UniformInt::sample uses Lemire rejection even when random_range would
+// use the biased single-draw sampler. The exclusive range cannot wrap.
+priv fn baStdSampleU32(dist: (u32, u32), mut rng: BaStdRng) -> u32 {
+    let range: u64 = dist.1.to_u64()
+    let threshold: u64 = 4294967296u64 % range
+    loop {
+        let product: u64 = baStdWord(mut rng).to_u64() * range
+        if (product & 4294967295u64) >= threshold {
+            return dist.0 + (product >> 32u64).to_u32()
+        }
+    }
+}
+
+// rand 0.10.5 sample_single uses Canon's optional second word. Preserve
+// the precise stream position across subsequent calls on this generator.
+priv fn baStdRangeU32(bounds: (u32, u32), mut rng: BaStdRng) -> u32 {
+    assert bounds.0 < bounds.1
+    let range = (bounds.1 - bounds.0).to_u64()
+    let product = baStdWord(mut rng).to_u64() * range
+    let lo = product & 4294967295u64
+    let result = bounds.0 + (product >> 32u64).to_u32()
+    if lo > 4294967296u64 - range {
+        let next = baStdWord(mut rng).to_u64() * range
+        if lo + (next >> 32u64) >= 4294967296u64 { result += 1u32 }
+    }
+    result
+}

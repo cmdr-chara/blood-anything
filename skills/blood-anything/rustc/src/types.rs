@@ -45,6 +45,7 @@ pub(crate) fn num_bigint_kind(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<NumBigIntKi
     }
 }
 
+pub(crate) mod ndarray;
 pub(crate) mod views;
 pub(crate) mod owned_chain;
 mod vector_tree;
@@ -1377,6 +1378,7 @@ pub struct ChunkSource {
 pub struct Types<'tcx> {
     pub mutable_chunk_sources: HashMap<DefId, ChunkSource>,
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
+    pub boxed_callbacks: HashMap<(DefId, rustc_span::Symbol), crate::lower::BoxedCallback>,
     pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
     pub narrowed_slices: HashSet<(DefId, rustc_span::Symbol)>,
     pub variant_slots: HashMap<rustc_span::def_id::DefId, crate::program::variant_slot::SlotMethod<'tcx>>,
@@ -1809,6 +1811,15 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Use only for declarations that explicitly require all type parameters
+    // to be Copy, even if the source method has weaker bounds.
+    pub fn is_copy_with_copy_params(&self, value: Ty<'tcx>) -> bool {
+        let saved = self.typing_env.take();
+        let copy = self.is_copy(value);
+        self.typing_env.replace(saved);
+        copy
+    }
+
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
@@ -1908,10 +1919,7 @@ impl<'tcx> Types<'tcx> {
                 if declared == ty {
                     continue;
                 }
-                let saved = self.typing_env.replace(None);
-                let copy = self.is_copy(declared);
-                self.typing_env.replace(saved);
-                if !copy {
+                if !self.is_copy_with_copy_params(declared) {
                     return false;
                 }
             }
@@ -2188,6 +2196,9 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if ndarray::rank(tcx, ty).is_some() {
+                    return true;
+                }
                 if num_bigint_kind(tcx, ty).is_some() {
                     return true;
                 }
@@ -2345,6 +2356,16 @@ impl<'tcx> Types<'tcx> {
             || inner.is_str()
             || matches!(inner.kind(), ty::Adt(d, params)
                 if d.did().is_local() && params.is_empty() && !self.recursive_declaration(*d))
+    }
+
+    // A standard I/O error cannot be cloned. Its owned box can still be
+    // constructed and transferred intact to a dyn Error carrier.
+    pub fn movable_box(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.boxed_value(ty).or_else(|| {
+            let ty::Adt(def, args) = *ty.kind() else { return None };
+            (def.is_box() && self.global_allocator(args) && self.io_error_enum(args.type_at(0)))
+                .then(|| args.type_at(0))
+        })
     }
 
     pub fn boxed_value(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -3121,6 +3142,17 @@ impl<'tcx> Types<'tcx> {
         if let Some((_, name)) = self.nested_projections.borrow().get(&ty) {
             return Ok(name.clone());
         }
+        // The layout of a cursor can require a freshly reconstructed Item
+        // projection. It differs from the registered type by rustc's rigid
+        // alias flag only. Compare the complete DefId path and parameter.
+        if !self.nested_projections.borrow().is_empty()
+            && let Some((path, index)) = crate::program::NestedProjection::from_type(ty)
+            && tcx.is_diagnostic_item(sym::IntoIterator, tcx.parent(path.second()))
+            && let Some((_, (_, name))) = self.nested_projections.borrow().iter().find(|(term, _)|
+                crate::program::NestedProjection::from_type(**term) == Some((path, index)))
+        {
+            return Ok(name.clone());
+        }
         if let Some(slot) = self.map_slot_type(ty) {
             return slot;
         }
@@ -3212,7 +3244,7 @@ impl<'tcx> Types<'tcx> {
                 if self.erased_box(args) {
                     return self.blood(inner);
                 }
-                if self.boxed_value(ty).is_some() {
+                if self.movable_box(ty).is_some() {
                     return Ok(format!("std.Box<{}>", self.blood(inner)?));
                 }
                 Err(format!("unsupported box {ty}"))
@@ -3244,6 +3276,9 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_lang_item(id, crate::LangItem::PanicLocation) {
                     self.panic_location_used.set(true);
                     return Ok("BaLocation".into());
+                }
+                if let Some(rank) = ndarray::rank(tcx, ty) {
+                    return Ok(ndarray::declare(self, rank));
                 }
                 if is_duration(tcx, id) || is_time_error(tcx, id) {
                     let mut declarations = self.witness_declarations.borrow_mut();
@@ -3282,9 +3317,13 @@ impl<'tcx> Types<'tcx> {
                     return Ok(format!("(Vec<{element}>, (u64, u64))"));
                 }
                 if self.contiguous_into_iter_item(ty).is_some()
+                    || self.deque_into_iter_item(ty).is_some()
                     || self.tree_set_into_iter_item(ty).is_some()
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
+                }
+                if let Some(item) = self.slice_peekable_element(ty) {
+                    return Ok(format!("(Vec<{}>, (u64, u64))", self.blood(item)?));
                 }
                 if let Some(item) = self.vec_peekable_item(ty) {
                     return Ok(format!("Vec<{}>", self.blood(item)?));
@@ -3343,6 +3382,14 @@ impl<'tcx> Types<'tcx> {
                 if self.default_hasher(ty) {
                     self.helpers.borrow_mut().insert("baSipNew".into());
                     return Ok("BaSip".into());
+                }
+                if self.std_rng(ty) {
+                    self.helpers.borrow_mut().insert("baStdSeed".into());
+                    return Ok("BaStdRng".into());
+                }
+                if let Some((_, item)) = self.rand_distribution(ty) {
+                    let element = self.blood(item)?;
+                    return Ok(format!("({element}, {element})"));
                 }
                 if self.thread_rng(ty) {
                     self.witness_declarations.borrow_mut().insert(
@@ -3782,6 +3829,9 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, seen),
             ty::Adt(def, args) => {
+                if ndarray::rank(self.tcx, value).is_some() {
+                    return false;
+                }
                 if num_bigint_kind(self.tcx, value).is_some() {
                     // Clone for num-bigint is an effect-free deep copy of
                     // the mathematical integer. The pinned representation
@@ -4205,8 +4255,58 @@ impl<'tcx> Types<'tcx> {
         .then(|| args.type_at(0))
     }
 
+    // A deque cursor owns its remaining elements in logical order. Keep
+    // this separate from Vec cursors, which also expose contiguous slices.
+    pub fn deque_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else { return None };
+        (self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+            && matches!(self.tcx.def_path_str(def.did()).as_str(),
+                "std::collections::vec_deque::IntoIter" | "alloc::collections::vec_deque::IntoIter")
+            && self.global_allocator(args))
+            .then(|| args.type_at(0))
+    }
+
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
         self.vec_into_iter_item(ty).is_some()
+    }
+
+    pub fn std_rng(&self, ty: Ty<'tcx>) -> bool {
+        let Some(def) = ty.ty_adt_def() else { return false };
+        !def.did().is_local()
+            && self.tcx.def_path_str(def.did()) == "rand::prelude::StdRng"
+            && rand_0_10_5_biased_configured()
+            && std::env::var_os("BA_VERIFIED_RAND_CORE").is_some()
+            && std::env::var_os("BA_VERIFIED_CHACHA20").is_some()
+    }
+
+    pub fn rand_distribution(&self, ty: Ty<'tcx>) -> Option<(&'static str, Ty<'tcx>)> {
+        let ty::Adt(def, args) = ty.kind() else { return None };
+        if def.did().is_local() || !rand_0_10_5_biased_configured() {
+            return None;
+        }
+        let item = args.types().next()?;
+        let types = &self.tcx.types;
+        let krate = self.tcx.crate_name(def.did().krate);
+        match self.tcx.def_path_str(def.did()).as_str() {
+            "rand::distr::Uniform" | "rand_distr::Uniform" if krate.as_str() == "rand" => {
+                if item == types.u32 {
+                    Some(("UniformU32", item))
+                } else {
+                    (item == types.f64).then_some(("Uniform", item))
+                }
+            }
+            "rand_distr::Normal" if krate.as_str() == "rand_distr"
+                && std::env::var_os("BA_VERIFIED_NUM_TRAITS").is_some()
+                && crate::helpers::std_gaussian().is_some() =>
+            {
+                if item == types.f32 {
+                    Some(("NormalF32", item))
+                } else {
+                    (item == types.f64).then_some(("Normal", item))
+                }
+            }
+            _ => None,
+        }
     }
 
     // rand's thread generator handle carries no state Blood can observe:
@@ -4265,6 +4365,25 @@ impl<'tcx> Types<'tcx> {
         let item = args.type_at(0);
         (matches!(item.kind(), ty::Param(_)) || (item.is_primitive() && !wide_int(item)))
             .then_some(item)
+    }
+
+    // A shared slice has no effects on pull. Keep its half-open cursor and
+    // read the front slot without advancing it for lookahead. Restrict
+    // snapshots to Copy values with no embedded loans or mutable cells.
+    pub fn slice_peekable_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        if !is_std_iter_peekable(self.tcx, ty) {
+            return None;
+        }
+        let ty::Adt(_, args) = ty.kind() else { return None };
+        let item = self.slice_iter_element(args.type_at(0))?;
+        let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t);
+        let supported = scalar(item) || matches!(item.kind(), ty::Adt(def, args)
+            if def.did().is_local() && def.is_struct() && self.is_copy(item)
+                && def.all_fields().all(|field| {
+                    let field = field.ty(self.tcx, args).skip_normalization();
+                    scalar(field) || matches!(field.kind(), ty::Param(_))
+                }));
+        supported.then_some(item)
     }
 
     // Peekable<Vec::IntoIter<T>> has the same finite remaining sequence as
@@ -4881,6 +5000,27 @@ impl<'tcx> Types<'tcx> {
         false
     }
 
+    // A stored error message may contain the I/O error representation,
+    // immutable text, scalars and plain local records. No shared state or
+    // user destructor can observe when the message is rendered.
+    pub(crate) fn stored_error_data(&self, ty: Ty<'tcx>, depth: u8) -> bool {
+        if depth > 12 { return false; }
+        let ty::Adt(def, args) = *ty.kind() else {
+            return ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str();
+        };
+        let tcx = self.tcx;
+        if tcx.is_lang_item(def.did(), crate::LangItem::String) || is_io_error(tcx, def.did()) {
+            return true;
+        }
+        if def.is_box() && self.global_allocator(args) {
+            return self.stored_error_data(args.type_at(0), depth + 1);
+        }
+        def.did().is_local() && args.is_empty() && !def.has_dtor(tcx) && !def.is_union()
+            && !self.is_partial_view(ty) && def.all_fields().all(|field| {
+                self.stored_error_data(field.ty(tcx, args).skip_normalization(), depth + 1)
+            })
+    }
+
     pub fn opaque_error_box(&self, ty: Ty<'tcx>) -> bool {
         matches!(*ty.kind(), ty::Adt(def, args)
             if def.is_box() && self.global_allocator(args)
@@ -4915,6 +5055,10 @@ impl<'tcx> Types<'tcx> {
     fn owned_error_fields(&self, ty: Ty<'tcx>, open: &mut Vec<DefId>, io: &mut bool) -> bool {
         let tcx = self.tcx;
         match *ty.kind() {
+            // A static literal already owns its contents for the lifetime
+            // of a moved error. No caller-supplied loan can be stored here.
+            ty::Ref(region, inner, hir::Mutability::Not)
+                if region.is_static() && inner.is_str() => true,
             ty::Adt(def, _) if is_io_error(tcx, def.did()) => {
                 *io = true;
                 true
@@ -4957,8 +5101,8 @@ impl<'tcx> Types<'tcx> {
             return Some("str".into());
         }
         // Box<E> implements Error itself, so From boxes the box again.
-        if let Some(inner) = self.boxed_value(ty) {
-            if self.boxed_error_text(inner) || self.boxed_value(inner).is_some() {
+        if let Some(inner) = self.movable_box(ty) {
+            if self.boxed_error_text(inner) || self.movable_box(inner).is_some() {
                 return None;
             }
             return Some(format!("std.Box<{}>", self.opaque_error_payload(inner)?));
@@ -5301,7 +5445,16 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if let Some(inner) = ceded {
+                // Direct recursion through a global Vec has a finite layout.
+                // All other fields must still pass the ordinary validation.
+                let storage = if !id.is_local() && def.is_enum() && params.is_empty()
+                    && self.vec_element(ty) == Some(declared)
+                    && matches!(ty.kind(), ty::Adt(_, args) if self.global_allocator(args))
+                {
+                    format!("Vec<{name}>")
+                } else if let Some(callback) = self.boxed_callbacks.get(&(id, field.name)) {
+                    callback.name.clone()
+                } else if let Some(inner) = ceded {
                     self.blood(inner)?
                 } else if let Some(element) = self.static_slice_field(id, ty) {
                     format!("Option<Vec<{}>>", self.blood(element)?)

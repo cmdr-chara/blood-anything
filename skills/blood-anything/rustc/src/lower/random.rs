@@ -133,11 +133,36 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
+        if let [seed] = args
+            && self.pinned_rand_item(target, "rand::SeedableRng::seed_from_u64")
+            && self.program.types.std_rng(self.check.expr_ty(expr))
+        {
+            self.helper("baStdSeed");
+            return Ok(Some(format!("baStdSeed({})", self.expr(seed)?)));
+        }
         if target.is_local()
             || tcx.trait_of_assoc(target).is_some()
             || tcx.impl_of_assoc(target).is_some()
         {
             return Ok(None);
+        }
+        if self.pinned_rand_item(target, "rand::make_rng")
+            && args.is_empty()
+            && self.program.types.std_rng(self.check.expr_ty(expr))
+        {
+            // With thread_rng enabled, make_rng::<StdRng> is from_rng(&mut rng()).
+            // Its 32-byte fill consumes eight little-endian thread words.
+            self.random_entropy();
+            self.helper("baStdSeed");
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "baMakeStdRng".into(),
+                r#"priv fn baMakeStdRng() -> BaStdRng needs { BaRandom } {
+    let key: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { key[i] = BaRandom.next_u32() }
+    baStdFromKey(key)
+}"#.into(),
+            );
+            return Ok(Some("baMakeStdRng()".into()));
         }
         if self.pinned_rand_item(target, "rand::random") {
             if !args.is_empty() {
@@ -194,8 +219,25 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         let Some(kind) = self.rand_range_kind(item) else {
             return Ok(None);
         };
-        self.random_entropy();
         let n = expr.hir_id.local_id.as_u32();
+        if let Some(rng) = receiver
+            && !self.program.types.thread_rng(self.check.expr_ty(rng).peel_refs())
+        {
+            // Only an owned local is a stable mutable place across evaluation
+            // of the bounds. Its stream is independent of the thread handle.
+            if inclusive || item != tcx.types.u32 || self.expr_local(rng).is_none()
+                || !self.program.types.std_rng(self.check.expr_ty(rng))
+            {
+                return Ok(None);
+            }
+            self.helper("baStdSeed");
+            let value = self.unique_local(format!("baRandRange{n}"));
+            return Ok(Some(block(&[
+                format!("let {value}: (u32, u32) = {}", self.expr(range)?),
+                format!("baStdRangeU32({value}, mut {})", self.expr(rng)?),
+            ])));
+        }
+        self.random_entropy();
         let helper = format!("baRand{kind}{}", if inclusive { "Inclusive" } else { "Exclusive" });
         let receiver_effect = receiver.map(|value| self.expr(value)).transpose()?;
         if inclusive {
@@ -254,6 +296,53 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
+        if args.is_empty() && tcx.def_path_str(method) == "std::result::Result::<T, E>::unwrap"
+            && let Some((kind, item)) = self.program.types.rand_distribution(self.check.expr_ty(expr))
+            && let E::Call(callee, [a, b]) = receiver.kind
+            && let ty::FnDef(ctor, _) = *self.check.expr_ty(callee).kind()
+            && matches!(callee.kind, E::Path(_))
+            && !ctor.is_local()
+            && tcx.item_name(ctor).as_str() == "new"
+            && tcx.impl_of_assoc(ctor).is_some()
+            && tcx.crate_name(ctor.krate).as_str() == if matches!(kind, "Normal" | "NormalF32") { "rand_distr" } else { "rand" }
+            && self.check.expr_ty(a) == item && self.check.expr_ty(b) == item
+        {
+            self.helper("baStdSeed");
+            return Ok(Some(format!("baStd{kind}({}, {})", self.expr(a)?, self.expr(b)?)));
+        }
+        if let [arg] = args
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, rng) = arg.kind
+            && self.expr_local(rng).is_some()
+            && self.expr_local(receiver).is_some()
+            && !method.is_local() && tcx.crate_name(method.krate).as_str() == "rand"
+            && matches!(tcx.def_path_str(method).as_str(),
+                "rand_distr::Distribution::sample" | "rand::distr::Distribution::sample" | "rand::prelude::Distribution::sample")
+            && let Some((kind, item)) = self.program.types.rand_distribution(self.check.expr_ty(receiver))
+            && self.check.expr_ty(expr) == item
+        {
+            let rng_ty = self.check.expr_ty(rng);
+            if kind == "NormalF32" && self.program.types.thread_rng(rng_ty) {
+                self.random_entropy();
+                self.effects.needs.insert("BaFfi".into());
+                self.helper("baThreadGaussian");
+                return Ok(Some(format!("baThreadGaussian({})", self.expr(receiver)?)));
+            }
+            if !self.program.types.std_rng(rng_ty) {
+                return Ok(None);
+            }
+            self.helper("baStdSeed");
+            let helper = match kind {
+                "Normal" => {
+                    self.effects.needs.insert("BaFfi".into());
+                    self.helper("baStdGaussian");
+                    "baStdGaussian"
+                }
+                "Uniform" => "baStdSample",
+                "UniformU32" => "baStdSampleU32",
+                _ => return Ok(None),
+            };
+            return Ok(Some(format!("{helper}({}, mut {})", self.expr(receiver)?, self.expr(rng)?)));
+        }
         let method_name = match tcx.def_path_str(method).as_str() {
             "rand::RngExt::random" if self.pinned_rand_item(method, "rand::RngExt::random") => {
                 "random"
@@ -265,12 +354,9 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
             }
             _ => return Ok(None),
         };
-        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-        if !self.program.types.thread_rng(receiver_ty) {
-            return Ok(None);
-        }
         if method_name == "random" {
-            if !args.is_empty() {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if !args.is_empty() || !self.program.types.thread_rng(receiver_ty) {
                 return Ok(None);
             }
             let Some(code) = self.random_float(self.check.expr_ty(expr)) else {

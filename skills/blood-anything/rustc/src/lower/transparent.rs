@@ -535,7 +535,9 @@ pub(crate) fn returns_regrouped_slice<'tcx>(
         let Some(tail) = block.expr.map(strip_trivial_hir) else {
             break;
         };
-        if super::calls::pod_byte_snapshot(&check, tail).is_some() {
+        if super::pod::pod_byte_snapshot(&check, tail).is_some()
+            || super::pod::pod_byte_match(&check, tail)
+        {
             return true;
         }
         let (mut id, mut args) = match tail.kind {

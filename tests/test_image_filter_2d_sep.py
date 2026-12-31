@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
@@ -47,6 +48,7 @@ class ImageFilter2dSep(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
             for name in [
+                "filter_2d_separable",
                 "filter_2d_sep_plane",
                 "filter_2d_sep_rgb",
                 "filter_2d_sep_rgba",
@@ -119,7 +121,13 @@ fn run_u8(tag: &str, function: &str, width: usize, height: usize, channels: usiz
     function_filter_u8(function, &image, &mut dst, width, height, row, column);
     let zeroes = u8s(&vec![0u8; image.len()]);
     print_case(tag, function, "u8", &u8s(&image), &zeroes, width, height, row, column);
+    if channels == 1 {
+        print_case(&format!("generic{tag}"), "filter_2d_separable<u8, f32, u32, K1>", "u8", &u8s(&image), &zeroes, width, height, row, column);
+    }
     for (index, value) in dst.iter().enumerate() {
+        if channels == 1 {
+            println!("    assert dstgeneric{tag}[{index}] == {value}u8");
+        }
         println!("    assert dst{tag}[{index}] == {value}u8");
     }
 }
@@ -139,6 +147,7 @@ fn main() {
     let column3 = [0.2f32, 0.6, 0.2];
     let column5 = [0.1f32, 0.2, 0.4, 0.2, 0.1];
     run_u8("plane", "filter_2d_sep_plane", 17, 5, 1, &row3, &column5, 0);
+    run_u8("long", "filter_2d_sep_plane", 7, 5, 1, &row3, &[1.0 / 55.0; 55], 3);
     run_u8("rgb", "filter_2d_sep_rgb", 13, 6, 3, &row3, &column3, 1);
     run_u8("rgba", "filter_2d_sep_rgba", 9, 4, 4, &row3, &column5, 2);
 
@@ -170,7 +179,41 @@ fn main() {
                 ["cargo", "run", "--quiet"], cwd=root, capture_output=True, text=True
             )
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
-            (port / "filter_2d_test.blood").write_text(oracle.stdout)
+            # The two numerical conversions are distinct. The outer row
+            # transform uses the typed kernel transformer. The inner filter
+            # consumes only the AsPrimitive<u32> conversion of each sample.
+            witnesses = """
+struct K1 {}
+impl BaConst_usize for K1 { fn value() -> u64 { 1u64 } }
+impl BaTrait_std_default_Default for u8 { fn default() -> u8 { 0u8 } }
+impl BaTrait_std_default_Default for u32 { fn default() -> u32 { 0u32 } }
+impl BaTrait_num_traits_AsPrimitive<u32> for u8 {
+    fn as__T(move arg0: u8) -> u32 { (arg0).to_u32() }
+}
+impl BaTrait_imageops_filter_1d_KernelTransformer<f32, u32> for u8 {
+    fn transform_F_I(move arg0: f32) -> u32 { u8_transform(arg0) }
+}
+impl BaTrait_imageops_filter_1d_ToStorage<u8> for u32 {
+    fn to__S(move arg0: u32) -> u8 { u32_to_(arg0) }
+}
+"""
+            blood = (port / "port.blood").read_text()
+            if re.search(r"pub trait BaTrait_num_traits_MulAdd<[^>]+>\s*\{\s*fn mul_add\(", blood) and (
+                "impl BaTrait_num_traits_MulAdd<u32> for u32" not in blood
+            ):
+                witnesses += """
+impl BaTrait_num_traits_MulAdd<u32> for u32 {
+    fn mul_add(move arg0: u32, move arg1: u32, move arg2: u32) -> u32 {
+        assert (try arg0.checked_mul(arg1)).is_err() == false
+        let product = arg0.wrapping_mul(arg1)
+        assert (try product.checked_add(arg2)).is_err() == false
+        product.wrapping_add(arg2)
+    }
+}
+"""
+            (port / "filter_2d_test.blood").write_text(
+                oracle.stdout.replace("namespace baport", "namespace baport\n" + witnesses, 1)
+            )
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db", "."],

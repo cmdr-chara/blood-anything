@@ -1,0 +1,22 @@
+pub trait BaProjectValue<A, K> {
+    fn project(mut state: Self, move item: A) -> K
+}
+
+pub trait BaMapIterator<I, F> {
+    fn from_parts(move source: I, move project: F) -> Self from { source, project }
+}
+
+pub struct BaMapState<I, F> { source: I, project: F }
+
+impl<I, F> BaMapIterator<I, F> for BaMapState<I, F> {
+    fn from_parts(move source: I, move project: F) -> Self {
+        BaMapState<I, F> { source: move source, project: move project }
+    }
+}
+
+pub fn baMapNext<A, I: BA_ITERATOR<A>, K, F: BaProjectValue<A, K>>(mut state: BaMapState<I, F>) -> Option<K> {
+    match BA_ITERATOR.next(mut state.source) {
+        .Some(item) => .Some(BaProjectValue.project(mut state.project, move item)),
+        .None => .None,
+    }
+}

@@ -1,0 +1,17 @@
+pub struct BaArray2F64 { data: Vec<f64>, rows: u64, cols: u64 }
+
+fn baMatrixFill(shape: (u64, u64), value: f64) -> BaArray2F64 {
+    let rows = shape.0
+    let cols = shape.1
+    assert rows <= 9223372036854775807u64 && cols <= 9223372036854775807u64
+    if cols > 0u64 { assert rows <= 1152921504606846975u64 / cols }
+    let count = rows * cols
+    let data = Vec.with_capacity<f64>(count)
+    for i in 0u64..count { data.push(value) }
+    BaArray2F64 { data: move data, rows: rows, cols: cols }
+}
+
+fn baMatrixAt(a: BaArray2F64, i: u64, j: u64) -> u64 {
+    assert i < a.rows && j < a.cols
+    i * a.cols + j
+}

@@ -1,0 +1,58 @@
+// Build the exact finite binary64 magnitude in little-endian decimal
+// digits. Negative exponents use 2^-n = 5^n * 10^-n. Rounding the
+// shortest Display representation instead can change the last digit.
+fn baFmtFixed64(mut out: str, x: f64, precision: u64) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if bits >> 63 != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let raw = (bits >> 52) & 2047
+    let sig = bits & 0x000fffffffffffffu64
+    if raw != 0 { sig |= 1u64 << 52 }
+    let exponent = (if raw == 0 { 1i64 } else { raw.to_i64() }) - 1075
+    let scale = if exponent < 0 { exponent.unsigned_abs() } else { 0u64 }
+    let factor = if exponent < 0 { 5u64 } else { 2u64 }
+    let digits: Vec<u64> = []
+    while sig != 0 {
+        digits.push(sig % 10)
+        sig /= 10
+    }
+    for step in 0u64..exponent.unsigned_abs() {
+        let carry = 0u64
+        for i in 0u64..digits.len() {
+            let v = digits[i] * factor + carry
+            digits[i] = v % 10
+            carry = v / 10
+        }
+        if carry != 0 { digits.push(carry) }
+    }
+    while digits.len() <= scale { digits.push(0) }
+
+    // Round exactly once, nearest with ties to an even retained digit.
+    let cut = if precision < scale { scale - precision } else { 0u64 }
+    if cut > 0 {
+        let up = digits[cut - 1] > 5
+        if digits[cut - 1] == 5 {
+            up = digits[cut] % 2 == 1
+            for i in 0u64..(cut - 1) {
+                if digits[i] != 0 { up = true }
+            }
+        }
+        if up {
+            let i = cut
+            while i < digits.len() && digits[i] == 9 {
+                digits[i] = 0
+                i += 1
+            }
+            if i == digits.len() { digits.push(1) } else { digits[i] += 1 }
+        }
+    }
+    let i = digits.len()
+    while i > cut {
+        i -= 1
+        std.text.push_char(mut out, std.text.Char((48u64 + digits[i]).to_u32()))
+        if i == scale && precision != 0 { out.push(".") }
+    }
+    let written = scale
+    while written < precision { out.push("0"); written += 1 }
+}

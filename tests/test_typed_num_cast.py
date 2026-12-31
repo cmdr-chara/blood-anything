@@ -47,6 +47,8 @@ pub fn write_int<I: View>(_image: I, c: i32) -> Option<<I::Pixel as Pixel>::Subp
     let _max = <I::Pixel as Pixel>::Subpixel::DEFAULT_MAX_VALUE;
     NumCast::from(c)
 }
+pub fn as_float<S: Primitive>(n: S) -> f32 { NumCast::from(n).unwrap() }
+pub fn forward_float<T: Primitive>(n: T) -> f32 { as_float(n) }
 pub fn forward<J: View>(x: J) -> f32 { contrast(x) }
 pub fn first(x: u8) -> f32 { contrast(x) }
 pub fn second(x: u16) -> Option<i32> { brighten(x) }
@@ -75,11 +77,15 @@ fn check<T: std::fmt::Display>(call: &str, value: Option<T>, suffix: &str) {
 
 fn main() {
     println!("namespace baport");
+    println!("{}", r#"impl BaTrait_num_traits_NumCast for u32 {
+    fn baNumCastToF32(arg0: u32) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+}"#);
     println!(r#"test "projected limits" {{"#);
     for call in ["contrast<i8, u8, u8>(move 0u8)",
                  "forward<i8, u8, u8>(move 0u8)", "contrast__u8(0u8)", "first(0u8)"] {
         println!("    assert {call}.to_bits() == {}", first(0).to_bits());
     }
+    println!("    assert forward_float<u32>(move 33554435u32).to_bits() == {}", forward_float(33554435u32).to_bits());
     println!("    assert contrast<i16, u16, u32>(move 0u16).to_bits() == {}", contrast(0u16).to_bits());
     for call in ["brighten<i16, u16, u32>(move 0u16)", "brighten__u16(0u16)", "second(0u16)"] {
         check(call, second(0), "i32");
@@ -160,6 +166,63 @@ num-traits = "=0.2.19"
         (self.port / "oracle_test.blood").write_bytes(oracle)
         result = subprocess.run(["blood", "test"], cwd=self.port, capture_output=True, text=True)
         self.assertIn("passed=27 failed=0 skipped=0 refused=0", result.stdout, result.stderr)
+
+    def test_reflexive_cast_on_a_projected_copy_type(self):
+        report = self.translate(r"""
+use num_traits::NumCast;
+pub trait Channel { type Acc: Copy + NumCast; }
+pub fn repeat<C: Channel>(v: C::Acc) -> Option<C::Acc> { NumCast::from(v) }
+pub fn forward_cast<C: Channel>(v: C::Acc) -> Option<C::Acc> { repeat::<C>(v) }
+pub trait Owned { type Acc: NumCast; }
+pub fn noncopy<C: Owned>(v: C::Acc) -> Option<C::Acc> { NumCast::from(v) }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIsNone(todos["repeat"])
+        self.assertIsNone(todos["forward_cast"])
+        self.assertEqual(todos["noncopy"], "ambiguous projected operation argument")
+        (self.root / "src/main.rs").write_text(r"""
+include!("lib.rs");
+#[derive(Clone, Copy)]
+pub struct Special;
+impl num_traits::ToPrimitive for Special {
+    fn to_i64(&self) -> Option<i64> { None }
+    fn to_u64(&self) -> Option<u64> { None }
+}
+impl num_traits::NumCast for Special {
+    fn from<T: num_traits::ToPrimitive>(_: T) -> Option<Self> { None }
+}
+impl Channel for u8 { type Acc = u32; }
+impl Channel for u16 { type Acc = Special; }
+fn main() {
+    println!("{} {}", repeat::<u8>(u32::MAX).unwrap(), forward_cast::<u16>(Special).is_none());
+}
+""")
+        oracle = subprocess.check_output(
+            ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"], cwd=self.root, text=True,
+        )
+        self.assertEqual(oracle.strip(), "4294967295 true")
+        (self.port / "repeat_test.blood").write_text("""namespace baport
+@derive(Copy)
+struct Special { marker: bool }
+impl BaTrait_Channel<u32> for u8 {}
+impl BaTrait_Channel<Special> for u16 {}
+impl BaTrait_num_traits_NumCast for u32 {
+    fn baNumCastSelf(v: Self) -> Option<Self> { .Some(v) }
+}
+impl BaTrait_num_traits_NumCast for Special {
+    fn baNumCastSelf(v: Self) -> Option<Self> { .None }
+}
+test "a projected cast can fail even when both types match" {
+    assert match repeat<u32, u8>(move 4294967295u32) { .Some(v) => v == 4294967295u32, .None => false }
+    assert forward_cast<Special, u16>(move Special { marker: false }).is_none()
+}
+""")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "repeat_test.blood"],
+            cwd=self.port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("passed=1 failed=0 skipped=0 refused=0", result.stdout)
 
     def test_custom_channel_cannot_use_primitive_casts(self):
         report = self.translate(CHANNELS + """

@@ -1,0 +1,98 @@
+// The pinned Rust build uses insertion order for the short slices in
+// this fixture, with separate scans at the two ends of select_nth.
+struct OrderFeed { data: Vec<u64>, at: u64 }
+
+fn orderCmp(a: u64, b: u64) -> Ext_std__cmp__Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+impl BaTrait_std_iter_Iterator<u64> for OrderFeed {
+    fn next(mut it: Self) -> Option<u64> {
+        if it.at == it.data.len() { return .None }
+        let x = it.data[it.at]
+        it.at += 1
+        .Some(x)
+    }
+    fn last(move it: Self) -> Option<u64> {
+        if it.at < it.data.len() { .Some(it.data[it.data.len() - 1]) } else { .None }
+    }
+    fn item_cmp(a: u64, b: u64) -> Ext_std__cmp__Ordering { orderCmp(a, b) }
+}
+
+impl BaTrait_Itertools<u64> for OrderFeed {}
+
+fn shortSort(mut values: [u64], f: (u64, u64) -> Ext_std__cmp__Ordering) {
+    assert values.len() <= 16
+    let i = 1u64
+    while i < values.len() {
+        let j = i
+        while j > 0 {
+            match f(values[j], values[j - 1]) {
+                .Less => values.swap(j, j - 1),
+                _ => break,
+            }
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+impl BaSortBy<u64> for OrderFeed {
+    fn apply(mut values: [u64], f: (u64, u64) -> Ext_std__cmp__Ordering) {
+        shortSort(mut values, f)
+    }
+}
+
+impl BaSortUnstableBy<u64> for OrderFeed {
+    fn apply(mut values: [u64], f: (u64, u64) -> Ext_std__cmp__Ordering) {
+        shortSort(mut values, f)
+    }
+}
+
+impl BaSelectNthUnstableBy<u64> for OrderFeed {
+    fn apply(mut values: [u64], nth: u64, f: (u64, u64) -> Ext_std__cmp__Ordering) {
+        assert nth < values.len()
+        if nth == 0 || nth + 1 == values.len() {
+            let best = 0u64
+            let i = 1u64
+            while i < values.len() {
+                let cmp = if nth == 0 { f(values[i], values[best]) } else { f(values[best], values[i]) }
+                match cmp { .Less => { best = i }, _ => {} }
+                i += 1
+            }
+            values.swap(best, nth)
+        } else {
+            shortSort(mut values, f)
+        }
+    }
+}
+
+impl BaSortByKey<u64, u64> for OrderFeed {
+    fn apply(mut values: [u64], f: (u64) -> u64) {
+        shortSort(mut values, { (a: u64, b: u64) -> Ext_std__cmp__Ordering => orderCmp(f(a), f(b)) })
+    }
+}
+
+impl BaSortUnstableByKey<u64, u64> for OrderFeed {
+    fn apply(mut values: [u64], f: (u64) -> u64) {
+        shortSort(mut values, { (a: u64, b: u64) -> Ext_std__cmp__Ordering => orderCmp(f(a), f(b)) })
+    }
+}
+
+impl BaSortByCachedKey<u64, u64> for OrderFeed {
+    fn apply(mut values: [u64], f: (u64) -> u64) {
+        if values.len() < 2 { return }
+        let keys: Vec<u64> = []
+        let i = 0u64
+        while i < values.len() {
+            keys.push(f(values[i]))
+            let j = i
+            while j > 0 && keys[j] < keys[j - 1] {
+                keys.swap(j, j - 1)
+                values.swap(j, j - 1)
+                j -= 1
+            }
+            i += 1
+        }
+    }
+}

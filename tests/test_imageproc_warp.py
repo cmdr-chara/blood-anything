@@ -121,6 +121,8 @@ def witness(name, channels, sub):
     ty = f"Ext_image__{name}<{sub}>"
     pixel = lambda parts: f"{ty} {{ field0: [{', '.join(parts)}] }}"
     n = range(channels)
+    alpha = "p.field0[3]" if channels == 4 else "1.0f32" if sub == "f32" else "255u8"
+    rgba = ", ".join(f"p.field0[{i}]" for i in ([0] * 3 if channels == 1 else range(3))) + ", " + alpha
     clamp = "x" if sub == "f32" else "if x < 255.0f32 { if x > 0.0f32 { x.to_u8() } else { 0u8 } } else { 255u8 }"
     saturate = "x" if sub == "f32" else "if x > 0.0f32 { if x < 255.0f32 { x.to_u8() } else { 255u8 } } else { 0u8 }"
     widen = "x" if sub == "f32" else "x.to_f32()"
@@ -150,6 +152,9 @@ impl BaTrait_image_Pixel<{sub}> for {ty} {{
     fn subpixel_into_f64(move x: {sub}) -> f64 {{ x.to_f64() }}
     fn subpixel_max_value() -> {sub} {{ assert false }}
     fn subpixel_zero() -> {sub} {{ {"0.0f32" if sub == "f32" else "0u8"} }}
+    fn to_rgba(p: Self) -> Ext_image__Rgba<{sub}> {{
+        Ext_image__Rgba<{sub}> {{ field0: [{rgba}] }}
+    }}
     fn to_luma(p: Self) -> Ext_image__Luma<{sub}> {{ assert false }}
 }}
 impl BaIndex_BaTrait_image_Pixel_channels<{sub}> for {ty} {{

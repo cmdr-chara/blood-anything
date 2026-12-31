@@ -1,0 +1,53 @@
+pub struct BaArray1F64 { data: Vec<f64>, stride: i64 }
+
+fn baArrayFill(n: u64, value: f64) -> BaArray1F64 {
+    assert n <= 1152921504606846975u64
+    let data = Vec.with_capacity<f64>(n)
+    for i in 0u64..n { data.push(value) }
+    BaArray1F64 { data: move data, stride: if n == 0u64 { 0i64 } else { 1i64 } }
+}
+
+fn baArrayScale(s: f64, a: BaArray1F64) -> BaArray1F64 {
+    let data = Vec.with_capacity<f64>(a.data.len())
+    for i in 0u64..a.data.len() { data.push(a.data[i] * s) }
+    // map retains a contiguous layout, including reverse storage.
+    let stride = if a.data.len() <= 1u64 || a.stride == -1i64 { a.stride } else { 1i64 }
+    BaArray1F64 { data: move data, stride: stride }
+}
+
+fn baArraySubtract(a: BaArray1F64, b: BaArray1F64, ownedRight: bool) -> BaArray1F64 {
+    let x = a.data.len()
+    let y = b.data.len()
+    assert x == y || x == 1u64 || y == 1u64
+    let n = if x == 1u64 { y } else { x }
+    let data = Vec.with_capacity<f64>(n)
+    for i in 0u64..n {
+        let j = if x == 1u64 { 0u64 } else { i }
+        let k = if y == 1u64 { 0u64 } else { i }
+        data.push(a.data[j] - b.data[k])
+    }
+    // A borrowed left operand may reuse an owned right operand.
+    let stride = if ownedRight && n == y { b.stride } else if n == 0u64 { 0i64 } else { 1i64 }
+    BaArray1F64 { data: move data, stride: stride }
+}
+
+fn baArrayDot(a: BaArray1F64, b: BaArray1F64) -> f64 {
+    let n = a.data.len()
+    assert n == b.data.len()
+    let sum = 0.0f64
+    let start = 0u64
+    if a.stride == 1i64 && b.stride == 1i64 {
+        // ndarray 0.17.2 reduces eight lanes, then adds a scalar tail.
+        let lanes: [f64; 8] = [0.0f64; 8]
+        while start + 8u64 <= n {
+            for j in 0u64..8u64 {
+                let i = start + j
+                lanes[j] = lanes[j] + a.data[i] * b.data[i]
+            }
+            start = start + 8u64
+        }
+        for j in 0u64..4u64 { sum = sum + (lanes[j] + lanes[j + 4u64]) }
+    }
+    for i in start..n { sum = sum + a.data[i] * b.data[i] }
+    sum
+}

@@ -1,6 +1,11 @@
-//! Local byteorder-lite cursors over fixed byte arrays. The borrowed slice
+//! Local byteorder-lite I/O over fixed byte arrays and byte slices. The cursor
 //! advances independently of its backing array, including on short I/O.
-use super::{Code, E, Expr, Lower, MutableRangeAlias, Operation, block, intravisit, verified_definition};
+mod cursor;
+
+use super::{
+    Code, DefId, E, Expr, Lower, MutableRangeAlias, Operation, block, intravisit,
+    verified_definition,
+};
 use rustc_middle::ty;
 
 #[derive(Clone, Copy)]
@@ -10,75 +15,100 @@ enum Width {
     Big,
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    Bytes(Width),
+    Position,
+    SetPosition,
+}
+
 #[derive(Clone)]
 pub(super) struct SliceIo {
     range: MutableRangeAlias,
-    width: Width,
+    action: Action,
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
-    fn byte_width(&self, call: &Expr<'tcx>, write: bool) -> Option<Width> {
-        let tcx = self.tcx;
-        let method = self.check.type_dependent_def_id(call.hir_id)?;
-        let owner = tcx.trait_of_assoc(method)?;
-        let expected = if write {
-            "WriteBytesExt"
-        } else {
-            "ReadBytesExt"
+    // Both endian markers erase to unit. Their identity is needed when
+    // choosing a specialization. I/O still requires a verified method
+    // and a marker from that same dependency.
+    pub(super) fn byteorder_marker(&self, order: ty::Ty<'tcx>) -> Option<bool> {
+        let ty::Adt(def, _) = *order.kind() else {
+            return None;
         };
-        if method.is_local()
-            || tcx.crate_name(method.krate).as_str() != "byteorder_lite"
-            || tcx.item_name(owner).as_str() != expected
-            || !verified_definition(
+        let tcx = self.tcx;
+        if !def.is_enum()
+            || !def.variants().is_empty()
+            || def.did().is_local()
+            || tcx.crate_name(def.did().krate).as_str() != "byteorder_lite"
+        {
+            return None;
+        }
+        match tcx.item_name(def.did()).as_str() {
+            "LittleEndian" => Some(true),
+            "BigEndian" => Some(false),
+            _ => None,
+        }
+    }
+
+    fn two_bytes(&self, method: DefId, order: ty::Ty<'tcx>) -> Option<Width> {
+        if order.ty_adt_def()?.did().krate != method.krate {
+            return None;
+        }
+        Some(if self.byteorder_marker(order)? {
+            Width::Little
+        } else {
+            Width::Big
+        })
+    }
+
+    fn byteorder_method(&self, method: DefId, expected: &str) -> bool {
+        let tcx = self.tcx;
+        !method.is_local()
+            && tcx.crate_name(method.krate).as_str() == "byteorder_lite"
+            && tcx
+                .trait_of_assoc(method)
+                .is_some_and(|id| tcx.item_name(id).as_str() == expected)
+            && verified_definition(
                 tcx,
                 method,
                 "BA_VERIFIED_BYTEORDER_LITE",
                 "md5=fe0941ae95926f567f7cbb38d910d341",
                 "sha256=09963cd6169270907475bb0fe8615718a1287aa3a8c0b653a77ba5b4acae0281",
             )
-        {
+    }
+
+    fn byte_width(&self, call: &Expr<'tcx>, write: bool) -> Option<Width> {
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(call.hir_id)?;
+        let expected = if write {
+            "WriteBytesExt"
+        } else {
+            "ReadBytesExt"
+        };
+        if !self.byteorder_method(method, expected) {
             return None;
         }
         let args = self.check.node_args(call.hir_id);
         let ty::Ref(_, inner, mode) = *args.type_at(0).kind() else {
             return None;
         };
-        if mode.is_mut() != write || !matches!(inner.kind(), ty::Slice(elem) if *elem == tcx.types.u8) {
+        if mode.is_mut() != write
+            || !matches!(inner.kind(), ty::Slice(elem) if *elem == tcx.types.u8)
+        {
             return None;
         }
         match (write, tcx.item_name(method).as_str()) {
             (true, "write_u8") | (false, "read_u8") => Some(Width::Byte),
-            (true, "write_u16") | (false, "read_u16") => {
-                let order = args.type_at(1).ty_adt_def()?.did();
-                if order.krate != method.krate {
-                    return None;
-                }
-                match tcx.item_name(order).as_str() {
-                    "LittleEndian" => Some(Width::Little),
-                    "BigEndian" => Some(Width::Big),
-                    _ => None,
-                }
-            }
+            (true, "write_u16") | (false, "read_u16") => self.two_bytes(method, args.type_at(1)),
             _ => None,
         }
     }
 
-
     fn byteorder_write_width(&self, call: &Expr<'tcx>) -> Option<Width> {
         let tcx = self.tcx;
         let method = self.check.type_dependent_def_id(call.hir_id)?;
-        let owner = tcx.trait_of_assoc(method)?;
-        if method.is_local()
-            || tcx.crate_name(method.krate).as_str() != "byteorder_lite"
-            || tcx.item_name(owner).as_str() != "WriteBytesExt"
-            || !verified_definition(
-                tcx,
-                method,
-                "BA_VERIFIED_BYTEORDER_LITE",
-                "md5=fe0941ae95926f567f7cbb38d910d341",
-                "sha256=09963cd6169270907475bb0fe8615718a1287aa3a8c0b653a77ba5b4acae0281",
-            )
-        {
+        if !self.byteorder_method(method, "WriteBytesExt") {
             return None;
         }
         let args = self.check.node_args(call.hir_id);
@@ -89,17 +119,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         match tcx.item_name(method).as_str() {
             "write_u8" => Some(Width::Byte),
-            "write_u16" => {
-                let order = args.type_at(1).ty_adt_def()?.did();
-                if order.krate != method.krate {
-                    return None;
-                }
-                match tcx.item_name(order).as_str() {
-                    "LittleEndian" => Some(Width::Little),
-                    "BigEndian" => Some(Width::Big),
-                    _ => None,
-                }
-            }
+            "write_u16" => self.two_bytes(method, args.type_at(1)),
             _ => None,
         }
     }
@@ -149,12 +169,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let mut lines = vec![format!("let {input}: {input_ty} = {value}")];
         let list = match width {
             Width::Byte => format!("[{input}]"),
-            Width::Little => format!(
-                "[({input} & 255u16).to_u8(), ({input} >> 8u16).to_u8()]"
-            ),
-            Width::Big => format!(
-                "[({input} >> 8u16).to_u8(), ({input} & 255u16).to_u8()]"
-            ),
+            Width::Little => format!("[({input} & 255u16).to_u8(), ({input} >> 8u16).to_u8()]"),
+            Width::Big => format!("[({input} >> 8u16).to_u8(), ({input} & 255u16).to_u8()]"),
         };
         lines.push(format!("let {bytes}: [u8] = {list}"));
         for (method_name, declaration, result) in [
@@ -174,7 +190,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .associated_items(principal)
                 .in_definition_order()
                 .find(|item| item.name().as_str() == method_name)
-                && !self.operations.iter().any(|operation| operation.method == dependency.def_id)
+                && !self
+                    .operations
+                    .iter()
+                    .any(|operation| operation.method == dependency.def_id)
             {
                 self.operations.push(Operation {
                     owner: principal,
@@ -208,23 +227,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         init: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
-        let E::MethodCall(_, array, [], _) = init.kind else {
-            return Ok(false);
-        };
-        let Some(method) = self.check.type_dependent_def_id(init.hir_id) else {
-            return Ok(false);
-        };
-        let write = match self.tcx.item_name(method).as_str() {
-            "as_slice" => false,
-            "as_mut_slice" => true,
+        let (array, write, cursor) = match init.kind {
+            E::MethodCall(_, array, [], _) => {
+                let Some(method) = self.check.type_dependent_def_id(init.hir_id) else {
+                    return Ok(false);
+                };
+                let write = match self.tcx.item_name(method).as_str() {
+                    "as_slice" => false,
+                    "as_mut_slice" => true,
+                    _ => return Ok(false),
+                };
+                if self.tcx.crate_name(method.krate).as_str() != "core"
+                    || self.tcx.trait_of_assoc(method).is_some()
+                    || !matches!(self.check.expr_ty(array).kind(), ty::Array(elem, _) if *elem == self.tcx.types.u8)
+                    || self.expr_local(array).is_none()
+                {
+                    return Ok(false);
+                }
+                (array, write, false)
+            }
+            E::Call(fun, [bytes]) if self.mutable_cursor_source(init, fun, bytes) => {
+                (bytes, true, true)
+            }
             _ => return Ok(false),
         };
-        if self.tcx.crate_name(method.krate).as_str() != "core"
-            || self.tcx.trait_of_assoc(method).is_some()
-            || !matches!(self.check.expr_ty(array).kind(), ty::Array(elem, _) if *elem == self.tcx.types.u8)
-            || self.expr_local(array).is_none()
-            || !self.check.expr_adjustments(init).is_empty()
-        {
+        if !self.check.expr_adjustments(init).is_empty() {
             return Ok(false);
         }
 
@@ -234,7 +261,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lower: &'a Lower<'b, 'tcx>,
             key: hir::HirId,
             write: bool,
-            calls: Vec<(hir::HirId, Width)>,
+            cursor: bool,
+            calls: Vec<(hir::HirId, Action)>,
             queries: usize,
         }
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
@@ -243,14 +271,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && self.lower.expr_local(receiver) == Some(self.key)
                     && let Some(method) = self.lower.check.type_dependent_def_id(e.hir_id)
                 {
-                    if args.is_empty()
+                    if self.cursor {
+                        if let Some(action) = self.lower.cursor_write_action(e, method) {
+                            self.calls.push((e.hir_id, action));
+                        }
+                    } else if args.is_empty()
                         && self
                             .lower
                             .inherent_slice_method(method, &["is_empty", "len"])
                     {
                         self.queries += 1;
                     } else if let Some(width) = self.lower.byte_width(e, self.write) {
-                        self.calls.push((e.hir_id, width));
+                        self.calls.push((e.hir_id, Action::Bytes(width)));
                     }
                 }
                 intravisit::walk_expr(self, e);
@@ -260,6 +292,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lower: self,
             key,
             write,
+            cursor,
             calls: Vec::new(),
             queries: 0,
         };
@@ -274,14 +307,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let start = self.unique_local("baByteOffset".into());
         let end = format!("{base}.len()");
         lines.push(format!("let {start} = 0u64"));
-        self.bindings.insert(key, format!("{base}[{start}..{end}]"));
+        if !cursor {
+            self.bindings.insert(key, format!("{base}[{start}..{end}]"));
+        }
         let range = MutableRangeAlias { base, start, end };
-        for (id, width) in calls {
+        for (id, action) in calls {
             self.byte_order_calls.insert(
                 id,
                 SliceIo {
                     range: range.clone(),
-                    width,
+                    action,
                 },
             );
         }
@@ -295,10 +330,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         io: SliceIo,
     ) -> Code {
         let MutableRangeAlias { base, start, end } = io.range;
+        let width = match (io.action, args) {
+            (Action::Position, []) => return Ok(start),
+            (Action::SetPosition, [n]) => {
+                return Ok(format!("{{ {start} = {}\n() }}", self.expr(n)?));
+            }
+            (Action::Bytes(width), _) => width,
+            _ => return Err("cursor arguments".into()),
+        };
         let mut lines = Vec::new();
         let result = self.unique_local("baIoResult".into());
         let result_ty = self.ty(self.check.expr_ty(e))?;
-        let count = match io.width {
+        let count = match width {
             Width::Byte => 1,
             _ => 2,
         };
@@ -309,7 +352,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("{start} = if {end} - {at} < {count}u64 {{ {end} }} else {{ {at} + {count}u64 }}"));
                 let first = format!("{base}[{at}]");
                 let second = format!("{base}[{at} + 1u64]");
-                let value = match io.width {
+                let value = match width {
                     Width::Byte => first,
                     Width::Little => format!("{first}.to_u16() | ({second}.to_u16() << 8u16)"),
                     Width::Big => format!("({first}.to_u16() << 8u16) | {second}.to_u16()"),
@@ -327,13 +370,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("let {input}: {ty} = {value}"));
                 let lo = format!("({input} & 255u16).to_u8()");
                 let hi = format!("({input} >> 8u16).to_u8()");
-                let bytes = match io.width {
+                let bytes = match width {
                     Width::Byte => vec![input],
                     Width::Little => vec![lo, hi],
                     Width::Big => vec![hi, lo],
                 };
                 let available = self.unique_local("baRemaining".into());
-                lines.push(format!("let {available} = {end} - {start}"));
+                lines.push(format!(
+                    "let {available} = if {start} < {end} {{ {end} - {start} }} else {{ 0u64 }}"
+                ));
                 for byte in bytes {
                     lines.push(format!("if {start} < {end} {{ {base}[{start}] = {byte}; {start} = {start} + 1u64 }}"));
                 }

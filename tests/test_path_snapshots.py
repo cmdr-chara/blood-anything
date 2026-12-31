@@ -71,6 +71,19 @@ pub fn read_outer(source: &Source) -> Option<String> { read_source(source) }
 #[cfg(unix)]
 pub fn parse_file(p: &Path) -> Option<String> { p.extension().and_then(parse) }
 #[cfg(unix)]
+pub fn owned_extension(p: &Path) -> Option<OsString> {
+    p.extension().filter(|s| !s.is_empty()).map(|s| s.to_owned())
+}
+#[cfg(unix)]
+pub struct WrappedOs(OsString);
+#[cfg(unix)]
+impl std::ops::Deref for WrappedOs {
+    type Target = OsStr;
+    fn deref(&self) -> &OsStr { panic!() }
+}
+#[cfg(unix)]
+pub fn custom_empty(p: &WrappedOs) -> bool { p.is_empty() }
+#[cfg(unix)]
 pub fn parse_outer(p: &PathBuf) -> Option<String> { parse_file(p) }
 #[cfg(unix)]
 pub fn extension_bytes(p: &PathBuf) -> Option<PathBuf> {
@@ -166,6 +179,13 @@ fn main() {
             };
             check("parse_file(before)", parse_file(&before));
             check("parse_outer(c.dir)", parse_outer(&before));
+            if let Some(ext) = owned_extension(&before) {
+                let bytes = ext.as_encoded_bytes();
+                println!("    let name = match owned_extension(before) {{ .Some(v) => v, .None => {{ assert false }} }}");
+                println!("    assert name.encoded == {bytes:?}");
+            } else {
+                println!("    assert owned_extension(before).is_none()");
+            }
             if let Some(ext) = before.extension() {
                 let bytes = ext.as_encoded_bytes();
                 println!("    let os = Ext_std__ffi__OsStr {{ encoded: {bytes:?} }}");
@@ -257,6 +277,8 @@ class PathSnapshots(unittest.TestCase):
             self.assertEqual(todos["custom"], "custom Path coercion")
             if os.name == "posix":
                 self.assertTrue(todos["custom_os"])
+                self.assertTrue(todos["custom_empty"])
+                self.assertIsNone(todos["owned_extension"])
             source.write_text(SOURCE + ORACLE)
             exe = Path(tmp) / "oracle"
             subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024",

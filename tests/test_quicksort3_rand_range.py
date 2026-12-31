@@ -159,7 +159,7 @@ def write_oracle_package(root, main):
     )
     (crate / "src/main.rs").write_text(main)
     built = subprocess.run(
-        ["cargo", "build", "--offline", "--quiet"],
+        ["cargo", "build", "--offline", "--quiet", "--target-dir", crate / "target"],
         cwd=crate,
         capture_output=True,
         text=True,

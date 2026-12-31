@@ -57,6 +57,7 @@ def witnesses():
                 ("ToF32", scalar, "f32"), ("ToI32", scalar, "i32"),
             ]
         )
+        casts += f"\n    fn baNumCastSelf(value: {scalar}) -> Option<{scalar}> {{ .Some(value) }}"
         lines.append(f"impl BaTrait_num_traits_NumCast for {scalar} {{\n{casts}\n}}")
         lines.append(
             f"impl BaTrait_num_traits_ToPrimitive for {scalar} {{\n    fn to_f32(value: {scalar}) -> Option<f32> "
@@ -64,6 +65,7 @@ def witnesses():
         )
     for pixel, channels in CHANNELS.items():
         for scalar in SCALARS:
+            zero = "0.0f32" if scalar == "f32" else f"0{scalar}"
             item, prefix = f"{pixel}<{scalar}>", f"color__{pixel}_T__"
             buffer = f"ImageBuffer<{item}, Vec<{scalar}>>"
             methods = f"images__buffer__ImageBuffer_P__Container__{{}}__color__{pixel}_{scalar}__std__vec__Vec_{scalar}_"
@@ -102,7 +104,7 @@ def witnesses():
     fn subpixel_DEFAULT_MAX_VALUE() -> {scalar} {{ BaTrait_traits_Primitive.DEFAULT_MAX_VALUE<{scalar}>() }}
     fn subpixel_bitxor(move a: {scalar}, move b: {scalar}) -> {scalar} {{ assert false }}
     fn subpixel_into_u64(move a: {scalar}) -> u64 {{ assert false }}
-    fn subpixel_zero() -> {scalar} {{ assert false }}
+    fn subpixel_zero() -> {scalar} {{ {zero} }}
     fn to_luma_alpha(p: Self) -> LumaA<{scalar}> {{ assert false }}
 }}
 impl BaTrait_images_generic_image_GenericImageView<{item}> for {buffer} {{
@@ -121,6 +123,7 @@ impl BaTrait_images_generic_image_GenericImageView<{item}> for {buffer} {{
 impl BaNested_images_generic_image_GenericImageView_Pixel_traits_Pixel_Subpixel<{item}, {scalar}> for {buffer} {{
     fn buffer_like(img: Self) -> Self {{ {methods.format("buffer_with_dimensions")}(img, img.width, img.height) }}
     fn buffer_with_dimensions(img: Self, move w: u32, move h: u32) -> Self {{ {methods.format("buffer_with_dimensions")}(img, w, h) }}
+    fn pixel_channels(p: {item}) -> [{scalar}] {{ p.field0[..] }}
     fn pixel_map__{nested}(p: {item}, f: {function}) -> {item} {{ assert false }}
     fn pixel_map_with_alpha__{nested}__{nested}(p: {item}, f: {function}, g: {function}) -> {item} {{ assert false }}
 }}""")

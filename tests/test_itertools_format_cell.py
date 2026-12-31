@@ -1,4 +1,4 @@
-"""Nonprimitive Cell storage and itertools format constructor state."""
+"""Nonprimitive Cell storage and one-shot itertools formatting."""
 
 import json
 import os
@@ -99,6 +99,128 @@ test "itertools format constructors forward owned receiver" {
     }
 }
 '''
+
+
+# A live writer exposes the order of writes and where a failure stopped them.
+# Each formatter uses a distinct prefix to detect incorrect method forwarding.
+PREFIXES = dict(Display="D", Debug="Q", UpperExp="E", LowerExp="e", UpperHex="X",
+                LowerHex="x", Octal="o", Binary="b", Pointer="P")
+
+FORMAT_SINK = r"""
+struct Values { at: u8, end: u8, budget: u8 }
+impl BaFmtCursor<u8> for Values {
+    fn next(mut this: Self) -> Option<u8> {
+        assert this.budget > 0
+        this.budget -= 1
+        if this.at == this.end { return .None }
+        let v = this.at
+        this.at += 1
+        .Some(v)
+    }
+}
+
+struct Sink { log: str, calls: u64, stop: u64 }
+impl BaFmtWrite for Sink {
+    fn write_str(mut this: Self, text: str) -> std.Result<(), ERROR> {
+        this.calls += 1
+        if this.calls == this.stop { return .Err(ERROR {}) }
+        this.log.push(text)
+        .Ok(())
+    }
+}
+
+struct Action { count: u64 }
+impl BaFmtWith<u8, Sink> for Action {
+    fn invoke(mut this: Self, move item: u8, mut sink: Sink) -> std.Result<(), ERROR> {
+        this.count += 1
+        match BaFmtDisplay.emit<Sink>(mut sink, move item) {
+            .Err(e) => { return .Err(e) }, .Ok(_) => {}
+        }
+        if this.count > 1 { return BaFmtDisplay.emit<Sink>(mut sink, move 0u8) }
+        .Ok(())
+    }
+}
+"""
+
+
+def clone_cases(record, items):
+    direct, copied, a, b, x, y = record.split("|")
+    guards = [f for f in items.values() if "PutBackOnDrop" in f["rust"]]
+    assert len(guards) == 2 and all(f["todo"] is None for f in guards)
+    restore, = [f["name"] for f in guards if "FormatWith" not in f["rust"]]
+    return f"""
+struct State {{ n: u64 }}
+impl BaCellClone for State {{
+    fn clone_payload(value: Self) -> Self {{ State {{ n: value.n + 1 }} }}
+}}
+test "clone restores the source on return" {{
+    let source = new_format_default<State>(move State {{ n: 4 }}, "·")
+    let copy = format__Format_____I__clone<State>(mut source)
+    assert source.sep == "·" && copy.sep == "·"
+    assert match move source.inner {{ .Some(p) => p.n == {direct}, .None => false }}
+    assert match move copy.inner {{ .Some(p) => p.n == {copied}, .None => false }}
+}}
+test "custom clone uses both user implementations" {{
+    let source = new_format<State, State>(move State {{ n: 4 }}, "/", move State {{ n: 9 }})
+    let copy = format__FormatWith_____I__F__clone<State, State>(mut source)
+    assert copy.sep == "/" && source.sep == "/"
+    assert match move source.inner {{ .Some(p) => p.0.n == {a} && p.1.n == {b}, .None => false }}
+    assert match move copy.inner {{ .Some(p) => p.0.n == {x} && p.1.n == {y}, .None => false }}
+}}
+test "consumed format stays empty and the guard takes its slot" {{
+    let source = Format<State> {{ sep: " ", inner: .None }}
+    let copy = format__Format_____I__clone<State>(mut source)
+    assert source.inner.is_none() && copy.inner.is_none()
+    let slot: Option<State> = .Some(State {{ n: 8 }})
+    {restore}<State>(mut source, mut slot)
+    assert slot.is_none()
+    assert match move source.inner {{ .Some(p) => p.n == 8, .None => false }}
+}}
+"""
+
+
+def format_cases(root, items, code):
+    src = ITERTOOLS.resolve() / "src/format.rs"
+    oracle = root / "oracle.rs"
+    oracle.write_text(f"#[path={json.dumps(str(src))}] mod adapter;\n"
+                      + Path(__file__).with_name("format_iter_oracle.rs").read_text())
+    subprocess.run(["rustc", "+" + TOOLCHAIN, "--edition=2021", oracle, "-o", root / "oracle"], check=True)
+    records = subprocess.check_output([root / "oracle"], text=True).splitlines()
+    clones = clone_cases(records.pop(0), items)
+    assert len(records) == 77
+    error = re.search(r"pub trait BaFmtWrite .*?std.Result<\(\), (\w+)>", code).group(1)
+    output = [clones, FORMAT_SINK]
+    for name, prefix in PREFIXES.items():
+        output.append(f"""
+impl BaFmt{name}<u8> for Sink {{
+    fn emit(mut this: Self, move item: u8) -> std.Result<(), ERROR> {{
+        BaFmtWrite.write_str(mut this, if item == 0 {{ "{prefix}a" }} else {{ "{prefix}b" }})
+    }}
+}}
+""")
+    for number, row in enumerate(records):
+        mode, n, sep, stop, budget, calls, success, log = row.split("|")
+        custom = mode.startswith("With")
+        wrapper = "FormatWith" if custom else "Format"
+        trait = {"With": "Display", "WithDebug": "Debug"}.get(mode, mode)
+        method, = [f for f in items.values() if f["rust"].startswith(f"<format::{wrapper}<")
+                   and f["rust"].endswith(f"::fmt::{trait}>::fmt")]
+        assert method["todo"] is None, method
+        args = ", Action" if custom else ""
+        constructor = (f'new_format<Values, Action>(move cursor, "{sep}", move Action {{ count: 0 }})'
+                       if custom else f'new_format_default<Values>(move cursor, "{sep}")')
+        output.append(f"""
+test "format {mode} {number}" {{
+    let cursor = Values {{ at: 0, end: {n}, budget: {budget} }}
+    let wrapped = {constructor}
+    let sink = Sink {{ log: "", calls: 0, stop: {stop} }}
+    let result = {method["name"]}<u8, Values, Sink{args}>(mut wrapped, mut sink)
+    assert match result {{ .Ok(_) => true, .Err(_) => false }} == {success}
+    assert sink.log == "{log}" && sink.calls == {calls}
+    assert wrapped.inner.is_none()
+}}
+""")
+    return "".join(output).replace("ERROR", error), len(records) + 3
 
 
 def installed():
@@ -205,7 +327,7 @@ test "cell take direct affine generic" {
     "requires Blood, pinned rustc-dev and the itertools checkout",
 )
 class ItertoolsFormatConstructors(unittest.TestCase):
-    def test_constructor_state_and_remaining_todos(self):
+    def test_constructor_clone_and_formatting(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             port = root / "port"
@@ -217,15 +339,56 @@ class ItertoolsFormatConstructors(unittest.TestCase):
             items = {item["name"]: item for item in report["functions"]}
             for name in ["new_format", "new_format_default", "format", "format_with"]:
                 assert items[name]["todo"] is None, (name, items[name]["todo"])
-            assert items["format__FormatWith_____I__F__fmt"]["todo"] == "indirect call"
-            assert items["format__Format_____I__format"]["todo"] == (
-                "external type std::fmt::Formatter: borrowed field Ext_std__fmt__Formatter.buf"
-            )
-            assert "PutBackOnDrop" in items["format__Format_____I__clone"]["todo"]
-            assert "PutBackOnDrop" in items["format__FormatWith_____I__F__clone"]["todo"]
+            assert items["format__Format_____I__format"]["todo"] is None
+            assert items["format__Format_____I__clone"]["todo"] is None
+            assert items["format__FormatWith_____I__F__clone"]["todo"] is None
 
-            (port / "format_test.blood").write_text(FORMAT_BLOOD)
-            run_check_and_native(port, "format_test.blood", root, 2)
+            cases, count = format_cases(root, items, (port / "port.blood").read_text())
+            (port / "format_test.blood").write_text(FORMAT_BLOOD + cases)
+            run_check_and_native(port, "format_test.blood", root, 2 + count)
+
+            with (port / "format_test.blood").open("a") as out:
+                out.write("""
+impl BaCellClone for Values {
+    fn clone_payload(v: Self) -> Self { Values { at: v.at, end: v.end, budget: v.budget } }
+}
+test "spent formatter traps" {
+    let source = new_format_default<Values>(move Values { at: 0, end: 0, budget: 2 }, "|")
+    let sink = Sink { log: "", calls: 0, stop: 0 }
+    let first = format__Format__a__I__fmt<u8, Values, Sink>(mut source, mut sink)
+    let empty = format__Format_____I__clone<Values>(mut source)
+    let second = format__Format__a__I__fmt<u8, Values, Sink>(mut empty, mut sink)
+}
+""")
+            trap = subprocess.run(
+                ["blood", "test", "baport.spent formatter traps", "--engine", "native",
+                 "--db", root / "native.db"],
+                cwd=port, env=blood_env(), capture_output=True, text=True,
+            )
+            self.assertNotEqual(trap.returncode, 0)
+            self.assertIn("failed=1", trap.stdout + trap.stderr)
+            self.assertIn("blood trap: assertion_failed in baport:baport.format__Format_____I__format",
+                          trap.stdout + trap.stderr)
+
+    def test_consumption_and_write_order_are_required(self):
+        source = (ITERTOOLS / "src/format.rs").read_text()
+        # Extra polls and extra writes are observable, even on a failed sink.
+        source = source.replace("cb(&fst, f)?;", "cb(&fst, f)?; let _ = iter.next();")
+        source = source.replace("format(elt, &mut", 'f.write_str("extra")?; format(elt, &mut')
+        source = source.replace("self.into.inner.set(self.inner.take())", "self.into.inner.set(None)")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path, port = root / "changed.rs", root / "port"
+            path.write_text(source)
+            subprocess.run([*CLI, path, port], check=True, stdout=subprocess.PIPE)
+            report = json.loads((port / "translation.json").read_text())
+            formatting = [f for f in report["functions"] if f["rust"].endswith(("::fmt", "::format"))]
+            self.assertEqual(len(formatting), 12)
+            guards = [f for f in report["functions"] if f["rust"].endswith(("::clone", "::drop"))]
+            self.assertEqual(len(guards), 4)
+            for f in formatting + guards:
+                self.assertIsNotNone(f["todo"], f["rust"])
+            subprocess.run(["blood", "check", "--all-errors"], cwd=port, check=True)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,5 @@
-//! The table is stored as (entries, builder). Only construction and
-//! cardinality are independent of Hash, Eq and BuildHasher dispatch.
+//! The table is stored as (entries, builder). Construction, cardinality
+//! and Debug iteration do not dispatch Hash, Eq or BuildHasher.
 use super::*;
 use hir::intravisit::Visitor;
 
@@ -36,6 +36,55 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.tcx.trait_of_assoc(id).is_none()
             && matches!(self.tcx.item_name(id).as_str(), "len" | "is_empty"))
         .then_some((base, field.name))
+    }
+
+    pub(super) fn debug_key_table(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+        let E::Field(base, field) = expr.kind else {
+            return None;
+        };
+        let types = &self.program.types;
+        let ty::Adt(map, args) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        if !self.key.is_original()
+            || !self.tcx.is_diagnostic_item(sym::HashMap, map.did())
+            || !types.key_table_field(self.check.expr_ty_adjusted(base), field.name)
+            || !self.builtin_debug_field(expr, map.did())
+            || !matches!(args.type_at(0).kind(), ty::Param(_))
+        {
+            return None;
+        }
+        Some((args.type_at(0), args.type_at(1)))
+    }
+
+    pub(super) fn fmt_debug_key_table(
+        &mut self,
+        buf: &str,
+        expr: &'tcx Expr<'tcx>,
+        key: Ty<'tcx>,
+        value: Ty<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let table = format!("{}.0", self.expr(expr)?);
+        let mut inner = Vec::new();
+        let order = self.hash_visit_order(&table, &mut inner);
+        let at = self.unique_local("baFmtMapAt".into());
+        let index = self.unique_local("baFmtMapIndex".into());
+        let mut entry = vec![
+            format!(r#"if {at} != 0u64 {{ {buf}.push(", ") }}"#),
+            format!("let {index} = {order}[{at}]"),
+        ];
+        self.fmt_debug_push_typed(buf, key, format!("{table}.keys_view()[{index}]"), &mut entry)?;
+        entry.push(format!(r#"{buf}.push(": ")"#));
+        self.fmt_debug_push_typed(buf, value, format!("{table}.values_view()[{index}]"), &mut entry)?;
+        inner.push(format!(r#"{buf}.push("{{")"#));
+        inner.push(format!("for {at} in 0..{order}.len() {}", block(&entry)));
+        inner.push(format!(r#"{buf}.push("}}")"#));
+        lines.push(block(&inner));
+        Ok(())
     }
 
     // Check all uses before lowering, including nested closures and patterns.
@@ -84,7 +133,8 @@ impl<'tcx> Visitor<'tcx> for Uses<'_, '_, 'tcx> {
             E::Closure(closure) => self.visit_body(lower.tcx.hir_body(closure.body)),
             E::Field(base, field) => {
                 self.unsupported |=
-                    types.key_table_field(lower.check.expr_ty_adjusted(base), field.name);
+                    types.key_table_field(lower.check.expr_ty_adjusted(base), field.name)
+                    && lower.debug_key_table(expr).is_none();
             }
             E::Struct(_, fields, tail) => {
                 let ty = lower.check.expr_ty(expr);

@@ -193,6 +193,7 @@ impl BaOwned_BaTrait_image_Pixel_channels<u8> for {pixel} {{
 }}
 impl BaTrait_std_cmp_PartialEq for {pixel} {{
     fn eq(a: Self, b: Self) -> bool {{ a.field0 == b.field0 }}
+    fn ne(a: Self, b: Self) -> bool {{ a.field0 != b.field0 }}
 }}
 """ + mutable_view(pixel, channels, "u8")
 
@@ -226,6 +227,8 @@ impl BaView_BaTrait_image_Pixel_from_slice_mut<{channel}> for {pixel} {{
 
 def integral_witness(pixel, channels):
     output = pixel.replace("<u8>", "<u32>")
+    alpha = "p.field0[3]" if channels == 4 else "4294967295u32"
+    rgba = ", ".join(f"p.field0[{i}]" for i in ([0] * 3 if channels == 1 else range(3))) + ", " + alpha
     reads = ", ".join(f"data[{i}]" for i in range(channels))
     # Trap if the integral calculation starts using unrelated pixel operations.
     return f"""
@@ -256,6 +259,9 @@ impl BaTrait_image_Pixel<u32> for {output} {{
     fn subpixel_into_f32(move x: u32) -> f32 {{ assert false }}
     fn subpixel_into_f64(move x: u32) -> f64 {{ x.to_f64() }}
     fn subpixel_max_value() -> u32 {{ 4294967295u32 }}
+    fn to_rgba(p: Self) -> Ext_image__Rgba<u32> {{
+        Ext_image__Rgba<u32> {{ field0: [{rgba}] }}
+    }}
     fn to_luma(p: Self) -> Ext_image__Luma<u32> {{ assert false }}
 }}
 """ + mutable_view(output, channels, "u32")
@@ -873,6 +879,7 @@ impl BaTrait_image_Pixel<u8> for Ext_image__Rgba<u8> {
     fn subpixel_into_f32(move x: u8) -> f32 { x.to_f32() }
     fn subpixel_into_f64(move x: u8) -> f64 { x.to_f64() }
     fn subpixel_max_value() -> u8 { 255u8 }
+    fn to_rgba(p: Self) -> Ext_image__Rgba<u8> { p }
     fn to_luma(p: Self) -> Ext_image__Luma<u8> {
         let r: u32 = p.field0[0].to_u32()
         let g: u32 = p.field0[1].to_u32()

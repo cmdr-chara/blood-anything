@@ -134,6 +134,76 @@ fn constant_body<'tcx>(program: &Program<'tcx>, id: DefId) -> Code {
 }
 
 impl<'tcx> Program<'tcx> {
+    // A concrete receiver may implement a trait for every ordered T, even
+    // when the call only knows T as an associated item. Keep T open on the
+    // Blood impl, and give the caller the same bound as the selected method.
+    pub(super) fn ordered_predicate_impl(
+        &self,
+        caller: Key<'tcx>,
+        site: ty::TraitRef<'tcx>,
+    ) -> Option<(DefId, Key<'tcx>)> {
+        let tcx = self.types.tcx;
+        let owner = site.def_id;
+        if !owner.is_local() || site.args.len() != 2
+            || !self.types.encodes_trait_type_parameters(owner)
+            || !matches!(site.self_ty().kind(), ty::Adt(def, args)
+                if def.did().is_local() && def.is_struct() && args.is_empty())
+        {
+            return None;
+        }
+        let item = site.args[1].as_type()?;
+        let f = &self.functions[&caller];
+        let (_, parameter) = f.nested_projections.get(&item)?;
+        let partial_ord = tcx.lang_items().get(crate::LangItem::PartialOrd)?;
+        let bound = trait_name(tcx, partial_ord);
+        if !f.generics.iter().any(|g| {
+            let (head, constraints) = bounds(g);
+            head == parameter && constraints.contains(&bound.as_str())
+        }) {
+            return None;
+        }
+        let mut methods = tcx.associated_items(owner).in_definition_order();
+        let method = methods.next()?;
+        if methods.next().is_some() || !method.is_fn()
+            || tcx.generics_of(method.def_id).count() != 2
+        {
+            return None;
+        }
+        let sig = tcx.fn_sig(method.def_id).instantiate_identity().skip_binder();
+        let [receiver, inputs @ ..] = sig.inputs() else { return None };
+        if !matches!(receiver.kind(), ty::Ref(_, t, hir::Mutability::Mut) if t.is_param(0))
+            || inputs.is_empty() || !inputs.iter().all(|arg|
+                matches!(arg.kind(), ty::Ref(_, t, hir::Mutability::Not) if t.is_param(1)))
+            || !sig.output().is_bool()
+        {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(tcx, caller.id);
+        let selected = ty::Instance::try_resolve(tcx, env, method.def_id, site.args).ok()??;
+        let imp = tcx.impl_of_assoc(selected.def_id())?;
+        let template = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+        if !imp.is_local() || template.self_ty() != site.self_ty()
+            || !template.args[1].as_type()?.is_param(0)
+            || selected.args.len() != 1 || selected.args[0].as_type()? != item
+        {
+            return None;
+        }
+        let key = Key::original(selected.def_id());
+        let target = self.functions.get(&key)?;
+        let name = self.types.blood(template.args.type_at(1)).ok()?;
+        let declaration = format!("{name}: {bound}");
+        if target.todo.is_some() || target.generics.as_slice() != [declaration] {
+            return None;
+        }
+        let mut operations = self.functions.values().filter(|f| f.todo.is_none())
+            .flat_map(|f| &f.operations).filter(|op| op.owner == owner).peekable();
+        operations.peek()?;
+        if operations.any(|op| op.method != method.def_id || !target.supports_operation(op)) {
+            return None;
+        }
+        Some((imp, key))
+    }
+
     // Everything a call to "key" with these arguments asks of an open local
     // type. An error means the call has no complete witness.
     pub(super) fn generic_witnesses(

@@ -154,6 +154,23 @@ impl<'tcx> Visitor<'tcx> for ChunkUses<'_, '_, 'tcx> {
         {
             return;
         }
+        // DebugStruct::field only borrows the cursor. Keep checking
+        // earlier fields and the builder receiver for other uses.
+        if let E::MethodCall(_, receiver, [label, value], _) = expr.kind
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, field) = value.kind
+            && lower.chunk_base(field).is_some_and(|base| lower.expr_local(base).is_some())
+            && lower.check.expr_ty(field).ty_adt_def()
+                .is_some_and(|def| crate::types::is_chunks_exact_mut(lower.tcx, def.did()))
+            && let Some(method) = lower.check.type_dependent_def_id(expr.hir_id)
+            && lower.standard_debug_method(method)
+            && lower.tcx.item_name(method).as_str() == "field"
+            && crate::types::dynamic(lower.check.expr_ty_adjusted(value))
+                .is_some_and(|tr| lower.tcx.is_diagnostic_item(rustc_span::sym::Debug, tr))
+        {
+            self.visit_expr(receiver);
+            self.visit_expr(label);
+            return;
+        }
         match expr.kind {
             E::Closure(closure) => self.visit_body(lower.tcx.hir_body(closure.body)),
             E::Field(base, _) if lower.chunk_wrapper(lower.check.expr_ty_adjusted(base)) => {
@@ -448,6 +465,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Err("peekable iterator".into());
             }
             let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if let Some(item) = self.program.types.slice_peekable_element(self.check.expr_ty(e)) {
+                let E::MethodCall(_, source, [], _) = receiver.kind else {
+                    return Err("slice lookahead source".into());
+                };
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !self.tcx.type_is_copy_modulo_regions(env, item)
+                    || !self.check.type_dependent_def_id(receiver.hir_id).is_some_and(|id|
+                        self.program.types.standard_slice_iter_constructor(id, receiver_ty))
+                {
+                    return Err("slice lookahead constructor".into());
+                }
+                let source_ty = self.check.expr_ty(source).peel_refs();
+                let value = self.expr(source)?;
+                let snapshot = if self.program.types.vec_element(source_ty) == Some(item) {
+                    format!("({value}).clone()")
+                } else if matches!(source_ty.kind(), ty::Slice(_) | ty::Array(..)) {
+                    format!("(({value})[..]).to_vec()")
+                } else {
+                    return Err("slice lookahead receiver".into());
+                };
+                return Ok(Some(self.sequence_snapshot(e, self.ty(item)?, snapshot)));
+            }
             let Some(item) = self.program.types.vec_into_iter_item(receiver_ty) else {
                 return Ok(None);
             };
@@ -461,6 +500,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let owner = self.tcx.type_of(imp).instantiate_identity().skip_normalization();
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        if self.program.types.slice_peekable_element(receiver_ty).is_some()
+            && owner.ty_adt_def() == receiver_ty.ty_adt_def()
+        {
+            return self.slice_terminal(e, receiver, name, args);
+        }
         let Some(item) = self.program.types.vec_peekable_item(receiver_ty) else {
             return Ok(None);
         };
@@ -734,6 +778,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines.push(format!("while {at} < {place}.len() {step}"));
         Ok(block(&lines))
     }
+    // The chunk and remainder views share the same source. Re-reading a
+    // fixed shared field must not invoke an overloaded Deref or move its Vec.
+    fn shared_chunk_source(&self, receiver: &Expr<'tcx>) -> bool {
+        let source = self.check.expr_ty(receiver);
+        if matches!(source.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()) {
+            return self.fixed_local(receiver);
+        }
+        let E::Field(base, _) = receiver.kind else { return false };
+        self.fixed_local(base)
+            && self.local_field_place(receiver)
+            && matches!(self.check.expr_ty(base).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && matches!(source.kind(), ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && self.program.types.global_allocator(args)
+                    && args.type_at(0).is_primitive()
+                    && !crate::types::wide_int(args.type_at(0)))
+    }
+
     // Construct the finite remaining-sequence representation of an ordered
     // B-tree cursor. Shared iteration snapshots immutable data; owning
     // iteration moves the backing sequence. Extraction consumes the temporary
@@ -766,9 +828,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let [width] = args
             && name == "chunks_exact"
             && self.inherent_slice_method(id, &[name])
-            && self.fixed_local(receiver)
-            && let ty::Ref(_, inner, hir::Mutability::Not) = self.check.expr_ty(receiver).kind()
-            && inner.is_slice()
+            && self.shared_chunk_source(receiver)
         {
             let serial = e.hir_id.local_id.as_u32();
             let size = self.unique_local(format!("baChunkSize{serial}"));
@@ -935,6 +995,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn env_arg_next(&mut self, e: &Expr<'tcx>, place: &str) -> String {
+        let suffix = e.hir_id.local_id.as_u32();
+        let raw = self.unique_local(format!("baArgBytes{suffix}"));
+        let text = self.unique_local(format!("baArgText{suffix}"));
+        block(&[
+            format!("let {raw} = if {place}.at == 0 {{ std.sys.Env.arg0_bytes() }} else {{ std.sys.Env.arg_bytes({place}.at - 1) }}"),
+            format!("match {raw} {{ .None => Option<str>.None, .Some({text}) => {{
+    {place}.at += 1
+    Option<str>.Some(match (try {text}.to_str()) {{ .Ok(t) => t, .Err(_) => {{ assert false }} }})
+}} }}"),
+        ])
+    }
+
+    // Consume Args from the current cursor position. Reuse next so raw
+    // arguments are validated one at a time, including the program name.
+    pub(super) fn collect_env_args(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self.check.expr_ty(recv).ty_adt_def()
+            .is_some_and(|def| crate::types::is_std_env_args(self.tcx, def.did()))
+            || !element.ty_adt_def().is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            return Ok(None);
+        }
+        let init = self.expr(recv)?;
+        self.effects.needs.insert("std.sys.Env".into());
+        let place = self.unique_local("baArgs".into());
+        let values = self.unique_local("baArguments".into());
+        let next = self.env_arg_next(recv, &place);
+        Ok(Some(block(&[
+            format!("let {place} = {init}"),
+            format!("let {values}: Vec<str> = []"),
+            format!("loop {{ match {next} {{ .None => {{ break }}, .Some(arg) => {{ {values}.push(arg) }} }} }}"),
+            values,
+        ])))
+    }
+
     pub(super) fn sequence_cursor_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -957,16 +1056,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.ty(cursor_ty)?;
             self.effects.needs.insert("std.sys.Env".into());
             let place = self.direct_value(receiver)?;
-            let suffix = e.hir_id.local_id.as_u32();
-            let raw = self.unique_local(format!("baArgBytes{suffix}"));
-            let text = self.unique_local(format!("baArgText{suffix}"));
-            return Ok(Some(block(&[
-                format!("let {raw} = if {place}.at == 0 {{ std.sys.Env.arg0_bytes() }} else {{ std.sys.Env.arg_bytes({place}.at - 1) }}"),
-                format!("match {raw} {{ .None => Option<str>.None, .Some({text}) => {{
-    {place}.at += 1
-    Option<str>.Some(match (try {text}.to_str()) {{ .Ok(t) => t, .Err(_) => {{ assert false }} }})
-}} }}"),
-            ])));
+            return Ok(Some(self.env_arg_next(e, &place)));
         }
         let text_drain = self.program.types.string_drain(cursor_ty)
             && matches!(self.check.expr_ty(receiver).kind(), ty::Ref(_, _, hir::Mutability::Mut))

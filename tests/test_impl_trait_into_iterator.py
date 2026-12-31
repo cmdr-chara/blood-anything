@@ -43,6 +43,21 @@ pub fn count_mutable<'a>(v: impl IntoIterator<Item = &'a mut bool>) -> usize {
     n
 }
 
+// The blanket IntoIterator identity must preserve this slice loan.
+pub struct BorrowedBytes<'a> {
+    pub data: &'a [u8],
+    pub at: usize,
+}
+impl Iterator for BorrowedBytes<'_> {
+    type Item = u8;
+    fn next(&mut self) -> Option<u8> {
+        if self.at >= self.data.len() { return None; }
+        let byte = self.data[self.at];
+        self.at += 1;
+        Some(byte)
+    }
+}
+
 pub struct BoolSource { start: u64, end: u64 }
 pub struct BoolCursor { current: u64, end: u64 }
 impl IntoIterator for BoolSource {
@@ -97,6 +112,20 @@ fn main() {
         assert_eq!(call_generic(BoolSource { start, end }), generic);
         println!("    assert call_generic(BoolSource {{ start: {start}u64, end: {end}u64 }}) == {generic}u64");
         println!("    assert pack_generic<BoolCursor, BoolSource>(BoolSource {{ start: {start}u64, end: {end}u64 }}) == {generic}u64");
+    }
+    let bytes = [3u8, 8, 5, 1];
+    println!("    let bytes: Vec<u8> = [3, 8, 5, 1]");
+    for at in [0, 2, 4] {
+        let it = BorrowedBytes { data: &bytes, at }.into_iter();
+        println!("    {{");
+        println!("        let source = BorrowedBytes {{ data: bytes.view_of_mut(), at: {at}u64 }}");
+        println!("        let it: BorrowedBytes = BaTrait_std_iter_IntoIterator.into_iter(move source)");
+        println!("        assert it.at == {}u64", it.at);
+        println!("        assert it.data.len() == {}u64", it.data.len());
+        for (i, byte) in it.data.iter().enumerate() {
+            println!("        assert it.data[{i}u64] == {byte}u8");
+        }
+        println!("    }}");
     }
     for (start, end) in [(0u64, 5u64), (2, 9), (7, 7)] {
         let value = sum_impl(ByteSource { start, end });
@@ -209,6 +238,7 @@ class ImplTraitIntoIterator(unittest.TestCase):
         for name in ("pack_impl", "sum_impl", "pack_generic", "call_bool", "call_byte", "call_generic"):
             self.assertIsNone(todos[name], name)
         self.assertEqual(todos["count_mutable"], "borrowed trait operation result")
+        self.assertIn("fn into_iter(move arg0: Self) -> Self_IntoIter from { arg0 }", generated)
         self.assertIn("fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>", generated)
 
     def test_mutable_call_on_owned_projected_cursor(self):

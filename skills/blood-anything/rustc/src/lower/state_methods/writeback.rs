@@ -90,13 +90,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let tcx = self.tcx;
+        let buffer = self.program.functions[&self.key]
+            .buffer
+            .as_ref()
+            .filter(|b| {
+                b.binding == local && b.record == def.did() && b.loans.contains(&site.hir_id)
+            });
         let target = self.program.functions.get(&key)?;
         let operation = target.loan_operations.first()?;
         if !self.key.is_original()
             || self.in_closure
-            || !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            || params.type_at(0) != tcx.types.u8
-            || !self.program.types.global_allocator(params)
+            || !(buffer.is_some()
+                || (tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && params.type_at(0) == tcx.types.u8
+                    && self.program.types.global_allocator(params)))
             || self.origins.contains_key(&local)
             || self.bindings.contains_key(&local)
             || self.expr_local(value).is_none()
@@ -120,8 +127,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        let ty::Param(param) = types.type_at(1).kind() else {
-            return None;
+        let receiver_type = match types.type_at(1).kind() {
+            ty::Param(param) => type_param_name(param.name, param.index),
+            _ if buffer.is_some() => self.ty(types.type_at(1)).ok()?,
+            _ => return None,
         };
         let id = key.id.as_local()?;
         let body = tcx.hir_body_owned_by(id);
@@ -180,18 +189,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let mut specialized = operation.clone();
         specialized.name.push_str("_borrowed");
-        specialized.host = self.ty(host).ok()?;
-        specialized.receiver = type_param_name(param.name, param.index);
-        specialized.storage = Storage::Writeback;
+        let storage = self.ty(vec).ok()?;
+        specialized.host = if buffer.is_some() {
+            let ty::Adt(_, args) = *check.expr_ty(init).kind() else {
+                return None;
+            };
+            let [owner, mode] = args.types().collect::<Vec<_>>()[..] else {
+                return None;
+            };
+            if owner != check.expr_ty(arg) || mode.has_non_region_param() {
+                return None;
+            }
+            format!(
+                "{}<{storage}, {}>",
+                self.program.types.name(carrier.did()).ok()?,
+                self.ty(mode).ok()?
+            )
+        } else {
+            self.ty(host).ok()?
+        };
+        specialized.receiver = receiver_type;
+        specialized.storage = if let Some(buffer) = buffer {
+            Storage::Buffered(buffer.loans.iter().position(|&id| id == site.hir_id)?)
+        } else {
+            Storage::Writeback
+        };
         let writer = self.local_name(local);
         let out = self.unique_local("baRestored".into());
         let start = self.unique_local("baOwner".into());
         let value_name = self.expr(value).ok()?;
         let code = block(&[
-            format!("let {start} = {}<Vec<u8>>(move {writer})", constructor.name),
             format!(
-                "let {out} = {}_restore<{}, {}, {}, BaProvider>({value_name}, move {start})",
-                specialized.name, specialized.receiver, specialized.host, specialized.error
+                "let {start} = {}<{storage}>(move {writer})",
+                constructor.name
+            ),
+            format!(
+                "let {out} = {}_restore<{}, {}, {}, {}>({value_name}, move {start})",
+                specialized.name,
+                specialized.receiver,
+                specialized.host,
+                specialized.error,
+                specialized.provider()
             ),
             format!("{writer} = move {out}.0.{field}"),
             format!("move {out}.1"),

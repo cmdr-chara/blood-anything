@@ -1,5 +1,9 @@
 //! Keep scalar adapter state local while calling an opaque dependency field.
 //! The caller binds the token to the same live object across every call.
+mod formatter;
+mod buffer;
+pub(crate) use buffer::Buffer;
+
 use super::*;
 use crate::program::builtin_reborrow;
 use crate::types::Types;
@@ -8,7 +12,9 @@ use rustc_middle::ty::TypeVisitableExt;
 
 pub(crate) struct HostField {
     pub(crate) input: String,
-    forwarded: HashSet<hir::HirId>,
+    // At each verified reborrow, require the same target representation
+    // and arity as the original call (including its receiver).
+    forwarded: HashMap<hir::HirId, (String, usize)>,
     calls: HashMap<hir::HirId, String>,
 }
 
@@ -71,23 +77,18 @@ impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
 }
 
 impl HostField {
-    pub(crate) fn prove<'tcx>(
+    // A constructor and each subsequent operation must agree on both the
+    // dependency being retained and the visible fields of the adapter.
+    pub(super) fn layout<'tcx>(
         types: &Types<'tcx>,
-        body: &'tcx hir::Body<'tcx>,
-        sig: ty::FnSig<'tcx>,
-    ) -> Option<Self> {
+        owner: Ty<'tcx>,
+    ) -> Option<(DefId, String, String)> {
         let tcx = types.tcx;
-        let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
-            return None;
-        };
         let ty::Adt(record, params) = *owner.kind() else {
             return None;
         };
         let view = types.views.get(&record.did())?;
-        if !matches!(
-            body.params.first()?.pat.kind,
-            PatKind::Binding(hir::BindingMode::NONE, _, _, None)
-        ) || !record.is_struct()
+        if !record.is_struct()
             || !record.did().is_local()
             || record.has_dtor(tcx)
             || record.repr().packed()
@@ -96,8 +97,6 @@ impl HostField {
                 .types()
                 .next()
                 .is_some_and(|t| matches!(t.kind(), ty::Param(_)))
-            || sig.output().has_non_region_param()
-            || types.borrowed(sig.output())
         {
             return None;
         }
@@ -119,6 +118,29 @@ impl HostField {
             }
         }
         let target = target?;
+        let input = format!("BaHost{}", types.external_name(record.did()));
+        let declaration = format!("pub struct {input} {{ {} }}", fields.join(", "));
+        Some((target, input, declaration))
+    }
+
+    pub(crate) fn prove<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Option<Self> {
+        let tcx = types.tcx;
+        let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
+            return None;
+        };
+        let (target, input, declaration) = Self::layout(types, owner)?;
+        if !matches!(
+            body.params.first()?.pat.kind,
+            PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+        ) || sig.output().has_non_region_param()
+            || types.borrowed(sig.output())
+        {
+            return None;
+        }
         let check = tcx.typeck_body(body.id());
         let mut uses = Uses {
             tcx,
@@ -135,7 +157,6 @@ impl HostField {
         }
         let mut calls = HashMap::new();
         let mut declarations = Vec::new();
-        let input = format!("BaHost{}", types.external_name(record.did()));
         let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
         for call in uses.calls {
             let E::MethodCall(_, receiver, args, _) = call.kind else {
@@ -201,10 +222,21 @@ impl HostField {
             declarations.push((name.clone(), decl));
             calls.insert(call.hir_id, name);
         }
-        declarations.push((
-            input.clone(),
-            format!("pub struct {input} {{ {} }}", fields.join(", ")),
-        ));
+        declarations.push((input.clone(), declaration));
+        let forwarded = uses
+            .forwarded
+            .into_iter()
+            .map(|id| (id, (input.clone(), 1)))
+            .collect();
+        Self {
+            input,
+            calls,
+            forwarded,
+        }
+        .register(types, declarations)
+    }
+
+    fn register(self, types: &Types<'_>, declarations: Vec<(String, String)>) -> Option<Self> {
         let mut existing = types.witness_declarations.borrow_mut();
         if declarations
             .iter()
@@ -213,16 +245,13 @@ impl HostField {
             return None;
         }
         existing.extend(declarations);
-        Some(Self {
-            input,
-            calls,
-            forwarded: uses.forwarded,
-        })
+        Some(self)
     }
 
     pub(super) fn forwards(&self, target: &Self, args: &[&Expr<'_>]) -> bool {
-        self.input == target.input
-            && matches!(args, [receiver] if self.forwarded.contains(&receiver.hir_id))
+        args.first()
+            .and_then(|expr| self.forwarded.get(&expr.hir_id))
+            .is_some_and(|(input, arity)| input == &target.input && args.len() == *arity)
     }
 }
 

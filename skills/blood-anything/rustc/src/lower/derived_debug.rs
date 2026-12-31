@@ -1,6 +1,64 @@
 use super::*;
 
+mod mutable_chunks;
+
 impl<'tcx> Lower<'_, 'tcx> {
+    // Erasing a standard Debug implementation must not erase evaluation of
+    // the field itself. Admit only direct shared projections of the receiver.
+    pub(super) fn builtin_debug_field(&self, expr: &'tcx Expr<'tcx>, owner: DefId) -> bool {
+        let E::Field(base, _) = expr.kind else { return false };
+        let tcx = self.tcx;
+        let types = &self.program.types;
+        if tcx.hir_enclosing_body_owner(expr.hir_id).to_def_id() != self.id
+            || self.check.expr_ty(expr).ty_adt_def().map(|def| def.did()) != Some(owner)
+            || !types.debug_impl(self.id)
+            || !types.debug_struct_field(&self.check, expr)
+        {
+            return false;
+        }
+        let mut root = base;
+        while let E::Field(parent, _) = root.kind {
+            if !Self::builtin_read(&self.check, root) || self.check.expr_ty(root).is_ref() {
+                return false;
+            }
+            root = parent;
+        }
+        if !Self::builtin_read(&self.check, root)
+            || !matches!(self.check.expr_ty(root).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || self.expr_local(root).and_then(|id| self.origins.get(&id)) != Some(&0)
+        {
+            return false;
+        }
+        let Some(debug) = tcx.get_diagnostic_item(sym::Debug) else { return false };
+        let Some(fmt) = tcx.associated_items(debug).in_definition_order()
+            .find(|item| item.name().as_str() == "fmt") else { return false };
+        let args = tcx.mk_args(&[self.check.expr_ty(expr).into()]);
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        matches!(ty::Instance::try_resolve(tcx, env, fmt.def_id, args),
+            Ok(Some(implementation)) if implementation.def_id().krate == owner.krate)
+    }
+
+    // Rust type names include paths and generic arguments that Blood names
+    // can erase. Bind the witness only to a direct receiver type argument.
+    pub(super) fn fmt_type_name(&mut self, owner: Ty<'tcx>) -> Result<Option<String>, String> {
+        if self.program.functions[&self.key].display_fmt
+            && matches!(owner.kind(), ty::Param(_))
+            && let ty::Ref(_, record, hir::Mutability::Not) =
+                *normalized_signature(self.tcx, self.key)?.inputs().first().ok_or("format receiver")?.kind()
+            && let ty::Adt(_, params) = *record.kind()
+            && params.types().any(|ty| ty == owner)
+        {
+            let parameter = self.ty(owner)?;
+            let name = "BaRustTypeName";
+            self.method_witnesses.push((rustc_span::Symbol::intern(name), self.tcx.mk_args(&[owner.into()])));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                name.into(), format!("pub trait {name} {{ fn rust_type_name() -> str }}"),
+            );
+            return Ok(Some(format!("{name}.rust_type_name<{parameter}>()")));
+        }
+        Ok(None)
+    }
+
     // Only inspect an existing place. A RefCell with a writer or a saturated
     // reader count formats a placeholder without touching its payload.
     pub(super) fn fmt_debug_cell(

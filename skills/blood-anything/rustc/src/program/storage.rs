@@ -26,7 +26,7 @@ fn identifier(text: &str) -> &str {
 }
 
 // Words with their byte offset, excluding text literals.
-fn words(text: &str) -> Vec<(usize, &str)> {
+pub(super) fn words(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;
@@ -575,6 +575,62 @@ fn returned_view(item: &mut Item, records: &HashMap<String, Record>, helpers: &m
     {
         item.result.push_str(&format!(" from {{ {owner} }}"));
     }
+}
+
+// Blood 0.0.28 treats a slice returned through a generic array field as
+// read-only. Expose a scoped edit alongside the ordinary read projection,
+// just as inline_projection keeps a local edit inside the owner's scope.
+// Accept only a complete field or the exact unit view built by the lowerer.
+fn array_edit(item: &Item, records: &HashMap<String, Record>) -> Option<String> {
+    let (root, body) = item.projection.as_ref()?;
+    let [generic] = item.generics.as_slice() else {
+        return None;
+    };
+    let element = &generic.name;
+    let owner = item.inputs.first()?;
+    if item.prefix != format!("pub fn {}", item.name)
+        || item.result != format!(" -> [{element}] from {{ {root} }}")
+        || owner.name != *root
+        || owner.mode != "mut "
+        || element == "BaOutput"
+        || mentions(&item.params, "baVisit")
+        || mentions(&item.params, "BaOutput")
+    {
+        return None;
+    }
+    let lines: Vec<_> = body.trim().lines().map(str::trim).collect();
+    let (base, range) = match (lines.as_slice(), item.inputs.as_slice()) {
+        ([field], [_]) => (*field, String::new()),
+        (["{", view, at, slice, "}"], [_, index]) if index.ty == "u64" => {
+            let (alias, field) = view
+                .strip_prefix("let ")?
+                .split_once(&format!(": [{element}] = "))?;
+            let (offset, value) = at.strip_prefix("let ")?.split_once(": u64 = ")?;
+            if !alias.starts_with("baUnitView")
+                || !offset.starts_with("baUnitAt")
+                || index.name != value
+                || *slice != format!("{alias}[{offset}..{offset} + 1]")
+            {
+                return None;
+            }
+            (field, format!("[{value}..{value} + 1]"))
+        }
+        _ => return None,
+    };
+    let (source, field) = base.split_once('.')?;
+    if source != root || identifier(field) != field {
+        return None;
+    }
+    let ty = field_type(records, &owner.ty, &[field])?;
+    if !ty.starts_with(&format!("[{element}; ")) {
+        return None;
+    }
+    Some(format!(
+        "pub fn baWithMut_{}<{}, BaOutput: std.Storable>({}, baVisit: (mut [{element}]) -> BaOutput) -> BaOutput {{\n    baVisit(mut {base}{range})\n}}",
+        item.name,
+        generic.show(),
+        item.params
+    ))
 }
 
 fn written(text: &str, view: &str) -> bool {
@@ -1424,6 +1480,15 @@ pub(super) fn normalize(texts: &mut [String], lenders: &HashSet<String>) -> Vec<
     }
     witness_rows(texts, &witnesses);
     let mut added: Vec<String> = items[translated..].iter().map(Item::show).collect();
+    let names: HashSet<_> = items.iter().map(|item| item.name.as_str()).collect();
+    for item in &items[..translated] {
+        if lenders.contains(&item.name)
+            && !names.contains(format!("baWithMut_{}", item.name).as_str())
+            && let Some(edit) = array_edit(item, &records)
+        {
+            added.push(edit);
+        }
+    }
     if helpers.chunk && !texts.iter().any(|text| text.contains("fn baChunkMut<")) {
         added.extend(crate::helpers::sources("baChunkMut"));
     }

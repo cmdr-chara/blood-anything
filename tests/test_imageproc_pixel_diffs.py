@@ -14,6 +14,11 @@ GENERIC_VIEW_WITNESS = r"""
 @derive(Copy)
 pub struct TestImage { width: u32, height: u32, data: [u8; 16] }
 
+impl BaTrait_std_cmp_PartialEq for Ext_image__Luma<u8> {
+    fn eq(a: Self, b: Self) -> bool { a.field0 == b.field0 }
+    fn ne(a: Self, b: Self) -> bool { a.field0 != b.field0 }
+}
+
 impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for TestImage {
     fn in_bounds(p: Self, move x: u32, move y: u32) -> bool { x < p.width && y < p.height }
     fn dimensions(arg0: Self) -> (u32, u32) { (arg0.width, arg0.height) }
@@ -39,7 +44,7 @@ impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for TestImage {
 """
 
 DIFFS_RUST = r'''
-use imageproc::utils::{pixel_diffs, significant_pixel_diff_summary};
+use imageproc::utils::{pixel_diff_summary, pixel_diffs, significant_pixel_diff_summary};
 use imageproc::image::{ImageBuffer, Luma};
 
 fn values(width: u32, height: u32, salt: u32) -> Vec<u8> {
@@ -90,6 +95,9 @@ fn main() {
         println!("    let summary{case} = provide {{ BaFfi }} {{ significant_pixel_diff_summary<TestImage, TestImage, u8, Ext_image__Luma<u8>>(actual{case}, expected{case}, {{ (p: (u32, u32, Ext_image__Luma<u8>), q: (u32, u32, Ext_image__Luma<u8>)) -> bool => {{");
         println!("        p.2.field0[0] != q.2.field0[0]");
         println!("    }}}}) }}");
+        assert_eq!(pixel_diff_summary(&actual, &expected), summary);
+        println!("    let direct{case} = provide {{ BaFfi }} {{ pixel_diff_summary<TestImage, TestImage, u8, Ext_image__Luma<u8>>(actual{case}, expected{case}) }}");
+        println!("    assert direct{case} == summary{case}");
         match &summary {
             Some(text) => {
                 println!("    match summary{case} {{ .Some(text{case}) => {{");
@@ -117,6 +125,9 @@ fn main() {
     println!("        p.2.field0[0] != q.2.field0[0]");
     println!("    }}}}) }}");
     assert!(no_summary.is_none());
+    assert!(pixel_diff_summary(&same_a, &same_b).is_none());
+    println!("    let direct = provide {{ BaFfi }} {{ pixel_diff_summary<TestImage, TestImage, u8, Ext_image__Luma<u8>>(samea, sameb) }}");
+    println!("    assert direct == nosummary");
     println!("    match nosummary {{ .Some(textn) => {{ assert 1u8 == 0u8 }}, .None => {{ assert 0u8 == 0u8 }} }}");
     println!("}}");
 }
@@ -136,7 +147,7 @@ class ImageprocPixelDiffs(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["pixel_diffs", "significant_pixel_diff_summary"]:
+            for name in ["pixel_diffs", "significant_pixel_diff_summary", "pixel_diff_summary"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             generated = (port / "port.blood").read_text()
 

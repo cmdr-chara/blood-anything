@@ -397,3 +397,103 @@ pub(super) fn input<'tcx>(
         uses.sites,
     ))
 }
+
+// Some holders also keep a borrowed trait object, so their full layout is
+// unavailable. A pure shared getter needs only a view of its selected field.
+pub(super) fn shared_record<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+) -> Option<(String, String, String)> {
+    let tcx = types.tcx;
+    if !key.is_original() || tcx.trait_of_assoc(key.id).is_some() {
+        return None;
+    }
+    let sig = tcx.fn_sig(key.id).instantiate_identity().skip_normalization().skip_binder();
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(region, owner, hir::Mutability::Not) = *input.kind() else { return None };
+    let ty::Ref(returned, target, hir::Mutability::Not) = *sig.output().kind() else { return None };
+    let ty::Adt(def, args) = *owner.kind() else { return None };
+    if sig.safety().is_unsafe()
+        || region != returned
+        || !def.did().is_local()
+        || !def.is_struct()
+        || def.has_dtor(tcx)
+        || def.repr().packed()
+        || !args.iter().all(|arg| arg.as_region().is_some())
+        || !def.non_enum_variant().fields.iter().any(|field| {
+            let ty = field.ty(tcx, args).skip_normalization();
+            ty.is_ref() && crate::types::dynamic(ty).is_some()
+        })
+        || !target.ty_adt_def().is_some_and(|adt| adt.is_struct() && adt.did().is_local())
+        || types.is_partial_view(target)
+        || types.borrowed(target)
+    {
+        return None;
+    }
+    let body = tcx.hir_body_owned_by(key.id.expect_local());
+    let PatKind::Binding(hir::BindingMode::NONE, root, _, None) = body.params[0].pat.kind else {
+        return None;
+    };
+    let tail = direct_tail(body.value)?;
+    let E::Field(base, field) = tail.kind else { return None };
+    let check = tcx.typeck_body(body.id());
+    if loan_path_local(check, base) != Some(root)
+        || !builtin_reborrow(check.expr_adjustments(base))
+        || !builtin_reborrow(check.expr_adjustments(tail))
+        || !matches!(check.expr_ty(tail).kind(), ty::Ref(_, inner, _) if *inner == target)
+    {
+        return None;
+    }
+    let field = ident(field);
+    let slice = format!("[{}]", types.blood(target).ok()?);
+    let name = format!("BaReborrow_{}_{}", types.external_name(def.did()), field);
+    let declaration = format!("pub struct {name} {{ {field}: {slice} }}");
+    if *types.witness_declarations.borrow_mut().entry(name.clone()).or_insert_with(|| declaration.clone()) != declaration {
+        return None;
+    }
+    Some((name, field, slice))
+}
+
+// A direct &mut holder.field can preserve the original field as a unit
+// slice. Only change the representation of the selected type parameter,
+// and only when it occurs in this one field.
+pub(super) fn mutable_parameter<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+) -> Option<(String, String, String)> {
+    let tcx = types.tcx;
+    if !key.is_original() || tcx.generics_of(key.id).count() != 1
+        || tcx.trait_of_assoc(key.id).is_some() || track_caller(tcx, key.id)
+    {
+        return None;
+    }
+    let sig = tcx.fn_sig(key.id).instantiate_identity().skip_normalization().skip_binder();
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(region, owner, hir::Mutability::Mut) = *input.kind() else { return None };
+    let ty::Ref(returned, target, hir::Mutability::Mut) = *sig.output().kind() else { return None };
+    let ty::Adt(def, args) = *owner.kind() else { return None };
+    let ty::Param(p) = *target.kind() else { return None };
+    if sig.safety().is_unsafe()
+        || region != returned
+        || !def.did().is_local()
+        || !def.is_struct()
+        || def.has_dtor(tcx)
+        || def.repr().packed()
+        || args.len() != 1
+        || args[0].as_type()? != target
+        || !target.is_sized(tcx, ty::TypingEnv::post_analysis(tcx, key.id))
+    {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(key.id.as_local()?)?;
+    let tail = direct_tail(body.value)?;
+    let check = tcx.typeck_body(body.id());
+    let (field, ty) = borrowed_field(tcx, key.id, hir::Mutability::Mut)?;
+    if ty != target || !builtin_reborrow(check.expr_adjustments(tail))
+        || def.all_fields().any(|f| ident(f.name) != field
+            && f.ty(tcx, args).skip_normalization().has_non_region_param())
+    {
+        return None;
+    }
+    Some((types.name(def.did()).ok()?, field, type_param_name(p.name, p.index)))
+}

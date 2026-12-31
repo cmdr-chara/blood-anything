@@ -40,14 +40,8 @@ def luma(port, pixel, scalar, alpha):
 
 
 def conversions(port, same):
-    text = witnesses()
-    for scalar in SCALARS:
-        zero = "0.0f32" if scalar == "f32" else f"0{scalar}"
-        text = text.replace(
-            f"fn subpixel_zero() -> {scalar} {{ assert false }}", f"fn subpixel_zero() -> {scalar} {{ {zero} }}"
-        )
     lines = []
-    for block in text.split("\nimpl "):
+    for block in witnesses().split("\nimpl "):
         for pixel in CHANNELS:
             for scalar in SCALARS:
                 if block.startswith("BaNested_") and f" for ImageBuffer<{pixel}<{scalar}>," in block.split("\n")[0]:
@@ -85,6 +79,11 @@ def rust_oracle():
             "    image.set_transfer_function(CicpTransferCharacteristics::Linear);",
             f"    let out: ImageBuffer<{NAMES[name]}<{target}>, Vec<{target}>> = imageops::{name}(&image);",
             "    assert!(out.color_space() == image.color_space());",
+            *([
+                f"    let gray = imageops::{name.replace('_with_type', '')}(&image);",
+                "    assert!(gray.color_space() == out.color_space());",
+                "    assert_eq!(gray, out);",
+            ] if scalar == target else []),
             f'    println!("{key} {{}} {{}} {{:?}}", out.width(), out.height(), '
             f"out.into_raw(){'.into_iter().map(f32::to_bits).collect::<Vec<_>>()' if target == 'f32' else ''});",
         ]
@@ -116,6 +115,18 @@ def blood_case(case, expected):
     if values:
         read = "out.data[i].to_bits()" if target == "f32" else "out.data[i]"
         lines.append(f"    for i in 0u64..want.len() {{ assert {read} == want[i] }}")
+    if scalar == target:
+        wrapper = name.replace("_with_type", "")
+        lines.extend([
+            f"    let gray = {wrapper}<{item}, {buffer}, {scalar}, {new}>(image)",
+            "    assert gray.width == out.width && gray.height == out.height",
+            "    assert gray.color.primaries is .SmpteRp432",
+            "    assert gray.color.transfer is .Linear",
+            "    assert gray.data.len() == want.len()",
+        ])
+        if values:
+            read = "gray.data[i].to_bits()" if target == "f32" else "gray.data[i]"
+            lines.append(f"    for i in 0u64..want.len() {{ assert {read} == want[i] }}")
     return "\n".join(lines + ["}"])
 
 
@@ -150,7 +161,10 @@ class ImageGrayscaleTypes(unittest.TestCase):
                 for item in json.loads((port / "translation.json").read_text())["functions"]
             }
             for name in NAMES:
+                wrapper = name.replace("_with_type", "")
                 self.assertIsNone(items[f"imageops::colorops::{name}"]["todo"], name)
+                self.assertIsNone(items[f"imageops::colorops::{wrapper}"]["todo"], wrapper)
+                self.assertEqual(items[f"imageops::colorops::{wrapper}"]["calls"], [name])
             generated = (port / "port.blood").read_text()
             # Blood cannot choose between two FromColor implementations of one type.
             for same in (True, False):
@@ -160,7 +174,7 @@ class ImageGrayscaleTypes(unittest.TestCase):
                     [conversions(generated, same)] + [blood_case(case, expected[case[0]]) for case in chosen],
                 )
                 count = len(chosen)
-                self.assertEqual(code, 0, output[-6000:])
+                self.assertEqual(code, 0, output[:3000] + output[-3000:])
                 self.assertIn(
                     f"picked={count} executed={count} passed={count} failed=0 skipped=0 refused=0", output
                 )

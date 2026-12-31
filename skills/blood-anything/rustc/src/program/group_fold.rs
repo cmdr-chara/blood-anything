@@ -6,6 +6,15 @@ use super::*;
 use hir::ExprKind as E;
 use rustc_span::sym;
 
+mod minmax;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Selection {
+    Min,
+    Max,
+    Both(DefId),
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Step {
     Aggregate,
@@ -15,15 +24,28 @@ enum Step {
     FoldWith,
     Fold,
     Compare {
-        take_greater: bool,
+        select: Selection,
     },
     Order {
-        take_greater: bool,
+        select: Selection,
         projection: Option<ty::ParamTy>,
     },
 }
 
 impl Step {
+    fn extrema(self) -> Option<DefId> {
+        match self {
+            Self::Compare {
+                select: Selection::Both(id),
+            }
+            | Self::Order {
+                select: Selection::Both(id),
+                ..
+            } => Some(id),
+            _ => None,
+        }
+    }
+
     fn retains_item(self) -> bool {
         matches!(
             self,
@@ -89,18 +111,23 @@ impl GroupFold {
         f.params.push(("this".into(), self.receiver.clone()));
         f.output = format!("Map<{k}, {r}>");
         if let Step::Order { projection, .. } = self.step {
+            let bound = if self.step.extrema().is_some() {
+                "BaGroupLess"
+            } else {
+                "BaGroupOrder"
+            };
             if self.generic {
                 f.generics.push("K: Copy + Eq + Hash + BaEntryKey".into());
                 if projection.is_some() {
                     f.generics.extend([
                         "V: Copy".into(),
-                        "C: Copy + BaGroupOrder".into(),
+                        format!("C: Copy + {bound}"),
                         "F: Copy + BaFnMutRR<K, V, C>".into(),
                     ]);
                     f.owned.insert(1);
                     f.params.push(("project".into(), "F".into()));
                 } else {
-                    f.generics.push("V: Copy + BaGroupOrder".into());
+                    f.generics.push(format!("V: Copy + {bound}"));
                 }
             } else if let Some(result) = &self.projected {
                 f.params
@@ -229,10 +256,14 @@ impl GroupFold {
         result.insert(move key, move next)"
                 )
             }
-            Step::Order {
-                take_greater,
-                projection,
-            } => {
+            Step::Compare {
+                select: Selection::Both(_),
+            }
+            | Step::Order {
+                select: Selection::Both(_),
+                ..
+            } => self.extrema_update(),
+            Step::Order { select, projection } => {
                 // Keep both calls on the same mutable witness. Rust projects
                 // the saved value again for each comparison, even on ties.
                 let greater = match (projection, self.generic) {
@@ -253,7 +284,7 @@ impl GroupFold {
             }"
                     }
                 };
-                let (yes, no) = if take_greater {
+                let (yes, no) = if select == Selection::Max {
                     ("old", "value")
                 } else {
                     ("value", "old")
@@ -266,13 +297,13 @@ impl GroupFold {
         result.insert(move key, move next)"
                 )
             }
-            Step::Compare { take_greater } => {
+            Step::Compare { select } => {
                 let compare = if self.generic {
                     "BaGroupCompare.compare(mut operation, "
                 } else {
                     "operation("
                 };
-                let (greater, other) = if take_greater {
+                let (greater, other) = if select == Selection::Max {
                     ("old", "value")
                 } else {
                     ("value", "old")
@@ -380,7 +411,19 @@ pub(super) fn prove<'tcx>(
         return None;
     }
     let (k, v, r) = (pair[0], pair[1], args.type_at(1));
-    if step.retains_item() && v != r {
+    let extrema = if let Some(id) = step.extrema() {
+        let ty::Adt(def, params) = r.kind() else {
+            return None;
+        };
+        if def.did() != id || params.len() != 1 || params.type_at(0) != v || def.has_dtor(tcx) {
+            return None;
+        }
+        types.blood(r).ok()?;
+        Some(types.name(id).ok()?)
+    } else {
+        None
+    };
+    if step.retains_item() && extrema.is_none() && v != r {
         return None;
     }
     let ordering = if matches!(step, Step::Compare { .. }) {
@@ -454,7 +497,11 @@ pub(super) fn prove<'tcx>(
         );
         declare_entry_key(types);
         let mut decls = types.witness_declarations.borrow_mut();
-        if matches!(step, Step::Order { .. }) {
+        if matches!(step, Step::Order { .. }) && extrema.is_some() {
+            decls.entry("BaGroupLess".into()).or_insert_with(|| {
+                "pub trait BaGroupLess { fn less(left: Self, right: Self) -> bool }".into()
+            });
+        } else if matches!(step, Step::Order { .. }) {
             decls.entry("BaGroupOrder".into()).or_insert_with(|| {
                 "pub trait BaGroupOrder { fn greater(left: Self, right: Self) -> bool }".into()
             });
@@ -500,7 +547,9 @@ pub(super) fn prove<'tcx>(
         (
             "K".into(),
             "V".into(),
-            if step.retains_item() {
+            if let Some(name) = extrema {
+                format!("{name}<V>")
+            } else if step.retains_item() {
                 "V".into()
             } else {
                 "R".into()
@@ -521,7 +570,9 @@ pub(super) fn prove<'tcx>(
             matches!(r.kind(), ty::Adt(_, args)
                 if types.vec_element(r) == Some(v) && types.global_allocator(args))
         } else {
-            scalar(r) || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b))
+            extrema.is_some()
+                || scalar(r)
+                || result_parts(tcx, r).is_some_and(|(a, b)| scalar(a) && scalar(b))
         };
         if !valid_output
             || state != random
@@ -678,14 +729,14 @@ impl<'tcx> Proof<'tcx> {
                 let [action] = args else { return None };
                 return match step {
                     Step::Reduce => self.binary(check, action),
-                    Step::Compare { take_greater } => self.order(check, action, take_greater),
+                    Step::Compare { select } => self.order(check, action, select),
                     _ => None,
                 };
             };
             let op = by_value(operation.pat)?;
             return match (step, args) {
-                (Step::Compare { take_greater }, [action]) if init.is_empty() => {
-                    self.projected_order(check, action, op, take_greater)
+                (Step::Compare { select }, [action]) if init.is_empty() => {
+                    self.projected_order(check, action, op, select)
                 }
                 (Step::Reduce, [action]) if init.is_empty() && local(action) == Some(op) => {
                     Some(Step::Reduce)
@@ -885,7 +936,7 @@ impl<'tcx> Proof<'tcx> {
         check: &TypeckResults<'tcx>,
         action: &Expr<'tcx>,
         op: hir::HirId,
-        take_greater: bool,
+        select: Selection,
     ) -> Option<Step> {
         let tcx = self.tcx;
         let E::Closure(closure) = action.kind else {
@@ -932,7 +983,7 @@ impl<'tcx> Proof<'tcx> {
             }
         }
         Some(Step::Order {
-            take_greater,
+            select,
             projection: Some(param),
         })
     }
@@ -943,7 +994,7 @@ impl<'tcx> Proof<'tcx> {
         &self,
         check: &TypeckResults<'tcx>,
         action: &Expr<'tcx>,
-        take_greater: bool,
+        select: Selection,
     ) -> Option<Step> {
         let tcx = self.tcx;
         let E::Closure(closure) = action.kind else {
@@ -974,7 +1025,7 @@ impl<'tcx> Proof<'tcx> {
             && check.expr_adjustments(action).is_empty()
             && shared)
             .then_some(Step::Order {
-                take_greater,
+                select,
                 projection: None,
             })
     }
@@ -1087,7 +1138,11 @@ impl<'tcx> Proof<'tcx> {
             return None;
         }
         Some(Step::Compare {
-            take_greater: pair.0 == old,
+            select: if pair.0 == old {
+                Selection::Max
+            } else {
+                Selection::Min
+            },
         })
     }
 
@@ -1126,7 +1181,7 @@ impl<'tcx> Proof<'tcx> {
         let (call, old, step) = match (init, block.stmts) {
             ([], []) => {
                 let E::Match(input, [present, absent], hir::MatchSource::Normal) = arg.kind else {
-                    return None;
+                    return self.minmax(check, arg, op, acc, key, value);
                 };
                 let PatKind::Expr(pat) = absent.pat.kind else {
                     return None;

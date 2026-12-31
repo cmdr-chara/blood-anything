@@ -1008,6 +1008,34 @@ pub(crate) fn mutable_object_argument<'tcx>(
     Some((owner, param, place))
 }
 
+// A builtin dereference of an exclusive reference keeps a field in
+// its original storage. Reject overloaded dereferences and nested places.
+pub(crate) fn mutable_object_field<'tcx>(
+    check: &TypeckResults<'tcx>,
+    arg: &'tcx hir::Expr<'tcx>,
+) -> Option<(DefId, ty::ParamTy, &'tcx hir::Expr<'tcx>)> {
+    let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind else {
+        return None;
+    };
+    let E::Field(base, _) = place.kind else { return None };
+    loan_path_local(check, base)?;
+    let ty::Ref(_, inner, hir::Mutability::Mut) = *check.expr_ty(base).kind() else {
+        return None;
+    };
+    let ty::Param(param) = *check.expr_ty(place).kind() else { return None };
+    if !matches!(inner.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
+        || !matches!(check.expr_adjustments(base), [adjustment]
+            if matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+                && adjustment.target == inner)
+        || !check.expr_adjustments(place).is_empty()
+        || !object_reborrow(check.expr_adjustments(arg))
+    {
+        return None;
+    }
+    let owner = mutable_object_trait_direct(check.expr_ty_adjusted(arg))?;
+    Some((owner, param, place))
+}
+
 // A callback cannot take an exclusive slice. Keep the object itself as a
 // mutable trait witness when all uses dispatch through its principal vtable.
 pub(super) fn mutable_witness<'tcx>(
