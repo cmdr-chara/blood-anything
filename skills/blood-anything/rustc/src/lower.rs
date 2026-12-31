@@ -13618,6 +13618,18 @@ let {pair} = {value}[{at}].clone()
                             continue;
                         }
                     }
+                    // A borrowed byte scan with a literal seed and no
+                    // captures has no construction effects to move. The
+                    // loop consumes its binding once, even across lets.
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && self.lazy_io_scan(init)
+                    {
+                        self.lazy_iterators.insert(key, init);
+                        continue;
+                    }
                     // A reverse or forward zip chain over plain slice
                     // iteration has no runtime representation of its own.
                     // When the very next statement consumes the cursor, defer
@@ -14254,6 +14266,12 @@ let {pair} = {value}[{at}].clone()
                         }
                         match scalar_default(ty) {
                             Some(value) => value.into(),
+                            // An empty string has no allocation or user
+                            // destructor. rustc proves the assignment
+                            // dominates every use of the actual value.
+                            None if ty.ty_adt_def().is_some_and(|def| {
+                                self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                            }) => "\"\"".into(),
                             None => match self.copy_adt_placeholder(ty) {
                                 Ok(value) => value,
                                 Err(error) => match self.plain_default(ty) {

@@ -9256,6 +9256,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && args.is_empty()
             && let Some(method) = self.check.type_dependent_def_id(e.hir_id)
         {
+            if self.iterator_method(e, "next")
+                && let Some((reader, owner)) = self.generic_io_bytes(recv)
+            {
+                let object = self.io_bytes_place(reader, owner)?;
+                return self.io_bytes_next_code(&object, owner, e);
+            }
             let raw_receiver_ty = self.check.expr_ty(recv);
             let iterator_ty = crate::types::reveal_local_iterators_deep(self.tcx, raw_receiver_ty, 0);
             let standard_adaptor = crate::types::std_iter_adaptor(self.tcx, iterator_ty).is_some();
@@ -12921,6 +12927,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         {
             return Ok(code);
         }
+        if let Some(code) = self.io_bytes_loop(head, source, field.pat, some.body)? {
+            return Ok(code);
+        }
         if let Some(code) = self.reader_lines_loop(head, source, field.pat, some.body)? {
             return Ok(code);
         }
@@ -15339,6 +15348,131 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         Ok(format!("{}.read", crate::types::trait_name(tcx, owner)))
     }
 
+    // Check the *selected* Self as well as the receiver type. A method
+    // taking an owned reader could use an override of Read::bytes. For
+    // &mut R the standard forwarding impl owns only the reborrow.
+    fn generic_io_bytes(
+        &self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, DefId)> {
+        let E::MethodCall(_, reader, [], _) = call.kind else { return None };
+        let method = self.check.type_dependent_def_id(call.hir_id)?;
+        let owner = self.tcx.trait_of_assoc(method)?;
+        if method.is_local() || self.tcx.def_path_str(method) != "std::io::Read::bytes"
+            || !self.fixed_local(reader)
+        {
+            return None;
+        }
+        let receiver = self.check.expr_ty(reader);
+        let ty::Ref(_, inner, hir::Mutability::Mut) = *receiver.kind() else { return None };
+        (matches!(inner.kind(), ty::Param(_))
+            && matches!(self.check.node_args(call.hir_id).type_at(0).kind(),
+                ty::Ref(_, target, hir::Mutability::Mut) if *target == inner))
+            .then_some((reader, owner))
+    }
+
+    fn io_bytes_place(&mut self, reader: &'tcx Expr<'tcx>, owner: DefId) -> Code {
+        let root = self.origin(reader).ok_or("byte reader origin")?;
+        self.effects.mutable.insert(root);
+        let inner = self.check.expr_ty(reader).peel_refs();
+        self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, owner, [inner]));
+        self.expr(reader)
+    }
+
+    pub(super) fn lazy_io_scan(&self, init: &'tcx Expr<'tcx>) -> bool {
+        matches!(init.kind, E::MethodCall(_, bytes, [seed, step], _)
+            if self.iterator_method(init, "scan")
+                && self.generic_io_bytes(bytes).is_some()
+                && matches!(seed.kind, E::Lit(_))
+                && self.check.expr_ty(seed).is_primitive()
+                && matches!(step.kind, E::Closure(closure)
+                    if self.tcx.closure_captures(closure.def_id).is_empty()))
+    }
+
+    // Only advance the source when the loop asks for an item. Scan can
+    // terminate before EOF, and a rejected filter item needs a fresh read.
+    fn io_bytes_loop(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        item_pat: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if self.check.expr_ty(head) != self.check.expr_ty(source) {
+            return Ok(None);
+        }
+        let (inner, filter) = match source.kind {
+            E::MethodCall(_, inner, [filter], _) if self.iterator_method(source, "filter") => {
+                (inner, Some(filter))
+            }
+            _ => (source, None),
+        };
+        let scan = self.iterator_initializer(inner);
+        let (bytes, step) = match scan.kind {
+            E::MethodCall(_, bytes, [seed, step], _) if self.iterator_method(scan, "scan") => {
+                (bytes, Some((seed, step)))
+            }
+            _ => (scan, None),
+        };
+        let Some((reader, owner)) = self.generic_io_bytes(bytes) else { return Ok(None) };
+        if let Some(key) = self.expr_local(inner) {
+            self.lazy_iterators.remove(&key);
+        }
+        let object = self.io_bytes_place(reader, owner)?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let result = recv_item(self.tcx, env, self.check.expr_ty(bytes)).ok_or("byte item")?;
+        let suffix = head.hir_id.local_id.as_u32();
+        let poll = self.io_byte_poll(&object, owner, result, suffix)?;
+        let raw = self.unique_local(format!("baRawByte{suffix}"));
+        let mut setup = Vec::new();
+        let mut lines = vec![format!(
+            "let {raw} = match move {poll} {{ .None => break, .Some(x) => x }}"
+        )];
+        let item = if let Some((seed, step)) = step {
+            let state_ty = self.check.expr_ty(seed);
+            let output = self.check.pat_ty(item_pat);
+            if !state_ty.is_primitive() || wide_int(state_ty)
+                || self.program.types.borrowed(output)
+                || output.has_non_region_param()
+            {
+                return Err("byte scan types".into());
+            }
+            let state = self.unique_local(format!("baByteState{suffix}"));
+            let apply = self.scan_callback_literal(step)?;
+            let mapped = self.unique_local(format!("baByteMapped{suffix}"));
+            setup.push(format!("let {state}: {} = {}", self.ty(state_ty)?, self.expr(seed)?));
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "baScanStep".into(),
+                "priv fn baScanStep<S, I, T>(mut state: S, move item: I, f: (mut S, move I) -> Option<T>) -> Option<T> { f(mut state, move item) }".into(),
+            );
+            lines.push(format!(
+                "let {mapped} = match move baScanStep(mut {state}, move {raw}, {apply}) {{ .None => break, .Some(x) => x }}"
+            ));
+            mapped
+        } else {
+            raw
+        };
+        if let Some(filter) = filter {
+            let E::Closure(closure) = filter.kind else { return Err("byte filter".into()) };
+            if !self.tcx.closure_captures(closure.def_id).is_empty() {
+                return Err("byte filter captures".into());
+            }
+            // Filter lends the whole item to its predicate. Keep an
+            // affine tuple intact until the accepted item is moved.
+            let keep = self.closure_literal(filter, None)?;
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "baByteFilter".into(),
+                "priv fn baByteFilter<T>(item: T, keep: (T) -> bool) -> bool { keep(item) }".into(),
+            );
+            lines.push(format!("if !baByteFilter({item}, {keep}) {{ continue }}"));
+        }
+        let pat = self.tuple_binding(item_pat, false)?;
+        lines.push(format!("let {pat} = move {item}"));
+        lines.push(self.loop_body(head.hir_id, false, body)?);
+        setup.push(format!("while true {}", block(&lines)));
+        Ok(Some(block(&setup)))
+    }
+
     // `io::Bytes` is a transparent lazy wrapper around the mutable reader.
     // When the binding is used only as the receiver of standard
     // `Iterator::next` calls, the wrapper itself has no representation or
@@ -15440,6 +15574,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let Some(item_ty) = self.program.types.option_payload(next_ty) else {
             return Err("io bytes next item type".into());
         };
+        self.io_byte_poll(object, owner, item_ty, next.hir_id.local_id.as_u32())
+    }
+
+    fn io_byte_poll(&mut self, object: &str, owner: DefId, item_ty: Ty<'tcx>, suffix: u32) -> Code {
         let Some((ok, error)) = result_parts(self.tcx, item_ty) else {
             return Err("io bytes item result".into());
         };
@@ -15452,7 +15590,6 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
         let result_type = self.ty(item_ty)?;
         let read_operation = self.io_byte_read_operation(owner)?;
-        let suffix = next.hir_id.local_id.as_u32();
         let storage = self.unique_local(format!("baBytesByte{suffix}"));
         let item = self.unique_local(format!("baBytesItem{suffix}"));
         let byte_eof = self.unique_local(format!("baBytesEof{suffix}"));

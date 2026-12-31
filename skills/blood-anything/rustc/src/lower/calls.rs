@@ -4221,6 +4221,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.callback_value(arg, expected_moves, false)
     }
 
+    // Scan owns the input item and reborrows the same state on every call.
+    // A real closure keeps early returns local to this one iterator step.
+    pub(super) fn scan_callback_literal(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        let E::Closure(closure) = expr.kind else { return Err("scan callback".into()) };
+        let body = self.tcx.hir_body(closure.body);
+        if !self.tcx.closure_captures(closure.def_id).is_empty()
+            || !body.params.iter().all(|param| {
+                matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+            })
+        {
+            return Err("scan callback captures or pattern".into());
+        }
+        self.closure_literal_body(expr, body, None, ClosureForm::Exclusive)
+    }
+
     fn exclusive_callback_item(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
         if let E::Closure(closure) = arg.kind {
             let body = self.tcx.hir_body(closure.body);
@@ -10404,7 +10419,16 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             for (i, arg) in args.iter().enumerate() {
                 // Static text fields own their bytes. A literal is already owned.
                 let field = signature.inputs()[i];
-                let value = if matches!(field.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                // Even a moved match can lend a nested error payload.
+                // BaIoError is an owned snapshot of the kind and message,
+                // so copying that snapshot into a constructor is exact.
+                let value = if field.ty_adt_def().is_some_and(|def| {
+                    crate::types::is_io_error(tcx, def.did())
+                }) && let Some(key) = self.expr_local(arg)
+                    && matches!(tcx.parent_hir_node(key), hir::Node::Pat(_))
+                {
+                    format!("({}).clone()", self.expr(arg)?)
+                } else if matches!(field.kind(), ty::Ref(_, inner, hir::Mutability::Not)
                         if matches!(inner.kind(), ty::Param(_)))
                     && crate::types::shared_slice(self.check.expr_ty_adjusted(arg))
                     && matches!(self.check.expr_ty(e).kind(), ty::Adt(_, params)
