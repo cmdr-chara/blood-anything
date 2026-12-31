@@ -1197,7 +1197,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     )
                 })
                 && !track_caller(self.tcx, id);
-            if exact_bound && method_shape {
+            if method_shape && (exact_bound || (
+                self.program.functions[&self.key].nested_projections.contains_key(&site.type_at(0))
+                && self.projected_conversion_bound(tr, id, site).is_some()
+            )) {
                 let sig = self.tcx.instantiate_bound_regions_with_erased(
                     self.tcx
                         .fn_sig(id)

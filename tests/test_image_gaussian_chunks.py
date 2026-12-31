@@ -71,10 +71,14 @@ class ImageGaussianChunks(unittest.TestCase):
                 CLI + [IMAGE / "Cargo.toml", port], capture_output=True, text=True,
             )
             self.assertEqual(translation.returncode, 0, translation.stdout + translation.stderr)
-            items = json.loads((port / "translation.json").read_text())["instances"]
-            for name in ("gaussian_blur_indirect_impl", "gaussian_blur_indirect", "blur_advanced"):
-                found = [i for i in items if i["rust"] == "imageops::sample::" + name]
-                self.assertGreaterEqual(len(found), 12)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            for name, count in (("gaussian_blur_indirect_impl", 48), ("gaussian_blur_indirect", 12),
+                                ("blur_advanced", 12), ("blur", 0)):
+                path = "imageops::sample::" + name
+                self.assertIsNone(functions[path]["todo"], path)
+                found = [i for i in report["instances"] if i["rust"] == path]
+                self.assertGreaterEqual(len(found), count)
                 for item in found:
                     self.assertIsNone(item["todo"], (item["name"], item["todo"]))
             (root / "src").mkdir()
@@ -136,6 +140,19 @@ pub fn overridden(dst: &mut [u64]) {
         row[0] = x;
     }
 }
+pub struct OwnedCursor(pub Counter);
+impl Iterator for OwnedCursor {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { self.0.next() }
+}
+impl Drop for OwnedCursor {
+    fn drop(&mut self) { panic!("observable drop"); }
+}
+pub fn dropping(dst: &mut [u64]) {
+    for (x, row) in OwnedCursor(Counter(3)).zip(dst.as_chunks_mut::<2>().0.iter_mut()) {
+        row[0] = x;
+    }
+}
 """)
             result = subprocess.run(
                 CLI + [source, port, "--verify", "--edges", "--count", "20"],
@@ -146,7 +163,8 @@ pub fn overridden(dst: &mut [u64]) {
             items = {f["name"]: f for f in report["functions"]}
             self.assertIsNone(items["consume"]["todo"])
             self.assertIn("consume", report["verified_symbols"])
-            self.assertIsNotNone(items["overridden"]["todo"])
+            for name in ("overridden", "dropping"):
+                self.assertIsNotNone(items[name]["todo"], name)
 
 
 if __name__ == "__main__":

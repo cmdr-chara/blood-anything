@@ -2213,12 +2213,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
                     // A projected slice may live entirely in local bindings.
-                    if let ty::Ref(_, slice, hir::Mutability::Mut) =
-                        *self.check.expr_ty(expr).kind()
+                    // Read-only inputs need the same scalar conversions,
+                    // unless an equality already names the channel type.
+                    if let ty::Ref(_, slice, mutability) = *self.check.expr_ty(expr).kind()
                         && let ty::Slice(element) = *slice.kind()
-                        && let Some((path, _)) = NestedProjection::from_type(element)
+                        && let Some((path, index)) = NestedProjection::from_type(element)
                         && path.prefix.is_none()
                         && self.tcx.parent(path.second) == tr
+                        && (mutability == hir::Mutability::Mut
+                            || path.resolve(self.tcx, self.owner, self.tcx.generics_of(self.owner)
+                                .param_at(index as usize, self.tcx)).is_some())
                     {
                         // Use the element's unique local scalar bound as the
                         // conversion witness, even without a constant read.

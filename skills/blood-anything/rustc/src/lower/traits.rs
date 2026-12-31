@@ -2938,10 +2938,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         ).then_some((tr, self.check.instantiate(target)))
     }
 
-    // A caller generic or an explicit local f64 conversion bound on a projection.
-    // Dispatch on the projection itself so T stays in scope, including
-    // when the projection is the source of an Into<T> conversion.
-    fn projected_conversion_bound(
+    // Dispatch on the projection itself so a caller type parameter stays
+    // in scope, including when the projection is the source of an Into<T>
+    // conversion. Nested projections may also use proven scalar constructors.
+    pub(super) fn projected_conversion_bound(
         &self,
         tr: DefId,
         method: DefId,
@@ -2954,6 +2954,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let parameter = site[1].as_type()?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        // A scalar constructor on a named nested projection can dispatch
+        // through its own witness when rustc proves the complete bound.
+        if tr.is_local() && parameter.is_numeric() && !wide_int(parameter)
+            && let Some((Some(_), name)) = self.program.functions[&self.key]
+                .nested_projections.get(&site.type_at(0))
+            && let sig = tcx.fn_sig(method).instantiate_identity().skip_binder()
+            && matches!(sig.inputs(), [arg] if arg.is_param(1)) && sig.output().is_param(0)
+            && sig.safety().is_safe() && self.program.types.encodes_trait_type_parameters(tr)
+            && self.trait_bound_proven_full(method, tr, 0, site)
+        {
+            return Some((name.clone(), ty::TraitRef::from_assoc(tcx, tr, site)));
+        }
         if !(matches!(parameter.kind(), ty::Param(_)) || !into && parameter == tcx.types.f64)
             || !self.program.types.encodes_trait_type_parameters(tr)
             || !tcx.type_is_copy_modulo_regions(env, parameter)
@@ -3828,6 +3840,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.projected_conversion_bound(tr, method, site)
         };
         let mut direct_projection_implementor = None;
+        // A constructor returning a shared Self from its component slice
+        // can use the intermediate type's own trait row when the caller
+        // immediately copies it. Both associated types are named parameters.
+        if !method_has_receiver && !method_own_generics && tr.is_local()
+            && site.len() == 1 && self.projected_receiver(site.type_at(0))
+            && let [component] = crate::types::associated_types(tcx, tr).as_slice()
+            && let [arg] = args
+            && let ty::Ref(_, input, hir::Mutability::Not) = *self.check.expr_ty_adjusted(arg).kind()
+            && let ty::Slice(scalar) = *input.kind()
+            && let ty::Alias(_, part) = scalar.kind()
+            && matches!(part.kind, ty::AliasTyKind::Projection { def_id } if def_id == *component)
+            && part.args.type_at(0) == site.type_at(0)
+            && let Some((_, name)) = self.program.functions[&self.key].nested_projections.get(&scalar)
+            && matches!(*self.check.expr_ty(e).kind(), ty::Ref(_, t, hir::Mutability::Not) if t == site.type_at(0))
+            && let hir::Node::Expr(parent) = tcx.parent_hir_node(e.hir_id)
+            && matches!(parent.kind, E::Unary(hir::UnOp::Deref, src) if src.hir_id == e.hir_id)
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), site.type_at(0))
+            && let Ok(projected) = self.ty(site.type_at(0))
+            && self.program.functions[&self.key].generics.iter().any(|g| {
+                g.split_once(':').is_some_and(|(parameter, bounds)| parameter.trim() == projected
+                    && bounds.split('+').any(|b| b.trim() == format!("{}<{name}>", trait_name(tcx, tr))))
+            })
+        {
+            direct_projection_implementor = Some(projected);
+        }
         let projection_receiver = args
             .first()
             .map(|receiver| self.check.expr_ty(receiver).peel_refs())
@@ -3915,7 +3952,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let parents = tcx.generics_of(tr).count();
-        if projection.is_none() && direct_bound.is_none() {
+        if projection.is_none() && direct_bound.is_none()
+            && (method_has_receiver || direct_projection_implementor.is_none())
+        {
             let function = &self.program.functions[&self.key];
             // R: Transform<I::Item> dispatches on R. Its trait parameters
             // are already carried by R's bound. Scanning I::Item here

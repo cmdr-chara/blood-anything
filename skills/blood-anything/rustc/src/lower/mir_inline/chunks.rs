@@ -3777,7 +3777,8 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         // its slice layout before writing the transparent fields directly.
         let concrete = self.key.args.is_some() || !target.has_non_region_param();
         if track_caller(self.tcx, method)
-            || (!concrete && !matches!(target.kind(), ty::Param(_)))
+            || (!concrete && !matches!(target.kind(), ty::Param(_))
+                && !self.projected_receiver(target))
             || !matches!(*slice.peel_refs().kind(), ty::Slice(t) if t == target)
         {
             return Err("projected zip factory".into());
@@ -4029,8 +4030,19 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
             else { return Err("projected chunk map binding".into()) };
         let Some(map) = local.init else { return Err("projected chunk map".into()) };
         let E::MethodCall(_, src, [_], _) = map.kind else { return Err("projected chunk map".into()) };
-        let (base, width, element) = self.direct_mutable_array_chunks_parts(chunks)
-            .ok_or("projected chunk zip source")?;
+        let (base, width, fixed, element) =
+            if let Some((base, width, element)) = self.direct_mutable_array_chunks_parts(chunks) {
+                (base, format!("{width}u64"), Some(width), element)
+            } else if let E::MethodCall(_, receiver, [], _) = chunks.kind
+                && self.check.type_dependent_def_id(chunks.hir_id)
+                    .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+                && let Some((base, width)) = self.symbolic_array_chunks(receiver, "as_chunks_mut")
+                && let ty::Array(element, _) = *self.check.pat_ty(right).peel_refs().kind()
+            {
+                (base, self.const_param(width)?, None, element)
+            } else {
+                return Err("projected chunk zip source".into());
+            };
         if dots.as_opt_usize().is_some() || b.expr.is_some() || local.els.is_some()
             || self.expr_local(owner).is_none() || self.expr_local(base).is_none()
             || self.expr_local(owner) == self.expr_local(base)
@@ -4055,9 +4067,15 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         )?;
         let (source, len, offset) = self.mutable_array_chunk_owner(base)?
             .ok_or("projected chunk zip place")?;
-        let view = crate::lower::MutableArrayChunk { source, width, at: at.clone(), offset };
-        let copied = self.mutable_array_chunk_value(&view);
-        lines.push(format!("let {limit} = if {count} < {len} / {width}u64 {{ {count} }} else {{ {len} / {width}u64 }}"));
+        let copied = if let Some(width) = fixed {
+            let view = crate::lower::MutableArrayChunk { source, width, at: at.clone(), offset };
+            self.mutable_array_chunk_value(&view)
+        } else {
+            let begin = offset.as_deref().unwrap_or("0u64");
+            let pos = format!("({begin} + {at} * {width})");
+            format!("{source}[{pos}..{pos} + {width}]")
+        };
+        lines.push(format!("let {limit} = if {count} < {len} / {width} {{ {count} }} else {{ {len} / {width} }}"));
         let mapped = self.chunk_local("baZipMapped");
         self.bindings.insert(from, copied);
         let value = self.expr(map);
@@ -4099,7 +4117,9 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
                 .and_then(|f| f.field_slice.as_ref()).is_some_and(|view| view.projected())
             && let Some(key) = self.expr_local(right)
             && let Some(&chunks) = self.lazy_iterators.get(&key)
-            && self.direct_mutable_array_chunks_parts(chunks).is_some()
+            && (self.direct_mutable_array_chunks_parts(chunks).is_some()
+                || matches!(chunks.kind, E::MethodCall(_, receiver, [], _)
+                    if self.symbolic_array_chunks(receiver, "as_chunks_mut").is_some()))
         {
             self.lazy_iterators.remove(&key);
             return self.with_projection_witnesses(|lower|
