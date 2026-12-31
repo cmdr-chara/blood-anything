@@ -3247,12 +3247,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     // instantiated input types onto a separate trait for this method.
     // Rust supplies an exclusive iterator borrow by value, which must stay
     // a mutable place all the way through the witness.
-    fn borrowed_iterator_method(
+    pub(super) fn borrowed_iterator_method(
         &mut self,
         tr: DefId,
         method: DefId,
         args: &[&'tcx Expr<'tcx>],
         site: ty::GenericArgsRef<'tcx>,
+        prefix: Option<&'tcx Expr<'tcx>>,
     ) -> Option<Code> {
         let tcx = self.tcx;
         if !tr.is_local()
@@ -3266,7 +3267,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Param(owner) = site[0].as_type()?.kind() else {
             return None;
         };
-        let ty::Ref(_, iter, hir::Mutability::Mut) = *site[1].as_type()?.kind() else {
+        let borrowed = if prefix.is_some() {
+            self.check.expr_ty(args[0])
+        } else {
+            site[1].as_type()?
+        };
+        let ty::Ref(_, iter, hir::Mutability::Mut) = *borrowed.kind() else {
             return None;
         };
         let source = match iter.kind() {
@@ -3300,8 +3306,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let owner = type_param_name(owner.name, owner.index);
-        let name = format!("BaIterMethod_{}", tcx.def_path_str(method).replace("::", "_"));
+        let kind = if prefix.is_some() { "BaPrefixedIterMethod" } else { "BaIterMethod" };
+        let name = format!("{kind}_{}", tcx.def_path_str(method).replace("::", "_"));
         let mut arguments = vec![self.ty(iter).ok()?];
+        if let Some(first) = prefix {
+            if args.len() != 1 { return None; }
+            arguments.push(self.ty(self.check.expr_ty(first)).ok()?);
+        }
         if let Some(second) = sig.inputs().get(1) {
             let ty::Ref(_, inner, hir::Mutability::Mut) = *second.kind() else {
                 return None;
@@ -3347,9 +3358,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             places.push(format!("mut {place}"));
         }
+        if let Some(first) = prefix {
+            let item = match self.value(first) {
+                Ok(item) => item,
+                Err(err) => return Some(Err(err)),
+            };
+            places.push(format!("move {item}"));
+        }
         let call = format!("{name}.apply<{owner}>({})", places.join(", "));
         self.iterator_methods.push(IteratorMethod {
-            kind: IteratorMethodKind::Collect,
+            kind: if prefix.is_some() {
+                IteratorMethodKind::PrefixedCollect
+            } else {
+                IteratorMethodKind::Collect
+            },
             owner,
             name,
             arguments,
@@ -3766,7 +3788,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if method_own_generics
             && !capture
             && !tcx.defaultness(method).has_value()
-            && let Some(call) = self.borrowed_iterator_method(tr, method, args, site)
+            && let Some(call) = self.borrowed_iterator_method(tr, method, args, site, None)
         {
             return call;
         }

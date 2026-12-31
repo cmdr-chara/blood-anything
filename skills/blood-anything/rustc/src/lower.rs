@@ -508,6 +508,7 @@ pub(super) struct RawByteSlice<'tcx> {
 #[derive(Clone, PartialEq, Eq)]
 pub enum IteratorMethodKind {
     Collect,
+    PrefixedCollect,
     OptionSlice,
     OptionSliceMut,
 }
@@ -4796,6 +4797,62 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ])))
     }
 
+    // A generic payload cannot be copied to implement a mutable match.
+    // Move it for a straight-line method call and snapshot, then restore it
+    // before leaving either branch. No argument can inspect the owner.
+    fn conditional_update_clone(
+        &mut self,
+        local: &'tcx hir::LetExpr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Option<Code> {
+        let PatKind::Binding(hir::BindingMode::REF_MUT, key, _, None) =
+            self.some_payload(local.pat)?.kind else { return None };
+        let payload = self.program.types.option_payload(self.check.expr_ty(local.init))?;
+        let E::Block(body, None) = yes.kind else { return None };
+        let [stmt] = body.stmts else { return None };
+        let hir::StmtKind::Semi(update) = stmt.kind else { return None };
+        let E::MethodCall(_, receiver, args, _) = update.kind else { return None };
+        let E::Call(some, [snapshot]) = body.expr?.kind else { return None };
+        let E::MethodCall(_, value, [], _) = snapshot.kind else { return None };
+        let ty::FnDef(ctor, _) = *self.check.expr_ty(some).kind() else { return None };
+        let root = self.place_root(local.init)?;
+        if !matches!(payload.kind(), ty::Param(_))
+            || !self.local_field_place(local.init)
+            || !self.direct_payload(local.init, key)
+            || self.expr_local(receiver) != Some(key)
+            || !matches!(*self.check.expr_ty_adjusted(receiver).kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut) if inner == payload)
+            || args.iter().any(|arg| self.expr_local(arg).is_none_or(|id| id == root || id == key)
+                || !self.check.expr_adjustments(arg).is_empty())
+            || self.expr_local(value) != Some(key)
+            || !self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+            || self.check.type_dependent_def_id(snapshot.hir_id)? != self.tcx.lang_items().clone_fn()?
+            || self.check.expr_ty(snapshot) != payload
+            || self.check.expr_ty(yes) != self.check.expr_ty(local.init)
+        {
+            return None;
+        }
+        let mut setup = Vec::new();
+        let place = self.exclusive_place(local.init, &mut setup).ok()??;
+        if !setup.is_empty() { return None; }
+        Some((|| {
+            let item = self.local_name(key);
+            let result = self.unique_local("baSnapshot".into());
+            let state = self.ty(self.check.expr_ty(yes))?;
+            let found = block(&[
+                format!("let {result}: {state} = {}", self.expr(yes)?),
+                format!("{place} = .Some(move {item})"),
+                result,
+            ]);
+            let missing = block(&[
+                format!("{place} = .None"),
+                self.expr(no.ok_or("missing Option fallback")?)?,
+            ]);
+            Ok(format!("match move {place} {{ .Some({item}) => {found}, .None => {missing} }}"))
+        })())
+    }
+
     // Primitive Option payloads use a copy written back on exit and forbid
     // owner reads. Aggregate mutations write through at the mutation site
     // so a later owner read or replacement observes Rust's state.
@@ -4808,6 +4865,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Let(local) = cond.kind else {
             return Ok(None);
         };
+        if let Some(result) = self.conditional_update_clone(local, yes, no) {
+            return result.map(Some);
+        }
         if let Some(payload) = self.enum_payload(local.init, local.pat)
             && self.direct_payload(local.init, payload.key)
         {
@@ -12926,6 +12986,11 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if let Some(assignment) = self.prefixed_collect(b, statement_index, local) {
+                        lines.push(assignment?);
+                        statements.next();
+                        continue;
+                    }
                     if self.successor_binding(local, &mut lines)? {
                         continue;
                     }

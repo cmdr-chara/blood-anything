@@ -8544,10 +8544,22 @@ impl<'tcx> Function<'tcx> {
     // rustc normalizes both projections to the same type. Keep the public
     // parameter slots for callers but use the canonical type in every bound,
     // including bounds propagated from calls after signature construction.
-    fn equalize_projections(&mut self, tcx: TyCtxt<'tcx>) {
+    fn equalize_projections(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        methods: &[crate::lower::IteratorMethod],
+    ) {
         for (from, to) in &self.projection_substitutions {
             let Some(&(_, index, item)) = self.projection_sources.get(from) else { continue };
-            if !matches!(self.projection_sources.get(to), Some((_, other, _)) if *other == index) {
+            let Some(&(_, other, _)) = self.projection_sources.get(to) else { continue };
+            // A prefixed collect passes an iterator item directly into a
+            // different trait's Item parameter. Use rustc's equality for
+            // both bounds, keeping the public generic slots in place.
+            if other != index && !methods.iter().any(|method| {
+                method.kind == crate::lower::IteratorMethodKind::PrefixedCollect
+                    && method.arguments[1] == *to
+            })
+            {
                 continue;
             }
             let args = ty::GenericArgs::identity_for_item(tcx, item);
@@ -14354,7 +14366,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 ));
                 continue;
             }
-            let (params, inputs) = if method.arguments.len() == 1 {
+            let (params, inputs) = if method.kind == crate::lower::IteratorMethodKind::PrefixedCollect {
+                ("Source, Item", "mut source: Source, move first: Item")
+            } else if method.arguments.len() == 1 {
                 ("Source", "mut source: Source")
             } else {
                 ("Source, Buffer", "mut source: Source, mut buffer: Buffer")
@@ -14935,8 +14949,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             ensure_generic_bound(&mut f.generics, &root, &bound);
         }
     }
-    for f in program.functions.values_mut() {
-        f.equalize_projections(tcx);
+    for (key, f) in &mut program.functions {
+        f.equalize_projections(tcx, iterator_methods.get(key).map_or(&[], Vec::as_slice));
     }
 
     let mut callback_impls = BTreeSet::new();

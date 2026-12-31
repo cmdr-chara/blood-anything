@@ -95,4 +95,81 @@ pub fn baOnceChainNext<A: std.Storable, I: {iterator}<A>>(mut chain: BaOnceChain
             ))
         })())
     }
+
+    // A chain with a borrowed tail cannot be stored as an owned iterator.
+    // Pass both parts to the consuming method witness. Only an immediate
+    // use is eligible, so the move and the borrow retain their ordering.
+    pub(super) fn prefixed_collect(
+        &mut self,
+        b: &'tcx hir::Block<'tcx>,
+        index: usize,
+        local: &'tcx hir::LetStmt<'tcx>,
+    ) -> Option<Code> {
+        let chain = local.init?;
+        let E::MethodCall(_, head, [tail], _) = chain.kind else {
+            return None;
+        };
+        let E::Call(fun, [first]) = head.kind else {
+            return None;
+        };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, cursor) = tail.kind else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind else {
+            return None;
+        };
+        let StmtKind::Semi(stmt) = b.stmts.get(index + 1)?.kind else {
+            return None;
+        };
+        let E::Assign(dest, call, _) = stmt.kind else {
+            return None;
+        };
+        let E::Call(callee, [arg]) = call.kind else {
+            return None;
+        };
+        let ty::FnDef(method, site) = *self.check.expr_ty(callee).kind() else {
+            return None;
+        };
+        let ty::FnDef(once, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let tr = tcx.trait_of_assoc(method)?;
+        let site = site.skip_binder();
+        if local.els.is_some()
+            || site.len() != 2
+            || site[1].as_type()? != self.check.expr_ty(chain)
+            || tcx.defaultness(method).has_value()
+            || track_caller(tcx, method)
+            || !self.iterator_method(chain, "chain")
+            || once.is_local()
+            || !matches!(
+                tcx.def_path_str(once).as_str(),
+                "std::iter::once" | "core::iter::once" | "core::iter::sources::once::once"
+            )
+            || !matches!(fun.kind, E::Path(_))
+            || !matches!(callee.kind, E::Path(_))
+            || !self.local_field_place(cursor)
+            || !self.local_field_place(dest)
+            || self.expr_local(first).is_none()
+            || self.expr_local(arg) != Some(key)
+            || [head, tail, first, chain, arg, call]
+                .iter()
+                .any(|e| !self.check.expr_adjustments(e).is_empty())
+            || !crate::program::only_borrow_uses(
+                tcx.hir_body_owned_by(self.id.expect_local()),
+                key,
+                &HashSet::from([arg.hir_id]),
+            )
+        {
+            return None;
+        }
+        let result = self.borrowed_iterator_method(tr, method, &[tail], site, Some(first))?;
+        Some(result.and_then(|result| {
+            self.expr_substitutions.insert(call.hir_id, result);
+            let line = self.expr(stmt);
+            self.expr_substitutions.remove(&call.hir_id);
+            line
+        }))
+    }
 }

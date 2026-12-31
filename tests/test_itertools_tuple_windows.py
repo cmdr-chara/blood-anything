@@ -130,7 +130,7 @@ pub fn alias<S: Other>(s: &mut S::Storage) -> Option<S::Val> {
 
 BUFFER_IMPL = r'''namespace baport
 
-struct Four {}
+struct Four { a: u8, b: u8, c: u8, d: u8 }
 struct Storage { cells: Vec<Option<u8>>, calls: u64 }
 
 impl BaOptionSliceMut<u8> for Storage {
@@ -154,6 +154,12 @@ impl BaTrait_tuple_impl_TupleCollect<u8, Storage> for Four {
     fn buffer_default() -> Storage { BaTrait_std_default_Default.default<Storage>() }
     fn buffer_len(arg0: Storage) -> u64 { buffer_len<u8, Storage, Four>(arg0) }
     fn num_items() -> u64 { 4 }
+    fn left_shift_push(mut arg0: Self, move arg1: u8) {
+        arg0.a = arg0.b
+        arg0.b = arg0.c
+        arg0.c = arg0.d
+        arg0.d = arg1
+    }
 }
 '''
 
