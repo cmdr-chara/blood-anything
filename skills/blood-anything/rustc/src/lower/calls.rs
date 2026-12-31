@@ -9245,19 +9245,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             && matches!(tcx.def_path_str(id).as_str(), "core::any::type_name" | "std::any::type_name")
             && let [arg] = generic_args.skip_binder().as_slice()
             && let Some(owner) = arg.as_type()
-            && matches!(owner.kind(), ty::Param(_))
-            && let ty::Ref(_, record, hir::Mutability::Not) =
-                *normalized_signature(tcx, self.key)?.inputs().first().ok_or("format receiver")?.kind()
-            && let ty::Adt(_, params) = *record.kind()
-            && params.types().any(|ty| ty == owner)
+            && let Some(name) = self.fmt_type_name(owner)?
         {
-            let parameter = self.ty(owner)?;
-            let name = "BaRustTypeName";
-            self.method_witnesses.push((rustc_span::Symbol::intern(name), generic_args.skip_binder()));
-            self.program.types.witness_declarations.borrow_mut().insert(
-                name.into(), format!("pub trait {name} {{ fn rust_type_name() -> str }}"),
-            );
-            return Ok(format!("{name}.rust_type_name<{parameter}>()"));
+            return Ok(name);
         }
         // The out-parameter proof excludes reads, aliasing and indirect uses.
         if tcx.is_diagnostic_item(rustc_span::Symbol::intern("ptr_write"), id)

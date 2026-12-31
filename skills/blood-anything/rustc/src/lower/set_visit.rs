@@ -581,10 +581,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("hash iteration order".into());
         }
         let base = self.expr(owner)?;
+        let order = self.hash_visit_order(&base, setup);
+        let row = self.unique_local("baVisitRow".into());
+        let access = format!("{base}.keys_view()[{item}]");
+        let copy = if text_key {
+            format!("{access}.clone()")
+        } else if matches!(key.kind(), ty::Param(_)) {
+            format!("{}.copy_value({access})", self.copy_witness(key)?)
+        } else {
+            access
+        };
+        steps.push(format!("let {row} = ({copy}, {base}.values_view()[{item}])"));
+        *item = row;
+        Ok((order, false))
+    }
+
+    // Replay the Rust iteration permutation. The host chooses only the order,
+    // never the keys or values of the table.
+    pub(super) fn hash_visit_order(&mut self, base: &str, setup: &mut Vec<String>) -> String {
         let order = self.unique_local("baVisitOrder".into());
         let index = self.unique_local("baVisitIndex".into());
         let seen = self.unique_local("baSeen".into());
-        let row = self.unique_local("baVisitRow".into());
         self.program.types.witness_declarations.borrow_mut().insert(
             "BaHashVisit".into(),
             "pub service BaHashVisit {\n    fn snapshot(size: u64) -> Vec<u64>;\n}".into(),
@@ -599,16 +616,6 @@ for {index} in {order} {{
     {seen}.insert({index})
 }}"
         ));
-        let access = format!("{base}.keys_view()[{item}]");
-        let copy = if text_key {
-            format!("{access}.clone()")
-        } else if matches!(key.kind(), ty::Param(_)) {
-            format!("{}.copy_value({access})", self.copy_witness(key)?)
-        } else {
-            access
-        };
-        steps.push(format!("let {row} = ({copy}, {base}.values_view()[{item}])"));
-        *item = row;
-        Ok((order, false))
+        order
     }
 }

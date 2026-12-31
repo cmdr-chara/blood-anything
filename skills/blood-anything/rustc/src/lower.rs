@@ -7479,6 +7479,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty = self.check.expr_ty(arg).peel_refs();
         let ty = crate::types::nonzero_primitive(self.tcx, ty).unwrap_or(ty);
         if let ty::Adt(def, args) = *ty.kind()
+            && def.is_phantom_data()
+            && self.builtin_debug_field(arg, def.did())
+            && let Some(name) = self.fmt_type_name(args.type_at(0))?
+        {
+            lines.push(format!(r#"{buf}.push("PhantomData<")"#));
+            lines.push(format!("{buf}.push({name})"));
+            lines.push(format!(r#"{buf}.push(">")"#));
+            return Ok(());
+        }
+        if let Some((key, value)) = self.debug_key_table(arg) {
+            return self.fmt_debug_key_table(buf, arg, key, value, lines);
+        }
+        if let ty::Adt(def, args) = *ty.kind()
             && (self.tcx.is_diagnostic_item(sym::Cell, def.did())
                 || self.tcx.is_diagnostic_item(sym::RefCell, def.did()))
         {

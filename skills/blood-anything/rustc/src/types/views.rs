@@ -1507,6 +1507,42 @@ impl<'tcx> Types<'tcx> {
         (!scan.invalid).then_some((mapped, alias, reduce.hir_id))
     }
 
+    // DebugStruct::field reads the referent immediately. The shared
+    // reborrow cannot escape through the formatter.
+    pub(crate) fn debug_struct_field(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        field: &hir::Expr<'tcx>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let hir::Node::Expr(parent) = tcx.parent_hir_node(field.hir_id) else { return false };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) = parent.kind else {
+            return false;
+        };
+        let hir::Node::Expr(call) = tcx.parent_hir_node(parent.hir_id) else { return false };
+        let E::MethodCall(_, builder, [_, value], _) = call.kind else { return false };
+        let Some(method) = check.type_dependent_def_id(call.hir_id) else { return false };
+        let Some(def) = check.expr_ty_adjusted(builder).peel_refs().ty_adt_def() else {
+            return false;
+        };
+        value.hir_id == parent.hir_id
+            && tcx.get_diagnostic_item(rustc_span::sym::Debug).is_some_and(|tr| method.krate == tr.krate)
+            && tcx.trait_of_assoc(method).is_none()
+            && tcx.item_name(method).as_str() == "field"
+            && matches!(tcx.def_path_str(def.did()).as_str(),
+                "core::fmt::DebugStruct" | "std::fmt::DebugStruct")
+    }
+
+    pub(crate) fn debug_impl(&self, id: DefId) -> bool {
+        matches!(self.tcx.def_kind(id), DefKind::AssocFn)
+            && self.tcx.impl_of_assoc(id)
+                .and_then(|imp| self.tcx.impl_opt_trait_ref(imp))
+                .is_some_and(|r| self.tcx.is_diagnostic_item(
+                    rustc_span::sym::Debug,
+                    r.instantiate_identity().skip_normalization().def_id,
+                ))
+    }
+
     fn derived_result_debug(&self, body: &'tcx hir::Body<'tcx>, inner: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
         let Some(debug) = tcx.get_diagnostic_item(rustc_span::sym::Debug) else { return false };
@@ -1627,6 +1663,14 @@ impl<'tcx> Types<'tcx> {
             .map_or(binding_root, |def| def.did());
         if loan.is_some() && !fixed_loan(self.tcx, body.value.hir_id.owner.def_id.to_def_id(), index) {
             return Err("unverified partial wrapper loan".into());
+        }
+        // A shared Debug read needs the complete table. The usual partial
+        // view omits it. check_key_tables still proves each field access.
+        if index == 0 && mutability == hir::Mutability::Not && loan.is_none() && rc.is_none()
+            && self.owned_table_records.contains(&root)
+            && self.debug_impl(body.value.hir_id.owner.def_id.to_def_id())
+        {
+            return self.signature_type(ty);
         }
         let view = self
             .views
@@ -2088,7 +2132,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                                 break;
                             }
                             if matches!(target.kind(), ty::Param(_)) {
-                                if check.expr_ty(base).is_ref() && self.debug_field(parent) {
+                                if check.expr_ty(base).is_ref() && self.types.debug_struct_field(check, parent) {
                                     return Ok(());
                                 }
                                 if self.cursor_loan(base, parent, target) {
@@ -2177,29 +2221,6 @@ impl<'tcx> Uses<'_, 'tcx> {
             "whole use of partial struct {}",
             tcx.def_path_str(current)
         ))
-    }
-
-    // DebugStruct::field reads the referent immediately via Debug for
-    // &mut T. The shared reborrow cannot escape through the formatter.
-    fn debug_field(&self, field: &hir::Expr<'tcx>) -> bool {
-        let tcx = self.types.tcx;
-        let check = self.check;
-        let hir::Node::Expr(parent) = tcx.parent_hir_node(field.hir_id) else { return false };
-        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) = parent.kind else {
-            return false;
-        };
-        let hir::Node::Expr(call) = tcx.parent_hir_node(parent.hir_id) else { return false };
-        let E::MethodCall(_, builder, [_, value], _) = call.kind else { return false };
-        let Some(method) = check.type_dependent_def_id(call.hir_id) else { return false };
-        let Some(def) = check.expr_ty_adjusted(builder).peel_refs().ty_adt_def() else {
-            return false;
-        };
-        value.hir_id == parent.hir_id
-            && !method.is_local()
-            && tcx.trait_of_assoc(method).is_none()
-            && tcx.item_name(method).as_str() == "field"
-            && matches!(tcx.def_path_str(def.did()).as_str(),
-                "core::fmt::DebugStruct" | "std::fmt::DebugStruct")
     }
 
     // The owner slot is the cursor itself. Permit trait dispatch on that
