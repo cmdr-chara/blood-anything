@@ -30,6 +30,7 @@ mod mapped_terminal;
 mod format_iter;
 mod pair_loan;
 mod tuple_closure;
+mod parallel_item;
 mod enum_dispatch;
 pub(crate) use group_fold::some_binding;
 mod query;
@@ -403,6 +404,7 @@ pub struct Function<'tcx> {
     pub nested_traits: HashSet<DefId>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, Callable>,
+    pub(crate) parallel_item: bool,
     pub mapped_terminal: Option<Key<'tcx>>,
     pub callback_record: Vec<Ty<'tcx>>,
     // The body only builds a closure over its callbacks. The generated
@@ -1247,8 +1249,9 @@ fn whole_parameter(sig: ty::FnSig<'_>, index: u32) -> bool {
 }
 
 #[derive(PartialEq)]
-enum CallbackUse {
+pub(crate) enum CallbackUse {
     Direct,
+    Parallel,
     Forwarded,
 }
 
@@ -1326,7 +1329,7 @@ fn callable_parameter<'tcx>(
     ) {
         return None;
     }
-    let (invoked, stored, direct) = callback_uses(tcx, body, index);
+    let (invoked, stored, usage) = callback_uses(tcx, body, index);
     // Invocation can erase a callback object received as `self` or `&mut
     // self`, but not one nested inside an ADT input: that parameter is still
     // needed to name the containing type even when a BaFn* witness calls it.
@@ -1338,7 +1341,7 @@ fn callable_parameter<'tcx>(
         return None;
     }
     if whole_parameter(sig, index) {
-        return Some(if invoked && direct { CallbackUse::Direct } else { CallbackUse::Forwarded });
+        return Some(usage);
     }
     (invoked && receiver_parameter).then_some(CallbackUse::Forwarded)
 }
@@ -1359,14 +1362,13 @@ pub(crate) fn item_callback<'tcx>(
     target: DefId,
     index: u32,
     actual: Ty<'tcx>,
-) -> Option<Callable> {
+) -> Option<(Callable, CallbackUse)> {
     let tcx = types.tcx;
     let ty::FnDef(id, args) = *actual.kind() else { return None };
     let original = normalized_signature(tcx, Key::original(target)).ok()?;
     let body = tcx.hir_body_owned_by(target.as_local()?);
-    if callable_parameter(tcx, body, original, index)? != CallbackUse::Direct
-        || track_caller(tcx, id)
-    {
+    let usage = callable_parameter(tcx, body, original, index)?;
+    if usage == CallbackUse::Forwarded || track_caller(tcx, id) {
         return None;
     }
     let key = Key { id, args: Some(args.skip_binder()), array_views: 0 };
@@ -1376,17 +1378,18 @@ pub(crate) fn item_callback<'tcx>(
     if sig.safety().is_unsafe() || sig.c_variadic() || !scalar(*input) || !scalar(sig.output()) {
         return None;
     }
-    Some(Callable {
+    let callback = Callable {
         text: format!("({}) -> {}", types.blood(*input).ok()?, types.blood(sig.output()).ok()?),
         map_predicate: false,
         snapshot_param: None,
         moves: vec![false],
         exclusive: false,
         result_view: None,
-    })
+    };
+    Some((callback, usage))
 }
 
-fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool, bool) {
+fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool, bool, CallbackUse) {
     struct Scan<'a, 'tcx> {
         tcx: TyCtxt<'tcx>,
         check: &'a TypeckResults<'tcx>,
@@ -1394,6 +1397,7 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
         found: bool,
         stored: bool,
         direct: bool,
+        parallel: bool,
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
@@ -1448,9 +1452,12 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
                     found: false,
                     stored: false,
                     direct: true,
+                    parallel: false,
                 };
                 hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
-                self.direct &= nested.direct && !nested.found;
+                self.direct &= nested.direct && (!nested.found
+                    || (!nested.parallel && parallel_item::mapped(self.tcx, self.check, expr)));
+                self.parallel |= nested.found;
                 self.found |= nested.found;
                 self.stored |= nested.stored;
             }
@@ -1465,9 +1472,17 @@ fn callback_uses<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> (bool
         found: false,
         stored: false,
         direct: true,
+        parallel: false,
     };
     hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    (scan.found, scan.stored, scan.direct)
+    let usage = if !scan.found || !scan.direct {
+        CallbackUse::Forwarded
+    } else if scan.parallel {
+        CallbackUse::Parallel
+    } else {
+        CallbackUse::Direct
+    };
+    (scan.found, scan.stored, usage)
 }
 
 fn stream<'tcx>(
@@ -6935,12 +6950,21 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
-                ty::FnDef(..) if !ty.is_ref() => {
+                ty::FnDef(method, args) if !ty.is_ref() => {
                     let original = normalized_signature(tcx, Key::original(id))?;
                     let ty::Param(p) = original.inputs()[index].kind() else {
                         return Err("function item input".into());
                     };
-                    let callback = item_callback(types, id, p.index, ty).ok_or("function item callback")?;
+                    let (callback, usage) = item_callback(types, id, p.index, ty)
+                        .ok_or("function item callback")?;
+                    // Check after selecting the concrete key. An impure item
+                    // must not fall back to the generic Fn signature.
+                    if usage == CallbackUse::Parallel
+                        && !parallel_item::pure(tcx, *method, args.skip_binder())
+                    {
+                        return Err("unproven parallel function item".into());
+                    }
+                    self.parallel_item |= usage == CallbackUse::Parallel;
                     let text = callback.text.clone();
                     self.callables.insert(p.index, callback);
                     text
@@ -10645,6 +10669,15 @@ impl<'tcx> Program<'tcx> {
                 .copied(),
         );
         while let Some(target) = queue.pop() {
+            // The mapped function item itself is pure. Also reject observable
+            // effects from the rest of the map, including transitive calls.
+            if let Some(f) = self.functions.get_mut(&target)
+                && f.parallel_item && f.todo.is_none()
+                && (!f.effects.needs.is_empty() || !f.effects.fails.is_empty()
+                    || !f.effects.mutable.is_empty())
+            {
+                f.todo = Some("effectful parallel specialization".into());
+            }
             for &(id, index) in callers.get(&target).into_iter().flatten() {
                 let callee = &self.functions[&target];
                 let effects = callee.effects.clone();
