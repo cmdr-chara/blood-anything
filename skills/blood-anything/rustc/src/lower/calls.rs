@@ -2514,9 +2514,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Rust, so keep a concrete instance where the wide lowering emits
         // limb-aware operations. Anything the concrete body cannot express
         // fails loudly in its own lowering rather than silently here.
+        // Both byteorder-lite markers are empty enums. They erase to the
+        // same Blood type, so resolve the concrete byte order before erasure.
         if !args.has_non_region_param()
             && !args.has_escaping_bound_vars()
-            && args.types().any(|t| wide_int(t))
+            && args.types().any(|t| wide_int(t) || self.byteorder_marker(t).is_some())
         {
             return Ok(Key {
                 id: target,
@@ -8583,6 +8585,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let [bytes] = args
+            && let Some(code) = self.shared_cursor_new(e, fun, bytes)?
+        {
+            return Ok(code);
+        }
         let function = &self.program.functions[&self.key];
         if let Some(record) = function.query.as_ref().and_then(|query| query.record.as_ref())
             .or_else(|| function.cursor.as_ref().and_then(|cursor| cursor.record.as_ref()))
@@ -18603,6 +18610,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
         }
+        if let Some(code) = self.shared_cursor_read(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
         if let Some(io) = self.byte_order_calls.get(&e.hir_id).cloned() {
             return self.byte_order_call(e, args, io);
         }
@@ -20711,6 +20721,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if name == "unwrap"
                     && payload.is_unit()
+                    // Byte-slice writers already return a capturable Result.
+                    // Their local cursor consists only of a private offset.
+                    && !self.byte_order_calls.contains_key(&receiver.hir_id)
                     && let E::MethodCall(_, base, arguments, _) = receiver.kind
                     && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
                 {
