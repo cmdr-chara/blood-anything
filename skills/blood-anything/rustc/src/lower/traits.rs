@@ -684,6 +684,44 @@ fn rebind_owner_projection_to_self<'tcx>(
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A concrete caller can execute a verified copy-and-update default
+    // directly. Resolve both methods so an override never runs the default
+    // and a generic receiver still goes through its caller's witness.
+    pub(super) fn concrete_copy_callback(
+        &mut self,
+        method: DefId,
+        update: DefId,
+        site: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+        caller: Option<(hir::HirId, rustc_span::Span)>,
+    ) -> Result<Option<String>, String> {
+        let Some(&receiver) = args.first() else { return Ok(None) };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if site.has_non_region_param()
+            || self.expr_local(receiver).is_none()
+            || self.check.expr_ty(receiver) != site.type_at(0)
+            || !crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+            || !self.tcx.type_is_copy_modulo_regions(env, site.type_at(0))
+            || track_caller(self.tcx, method)
+            || !matches!(ty::Instance::try_resolve(self.tcx, env, method, site),
+                Ok(Some(selected)) if selected.def_id() == method)
+        {
+            return Ok(None);
+        }
+        let Ok(Some(implementation)) = ty::Instance::try_resolve(self.tcx, env, update, site)
+            else { return Ok(None) };
+        if !implementation.def_id().is_local() || track_caller(self.tcx, implementation.def_id()) {
+            return Ok(None);
+        }
+        let copy = self.unique_local("baWorking".into());
+        let first = self.expr(receiver)?;
+        let target = self.call_key(implementation.def_id(), implementation.args)?;
+        let call = self.invoke_instantiated(
+            target, args, Some(&copy), Some(implementation.args), None, caller,
+        )?;
+        Ok(Some(block(&[format!("let {copy} = {first}"), call, copy])))
+    }
+
     // Blood permits one impl per trait and receiver. Keep the Rhs argument
     // on a separate witness so same-type comparisons retain their ABI.
     pub(super) fn cross_projection_equality(

@@ -129,40 +129,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.bindings.insert(key, name);
         self.payload_stores.insert(place.hir_id, writes);
 
-        // A Copy default first copies its receiver, invokes the required
-        // mutable method on that copy with the exact same arguments, then
-        // returns it. Resolve both methods on the concrete receiver so a
-        // custom override cannot accidentally use the default.
-        let method = self.check.type_dependent_def_id(call.hir_id).unwrap();
-        let types = self.check.node_args(call.hir_id);
-        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-        if let Some(update) = self
-            .program
-            .functions
-            .get(&Key::original(method))
-            .and_then(|f| f.copied_callback)
-            && !types.has_non_region_param()
-            && let Ok(Some(selected)) = ty::Instance::try_resolve(self.tcx, env, method, types)
-            && selected.def_id() == method
-            && let Ok(Some(implementation)) =
-                ty::Instance::try_resolve(self.tcx, env, update, types)
-            && implementation.def_id().is_local()
-            && crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
-        {
-            let copy = self.unique_local("baWorking".into());
-            let first = self.expr(receiver)?;
-            let target = self.call_key(implementation.def_id(), implementation.args)?;
-            let update = self.invoke_instantiated(
-                target,
-                &[receiver, arg, callback],
-                Some(&copy),
-                Some(implementation.args),
-                None,
-                Some((call.hir_id, call.span)),
-            )?;
-            let result = block(&[format!("let {copy} = {first}"), update, copy]);
-            self.expr_substitutions.insert(call.hir_id, result);
-        }
         Ok(true)
     }
 }

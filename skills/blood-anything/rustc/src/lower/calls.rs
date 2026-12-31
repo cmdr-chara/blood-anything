@@ -5883,7 +5883,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        if function.copied_callback.is_some() {
+        if let Some(update) = function.copied_callback {
+            if payload.is_none() && bound_args.is_none()
+                && let Some(site) = instantiation
+                && let Some(call) = self.concrete_copy_callback(key.id, update, site, args, caller_site)?
+            {
+                return Ok(call);
+            }
             return Err("unresolved callback default witness".into());
         }
         if function.chain_cursor && !self.program.functions[&self.key].chain_cursor {

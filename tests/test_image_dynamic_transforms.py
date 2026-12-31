@@ -39,6 +39,10 @@ POINTS = [(0, 0, 11), (1, 0, 23), (2, 0, 37), (0, 1, 41),
 KERNEL = "[0.0f32, 1.0f32, 0.0f32, 0.0f32, 2.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32]"
 DYNAMIC = "images__dynimage__DynamicImage_"
 SHARPEN = [(0.8, -1), (1.2, 5), (1.2, 65535)]
+ADJUSTMENTS = (
+    [("adjust_contrast", f"{n}f32") for n in (-100.0, -37.5, 0.0, 45.0, 900.0)]
+    + [("brighten", f"{n}i32") for n in (-70000, -31, 0, 1, 90, 70000)]
+)
 
 
 def rust_oracle():
@@ -62,6 +66,8 @@ def rust_oracle():
         lines.append(f'    show("filter3x3_{key}", image.filter3x3(&{KERNEL}));')
         for i, (sigma, threshold) in enumerate(SHARPEN):
             lines.append(f'    show("sharpen_{i}_{key}", image.unsharpen({sigma}, {threshold}));')
+        for i, (method, argument) in enumerate(ADJUSTMENTS):
+            lines.append(f'    show("adjust_{i}_{key}", image.{method}({argument}));')
         lines.append("    let mut inverted = image.clone();")
         lines.append("    inverted.invert();")
         lines.append(f'    show("invert_{key}", inverted);')
@@ -107,6 +113,9 @@ def blood_case(key, variant, pixel, suffix, expected):
     for i, (sigma, threshold) in enumerate(SHARPEN):
         lines.append(f"    let sharp{i} = provide {{ BaFfi }} {{ {DYNAMIC}unsharpen(original, {sigma}f32, {threshold}i32) }}")
         lines.append(assertion(f"sharp{i}", expected[f"sharpen_{i}_{key}"], suffix))
+    for i, (method, argument) in enumerate(ADJUSTMENTS):
+        lines.append(f"    let adjust{i} = {DYNAMIC}{method}(original, {argument})")
+        lines.append(assertion(f"adjust{i}", expected[f"adjust_{i}_{key}"], suffix))
     for method, result in {**IN_PLACE, "invert": "invert"}.items():
         lines.append(f"    let out_{method} = original.clone()")
         lines.append(f"    {DYNAMIC}{method}(mut out_{method})")
@@ -152,7 +161,8 @@ image = { path = "%s", default-features = false }
             for line in run.stdout.splitlines():
                 name, payload = line.split(" ", 1)
                 expected[name] = payload
-            self.assertEqual(len(expected), len(VARIANTS) * (len(OPERATIONS) + 3 + len(ORIENTATIONS) + len(SHARPEN)))
+            per_format = len(OPERATIONS) + 3 + len(ORIENTATIONS) + len(SHARPEN) + len(ADJUSTMENTS)
+            self.assertEqual(len(expected), len(VARIANTS) * per_format)
             port = root / "port"
             result = subprocess.run(
                 [*CLI, IMAGE / "Cargo.toml", port], capture_output=True, text=True
@@ -161,6 +171,7 @@ image = { path = "%s", default-features = false }
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             methods = OPERATIONS + list(IN_PLACE) + ["invert", "grayscale", "filter3x3", "unsharpen", "apply_orientation"]
+            methods += sorted({method for method, _ in ADJUSTMENTS})
             for method in methods:
                 self.assertIsNone(items[f"images::dynimage::DynamicImage::{method}"]["todo"], method)
             for method in ("rotate90", "rotate180", "rotate270", "flip_horizontal", "flip_vertical"):
