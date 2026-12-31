@@ -4,6 +4,7 @@ mod chunks;
 mod cells;
 mod formatting;
 mod panic_format;
+mod scalar_result;
 mod unit_result;
 
 use super::*;

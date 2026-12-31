@@ -16753,6 +16753,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         fill: bool,
     ) -> Result<Option<String>, String> {
         let mut lines = Vec::new();
+        if let Some(code) = self.write_symbolic_rows(receiver, argument, fill)? {
+            return Ok(Some(code));
+        }
         let Some(view) = self.mutable_array_view(receiver, &mut lines)? else {
             return Ok(None);
         };
@@ -19377,7 +19380,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if self.inherent_slice_method(id, &[name]) {
                 let mut lines = Vec::new();
-                let length = if let Some(view) = self.mutable_array_view(receiver, &mut lines)? {
+                let length = if let Some(view) = self.symbolic_row_view(receiver, &mut lines)? {
+                    Some(view.len)
+                } else if let Some(view) = self.mutable_array_view(receiver, &mut lines)? {
                     Some(view.length(false))
                 } else if let Some((chunk, range)) = self.mutable_slice_chunk_copy_target(receiver) {
                     if let Some(range) = range {
@@ -23606,6 +23611,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if let Some(code) = self.external_buffer_writer(target, &all)? {
                     return Ok(code);
+                }
+                if args.is_empty() && let Some(code) = self.scalar_result_method(id, e, receiver) {
+                    return code;
                 }
                 if let Some(code) = self.numeric_record_method(target, types, e, &all)? {
                     return Ok(code);

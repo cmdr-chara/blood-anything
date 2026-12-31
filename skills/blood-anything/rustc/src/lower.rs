@@ -85,6 +85,7 @@ mod pointer_cursor;
 pub(crate) use pointer_cursor::PointerCursor;
 mod slice_order;
 mod slice_origin;
+mod symbolic_rows;
 mod partial;
 mod range_reader;
 pub(crate) use range_reader::{shared_read_call, shared_read_wrapper};
@@ -613,6 +614,7 @@ pub struct Lower<'a, 'tcx> {
     // this, so `for` over hash containers stays rejected.
     hash_reduce: u32,
     sealed_positions: HashMap<String, SealedPosition>,
+    symbolic_rows: HashMap<hir::HirId, symbolic_rows::Rows>,
     array_chunks: HashMap<hir::HirId, ArrayChunks>,
     mutable_array_chunks: HashMap<hir::HirId, MutableArrayChunk>,
     mutable_slice_chunks: HashMap<hir::HirId, MutableSliceChunk>,
@@ -1180,6 +1182,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             owned_move_items: HashSet::new(),
             hash_reduce: 0,
             sealed_positions: HashMap::new(),
+            symbolic_rows: HashMap::new(),
             array_chunks: HashMap::new(),
             mutable_array_chunks: HashMap::new(),
             mutable_slice_chunks: HashMap::new(),
@@ -13536,7 +13539,8 @@ let {pair} = {value}[{at}].clone()
                     }
                     if let Some(init) = local.init
                         && local.els.is_none()
-                        && self.mutable_as_chunks_binding(local.pat, init)?
+                        && (self.symbolic_rows_binding(local.pat, init, &mut lines)?
+                            || self.mutable_as_chunks_binding(local.pat, init)?)
                     {
                         continue;
                     }
@@ -15504,6 +15508,9 @@ let {pair} = {value}[{at}].clone()
             }
             Res::Local(id) if self.text_splits.contains(&id) => {
                 Err("escaping split iterator".into())
+            }
+            Res::Local(id) if self.symbolic_rows.contains_key(&id) => {
+                Err("escaping symbolic row view".into())
             }
             Res::Local(id) if self.array_chunks.contains_key(&id) => {
                 self.materialize_array_chunks(id, e.hir_id)
