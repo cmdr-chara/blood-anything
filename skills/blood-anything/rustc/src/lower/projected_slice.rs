@@ -613,6 +613,82 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some((slot, Some(SliceScope { end: 0, start: lines.len(), call }))))
     }
 
+    // A generic method lending a mutable slice must keep the entire
+    // enumeration inside its borrow. Dispatch once, even for an empty slice.
+    pub(super) fn projected_enumeration(
+        &mut self,
+        input: &'tcx Expr<'tcx>,
+        item: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+        start: usize,
+    ) -> Result<Option<(String, SliceScope)>, String> {
+        let E::MethodCall(_, receiver, [], _) = input.kind else { return Ok(None) };
+        let source = self.check.expr_ty(receiver);
+        let ty::Param(_) = source.kind() else { return Ok(None) };
+        let Some(local) = self.expr_local(receiver) else { return Ok(None) };
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(input.hir_id).ok_or("slice method")?;
+        let Some(owner) = tcx.trait_of_assoc(method) else { return Ok(None) };
+        let sig = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        let ty::Ref(region, slice, hir::Mutability::Mut) = *sig.output().kind() else { return Ok(None) };
+        let ty::Slice(ty) = *slice.kind() else { return Ok(None) };
+        let ty::Alias(_, part) = ty.kind() else { return Ok(None) };
+        let ty::AliasTyKind::Projection { def_id } = part.kind else { return Ok(None) };
+        let ty::Slice(element) = *self.check.expr_ty(input).peel_refs().kind() else { return Ok(None) };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        if !owner.is_local() || tcx.generics_of(method).count() != 1
+            || associated_types(tcx, owner) != [def_id] || !part.args.type_at(0).is_param(0)
+            || self.check.node_args(input.hir_id).type_at(0) != source
+            || !self.trait_bound_proven(owner, source)
+            || track_caller(tcx, method) || sig.safety().is_unsafe()
+            || !tcx.type_is_copy_modulo_regions(env, source)
+            || !tcx.type_is_copy_modulo_regions(env, element)
+            || !matches!(sig.inputs(), [arg] if matches!(arg.kind(),
+                ty::Ref(r, t, hir::Mutability::Mut) if t.is_param(0) && *r == region))
+        {
+            return Ok(None);
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = item.kind else {
+            return Err("projected enumeration binding".into());
+        };
+        // A write-only item stays local to the continuation. A return,
+        // break, or second write could affect the enclosing control flow.
+        let E::Block(block, None) = body.kind else { return Ok(None) };
+        let Some((last, prefix)) = block.stmts.split_last() else { return Ok(None) };
+        let StmtKind::Semi(store) = last.kind else { return Ok(None) };
+        let E::Assign(place, value, _) = store.kind else { return Ok(None) };
+        let E::Unary(UnOp::Deref, pointer) = place.kind else { return Ok(None) };
+        if block.expr.is_some() || self.expr_local(pointer) != Some(key)
+            || !self.check.expr_adjustments(pointer).is_empty()
+        {
+            return Ok(None);
+        }
+        let mut uses = Uses::default();
+        for stmt in prefix {
+            if !matches!(stmt.kind, StmtKind::Let(binding) if binding.els.is_none()) {
+                return Ok(None);
+            }
+            uses.visit_stmt(stmt);
+        }
+        uses.visit_expr(value);
+        if uses.escape || uses.mutations != 0 || uses.keys.iter().any(|&id| {
+            id == key || id == local || !tcx.type_is_copy_modulo_regions(env, self.check.raw.node_type(id))
+        }) {
+            return Err("projected enumeration capture".into());
+        }
+        let target = self.expr(receiver)?;
+        let parameter = self.ty(element)?;
+        let receiver_type = self.ty(source)?;
+        let slot = self.unique_local(format!("baProjected{}", input.hir_id.local_id.as_u32()));
+        let name = NestedWitness::slice_name(tcx, method);
+        let args = tcx.mk_args(&[source.into(), element.into()]);
+        self.method_witnesses.push((rustc_span::Symbol::intern(&name), args));
+        self.slice_operation(owner, method, def_id, None);
+        self.guard_effects += 1;
+        let call = format!("{name}.with_slice<{receiver_type}>(mut {target}, {{ (mut {slot}: [{parameter}]) -> () => ");
+        Ok(Some((slot, SliceScope { end: 0, start, call })))
+    }
+
     pub(super) fn projected_slice_scope(
         &mut self,
         b: &'tcx hir::Block<'tcx>,
@@ -777,16 +853,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             index: root,
             slice: Some(method),
         };
-        let name = "with_slice".to_owned();
-        let field = projection_name(tcx, "Self", def_id);
-        let declaration = format!("fn {name}(mut arg0: Self, action: (mut [{field}]) -> ()) -> ()");
         let receiver_type = self.ty(actual)?;
         let slot = self.local_name(key);
         let value = self.expr(receiver)?;
         let call = format!(
-            "{}.{name}<{receiver_type}>(mut {value}, {{ (mut {slot}: [{parameter}]) -> () => ",
+            "{}.with_slice<{receiver_type}>(mut {value}, {{ (mut {slot}: [{parameter}]) -> () => ",
             witness.name(tcx)
         );
+        self.slice_operation(owner, method, def_id, Some(witness));
+        Ok(Some(SliceScope { end, start, call }))
+    }
+
+    fn slice_operation(
+        &mut self,
+        owner: DefId,
+        method: DefId,
+        def_id: DefId,
+        nested_witness: Option<NestedWitness>,
+    ) {
+        let name = "with_slice".to_owned();
+        let field = projection_name(self.tcx, "Self", def_id);
+        let declaration = format!("fn {name}(mut arg0: Self, action: (mut [{field}]) -> ()) -> ()");
         self.operations.push(Operation {
             owner,
             method,
@@ -799,10 +886,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             constant: false,
             projection: None,
             method_types: Vec::new(),
-            witness: None,
+            witness: nested_witness.is_none().then_some(Witness::Slice),
             byte_buffer_args: Vec::new(),
-            nested_witness: Some(witness),
+            nested_witness,
         });
-        Ok(Some(SliceScope { end, start, call }))
     }
 }

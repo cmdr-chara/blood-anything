@@ -1682,13 +1682,17 @@ pub(crate) struct NestedWitness {
 }
 
 impl NestedWitness {
+    pub fn slice_name(tcx: TyCtxt<'_>, method: DefId) -> String {
+        format!(
+            "BaSlice_{}_{}",
+            trait_name(tcx, tcx.parent(method)),
+            ident(tcx.item_name(method))
+        )
+    }
+
     pub fn name(self, tcx: TyCtxt<'_>) -> String {
         match self.slice {
-            Some(method) => format!(
-                "BaSlice_{}_{}",
-                trait_name(tcx, tcx.parent(method)),
-                ident(tcx.item_name(method))
-            ),
+            Some(method) => Self::slice_name(tcx, method),
             None => self.path.witness(tcx),
         }
     }
@@ -15087,6 +15091,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .entry(
                     match &op.witness {
                         Some(crate::lower::Witness::Named(name)) => name.clone(),
+                        Some(crate::lower::Witness::Slice) => NestedWitness::slice_name(tcx, op.method),
                         _ => op.nested_witness.map_or_else(|| trait_name(tcx, op.owner), |w| w.name(tcx)),
                     },
                 )
@@ -15215,7 +15220,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             "pub trait {name}{params} {{\n    {}\n}}",
             declarations.join("\n    ")
         ));
-        if let Some(method) = operations.values().find_map(|op| op.nested_witness?.slice) {
+        if let Some(method) = operations.values().find_map(|op| match op.witness {
+            Some(crate::lower::Witness::Slice) => Some(op.method),
+            _ => op.nested_witness?.slice,
+        }) {
             let mut implementations = BTreeSet::new();
             for &imp in program.types.all_trait_impls.get(&id).into_iter().flatten() {
                 let Some(&target) = tcx.impl_item_implementor_ids(imp).get(&method) else {

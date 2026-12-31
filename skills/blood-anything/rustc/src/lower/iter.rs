@@ -13746,6 +13746,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         // element with its index. The index is the blood loop variable, so
         // continue cannot repeat or skip an element, and len is read once
         // before the loop, exactly the borrow Rust holds for the iteration.
+        let mut scope = None;
         let mut enumerated = source;
         let mut limits = Vec::new();
         while let E::MethodCall(_, inner, [count], _) = enumerated.kind {
@@ -13773,6 +13774,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 || matches!(index_pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None)))
             && let Some(place) = match self.exclusive_place(place, &mut setup)? {
                 Some(place) => Some(place),
+                None if limits.is_empty()
+                    && let Some((view, borrow)) = self.projected_enumeration(place, value, some.body, setup.len())? =>
+                {
+                    scope = Some(borrow);
+                    Some(view)
+                }
                 None => self.projected_slice_place(place, &mut setup)?,
             }
         {
@@ -13804,6 +13811,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             self.bind_pattern(value, &format!("{place}[{binder}]"), &mut steps)?;
             steps.push(self.expr(some.body)?);
             setup.push(format!("for {binder} in {start}..{len} {}", block(&steps)));
+            if let Some(scope) = scope { scope.finish(&mut setup); }
             return Ok(block(&setup));
         }
         // A proven tuple iterator has no effects between successive slice

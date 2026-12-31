@@ -252,6 +252,9 @@ fn projected_from_source<'tcx>(
 #[derive(Clone)]
 pub enum Witness {
     Named(String),
+    // A direct generic receiver can share the continuation and the array
+    // field implementations of an associated receiver.
+    Slice,
     // For a trait method returning an exclusive map field, the witness
     // exchanges that field with the caller's temporary. Keys are impl ids.
     MapExchange(std::collections::HashMap<DefId, String>),

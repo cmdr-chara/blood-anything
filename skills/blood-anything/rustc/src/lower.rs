@@ -2367,6 +2367,57 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         )))
     }
 
+    // A direct call is expanded in the scope of the original array. Rust
+    // keeps that slot exclusively borrowed through the last call. A moved
+    // array, an alias, or a closure passed as a callback needs another model.
+    fn direct_array_capture(
+        &self,
+        block: &'tcx hir::Block<'tcx>,
+        key: hir::HirId,
+        capture: &ty::CapturedPlace<'tcx>,
+    ) -> bool {
+        let root = capture.get_root_variable();
+        if !matches!(capture.info.capture_kind, ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable))
+            || !capture.place.projections.is_empty()
+            || !matches!(self.tcx.parent_hir_node(root), hir::Node::LetStmt(local)
+                if local.init.is_some() && matches!(local.pat.kind,
+                    PatKind::Binding(hir::BindingMode::MUT, _, _, None)))
+        {
+            return false;
+        }
+        let ty::Array(mut item, _) = *capture.place.base_ty.kind() else { return false };
+        while let ty::Array(element, _) = *item.kind() {
+            item = element;
+        }
+        if !item.is_primitive() || wide_int(item) {
+            return false;
+        }
+        struct Calls<'tcx> {
+            tcx: TyCtxt<'tcx>,
+            key: hir::HirId,
+            direct: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Calls<'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                match expr.kind {
+                    E::Closure(closure) => {
+                        self.direct &= !self.tcx.upvars_mentioned(closure.def_id)
+                            .is_some_and(|vars| vars.contains_key(&self.key));
+                    }
+                    E::Path(hir::QPath::Resolved(_, path)) if path.res == Res::Local(self.key) => {
+                        self.direct &= matches!(self.tcx.parent_hir_node(expr.hir_id),
+                            hir::Node::Expr(parent) if matches!(parent.kind,
+                                E::Call(fun, _) if fun.hir_id == expr.hir_id));
+                    }
+                    _ => intravisit::walk_expr(self, expr),
+                }
+            }
+        }
+        let mut calls = Calls { tcx: self.tcx, key, direct: true };
+        intravisit::walk_block(&mut calls, block);
+        calls.direct
+    }
+
     fn local_reassigned(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
         struct Scan<'a, 'b, 'tcx> {
             lower: &'a Lower<'b, 'tcx>,
@@ -13439,6 +13490,7 @@ let {pair} = {value}[{at}].clone()
                                     // so only the calls themselves touch the place.
                                     || self.fmt_writer_closure(init)
                                         && matches!(capture.info.capture_kind, ty::UpvarCapture::ByRef(_))
+                                    || self.direct_array_capture(b, key, capture)
                                     || self.fixed_copy_capture(init, capture)
                             })
                         && local.els.is_none()
