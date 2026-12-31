@@ -187,6 +187,9 @@ version = "0.1.0"
 edition = "2021"
 [dependencies]
 imageproc = {{ path = {json.dumps(str(crate))}, default-features = false, features = ["rayon", "fft"] }}
+# Match the pinned source crate's own dev optimization profile.
+[profile.dev]
+opt-level = 1
 """)
             (oracle / "src/main.rs").write_text(RUST)
             run = subprocess.run(["cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True)

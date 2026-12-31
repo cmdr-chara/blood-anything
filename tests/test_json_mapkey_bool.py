@@ -195,7 +195,10 @@ def lane(data):
 
 
 def blood_string(text):
-    escaped = text.replace("\\", "\\\\").replace('"', '\\"')
+    # Literal CR/LF must not become host-dependent source newlines when a
+    # fixture is written with Windows text-mode newline conversion.
+    escaped = (text.replace("\\", "\\\\").replace('"', '\\"')
+               .replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t"))
     return '"' + escaped + '"'
 
 

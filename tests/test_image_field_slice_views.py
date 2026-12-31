@@ -1377,6 +1377,11 @@ test "flat samples to vec" {{
     assert match empty.color_hint {{ .Some(color) => false, .None => true }}
     let format = io__format__ImageFormat_from_mime_type<str>("image/png")
     assert match format {{ .Some(value) => match value {{ .Png => true, _ => false }}, .None => false }}
+    let extension = io__format__ImageFormat_from_extension<str>("PnG")
+    assert match extension {{ .Some(value) => match value {{ .Png => true, _ => false }}, .None => false }}
+    let path_format = io__format__ImageFormat_from_path<str>("/images/PHOTO.JpG")?
+    assert match path_format {{ .Jpeg => true, _ => false }}
+    assert !(try io__format__ImageFormat_from_path<str>("/images/.png")).is_ok()
 }}
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

@@ -139,6 +139,11 @@ test "recursive non-copy slice views" {
     assert nonclone_slice_sum(tiles[..1]) == 0
 }
 """)
+        if os.name == "nt":
+            fixture = port / "noncopy_slice_test.blood"
+            if "BaFfi" in (port / "module.blood").read_text():
+                code = fixture.read_text()
+                fixture.write_text(code.replace('test "recursive non-copy slice views" {', 'test "recursive non-copy slice views" {\n    provide { BaFfi } {', 1).rstrip() + "}\n")
         env = os.environ.copy()
         env["BLOOD_NO_VERDICT_CACHE"] = "1"
         subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native.db"], cwd=port, check=True, env=env)
@@ -203,6 +208,10 @@ test "real crate ramer polygon" {
     assert out[4].y == 1.0
 }
 """)
+        if "BaFfi" in item["needs"]:
+            fixture = port / "ramer_real_test.blood"
+            code = fixture.read_text()
+            fixture.write_text(code.replace('test "real crate ramer polygon" {', 'test "real crate ramer polygon" {\n    provide { BaFfi } {', 1).rstrip() + "}\n")
         env = os.environ.copy()
         env["BLOOD_NO_VERDICT_CACHE"] = "1"
         subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native.db", "-k", "real crate ramer"], cwd=port, check=True, env=env)

@@ -1820,8 +1820,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                     if crate::types::file_status(self.tcx(), id).is_some()
                                         || crate::types::is_std_path(self.tcx(), id)
                                         || crate::types::is_std_path_buf(self.tcx(), id)
-                                        || crate::types::is_unix_os_str(self.tcx(), id)
-                                        || crate::types::is_unix_os_string(self.tcx(), id)
+                                        || crate::types::is_encoded_os_str(self.tcx(), id)
+                                        || crate::types::is_encoded_os_string(self.tcx(), id)
                                     {
                                         return Err("mir projection into opaque platform storage".into());
                                     }

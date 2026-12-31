@@ -249,10 +249,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .options
                 .families
                 .iter()
-                .any(|family| family == "unix")
+                .any(|family| family == "unix" || family == "windows")
         {
-            self.helper("baUnixPathCmp");
-            let order = format!("baUnixPathCmp({map}[{at}].0.encoded[..], {label}.encoded[..])");
+            let helper = if self.tcx.sess.target.options.families.iter().any(|family| family == "windows") {
+                "baWinPathCmp"
+            } else {
+                "baUnixPathCmp"
+            };
+            self.helper(helper);
+            let order = format!("{helper}({map}[{at}].0.encoded[..], {label}.encoded[..])");
             (format!("{order} < 0"), format!("{order} == 0"))
         } else {
             return Err("ordered map cursor key".into());

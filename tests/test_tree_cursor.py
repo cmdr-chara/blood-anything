@@ -1,6 +1,7 @@
 """Descend mutably through ordered maps and compare the whole tree with Rust."""
 
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -82,6 +83,14 @@ pub fn loud(root: &mut Loud) {
 """
 PATHS = ["", "a/b/c", "a//b/./d", "./a/b", "/etc/x", "/", "../x", "a-b/c", "a/z", "b", "é/ì"]
 WHOLE = ["a/b", "a-b", "a//b/", "a", "/a", ".", "..", "./a", "a/./b", "", "a.b", "a/b/c"]
+# Exercise actual Windows prefix, separator and normalized equality semantics
+# against the same Rust oracle instead of substituting POSIX expectations.
+if os.name == "nt":
+    PATHS += [r"C:\a\b", "c:/a/./b", "C:a", r"\a\b",
+              r"\\server\share\a", r"\\?\C:\a\.\b", r"\\.\COM42",
+              "//server/share/a", r"\\?\UNC\server\share\a", r"\\?\cat_pics\a/b"]
+    WHOLE += ["c:/a", r"C:\a", "C:a", "C:./a", r"\a", "/a", r"\\server\share",
+              "//server/share/", r"\\?\C:\a", r"\\?\C:\a\.", r"\\.\COM42"]
 WORDS = [([], 0), ([3, 1, 2], 0), ([3, 1], 0), ([3, 1, 9, 4], 9), ([2], 0), ([3, 1, 2], 0)]
 RUN = r"""
 fn dir(d: &Dir) {

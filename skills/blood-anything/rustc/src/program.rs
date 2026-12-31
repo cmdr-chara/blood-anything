@@ -12271,8 +12271,12 @@ pub fn libm_symbol(symbol: &str, output: Ty<'_>, arity: usize) -> bool {
     })
 }
 
-fn libm_service(msvc: bool) -> String {
-    let mut service = String::from("extern service BaFfi {\n");
+fn libm_service(msvc: bool, apple_sincos: bool) -> String {
+    let mut service = String::new();
+    if apple_sincos {
+        service.push_str("@repr(C) pub struct BaAppleSinCos32 { sin: f32, cos: f32 }\n@repr(C) pub struct BaAppleSinCos64 { sin: f64, cos: f64 }\n");
+    }
+    service.push_str("extern service BaFfi {\n");
     for (ty, suffix) in [("f64", ""), ("f32", "f")] {
         for name in LIBM_UNARY.iter().chain(LIBM_BINARY) {
             let args = match *name {
@@ -12285,6 +12289,9 @@ fn libm_service(msvc: bool) -> String {
             let link_name = if msvc && *name == "hypot" { format!("_{symbol}") } else { symbol.clone() };
             service.push_str(&format!("    fn {symbol}({args}) -> {ty} = \"{link_name}\"\n"));
         }
+    }
+    if apple_sincos {
+        service.push_str("    fn apple_sincosf(x: f32) -> BaAppleSinCos32 = \"__sincosf_stret\"\n    fn apple_sincos(x: f64) -> BaAppleSinCos64 = \"__sincos_stret\"\n");
     }
     service.push('}');
     service
@@ -16061,7 +16068,7 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
     );
     if used_external.contains("BaFfi.") {
         // typed.py lists these symbols in the package manifest.
-        definitions.insert(0, libm_service(tcx.sess.target.env.desc() == "msvc"));
+        definitions.insert(0, libm_service(tcx.sess.target.env.desc() == "msvc", used_external.contains("BaFfi.apple_sincos")));
     }
     // A clock consumer can inspect only is_ok(), leaving both payload
     // types implicit in the body but required by the service signature.

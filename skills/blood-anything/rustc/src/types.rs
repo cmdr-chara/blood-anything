@@ -2321,7 +2321,7 @@ impl<'tcx> Types<'tcx> {
         if inner.is_str() {
             return shared_str(ty);
         }
-        if inner.ty_adt_def().is_some_and(|def| is_unix_os_str(self.tcx, def.did())) {
+        if inner.ty_adt_def().is_some_and(|def| is_encoded_os_str(self.tcx, def.did())) {
             return true;
         }
         if let ty::Slice(element) = inner.kind() {
@@ -3797,7 +3797,7 @@ impl<'tcx> Types<'tcx> {
                     });
                 }
                 // Both owners clone their platform bytes.
-                if is_std_path_buf(self.tcx, def.did()) || is_unix_os_string(self.tcx, def.did()) {
+                if is_std_path_buf(self.tcx, def.did()) || is_encoded_os_string(self.tcx, def.did()) {
                     return false;
                 }
                 let library_container = def.is_box()
@@ -5149,7 +5149,7 @@ impl<'tcx> Types<'tcx> {
         // snapshot owns a copy of those same bytes, including non-UTF-8 data.
         // Keep the nominal types distinct for generic trait selection.
         if is_std_path(tcx, id) || is_std_path_buf(tcx, id)
-            || is_unix_os_str(tcx, id) || is_unix_os_string(tcx, id)
+            || is_encoded_os_str(tcx, id) || is_encoded_os_string(tcx, id)
         {
             return Ok(format!("pub struct {name} {{ encoded: Vec<u8> }}"));
         }
@@ -5407,18 +5407,18 @@ pub fn is_time_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
         && tcx.def_path_str(id) == "std::time::SystemTimeError"
 }
 
-pub fn is_unix_os_str(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub fn is_encoded_os_str(tcx: TyCtxt<'_>, id: DefId) -> bool {
     !id.is_local()
         && tcx.item_name(id).as_str() == "OsStr"
         && tcx.def_path_str(id) == "std::ffi::OsStr"
-        && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+        && tcx.sess.target.options.families.iter().any(|family| family == "unix" || family == "windows")
 }
 
-pub fn is_unix_os_string(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub fn is_encoded_os_string(tcx: TyCtxt<'_>, id: DefId) -> bool {
     !id.is_local()
         && tcx.item_name(id).as_str() == "OsString"
         && tcx.def_path_str(id) == "std::ffi::OsString"
-        && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+        && tcx.sess.target.options.families.iter().any(|family| family == "unix" || family == "windows")
 }
 
 pub fn is_std_path(tcx: TyCtxt<'_>, id: DefId) -> bool {

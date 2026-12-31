@@ -215,6 +215,140 @@ const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> 
     path
 }";
 
+// Windows path parsing follows the Rust target's prefix and Component ordering.
+const WIN_PATH_HELPERS: &str = r###"
+fn baWinSep(b: u8, verbatim: bool) -> bool { b == 92u8 || (!verbatim && b == 47u8) }
+fn baWinComponentEnd(b: [u8], from_at: u64, verbatim: bool) -> u64 {
+    let end = from_at
+    while end < b.len() && !baWinSep(b[end],verbatim) { end += 1u64 }
+    end
+}
+fn baWinDrive(b: [u8], at: u64) -> u8 {
+    if at+1u64 >= b.len() || b[at+1u64] != 58u8 { return 0u8 }
+    let c = b[at]
+    if c >= 65u8 && c <= 90u8 { return c }
+    if c >= 97u8 && c <= 122u8 { return c-32u8 }
+    0u8
+}
+// Prefix discriminants mirror Rust Prefix's declaration order; 255 = absent.
+// The two component values are separate so UNC comparisons ignore separators.
+fn baWinPrefix(b: [u8]) -> (u8,u64,Vec<u8>,Vec<u8>) {
+    if b.len() >= 2u64 && baWinSep(b[0u64],false) && baWinSep(b[1u64],false) {
+        if b.len() >= 4u64 && b[0u64] == 92u8 && b[1u64] == 92u8 && b[2u64] == 63u8 && b[3u64] == 92u8 {
+            if b.len() >= 8u64 && b[4u64] == 85u8 && b[5u64] == 78u8 && b[6u64] == 67u8 && baWinSep(b[7u64],false) {
+                let x = baWinComponentEnd(b,8u64,true)
+                let y = if x < b.len() { x+1u64 } else { x }
+                let z = baWinComponentEnd(b,y,true)
+                let end = if z > y { z } else { x }
+                return (1u8,end,b[8u64..x].to_vec(),b[y..z].to_vec())
+            }
+            let drive = baWinDrive(b,4u64)
+            if drive != 0u8 && (b.len() == 6u64 || b[6u64] == 92u8) { return (2u8,6u64,[drive],[]) }
+            let end = baWinComponentEnd(b,4u64,true)
+            return (0u8,end,b[4u64..end].to_vec(),[])
+        }
+        if b.len() >= 4u64 && b[2u64] == 46u8 && baWinSep(b[3u64],false) {
+            let end = baWinComponentEnd(b,4u64,false)
+            return (3u8,end,b[4u64..end].to_vec(),[])
+        }
+        let x = baWinComponentEnd(b,2u64,false)
+        let y = if x < b.len() { x+1u64 } else { x }
+        let z = baWinComponentEnd(b,y,false)
+        if x > 2u64 && z > y { return (4u8,z,b[2u64..x].to_vec(),b[y..z].to_vec()) }
+        return (255u8,0u64,[],[])
+    }
+    let drive = baWinDrive(b,0u64)
+    if drive != 0u8 { return (5u8,2u64,[drive],[]) }
+    (255u8,0u64,[],[])
+}
+// Component records: discriminant, original byte spelling, prefix kind,
+// parsed prefix first/second pieces. Root always exposes the Windows "\".
+fn baWinPathComponents(b: [u8]) -> Vec<(u8,Vec<u8>,u8,Vec<u8>,Vec<u8>)> {
+    let p = baWinPrefix(b)
+    let out: Vec<(u8,Vec<u8>,u8,Vec<u8>,Vec<u8>)> = []
+    let at = p.1
+    let has_prefix = p.0 != 255u8
+    let verbatim = p.0 <= 2u8
+    if has_prefix { out.push((0u8,b[0u64..at].to_vec(),p.0,p.2.clone(),p.3.clone())) }
+    if at < b.len() && baWinSep(b[at],false) {
+        out.push((1u8,[92u8],0u8,[],[]))
+        at += 1u64
+    } else if has_prefix {
+        if p.0 != 5u8 && !verbatim { out.push((1u8,[92u8],0u8,[],[])) }
+    } else if at < b.len() && b[at] == 46u8 && (at+1u64 == b.len() || baWinSep(b[at+1u64],false)) {
+        out.push((2u8,[46u8],0u8,[],[]))
+        at += 1u64
+    }
+    while at < b.len() {
+        let end = baWinComponentEnd(b,at,verbatim)
+        let size = end-at
+        if size == 1u64 && b[at] == 46u8 {
+            if verbatim { out.push((2u8,[46u8],0u8,[],[])) }
+        } else if size == 2u64 && b[at] == 46u8 && b[at+1u64] == 46u8 {
+            out.push((3u8,[46u8,46u8],0u8,[],[]))
+        } else if size > 0u64 {
+            out.push((4u8,b[at..end].to_vec(),0u8,[],[]))
+        }
+        at = end+1u64
+    }
+    out
+}
+fn baWinPathParts(b: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for c in baWinPathComponents(b) { out.push(c.1.clone()) }
+    out
+}
+fn baWinByteCmp(a: [u8], b: [u8]) -> i32 {
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        if a[i] != b[i] { return if a[i] < b[i] { -1 } else { 1 } }
+        i += 1u64
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+fn baWinPathCmp(left: [u8], right: [u8]) -> i32 {
+    let a = baWinPathComponents(left)
+    let b = baWinPathComponents(right)
+    let i = 0u64
+    while i < a.len() && i < b.len() {
+        let x = a[i]
+        let y = b[i]
+        if x.0 != y.0 { return if x.0 < y.0 { -1 } else { 1 } }
+        if x.0 == 0u8 {
+            if x.2 != y.2 { return if x.2 < y.2 { -1 } else { 1 } }
+            let cmp = baWinByteCmp(x.3[..],y.3[..])
+            if cmp != 0 { return cmp }
+            let cmp = baWinByteCmp(x.4[..],y.4[..])
+            if cmp != 0 { return cmp }
+        } else if x.0 == 4u8 {
+            let cmp = baWinByteCmp(x.1[..],y.1[..])
+            if cmp != 0 { return cmp }
+        }
+        i += 1u64
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+fn baWinPathFileName(bytes: [u8]) -> Option<Vec<u8>> {
+    let c = baWinPathComponents(bytes)
+    if c.len() == 0u64 || c[c.len()-1u64].0 != 4u8 { return .None }
+    .Some(c[c.len()-1u64].1.clone())
+}
+fn baWinPathExtension(bytes: [u8]) -> Option<Vec<u8>> {
+    match baWinPathFileName(bytes) {
+        .Some(name) => {
+            let i = name.len()
+            while i > 1u64 {
+                if name[i-1u64] == 46u8 { return .Some(name[i..].to_vec()) }
+                i -= 1u64
+            }
+            .None
+        }
+        .None => .None
+    }
+}
+
+"###;
+
 fn join_text(name: &str, item: &str, read: &str) -> String {
     format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
     let text: str = ""
@@ -1508,6 +1642,9 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 pub fn sources(name: &str) -> Vec<String> {
     match name {
         "baUnixPathParts" => return vec![UNIX_PATH_PARTS.to_string()],
+        "baWinPathParts" | "baWinPathCmp" | "baWinPathFileName" | "baWinPathExtension" => {
+            return vec![WIN_PATH_HELPERS.to_string()];
+        }
         "baAnyErrorDebug" => return vec![crate::lower::ANY_ERROR_DEBUG.to_string()],
         "baUnixPathCmp" => {
             return vec![UNIX_PATH_NEXT.to_string(), UNIX_PATH_RANK.to_string(), UNIX_PATH_CMP.to_string()];

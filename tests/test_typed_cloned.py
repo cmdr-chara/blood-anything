@@ -50,6 +50,11 @@ pub fn powi_bits(n: i32) -> i32 {
     let e = small(n) + 4;
     (x.powi(e).to_bits() % 100000) as i32
 }
+pub fn powi_f32_bits(n: i32) -> u32 {
+    // Large, non-power-of-two operands exercise host powf rounding.
+    let x = ((n % 97) * 311 + 21871) as f32;
+    x.powi(2).to_bits()
+}
 pub fn powi_order(n: i32) -> i32 {
     let mut effects = 0usize;
     let value = ({ effects = effects * 10 + 1; 2.0f64 }).powi({
@@ -63,9 +68,9 @@ pub fn powi_order(n: i32) -> i32 {
         self.assertEqual(report["blocked"], 0)
         self.assertCountEqual(
             report["verified_symbols"],
-            ["cloned_sum", "cloned_collect", "powi_bits", "powi_order"],
+            ["cloned_sum", "cloned_collect", "powi_bits", "powi_f32_bits", "powi_order"],
         )
-        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(report["verified_samples"], 160)
 
     def test_real_npv_body_differentially(self):
         source = self.root / "npv_real.rs"

@@ -64,7 +64,7 @@ class Caller(unittest.TestCase):
         self.assertIn("refusing", self.cli("restore", name, success=False))
         self.assertEqual(source.read_bytes(), linked + b"\n")
         source.write_bytes(linked)
-        (self.root / "worker/run").write_bytes(b"edited")
+        (self.root / "worker" / ("run.exe" if os.name == "nt" else "run")).write_bytes(b"edited")
         self.assertIn("changed", self.cli(*call)["error"]["message"])
         self.cli("restore", name)
         self.assertEqual(source.read_bytes(), code)

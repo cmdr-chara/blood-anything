@@ -71,7 +71,7 @@ def analyze_workspace(source, stage, rustup, config, env):
 
 def write_package(pkg, files):
     pkg.mkdir(exist_ok=True)
-    externs = r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"'
+    externs = r'fn \w+\([^)]*\) -> (?:f(?:32|64)|BaAppleSinCos(?:32|64)) = "([^"]+)"'
     joined = "\n".join(files.values())
     symbols = sorted(set(re.findall(externs, joined)))
     if symbols:

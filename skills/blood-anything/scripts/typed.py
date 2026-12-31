@@ -220,7 +220,7 @@ def translate(args, verify):
             (pkg / "port.blood").write_text(public_text)
             # Extern service symbols bind the system libm, the same library
             # Rust std calls: they join the manifest so the link resolves.
-            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"', module_text + public_text)))
+            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> (?:f(?:32|64)|BaAppleSinCos(?:32|64)) = "([^"]+)"', module_text + public_text)))
             if externs:
                 manifest_path = pkg / "package.blood"
                 manifest = manifest_path.read_text()

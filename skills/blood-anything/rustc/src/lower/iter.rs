@@ -2262,7 +2262,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !id.is_local()
             && owner.ty_adt_def().is_some_and(|def| crate::types::is_std_path(self.tcx, def.did()))
             && self.tcx.impl_of_assoc(id).is_some_and(|imp| self.tcx.type_of(imp).skip_binder() == owner)
-            && self.tcx.sess.target.options.families.iter().any(|family| family == "unix")
+            && self.tcx.sess.target.options.families.iter().any(|family| family == "unix" || family == "windows")
             && let Some(os_str) = self.tcx.impl_of_assoc(id).and_then(|imp| {
                 self.tcx.associated_items(imp).in_definition_order()
                     .find(|item| item.name().as_str() == "as_os_str")
@@ -2273,8 +2273,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let part = self.unique_local(format!("baPart{n}"));
             let parts = self.unique_local(format!("baParts{n}"));
             let item = self.ty(self.tcx.fn_sig(os_str.def_id).skip_binder().output().skip_binder().peel_refs())?;
-            self.helper("baUnixPathParts");
-            setup.push(format!("let {raw} = baUnixPathParts(({}).encoded[..])", self.expr(recv)?));
+            let helper = if self.tcx.sess.target.options.families.iter().any(|family| family == "windows") {
+                "baWinPathParts"
+            } else {
+                "baUnixPathParts"
+            };
+            self.helper(helper);
+            setup.push(format!("let {raw} = {helper}(({}).encoded[..])", self.expr(recv)?));
             setup.push(format!("let {parts}: Vec<{item}> = []"));
             setup.push(format!("for {part} in {raw} {{ {parts}.push({item} {{ encoded: {part}.clone() }}) }}"));
             return Ok(Some(parts));

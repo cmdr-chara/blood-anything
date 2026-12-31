@@ -444,7 +444,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
             && match name.as_str() {
                 "as_path" => crate::types::is_std_path_buf(self.tcx, def.did()),
-                "to_str" => crate::types::is_unix_os_str(self.tcx, def.did()),
+                "to_str" => crate::types::is_encoded_os_str(self.tcx, def.did()),
                 _ => crate::types::is_std_path(self.tcx, def.did()),
             }
         {
@@ -463,10 +463,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             if matches!(name.as_str(), "extension" | "file_name") {
                 let ty::Adt(_, args) = self.check.expr_ty(call).kind() else { return None };
                 let item = args.type_at(0).peel_refs();
-                if !crate::types::is_unix_os_str(self.tcx, item.ty_adt_def()?.did()) {
-                    return Some(Err("non-Unix path extension".into()));
+                if !crate::types::is_encoded_os_str(self.tcx, item.ty_adt_def()?.did()) {
+                    return Some(Err("unsupported platform path extension".into()));
                 }
-                let helper = if name.as_str() == "extension" { "baUnixPathExtension" } else { "baUnixPathFileName" };
+                let windows = self.tcx.sess.target.options.families.iter().any(|family| family == "windows");
+                let helper = match (windows, name.as_str()) {
+                    (true, "extension") => "baWinPathExtension",
+                    (true, _) => "baWinPathFileName",
+                    (false, "extension") => "baUnixPathExtension",
+                    (false, _) => "baUnixPathFileName",
+                };
                 self.helper(helper);
                 return Some((|| {
                     let dest = self.ty(item)?;
@@ -602,8 +608,8 @@ impl<'tcx> Lower<'_, 'tcx> {
     // The standard AsRef<OsStr> for str and String preserves UTF-8 bytes.
     fn path_from_text(&mut self, call: &Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
         let source = self.check.expr_ty(value).peel_refs();
-        if source.ty_adt_def().is_some_and(|d| crate::types::is_unix_os_str(self.tcx, d.did())
-            || crate::types::is_unix_os_string(self.tcx, d.did()))
+        if source.ty_adt_def().is_some_and(|d| crate::types::is_encoded_os_str(self.tcx, d.did())
+            || crate::types::is_encoded_os_string(self.tcx, d.did()))
         {
             let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
             let base = self.expr(value)?;
@@ -1691,7 +1697,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         });
         let source = self.check.expr_ty(arg).peel_refs();
         conversion
-            && tcx.sess.target.options.families.iter().any(|family| family == "unix")
+            && tcx.sess.target.options.families.iter().any(|family| family == "unix" || family == "windows")
             && dest
                 .peel_refs()
                 .ty_adt_def()
@@ -1700,8 +1706,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || source
                     .ty_adt_def()
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String)
-                        || crate::types::is_unix_os_str(tcx, def.did())
-                        || crate::types::is_unix_os_string(tcx, def.did())))
+                        || crate::types::is_encoded_os_str(tcx, def.did())
+                        || crate::types::is_encoded_os_string(tcx, def.did())))
     }
 
     // Vec::from copies a shared slice or moves a fixed array into the same
@@ -2747,14 +2753,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.tcx.is_diagnostic_item(sym::AsRef, owner)
                         && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
                         && (inner.is_str() || inner.ty_adt_def()
-                            .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did())
-                                || crate::types::is_unix_os_string(self.tcx, def.did())))
+                            .is_some_and(|def| crate::types::is_encoded_os_str(self.tcx, def.did())
+                                || crate::types::is_encoded_os_string(self.tcx, def.did())))
                         && self.tcx.param_env(target).caller_bounds().any(|clause| {
                             let Some(bound) = clause.as_trait_clause() else { return false };
                             let bound = bound.skip_binder();
                             bound.def_id() == owner && bound.self_ty().is_param(param)
                                 && bound.trait_ref.args.type_at(1).ty_adt_def()
-                                    .is_some_and(|def| crate::types::is_unix_os_str(self.tcx, def.did()))
+                                    .is_some_and(|def| crate::types::is_encoded_os_str(self.tcx, def.did()))
                         })
                     {
                         return true;
@@ -6576,8 +6582,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let actual = self.check.expr_ty(arg);
             let expected = self.check.expr_ty_adjusted(arg);
             if let (Some(src), Some(dst)) = (actual.peel_refs().ty_adt_def(), expected.peel_refs().ty_adt_def())
-                && crate::types::is_unix_os_string(self.tcx, src.did())
-                && crate::types::is_unix_os_str(self.tcx, dst.did())
+                && crate::types::is_encoded_os_string(self.tcx, src.did())
+                && crate::types::is_encoded_os_str(self.tcx, dst.did())
                 && matches!(expected.kind(), ty::Ref(_, _, hir::Mutability::Not))
             {
                 let dest = self.ty(expected.peel_refs())?;
@@ -19364,9 +19370,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if name == "as_ref" {
                 let output = self.check.expr_ty(e).peel_refs();
-                if output.ty_adt_def().is_some_and(|def| crate::types::is_unix_os_str(tcx, def.did()))
+                if output.ty_adt_def().is_some_and(|def| crate::types::is_encoded_os_str(tcx, def.did()))
                     && (ty.is_str() || ty == output || ty.ty_adt_def()
-                        .is_some_and(|def| crate::types::is_unix_os_string(tcx, def.did())))
+                        .is_some_and(|def| crate::types::is_encoded_os_string(tcx, def.did())))
                 {
                     return self.path_from_text(e, receiver);
                 }
@@ -23316,6 +23322,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         exponent: &str,
         n: u32,
     ) -> Code {
+        // The pinned MSVC backend lowers a runtime integer exponent to
+        // UCRT pow(f) with a converted float exponent. Optimised literal
+        // squares/cubes instead become the corresponding multiplications.
+        let optimized_small_constant = self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+            && exponent.trim_end_matches("i32").parse::<i32>().is_ok_and(|e| (0..=3).contains(&e));
+        if self.tcx.sess.target.env.desc() == "msvc" && !optimized_small_constant {
+            let (symbol, float) = if ty == self.tcx.types.f32 { ("powf", "f32") } else { ("pow", "f64") };
+            self.effects.needs.insert("BaFfi".into());
+            let base = self.unique_local(format!("baPowBase{n}"));
+            let power = self.unique_local(format!("baPowExponent{n}"));
+            return Ok(block(&[
+                format!("let {base}: {float} = {receiver}"),
+                format!("let {power}: {} = {exponent}", self.ty(exponent_ty)?),
+                format!("BaFfi.{symbol}({base}, {power}.to_{float}())"),
+            ]));
+        }
         let base = self.unique_local(format!("baPowBase{n}"));
         let exponent_name = self.unique_local(format!("baPowExponent{n}"));
         let left = self.unique_local(format!("baPowLeft{n}"));
@@ -23342,6 +23364,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         // The receiver appears twice, so it is evaluated once into a
         // typed local first — exactly Rust's single evaluation.
         let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
+        // Optimised Rust on aarch64 macOS combines the two libc calls
+        // into the Darwin HFA-returning sincos entrypoint. Separate calls
+        // may round a result differently by one ULP.
+        if self.tcx.sess.target.os.desc() == "macos"
+            && self.tcx.sess.target.arch.desc() == "aarch64"
+            && self.tcx.sess.opts.optimize != rustc_session::config::OptLevel::No
+        {
+            let symbol = if f32 { "apple_sincosf" } else { "apple_sincos" };
+            let pair = self.unique_local(format!("baSinCosPair{n}"));
+            self.effects.needs.insert("BaFfi".into());
+            return block(&[format!("let {pair} = BaFfi.{symbol}({recv})"), format!("({pair}.sin, {pair}.cos)")]);
+        }
         let (sin, cos, fty) = if f32 {
             ("sinf", "cosf", "f32")
         } else {
