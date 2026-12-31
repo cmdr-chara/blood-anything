@@ -18712,11 +18712,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let index = self.unique_local("baCloneAt".into());
         // Clone can change the value. Read the receiver once and
         // invoke the type's operation once per element in order.
-        let witness = self.clone_witness().ok_or("sequence Clone witness")?;
+        let cloned = self.structural_witness_clone(format!("{source}[{index}]"), element, 0)?;
         Ok(block(&[
             format!("let {source}: [{item}] = {input}"),
             format!("let {target}: Vec<{item}> = []"),
-            format!("for {index} in 0u64..{source}.len() {{ {target}.push({witness}.clone_op({source}[{index}])) }}"),
+            format!("for {index} in 0u64..{source}.len() {{ {target}.push({cloned}) }}"),
             target,
         ]))
     }

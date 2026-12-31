@@ -6854,30 +6854,55 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.iterator_method(recv, "map") {
             return Ok(None);
         }
-        let E::MethodCall(_, source, [], _) = into_expr.kind else {
-            return Ok(None);
-        };
-        let Some(into_method) = self.check.type_dependent_def_id(into_expr.hir_id) else {
-            return Ok(None);
-        };
-        let Some(into_trait) = self.tcx.trait_of_assoc(into_method) else {
-            return Ok(None);
-        };
-        if !self.tcx.is_diagnostic_item(sym::IntoIterator, into_trait)
-            || self.tcx.item_name(into_method).as_str() != "into_iter"
+        let next_call = if let E::MethodCall(_, range, [tail], _) = into_expr.kind
+            && self.iterator_method(into_expr, "chain")
+            && self.program.types.integer_range(self.check.expr_ty(range))
+            && let E::Call(fun, [arg]) = tail.kind
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && crate::types::iter_export(self.tcx, "once") == Some(id)
+            && self.check.expr_ty(arg).is_usize()
+            && self.check.expr_adjustments(arg).is_empty()
+            && self.check.expr_adjustments(range).is_empty()
+            && self.check.expr_adjustments(tail).is_empty()
+            && let Some((start, end, false)) = self.range_bounds(range, setup)?
         {
-            return Ok(None);
-        }
-        let source_ty = self.check.expr_ty_adjusted(source);
-        let iterator_ty = self.check.expr_ty(into_expr);
-        if !matches!(source_ty.kind(), ty::Param(_)) {
-            return Ok(None);
-        }
-        let initial = self.expr(into_expr)?;
-        let Some(next_call) = self.opaque_iterator_state(
-            source_ty, iterator_ty, initial, into_expr.hir_id, setup,
-        )? else {
-            return Ok(None);
+            // The singleton is evaluated before the mapper and polled once
+            // after the range, even if the bounds were reversed. Never form
+            // a length or an end + 1 that could overflow.
+            let last = self.unique_local("baChainLast".into());
+            let current = self.unique_local("baChainCurrent".into());
+            let pending = self.unique_local("baChainPending".into());
+            setup.push(format!("let {last}: u64 = {}", self.expr(arg)?));
+            setup.push(format!("let {pending} = true"));
+            format!("if {start} < {end} {{ let {current} = {start}; {start} += 1; Option<u64>.Some({current}) }} else if {pending} {{ {pending} = false; Option<u64>.Some({last}) }} else {{ Option<u64>.None }}")
+        } else {
+            let E::MethodCall(_, source, [], _) = into_expr.kind else {
+                return Ok(None);
+            };
+            let Some(into_method) = self.check.type_dependent_def_id(into_expr.hir_id) else {
+                return Ok(None);
+            };
+            let Some(into_trait) = self.tcx.trait_of_assoc(into_method) else {
+                return Ok(None);
+            };
+            if !self.tcx.is_diagnostic_item(sym::IntoIterator, into_trait)
+                || self.tcx.item_name(into_method).as_str() != "into_iter"
+            {
+                return Ok(None);
+            }
+            let source_ty = self.check.expr_ty_adjusted(source);
+            let iterator_ty = self.check.expr_ty(into_expr);
+            if !matches!(source_ty.kind(), ty::Param(_)) {
+                return Ok(None);
+            }
+            let initial = self.expr(into_expr)?;
+            let Some(next_call) = self.opaque_iterator_state(
+                source_ty, iterator_ty, initial, into_expr.hir_id, setup,
+            )? else {
+                return Ok(None);
+            };
+            next_call
         };
         let suffix = into_expr.hir_id.local_id.as_u32();
         let input = item.clone();

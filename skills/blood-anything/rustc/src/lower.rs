@@ -9041,6 +9041,52 @@ let {pair} = {value}[{at}].clone()
             .variants()
             .iter()
             .find(|variant| variant.def_id == variant_did)?;
+        // A fixed mutable reference may replace the whole state after
+        // working on scalar fields or owned index buffers. The old payload
+        // is then dead and must not overwrite that replacement on exit.
+        let mut replacements = Vec::new();
+        if matches!(scrut_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && matches!(head.kind, E::Path(_)) && self.fixed_local(head)
+            && variant.fields.iter().all(|field| {
+                let t = self.tcx.type_of(field.did).instantiate(self.tcx, args).skip_normalization();
+                t.is_usize() || matches!(t.kind(), ty::Adt(d, a)
+                    if d.is_box() && self.program.types.global_allocator(a)
+                        && matches!(a.type_at(0).kind(), ty::Slice(u) if u.is_usize()))
+            })
+        {
+            struct Replace<'a, 'tcx> {
+                check: &'a Checked<'tcx>,
+                owner: hir::HirId,
+                bad: bool,
+                writes: Vec<hir::HirId>,
+            }
+            impl<'tcx> intravisit::Visitor<'tcx> for Replace<'_, 'tcx> {
+                fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                    if let E::Assign(lhs, rhs, _) = e.kind
+                        && let E::Unary(UnOp::Deref, place) = lhs.kind
+                        && let E::Path(ref path) = place.kind
+                        && self.check.qpath_res(path, place.hir_id) == Res::Local(self.owner)
+                    {
+                        self.writes.push(lhs.hir_id);
+                        self.visit_expr(rhs);
+                        return;
+                    }
+                    if let E::Path(ref path) = e.kind
+                        && self.check.qpath_res(path, e.hir_id) == Res::Local(self.owner)
+                    {
+                        self.bad = true;
+                    }
+                    if let E::Closure(closure) = e.kind {
+                        self.bad |= self.check.tcx.upvars_mentioned(closure.def_id)
+                            .is_some_and(|vars| vars.contains_key(&self.owner));
+                    }
+                    intravisit::walk_expr(self, e);
+                }
+            }
+            let mut scan = Replace { check: &self.check, owner: scrut, bad: false, writes: Vec::new() };
+            intravisit::Visitor::visit_expr(&mut scan, arm.body);
+            if !scan.bad { replacements = scan.writes; }
+        }
         let mut bindings_by_name = HashMap::new();
         for field in pattern_fields {
             match field.pat.kind {
@@ -9060,22 +9106,22 @@ let {pair} = {value}[{at}].clone()
                 .type_of(field.did)
                 .instantiate(self.tcx, args)
                 .skip_normalization();
-            if !self.program.types.cloneable_data(field_ty) {
+            if replacements.is_empty() && !self.program.types.cloneable_data(field_ty) {
                 return None;
             }
             let key = bindings_by_name.get(field.name.as_str()).copied();
             if let Some(key) = key {
-                if !matches!(
-                    self.check.instantiate(self.check.node_type(key)).kind(),
-                    ty::Ref(_, _, hir::Mutability::Mut)
-                ) {
-                    return None;
+                match self.check.instantiate(self.check.node_type(key)).kind() {
+                    ty::Ref(_, _, hir::Mutability::Mut) => {}
+                    ty::Ref(_, _, hir::Mutability::Not) if !replacements.is_empty() => {}
+                    _ => return None,
                 }
                 mutable_bindings += 1;
                 let mut scan = WritebackScan {
                     check: &self.check,
                     key,
                     scrut,
+                    replacing_indices: !replacements.is_empty(),
                     allowed: HashSet::new(),
                     violation: false,
                 };
@@ -9099,6 +9145,7 @@ let {pair} = {value}[{at}].clone()
             place,
             variant: ident(self.tcx.item_name(variant_did)),
             fields,
+            replacements,
         })
     }
 
@@ -9336,6 +9383,7 @@ let {pair} = {value}[{at}].clone()
             check: &self.check,
             key: writeback.key,
             scrut: writeback.scrut,
+            replacing_indices: false,
             allowed: HashSet::new(),
             violation: false,
         };
@@ -16071,6 +16119,8 @@ let {pair} = {value}[{at}].clone()
             ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
                 Some(args.type_at(0))
             }
+            ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args)
+                && let ty::Slice(element) = args.type_at(0).kind() => Some(*element),
             _ if text => Some(self.tcx.types.u8),
             _ => None,
         };
@@ -17890,6 +17940,14 @@ let {pair} = {value}[{at}].clone()
             }
             E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_slice() => {
                 Ok(format!("{}[..]", self.slice_operand(x)?))
+            }
+            E::Index(x, index, _) if let Some(path) = self.forwarded_vec_index(e, x, index) => {
+                let source = format!("{}{path}", self.expr(x)?);
+                if self.partial_range(index) {
+                    self.slice_range_expr(x, index, source)
+                } else {
+                    Ok(format!("{source}[{}]", self.expr(index)?))
+                }
             }
             E::Index(x, index, _) if self.partial_range(index) => {
                 let result = if let Some(range) = self.inline_range(index) {
@@ -19768,10 +19826,17 @@ let {pair} = {value}[{at}].clone()
                                 .map(|field| format!("{}: {}", field.name, field.copy))
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            lines.push(format!(
-                                "defer {outer} = {enum_ty}.{} {{ {reconstruction} }}",
-                                writeback.variant
-                            ));
+                            let store = format!("{outer} = {enum_ty}.{} {{ {reconstruction} }}", writeback.variant);
+                            if writeback.replacements.is_empty() {
+                                lines.push(format!("defer {store}"));
+                            } else {
+                                let changed = self.unique_local("baReplaced".into());
+                                for site in writeback.replacements {
+                                    self.payload_stores.insert(site, format!("{changed} = true"));
+                                }
+                                lines.push(format!("let {changed} = false"));
+                                lines.push(format!("defer {{ if !{changed} {{ {store} }} }}"));
+                            }
                             if let E::Block(arm_block, None) = arm.body.kind {
                                 lines.extend(self.statement_lines(arm_block)?);
                                 match arm_block.expr {
@@ -20244,6 +20309,7 @@ struct StructVariantWriteback<'tcx> {
     place: &'tcx Expr<'tcx>,
     variant: String,
     fields: Vec<StructVariantField>,
+    replacements: Vec<hir::HirId>,
 }
 
 struct Writeback<'tcx> {
@@ -20604,6 +20670,7 @@ struct WritebackScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     scrut: hir::HirId,
+    replacing_indices: bool,
     allowed: HashSet<hir::HirId>,
     violation: bool,
 }
@@ -21013,6 +21080,37 @@ impl<'tcx> intravisit::Visitor<'tcx> for PanicAssertScan<'_, 'tcx> {
 impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         match e.kind {
+            // Replace already checked every use of the owner. Its fields
+            // must still stay local, including on branches that keep the
+            // current variant. Allow only scalar arithmetic, a shared index
+            // range and calls on mutable index buffers returning a bool.
+            E::Closure(closure) if self.replacing_indices => {
+                self.violation |= self.check.tcx.upvars_mentioned(closure.def_id)
+                    .is_some_and(|vars| vars.contains_key(&self.key));
+            }
+            E::Binary(_, left, right) if self.replacing_indices
+                && self.check.expr_ty(e).is_usize()
+                && self.check.expr_ty(left).peel_refs().is_usize()
+                && self.check.expr_ty(right).peel_refs().is_usize() =>
+            {
+                self.allowed.extend([left.hir_id, right.hir_id]);
+            }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, target)
+                if self.replacing_indices
+                    && let E::Index(base, _, _) = target.kind
+                    && matches!(self.check.expr_ty(target).kind(), ty::Slice(t) if t.is_usize()) =>
+            {
+                self.allowed.insert(base.hir_id);
+            }
+            E::Call(callee, args) if self.replacing_indices
+                && matches!(self.check.expr_ty(callee).kind(), ty::FnDef(id, _) if id.is_local())
+                && self.check.expr_ty(e).is_bool()
+                && args.iter().all(|arg| matches!(self.check.expr_ty_adjusted(arg).kind(),
+                    ty::Ref(_, t, hir::Mutability::Mut)
+                        if matches!(t.kind(), ty::Slice(item) if item.is_usize()))) =>
+            {
+                self.allowed.extend(args.iter().map(|arg| arg.hir_id));
+            }
             // A direct store into the copied payload is committed by defer.
             // Keep scanning the RHS for escaping aliases and owner overlap.
             E::Assign(lhs, _, _)
@@ -21063,7 +21161,7 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                 Res::Local(id) if id == self.key && !self.allowed.contains(&e.hir_id) => {
                     self.violation = true;
                 }
-                Res::Local(id) if id == self.scrut => self.violation = true,
+                Res::Local(id) if id == self.scrut && !self.replacing_indices => self.violation = true,
                 _ => (),
             },
             _ => (),

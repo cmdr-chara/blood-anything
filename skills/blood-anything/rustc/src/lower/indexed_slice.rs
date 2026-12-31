@@ -136,6 +136,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // A wrapper can implement Index<J> by directly forwarding to the
+    // standard vector field. Only a shared read with the very same key
+    // can use the original field. In particular, do not erase any calls
+    // or other statements preceding the delegation.
+    pub(super) fn forwarded_vec_index(
+        &self,
+        access: &'tcx Expr<'tcx>,
+        base: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        let key = self.check.expr_ty(index);
+        let scalar = key.is_usize();
+        if !(scalar || self.program.types.integer_range(key))
+            || !self.check.expr_ty(base).peel_refs().ty_adt_def()
+                .is_some_and(|def| def.did().is_local() && def.is_struct())
+            || !self.local_field_place(base)
+            || !builtin_reborrow(self.check.expr_adjustments(base))
+            || !self.check.expr_adjustments(index).is_empty()
+        {
+            return None;
+        }
+        let method = self.check.type_dependent_def_id(access.hir_id)?;
+        if tcx.trait_of_assoc(method) != tcx.lang_items().index_trait() {
+            return None;
+        }
+        let (id, args) = self.resolved(method, self.check.node_args(access.hir_id));
+        let local = id.as_local()?;
+        let body = tcx.hir_body_owned_by(local);
+        let [source, arg] = body.params else { return None };
+        let check = Checked { tcx, raw: tcx.typeck(local), args: Some(args) };
+        let tail = direct_tail(body.value)?;
+        let E::MethodCall(_, field, [input], _) = tail.kind else { return None };
+        let ty::Adt(def, types) = check.expr_ty(field).kind() else { return None };
+        if !tcx.is_diagnostic_item(sym::Vec, def.did())
+            || !self.program.types.global_allocator(types)
+            || check.type_dependent_def_id(tail.hir_id)? != method
+            || !builtin_reborrow(check.expr_adjustments(field))
+            || !check.expr_adjustments(input).is_empty()
+            || !builtin_reborrow(check.expr_adjustments(tail))
+            || !rooted(&check, input, arg)?.is_empty()
+            || check.expr_ty(input) != key
+        {
+            return None;
+        }
+        let path = rooted(&check, field, source)?;
+        let element = types.type_at(0);
+        let expected = if scalar { element } else { Ty::new_slice(tcx, element) };
+        (expected == self.check.expr_ty(access)).then_some(path)
+    }
+
     pub(super) fn indexed_slice_return(
         &mut self,
         expr: &'tcx Expr<'tcx>,
