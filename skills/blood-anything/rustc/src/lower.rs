@@ -127,6 +127,8 @@ mod rc_dispatch;
 pub(crate) use rc_dispatch::RcDispatch;
 mod rc_slots;
 pub(crate) use rc_slots::RcSlots;
+mod cell_clone;
+pub(crate) use cell_clone::CellClone;
 mod cell_path;
 mod shared_write;
 pub(crate) use shared_write::SharedWrite;

@@ -5626,6 +5626,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.object_callback.is_some() || function.object_forward.is_some() {
             return Err("unproved trait object callback".into());
         }
+        if function.cell_clone.is_some() {
+            return Err("buffered clone needs a live RefCell guard and Cell read".into());
+        }
         if function.tagged_pair.is_some()
             && (bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].tagged_pair.as_ref()
@@ -8607,14 +8610,23 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
     // layout already emitted for external records, checking the flag and
     // payload by rustc identity before constructing either field.
     fn owned_refcell(&mut self, cell: Ty<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
-        let tcx = self.tcx;
-        let ty::Adt(def, args) = *cell.kind() else {
+        let ty::Adt(_, args) = *cell.kind() else {
             return Err("RefCell type".into());
         };
         let payload = args.type_at(0);
         if self.program.types.borrowed(payload) || self.check.expr_ty(value) != payload {
             return Err("RefCell payload".into());
         }
+        let rendered = self.value(value)?;
+        self.refcell_value(cell, rendered)
+    }
+
+    pub(super) fn refcell_value(&mut self, cell: Ty<'tcx>, value: String) -> Code {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *cell.kind() else {
+            return Err("RefCell type".into());
+        };
+        let payload = args.type_at(0);
         let fields = &def.non_enum_variant().fields;
         let [flag, data] = fields.raw.as_slice() else {
             return Err("RefCell layout".into());
@@ -8642,7 +8654,7 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             ident(data.name),
             self.ty(data.ty(tcx, args).skip_normalization())?,
             ident(entry.name),
-            self.value(value)?
+            value
         ))
     }
 

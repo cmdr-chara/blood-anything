@@ -16,6 +16,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
+mod shared_item_impl;
 pub(crate) mod linked_projection;
 mod error_source;
 mod write_parts;
@@ -343,6 +344,7 @@ pub struct Function<'tcx> {
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub rc_owner: Option<crate::lower::RcOwner<'tcx>>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
+    pub cell_clone: Option<crate::lower::CellClone<'tcx>>,
     pub tagged_pair: Option<crate::lower::TaggedPair<'tcx>>,
     pub dynamic_output: Option<crate::lower::DynamicOutput<'tcx>>,
     pub indexed_read: Option<crate::lower::IndexedRead<'tcx>>,
@@ -7526,6 +7528,12 @@ impl<'tcx> Function<'tcx> {
             self.output = read.output(types)?;
             return Ok(());
         }
+        if key.is_original()
+            && let Some(plan) = crate::lower::CellClone::prove(types, id, sig, self)
+        {
+            self.cell_clone = Some(plan);
+            return Ok(());
+        }
         if key.is_original() && self.owned.contains(&0)
             && let Some((pair, state)) = crate::lower::TaggedPair::prove(types, body, output)
         {
@@ -10621,6 +10629,8 @@ impl<'tcx> Program<'tcx> {
             lower.field_take_body(body, take)
         } else if let Some(read) = &self.functions[&key].shared_read {
             lower.shared_read_body(body, read)
+        } else if let Some(plan) = &self.functions[&key].cell_clone {
+            lower.cell_clone_body(plan)
         } else if let Some(pair) = &self.functions[&key].tagged_pair {
             lower.tagged_pair_body(pair, body)
         } else if let Some(constructor) = &self.functions[&key].dynamic_output {
@@ -15173,6 +15183,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
     }
+    shared_item_impl::supply(&program, &edge_list, &mut supplied, &mut witness_calls, &mut definitions);
     // A concrete predicate with an open trait argument needs an impl
     // parameter. Only discharge a single, fully resolved forwarding call.
     let mut predicate_impls = HashMap::new();
