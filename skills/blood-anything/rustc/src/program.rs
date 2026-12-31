@@ -12936,7 +12936,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         };
         // Reserve the prefixes used by generated declarations.
         let base = if is_builtin_service(&base)
-            || matches!(base.as_str(), "BaDuration" | "BaDurationError" | "BaDisplayText")
+            || matches!(base.as_str(), "BaDuration" | "BaDurationError" | "BaDisplayText" | "BaRustSize")
             || ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
@@ -13560,6 +13560,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // parameter — and every trait argument converts. Anything else is a
     // hard TODO: emitting the body without the bound would produce code
     // Blood rejects.
+    let scalar_layouts = [
+        tcx.types.bool, tcx.types.u8, tcx.types.u16, tcx.types.u32, tcx.types.u64,
+        tcx.types.i8, tcx.types.i16, tcx.types.i32, tcx.types.i64, tcx.types.f32, tcx.types.f64,
+    ];
     let mut writes: Vec<(Key, String, String)> = Vec::new();
     for (key, refs) in &requirements {
         if program.functions[key].todo.is_some() {
@@ -13582,6 +13586,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             // A concrete self type needs no propagation: the witness is
             // resolved against the concrete implementations of the program.
             if !self_ty.has_non_region_param() {
+                if matches!(kind, Witness::Method(name) if name.as_str() == "BaRustSize")
+                    && scalar_layouts.contains(&self_ty)
+                {
+                    continue;
+                }
                 if matches!(kind, Witness::Method(name) if name.as_str() == "Copy")
                     && self_ty.is_primitive() && !wide_int(self_ty)
                 {
@@ -16723,6 +16732,19 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
         }
     }
     let scalars = ["bool", "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"];
+    if requirements.iter().any(|(key, refs)| {
+        program.functions[key].todo.is_none() && refs.iter().any(|(kind, _)| {
+            matches!(kind, Witness::Method(name) if name.as_str() == "BaRustSize")
+        })
+    }) {
+        definitions.push("pub trait BaRustSize { fn bytes() -> u64 }".into());
+        for scalar in scalar_layouts {
+            let bytes = crate::lower::layout_bytes(tcx, scalar).expect("scalar layout");
+            definitions.push(format!(
+                "impl BaRustSize for {scalar} {{ fn bytes() -> u64 {{ {bytes}u64 }} }}"
+            ));
+        }
+    }
     if display_text {
         scalar_text_witnesses(&mut definitions, "BaDisplayText", "render");
     }

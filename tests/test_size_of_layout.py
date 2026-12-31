@@ -45,6 +45,10 @@ pub fn fixed<T>(value: T) -> u64 { let _ = value; std::mem::size_of::<ReprC>() a
 pub fn fixed_caller() -> u64 { fixed(7u16) }
 pub fn generic<T>() -> u64 { std::mem::size_of::<T>() as u64 }
 pub fn generic_caller() -> u64 { generic::<u8>() }
+pub fn width_of<T: Copy>() -> usize { std::mem::size_of::<T>() }
+pub fn forwarded<U: Copy>() -> usize { width_of::<U>() }
+pub fn array_width<U: Copy>() -> usize { std::mem::size_of::<[U; 2]>() }
+pub fn borrowed_width<U: Copy>() -> usize { width_of::<&U>() }
 pub trait Encoding {
     type Word;
     fn width() -> u32 { std::mem::size_of::<Self::Word>() as u32 }
@@ -75,6 +79,8 @@ fn main() {
     println!("sizes {} {} {} {} {} {} {} {} {} {}", s.0, s.1, s.2, s.3, s.4, s.5, s.6, s.7, s.8, s.9);
     assert_eq!(fixed_caller(), s.0);
     println!("generic {}", generic_caller());
+    println!("scalar {} {} {} {} {} {}", forwarded::<u8>(), forwarded::<u16>(),
+        forwarded::<i32>(), forwarded::<u64>(), forwarded::<f32>(), forwarded::<f64>());
     println!("words {} {} {}", default_width(), outer(), Marker::width());
 }
 '''
@@ -115,7 +121,10 @@ class SizeOfLayout(unittest.TestCase):
             self.assertIsNone(items["sizes"]["todo"])
             self.assertIsNone(items["generic_caller"]["todo"])
             self.assertEqual(items["generic"]["todo"], "size_of of a generic type")
-            for name in ("unresolved", "conflict"):
+            self.assertIsNone(items["width_of"]["todo"])
+            self.assertIsNone(items["forwarded"]["todo"])
+            self.assertIsNotNone(items["borrowed_width"]["todo"])
+            for name in ("array_width", "unresolved", "conflict"):
                 self.assertEqual(items[name]["todo"], "size_of of a generic type")
 
             assertions = ["namespace baport", 'test "concrete size_of layouts" {']
@@ -125,6 +134,8 @@ class SizeOfLayout(unittest.TestCase):
                 assertions.append(f"    assert {call} == {expected[0]}u64")
             assertions.append("    assert generic_caller() == 1u64")
             assertions.append("    assert generic__u8() == 1u64")
+            for scalar, size in zip(("u8", "u16", "i32", "u64", "f32", "f64"), rows["scalar"].split(), strict=True):
+                assertions.append(f"    assert forwarded<{scalar}>() == {size}u64")
             byte, wide, empty = rows["words"].split()
             for word, owner, size in (("u8", "Byte", byte), ("ReprC", "Wide", wide), ("Empty", "Marker", empty)):
                 assertions.append(f"    assert measure<{word}, {owner}>() == {size}u64")

@@ -27,6 +27,18 @@ pub fn round<T: Copy>(x: T) -> T {
     acc
 }
 
+pub trait Payload: Copy { fn payload(self) -> u8; }
+impl Payload for CopyCustom { fn payload(self) -> u8 { self.0 } }
+
+pub fn zipped<T: Payload>(dst: &mut [T], src: &[T]) -> u8 {
+    let mut total = 0;
+    for (slot, value) in dst.iter_mut().zip(src) {
+        *slot = pass(*slot);
+        total += value.payload();
+    }
+    total
+}
+
 pub fn caller(x: CopyCustom) -> CopyCustom {
     round(x)
 }
@@ -36,6 +48,10 @@ ORACLE = r"""
 fn main() {
     assert_eq!(copyarg::round(copyarg::CopyCustom(3)).0, 3);
     assert_eq!(copyarg::caller(copyarg::CopyCustom(3)).0, 3);
+    let mut dst = [copyarg::CopyCustom(4), copyarg::CopyCustom(5)];
+    let src = [copyarg::CopyCustom(6), copyarg::CopyCustom(7)];
+    assert_eq!(copyarg::zipped(&mut dst, &src), 13);
+    assert_eq!((dst[0].0, dst[1].0), (4, 5));
 }
 """
 
@@ -64,7 +80,7 @@ edition = "2021"
             subprocess.run([*CLI, crate / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["pass", "round", "caller"]:
+            for name in ["pass", "round", "caller", "zipped"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             blood = (port / "port.blood").read_text()
             self.assertIn("acc = pass<T>(move BaTrait_std_marker_Copy.copy_value(acc))", blood)
@@ -79,6 +95,11 @@ test "copy owned argument" {
     assert round<CopyCustom>(CopyCustom { field0: 3u8 }).field0 == 3u8
     assert round__CopyCustom(CopyCustom { field0: 3u8 }).field0 == 3u8
     assert caller(CopyCustom { field0: 3u8 }).field0 == 3u8
+    let dst = [CopyCustom { field0: 4u8 }, CopyCustom { field0: 5u8 }]
+    let src = [CopyCustom { field0: 6u8 }, CopyCustom { field0: 7u8 }]
+    assert zipped<CopyCustom>(mut dst, src) == 13u8
+    assert dst[0].field0 == 4u8
+    assert dst[1].field0 == 5u8
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

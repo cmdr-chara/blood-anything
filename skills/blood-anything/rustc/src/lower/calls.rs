@@ -6824,15 +6824,22 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 )
             {
                 // An owned call can reassign an accumulator and reuse its
-                // other operands on the next iteration. Snapshot all local
-                // operands of that Copy type without calling a custom Clone.
-                if self.expr_local(arg).is_some()
-                    && matches!(actual.kind(), ty::Param(_))
+                // other operands on the next iteration. A dereferenced loop
+                // binding may itself be an indexed place in Blood. Snapshot
+                // Copy operands without calling a custom Clone.
+                let dereferenced = |operand: &Expr<'tcx>| {
+                    matches!(operand.kind, E::Unary(UnOp::Deref, place)
+                        if self.expr_local(place).is_some()
+                            && matches!(self.check.expr_ty(place).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Mut) if *inner == actual))
+                };
+                if matches!(actual.kind(), ty::Param(_))
+                    && (self.expr_local(arg).is_some() || dereferenced(arg))
                     && args.iter().enumerate().any(|(i, operand)| {
                         function.owned.contains(&i)
                             && self.check.expr_ty(operand) == actual
-                            && self.expr_local(operand).is_some()
-                            && !self.fixed_local(operand)
+                            && (dereferenced(operand)
+                                || self.expr_local(operand).is_some() && !self.fixed_local(operand))
                     })
                     && self.tcx.type_is_copy_modulo_regions(
                         ty::TypingEnv::post_analysis(self.tcx, self.id),
@@ -9946,10 +9953,25 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 .get(0)
                 .and_then(|a| a.as_type())
                 .ok_or("size_of without type")?;
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            // Only ordinary functions forward synthetic method requirements.
+            // A trait implementation cannot add this bound to its contract.
+            if let ty::Param(param) = target.kind()
+                && tcx.def_kind(self.id) == DefKind::Fn
+                && tcx.type_is_copy_modulo_regions(env, target)
+            {
+                // Rust's layout is not recoverable from the Blood type, which
+                // can erase references. Require an explicit size witness.
+                let name = type_param_name(param.name, param.index);
+                self.method_witnesses.push((
+                    rustc_span::Symbol::intern("BaRustSize"),
+                    tcx.mk_args(&[target.into()]),
+                ));
+                return Ok(format!("BaRustSize.bytes<{name}>()"));
+            }
             if target.has_non_region_param() {
                 return self.projected_intrinsic(target, ProjectedIntrinsic::SizeOf);
             }
-            let env = ty::TypingEnv::post_analysis(tcx, self.id);
             let layout = tcx
                 .layout_of(env.as_query_input(target))
                 .map_err(|_| "size_of of a type without a known layout")?;

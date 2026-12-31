@@ -4942,21 +4942,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if self.check.expr_ty(inner).is_ref());
             let copy_place = !copied_elements.contains(&index)
                 && (dereferenced || (!temporary_operand && !owned_root && !slice_owner));
+            // Calling a by-value method on a borrowed loop element can
+            // implicitly dereference the binding. Rust copies the referent,
+            // so the witness must belong to T even when the path has type &T.
+            let copy_ty = if index == 0 && method_has_receiver && site_override.is_none()
+                && matches!(e.kind, E::MethodCall(..))
+                && self.expr_local(arg).is_some()
+                && let ty::Ref(_, inner, _) = *site_ty.kind()
+                && matches!(inner.kind(), ty::Param(_))
+                && site.first().and_then(|arg| arg.as_type()) == Some(inner)
+                && self.check.expr_ty_adjusted(arg) == inner
+            {
+                inner
+            } else {
+                site_ty
+            };
             if call_mode == "move "
                 && copy_place
-                && (matches!(site_ty.kind(), ty::Param(_))
-                    || direct_bound.is_some() && implementor == Some(site_ty))
+                && (matches!(copy_ty.kind(), ty::Param(_))
+                    || direct_bound.is_some() && implementor == Some(copy_ty))
                 && self.tcx.type_is_copy_modulo_regions(
                     ty::TypingEnv::post_analysis(self.tcx, self.id),
-                    site_ty,
+                    copy_ty,
                 )
             {
                 // Blood treats a generic read as a loan even after .clone().
                 // A concrete Copy witness returns an owned value without
                 // dispatching Rust's potentially observable Clone operation.
-                let copy = self.tcx.lang_items().copy_trait().ok_or("Copy trait")?;
-                self.propagated_refs.borrow_mut().push(ty::TraitRef::new(self.tcx, copy, [site_ty]));
-                let witness = crate::types::trait_name(self.tcx, copy);
+                let witness = self.copy_witness(copy_ty)?;
                 values.push(format!("move {witness}.copy_value({value})"));
             } else if call_mode == "move "
                 && copy_place
