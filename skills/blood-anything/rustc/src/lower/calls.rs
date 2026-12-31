@@ -12270,7 +12270,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .iter()
                 .all(|field| self.structural_heap_order_at(field, false)),
             ty::Adt(..) => {
-                if let Some(inner) = self.heap_reverse_element(ty) {
+                if let Some(inner) = self.reverse_element(ty) {
                     // Reverse swaps the operands of every ordering method.
                     // That remains exact for the structural primitive/tuple
                     // orderings above, but a user implementation can observe
@@ -12296,7 +12296,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn heap_custom_order(&self, element: Ty<'tcx>) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
         let ty::Adt(def, _) = element.kind() else { return None };
         if !def.did().is_local()
-            || self.heap_reverse_element(element).is_some()
+            || self.reverse_element(element).is_some()
             || !self.program.types.snapshot_cloneable_data(element)
         {
             return None;
@@ -12407,7 +12407,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(format!("({ordering}) {operator} 0i8"))
     }
 
-    fn heap_reverse_element<'a>(&self, ty: Ty<'a>) -> Option<Ty<'a>> {
+    pub(super) fn reverse_element<'a>(&self, ty: Ty<'a>) -> Option<Ty<'a>> {
         if let ty::Adt(def, args) = ty.kind()
             && !def.did().is_local()
             && self.tcx.crate_name(def.did().krate).as_str() == "core"
@@ -12424,7 +12424,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut base = base.to_owned();
         let mut ty = ty;
         let mut inverted = inverted;
-        while let Some(inner) = self.heap_reverse_element(ty) {
+        while let Some(inner) = self.reverse_element(ty) {
             base = format!("({base}).field0");
             ty = inner;
             inverted = !inverted;
@@ -22733,6 +22733,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             lines.push("()".into());
             return Ok(block(&lines));
+        }
+        if let [callback] = args
+            && self.inherent_slice_method(id, &["sort_unstable_by_key"])
+            && let Some(code) = self.unstable_record_key(receiver, callback)?
+        {
+            return Ok(code);
         }
         if name == "sort_by_key"
             && let [callback] = args

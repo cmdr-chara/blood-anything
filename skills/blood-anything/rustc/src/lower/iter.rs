@@ -4657,20 +4657,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // Flattening &Option<T> yields &T. Blood can snapshot the
                         // payload only if it has no interior mutation or shared cycle.
                         let types = &self.program.types;
+                        // Consuming Vec<Option<T>> transfers the payload itself.
+                        // A shared iterator must keep using its snapshot path.
+                        let owned = source.starts_with("move ")
+                            && self.owned_vec_into_iter(recv).is_some_and(|(_, ty)| ty == inner)
+                            && types.option_payload(inner).is_some_and(|ty| {
+                                !types.borrowed(ty) && !ty.has_non_region_param()
+                                    && !types.is_copy(ty) && types.snapshot_cloneable_data(ty)
+                            });
                         let supported = match *inner.kind() {
                             ty::Ref(_, option, hir::Mutability::Not) => types
                                 .option_payload(option)
                                 .is_some_and(|ty| types.snapshot_cloneable_data(ty)),
                             _ => types.option_payload(inner).is_some() && self.plain_copy_data(inner),
                         };
-                        if !supported {
+                        if !supported && !owned {
                             return Err("flatten item".into());
                         }
                         let flat =
                             self.unique_local(format!("baFlat{}", x.hir_id.local_id.as_u32()));
                         let some = self.unique_local(format!("{flat}Some"));
+                        if owned {
+                            self.owned_move_items.insert(x.hir_id);
+                        }
+                        let mode = if owned { "move " } else { "" };
                         steps.push(format!(
-                            "let {flat} = match {item} {{ .Some({some}) => {some}, .None => continue }}"
+                            "let {flat} = match {mode}{item} {{ .Some({some}) => {mode}{some}, .None => continue }}"
                         ));
                         *item = flat;
                     }

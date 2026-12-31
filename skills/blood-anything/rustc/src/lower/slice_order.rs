@@ -342,3 +342,102 @@ impl<'tcx> Lower<'_, 'tcx> {
         restore.expr.is_none().then_some(limit)
     }
 }
+
+// An unstable sort of records can permute distinct values having equal keys.
+// Keep the original element type in the service so the host can select the
+// exact Rust slice implementation. The generated closure reads the field.
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn unstable_record_key(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::Closure(closure) = callback.kind else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let ty::Adt(vec, args) = *self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        if !tcx.is_diagnostic_item(sym::Vec, vec.did())
+            || !self.program.types.global_allocator(args)
+            || self.expr_local(receiver).is_none()
+            || !tcx.closure_captures(closure.def_id).is_empty()
+        {
+            return Ok(None);
+        }
+        let element = args.type_at(0);
+        let ty::Adt(def, params) = *element.kind() else {
+            return Ok(None);
+        };
+        if !def.did().is_local()
+            || !def.is_struct()
+            || !params.is_empty()
+            || def.has_dtor(tcx)
+            || self.program.types.is_partial_view(element)
+            || !matches!(self.check.expr_ty_adjusted(receiver).peel_refs().kind(), ty::Slice(inner) if *inner == element)
+        {
+            return Ok(None);
+        }
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+            return Ok(None);
+        };
+        let result = crate::program::strip_trivial_hir(body.value);
+        let (field, reverse) = match result.kind {
+            E::Call(fun, [value])
+                if let ty::FnDef(ctor, _) = *self.check.expr_ty(fun).kind()
+                    && matches!(tcx.def_kind(ctor), DefKind::Ctor(..))
+                    && self.reverse_element(self.check.expr_ty(result))
+                        == Some(self.check.expr_ty(value)) =>
+            {
+                (value, true)
+            }
+            _ => (result, false),
+        };
+        let E::Field(base, name) = field.kind else {
+            return Ok(None);
+        };
+        let scalar = self.check.expr_ty(field);
+        if self.expr_local(base) != Some(binding)
+            || self.check.expr_ty(base).peel_refs() != element
+            || self.check.expr_ty_adjusted(base).peel_refs() != element
+            || !Self::builtin_read(&self.check, base)
+            || !self.check.expr_adjustments(field).is_empty()
+            || !scalar.is_integral()
+            || wide_int(scalar)
+            || !def
+                .non_enum_variant()
+                .fields
+                .iter()
+                .any(|f| f.name == name.name)
+        {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+            return Ok(None);
+        };
+        let record = self.ty(element)?;
+        if !record.chars().all(|c| c == '_' || c.is_alphanumeric()) {
+            return Ok(None);
+        }
+        let key = self.ty(scalar)?;
+        let service = format!("BaUnstableKey_{record}_{key}");
+        let column = ident(name.name);
+        let declaration = format!(
+            "pub service {service} {{\n    fn apply(mut values: [{record}], key: ({record}) -> {key}, reverse: bool);\n}}"
+        );
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .insert(service.clone(), declaration);
+        self.effects.needs.insert(service.clone());
+        lines.push(format!("{service}.apply(mut {place}, {{ (row: {record}) -> {key} => row.{column} }}, {reverse})"));
+        Ok(Some(block(&lines)))
+    }
+}
