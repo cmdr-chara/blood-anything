@@ -331,7 +331,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.66% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 424 bodies (6.34%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.71% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 421 bodies (6.29%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -345,11 +345,11 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | regex | 311 | 311 | 0 | 100% | 73 |
 | log | 81 | 81 | 0 | 100% | 26 |
 | json | 1,009 | 1,009 | 0 | 100% | 621 |
-| image | 1,441 | 1,160 | 281 | 80.50% | 229 |
+| image | 1,441 | 1,163 | 278 | 80.71% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,268** | **424** | **93.66%** | **2,603** |
+| **Total** | **6,692** | **6,271** | **421** | **93.71%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 97 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 100 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 [Regex replacements](../tests/test_regex_replace.py) use the caller's match and capture cursors. The translated code peeks once, consumes matches lazily and respects the replacement limit. The 60 Rust comparisons check text and byte output, the `Cow` variant and stateful replacements. The byte literal fixture owns its buffer because the mutable replacer must satisfy `std.Storable`. The compiled search engine is still external.
 
@@ -374,6 +374,8 @@ The [JSON visitor tests](../tests/test_json_mapkey_bool.py) check both `variant_
 All 1,009 active source bodies in the pinned default build of `serde_json` now translate. Two derived `Debug` methods for mutable map iterators remain outside that count. The [JSON boundary tests](../tests/test_json_boundaries.py) compare 44 cases with Rust. For `Value` and `Map` parsing, a separate provider deserializes through the parser that checks for trailing input. The ordered map hash sends a length prefix and the sorted key and value operations to the caller's hasher. For `Error::source`, the caller supplies the original optional I/O cause alongside the input. The stored error message alone cannot identify that cause.
 
 For `collect_str`, the caller implements `BaStreamDisplay` and emits the same fragments as Rust, stopping when a write fails. The adapter escapes each fragment and saves the original I/O error. For `Value::fmt`, the caller supplies the alternate flag, a live formatter token and the two `Serialize` implementations for pretty and compact output. The port restores the buffer after serialization and flushes it only on success. The tests exercise a failure during serialization and a failure on the final flush.
+
+The [image error tests](../tests/test_image_error_source.py) compare 16 causes with Rust, including those from malformed HDR and PNM headers. The port dispatches on the image error variant and borrows the stored cause or the original I/O cause supplied by the caller. A decoder with more than one concrete cause returns a tagged view, so callers can distinguish integer and floating-point parse errors. The test starts at the decoder error value. Guarded matches, filtered variant fields and unproven overrides stay TODO.
 
 The [EXIF tests](../tests/test_image_exif_cursor.py) compare orientation reads, removal and every output byte with `image` on 84 little-endian and big-endian inputs, including invalid tags, truncated entries and out-of-range offsets. A shared `Cursor<&[u8]>` reads from a byte snapshot. The driver specializes calls with the two `byteorder-lite` 0.1.0 markers before they erase to the same Blood type. A generic caller supplies `BaByteOrder`. A local writer over a mutable slice parameter updates the original bytes, including partial writes. Writers that escape, change owners or are captured by a closure stay TODO.
 

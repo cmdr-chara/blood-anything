@@ -16,7 +16,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
-mod io_source;
+mod error_source;
 mod write_parts;
 mod input_provider;
 pub(crate) use generic_impls::covering_impl;
@@ -367,7 +367,7 @@ pub struct Function<'tcx> {
     pub shared_view_input: Option<usize>,
     pub slice_view_sources: Vec<usize>,
     pub opaque_error_view: Option<String>,
-    pub io_source: Option<io_source::Source>,
+    pub error_source: Option<String>,
     pub write_parts: std::cell::OnceCell<(Key<'tcx>, [String; 3])>,
     // A packed chain requires a proof of the projection before the backing
     // vector can be used as the source of a shared view or indexed loan.
@@ -6969,15 +6969,12 @@ impl<'tcx> Function<'tcx> {
         }
         if key.is_original()
             && let [input] = sig.inputs()
-            && let Some(source) = io_source::Source::prove(types, body, *input, output)
+            && let Some(param) = self.params.first_mut()
+            && let Some((result, code)) = error_source::project(types, body, *input, output, param)
         {
-            self.io_source = Some(source);
+            self.error_source = Some(code);
             self.shared_view_input = Some(0);
-            let carrier = types.opaque_error_carrier();
-            self.output = format!("Option<view {carrier}>");
-            types.witness_declarations.borrow_mut().insert("BaIoSource".into(),
-                format!("pub struct BaIoSource<T> {{ value: T, io_source: Option<{carrier}> }}"));
-            self.params[0].1 = format!("BaIoSource<{}>", self.params[0].1);
+            self.output = result;
             return Ok(());
         }
         if let Some((snapshot, result)) = chunk_snapshot(types, body, output) {
@@ -9783,8 +9780,8 @@ impl<'tcx> Program<'tcx> {
             fold.render(self, &mut lower)
         } else if let Some(fold) = &self.functions[&key].group_fold {
             Ok(fold.render(self.types.tcx.sess.overflow_checks()))
-        } else if let Some(source) = &self.functions[&key].io_source {
-            Ok(source.render(&self.functions[&key].params[0].0))
+        } else if let Some(code) = &self.functions[&key].error_source {
+            Ok(code.clone())
         } else if let Some(field) = &self.functions[&key].opaque_error_view {
             let owner = &self.functions[&key].params[0].0;
             Ok(format!(

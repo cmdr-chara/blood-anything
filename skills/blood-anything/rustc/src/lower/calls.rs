@@ -5731,8 +5731,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         } else if function.buffer.is_some() {
             return Err("caller does not supply a live formatter".into());
-        } else if function.io_source.is_some() {
-            return Err("caller does not carry the original I/O error source".into());
+        } else if function.error_source.is_some() {
+            return Err("caller cannot propagate this borrowed error source".into());
         } else if let Some(read) = &function.indexed_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].indexed_read.as_ref()
