@@ -66,6 +66,7 @@ mod map_tree;
 mod loan_operation;
 pub(crate) use loan_operation::loan_pair_site;
 pub(crate) mod narrowed;
+mod nested_option;
 mod state_loan;
 mod state_default;
 pub(crate) use state_loan::state_loan;
@@ -14398,6 +14399,9 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if let Some(code) = self.nested_option_tail(b)? {
+            return Ok(code);
+        }
         if let Some(code) = self.deferred_block(b)? {
             return Ok(code);
         }

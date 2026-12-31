@@ -18537,7 +18537,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Clone witness; concrete inert leaves use Blood's structural clone.
     // Every composite arm evaluates its input place once and clones its
     // fields in Rust's declaration/order-of-index order.
-    fn structural_witness_clone(&mut self, value: String, ty: Ty<'tcx>, depth: u32) -> Code {
+    pub(super) fn structural_witness_clone(&mut self, value: String, ty: Ty<'tcx>, depth: u32) -> Code {
         if depth > 8 {
             return Err("nested Clone structure".into());
         }

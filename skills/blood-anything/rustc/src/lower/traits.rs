@@ -4888,7 +4888,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && let Res::Local(hir_id) = path.res
                 {
                     let body = self.tcx.hir_body_owned_by(self.id.expect_local());
-                    body.params.iter().any(|param| param.pat.hir_id == hir_id)
+                    (body.params.iter().any(|param| param.pat.hir_id == hir_id)
+                        || (self.owned_move_items.contains(&hir_id) && self.owned_iterator_field(arg)))
                         && !self.check.expr_ty(place_root).is_ref()
                 } else {
                     false
