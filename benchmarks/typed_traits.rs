@@ -1048,10 +1048,18 @@ pub fn image_trait_defaults() {
     println!("}}");
 
     println!("@derive(Copy)\npub struct TestMap {{  }}");
-    println!("impl BaTrait_imageops_colorops_ColorMap<u8> for TestMap {{}}");
+    println!("impl BaTrait_imageops_colorops_ColorMap<u8> for TestMap {{");
+    println!("    fn index_of(arg0: Self, color: u8) -> u64 {{ color.to_u64() }}");
+    println!("}}");
     println!("test \"color map default methods\" {{");
     let map = TestMap;
     println!("    let m = TestMap {{  }}");
+    for color in [0u8, 1, 255] {
+        println!(
+            "    assert BaTrait_imageops_colorops_ColorMap.index_of(m, {color}u8) == {}u64",
+            map.index_of(&color)
+        );
+    }
     println!(
         "    assert has_lookup<u8, TestMap>(m) == {}",
         map.has_lookup()
