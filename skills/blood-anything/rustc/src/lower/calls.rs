@@ -396,13 +396,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty()
             && !id.is_local()
             && let Some(name) = self.tcx.opt_item_name(id)
-            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file" | "is_absolute" | "is_relative" | "extension" | "file_name" | "symlink_metadata" | "metadata" | "to_str")
+            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file" | "is_absolute" | "is_relative" | "extension" | "file_name" | "symlink_metadata" | "metadata" | "to_str" | "is_empty")
             && self.tcx.trait_of_assoc(id).is_none()
             && let Some(owner) = self.tcx.impl_of_assoc(id)
             && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
             && match name.as_str() {
                 "as_path" => crate::types::is_std_path_buf(self.tcx, def.did()),
-                "to_str" => crate::types::is_encoded_os_str(self.tcx, def.did()),
+                "to_str" | "is_empty" => crate::types::is_encoded_os_str(self.tcx, def.did()),
                 _ => crate::types::is_std_path(self.tcx, def.did()),
             }
         {
@@ -410,8 +410,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Some(self.path_from_text(call, receiver));
             }
             let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
-            if source != def && (name.as_str() == "to_str" || !crate::types::is_std_path_buf(self.tcx, source.did())) {
+            if source != def && (matches!(name.as_str(), "to_str" | "is_empty") || !crate::types::is_std_path_buf(self.tcx, source.did())) {
                 return Some(Err("custom Path coercion".into()));
+            }
+            if name.as_str() == "is_empty" {
+                return Some(self.expr(receiver).map(|base| format!("({base}).encoded.is_empty()")));
             }
             if name.as_str() == "to_str" {
                 return Some(self.expr(receiver).map(|base| format!(
@@ -22106,6 +22109,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 tcx.def_path_str(id).as_str(),
                 "std::borrow::ToOwned::to_owned" | "alloc::borrow::ToOwned::to_owned"
             );
+        // The encoded OsStr bytes are already in the target representation.
+        // Going through UTF-8 would lose non-Unicode file extensions.
+        if to_owned
+            && self.check.expr_ty(receiver).peel_refs().ty_adt_def()
+                .is_some_and(|def| crate::types::is_encoded_os_str(tcx, def.did()))
+            && self.check.expr_ty(e).ty_adt_def()
+                .is_some_and(|def| crate::types::is_encoded_os_string(tcx, def.did()))
+        {
+            let dest = self.ty(self.check.expr_ty(e))?;
+            let base = self.expr(receiver)?;
+            return Ok(format!("{dest} {{ encoded: ({base}).encoded.clone() }}"));
+        }
         let slice_copy = name == "to_vec"
             && args.is_empty()
             && !id.is_local()
