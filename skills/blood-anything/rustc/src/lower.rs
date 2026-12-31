@@ -8560,6 +8560,52 @@ let {pair} = {value}[{at}].clone()
         Some(key)
     }
 
+    // Compare the borrowed payloads in place. A tuple of the Option owners
+    // would move them before the caller can inspect a mismatch. Only one
+    // call is allowed, with exactly the two borrowed bindings as operands.
+    fn option_pair_comparison(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let E::Tup([a, b]) = head.kind else { return Ok(None) };
+        let [present, absent] = arms else { return Ok(None) };
+        let PatKind::Tuple([x, y], dots) = present.pat.kind else { return Ok(None) };
+        let (Some(x), Some(y)) = (self.some_binding(x), self.some_binding(y)) else {
+            return Ok(None);
+        };
+        let E::Binary(op, lhs, rhs) = present.body.kind else { return Ok(None) };
+        if present.guard.is_some() || absent.guard.is_some() || dots.as_opt_usize().is_some()
+            || !matches!(absent.pat.kind, PatKind::Wild)
+            || !matches!(absent.body.kind, E::Lit(lit) if matches!(lit.node, LitKind::Bool(_)))
+            || self.expr_local(lhs) != Some(x) || self.expr_local(rhs) != Some(y)
+        {
+            return Ok(None);
+        }
+        let mut owners = Vec::new();
+        for (expr, binding) in [(a, x), (b, y)] {
+            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = expr.kind
+                else { return Ok(None) };
+            let ty::Ref(_, payload, hir::Mutability::Not) = *self.check.node_type(binding).kind()
+                else { return Ok(None) };
+            if !self.fixed_local(place) || !self.check.expr_adjustments(place).is_empty()
+                || !self.check.expr_adjustments(expr).is_empty()
+                || self.program.types.option_payload(self.check.expr_ty(place)) != Some(payload)
+            {
+                return Ok(None);
+            }
+            owners.push(self.expr(place)?);
+        }
+        let (left, right) = (self.local_name(x), self.local_name(y));
+        let Some(test) = self.cross_projection_equality(present.body, op.node.as_str(), lhs, rhs)?
+            else { return Ok(None) };
+        let fallback = self.expr(absent.body)?;
+        Ok(Some(format!(
+            "match {} {{ .Some({left}) => match {} {{ .Some({right}) => {test}, .None => {fallback} }}, .None => {fallback} }}",
+            owners[0], owners[1]
+        )))
+    }
+
     // Move the nested Option only when every arm can restore the entire
     // place before executing any user code. An exclusive, stable place
     // prevents the transient move from being observed through an alias.
@@ -19214,6 +19260,9 @@ let {pair} = {value}[{at}].clone()
                     return Err("unreachable unit match fallback".into());
                 }
                 let arms = self.reachable_enum_arms(head, arms);
+                if let Some(code) = self.option_pair_comparison(head, arms)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.nested_option_take(head, arms)? {
                     return Ok(code);
                 }

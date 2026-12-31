@@ -10111,6 +10111,33 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             lines.push("assert false".into());
             return Ok(block(&lines));
         }
+        // A projected payload may have observable Debug behavior. Invoke
+        // the normal formatter in template order on the failure path only.
+        // Leave the Option in place so Debug sees the post-comparison value.
+        if tcx.is_lang_item(id, LangItem::PanicFmt)
+            && let [message] = args
+            && let Some((tokens, ctors, values)) = self.fmt_parse_write(message)
+            && values.values.iter().all(|arg| {
+                self.fixed_local(arg)
+                    || (self.expr_local(arg).is_some() && self.check.expr_ty(arg).is_integral())
+            })
+            && values.values.iter().any(|arg| {
+                self.program.types.option_payload(self.check.expr_ty(arg))
+                    .is_some_and(|ty| matches!(ty.kind(), ty::Alias(..)))
+            })
+            && ctors.iter().zip(&values.field_by_ctor).all(|(ctor, &field)| {
+                let ty = self.check.expr_ty(values.values[field]);
+                (*ctor == FmtCtor::Display && ty.is_integral())
+                    || (*ctor == FmtCtor::Debug && self.program.types.option_payload(ty)
+                        .is_some_and(|item| matches!(item.kind(), ty::Alias(..))))
+            })
+        {
+            let buf = self.unique_local(format!("baPanicText{}", e.hir_id.local_id.as_u32()));
+            let mut lines = vec![format!("let {buf} = \"\".clone()")];
+            self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
+            lines.push("assert false".into());
+            return Ok(block(&lines));
+        }
         // Only omit a literal diagnostic. Formatted arguments can invoke
         // user code or mutate state before unwinding.
         if tcx.is_lang_item(id, LangItem::PanicFmt)
