@@ -209,6 +209,27 @@ pub fn windows(src: &flat::View<Vec<u8>, Rgb<u8>>) { src.iter_rows(); }
 pub fn read_edit(src: &flat::ViewMut<Vec<u8>, Rgb<u8>>) -> Rgb<u8> { src.get_pixel(0, 0) }
 /// Request the concrete projected zip.
 pub fn expand(src: &GrayImage) -> RgbImage { src.convert() }
+/// Force a concrete mapper and a concrete projected destination.
+pub fn threshold(src: &GrayImage) -> GrayImage {
+    imageops::index_colors(src, &imageops::BiLevel)
+}
+/// A captured color has no relation to the current input.
+pub fn fixed_index<P: Pixel<Subpixel = u8>, M: imageops::ColorMap<Color = P>>(
+    src: &ImageBuffer<P, Vec<u8>>, dst: &mut GrayImage, map: &M, fixed: &P,
+) {
+    for (_input, out) in src.pixels().iter().zip(dst.pixels_mut().iter_mut()) {
+        *out = Luma([map.index_of(fixed) as u8]);
+    }
+}
+/// An extra write before mapping cannot be skipped.
+pub fn double_index<P: Pixel<Subpixel = u8>, M: imageops::ColorMap<Color = P>>(
+    src: &ImageBuffer<P, Vec<u8>>, dst: &mut GrayImage, map: &M,
+) {
+    for (input, out) in src.pixels().iter().zip(dst.pixels_mut().iter_mut()) {
+        *out = Luma([77]);
+        *out = Luma([map.index_of(input) as u8]);
+    }
+}
 /// Exercise both orders of unequal lengths.
 pub fn paint<P: Pixel, T: Pixel + color::FromColor<P>>(
     src: &ImageBuffer<P, Vec<P::Subpixel>>,
@@ -569,7 +590,7 @@ fn main() {
     }
     image::read_windows();
     for (w, h, other) in [(0, 2, 2), (2, 0, 0), (1, 1, 3), (3, 2, 2), (2, 3, 6)] {
-        let data = vec![0, 255, 48, 9, 170, 3, 99, 71];
+        let data = vec![0, 255, 127, 128, 170, 3, 99, 71];
         let mut src = image::GrayImage::from_raw(w, h, data).unwrap();
         src.set_transfer_function(image::metadata::CicpTransferCharacteristics::Linear);
         let expanded = image::expand(&src);
@@ -577,7 +598,12 @@ fn main() {
         assert_eq!(src.dimensions(), expanded.dimensions());
         let dst = image::RgbImage::from_raw(other, 1, vec![42; 19]).unwrap();
         let painted = image::paint(&src, dst);
-        println!("{w} {h} {other}|{:?}|{:?}|{:?}", src.as_raw(), expanded.as_raw(), painted.as_raw());
+        let indexed = image::threshold(&src);
+        assert_eq!(indexed.dimensions(), src.dimensions());
+        assert_eq!(indexed.color_space().primaries, image::metadata::CicpColorPrimaries::Unspecified);
+        assert_eq!(indexed.color_space().transfer, image::metadata::CicpTransferCharacteristics::Unspecified);
+        println!("{w} {h} {other}|{:?}|{:?}|{:?}|{:?}",
+                 src.as_raw(), expanded.as_raw(), painted.as_raw(), indexed.as_raw());
     }
     for count in [0, 1, 3, usize::MAX] {
         let (data, trace) = image::limited(count);
@@ -1139,6 +1165,12 @@ test "mask {pixel} {i}" {{
 
 def conversions(expected, lines):
     lines.extend([GRAY_PIXEL, """
+struct GrayIndex { }
+impl BaTrait_imageops_colorops_ColorMap<u8> for GrayIndex {
+    fn index_of(arg0: Self, arg1: u8) -> u64 {
+        imageops__colorops__BiLevel_index_of(BiLevel { }, Luma<u8> { field0: [arg1] })
+    }
+}
 impl BaTrait_color_FromColor<u8> for Rgb<u8> {
     fn from_color_Other(mut arg0: Self, arg1: u8) -> () {
         color__Rgb_T__from_color_4__u8_u8(mut arg0, Luma<u8> { field0: [arg1] })
@@ -1147,7 +1179,7 @@ impl BaTrait_color_FromColor<u8> for Rgb<u8> {
 """])
     convert = "images__buffer__ImageBuffer_P__Container__convert"
     for i, row in enumerate(expected):
-        dims, data, expanded, painted = row.split("|")
+        dims, data, expanded, painted, indexed = row.split("|")
         w, h, other = dims.split()
         for kind, pixel, call in [
             ("generic", "u8", convert + "<u8, u8, Vec<u8>, u8, Rgb<u8>>"),
@@ -1166,6 +1198,12 @@ test "convert {kind} {i}" {{
     assert (match result.color.primaries {{ .SRgb => true, _ => false }})
     assert (match result.color.luminance {{ .NonConstant => true, _ => false }})
     assert result.data == expected
+    let index = {"threshold(src)" if kind == "concrete" else "index_colors<u8, GrayIndex>(src, GrayIndex { })"}
+    let indices: Vec<u8> = {indexed}
+    assert index.width == {w} && index.height == {h}
+    assert index.color.primaries is .Unspecified
+    assert index.color.transfer is .Unspecified
+    assert index.data == indices
     let original: Vec<u8> = {data}
     assert src.data == original
 }}""")
@@ -1409,6 +1447,10 @@ pub fn add_{pixel.lower()}_{ty}(src: &ImageBuffer<{pixel}<{ty}>, Vec<{ty}>>,
             self.assertIsNone(items["windows"])
             for method in ("observed_rows", "growing_rows"):
                 self.assertTrue(items["images__flat__View_B__P__" + method])
+            self.assertTrue(items["fixed_index"])
+            self.assertTrue(items["double_index"])
+            self.assertIsNone(items["index_colors"])
+            self.assertIsNone(items["threshold"])
             self.assertIsNone(items["paint"])
             self.assertIsNone(items["expand"])
             indirect = [f for f in report["functions"] if f["name"].endswith("__P__indirect")]
