@@ -12,7 +12,8 @@ from witness_stubs import complete
 
 
 SOURCE = r"""
-pub struct Sheet<B, T> { samples: B, width: u32, height: u32, step: usize, zero: T }
+pub struct Samples<B> { data: B }
+pub struct Sheet<B, T> { samples: Samples<B>, width: u32, height: u32, step: usize, zero: T }
 pub trait Read {
     type Item: Copy;
     fn width(&self) -> u32;
@@ -24,7 +25,7 @@ impl<B: AsRef<[T]>, T: Copy> Read for Sheet<B, T> {
     fn width(&self) -> u32 { self.width }
     fn height(&self) -> u32 { self.height }
     fn read(&self, x: u32, y: u32) -> T {
-        self.samples.as_ref()[(self.width * y + x) as usize * self.step]
+        self.samples.data.as_ref()[(self.width * y + x) as usize * self.step]
     }
 }
 pub struct Area { x: u32, y: u32, width: u32, height: u32 }
@@ -73,16 +74,16 @@ pub trait Edit: Read {
 ORACLE = r"""
 impl Edit for Sheet<Vec<u8>, u8> {
     fn put(&mut self, x: u32, y: u32, item: u8) {
-        self.samples[(self.width * y + x) as usize] = item;
+        self.samples.data[(self.width * y + x) as usize] = item;
     }
 }
 fn main() {
     for (x, y, w, h, stride) in CASES {
-        let mut dest = Sheet { samples: vec![99; 12], width: 4, height: 3, step: 1, zero: 0 };
+        let mut dest = Sheet { samples: Samples { data: vec![99; 12] }, width: 4, height: 3, step: 1, zero: 0 };
         let samples = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22];
-        let source = Sheet { samples: &samples[..], width: w, height: h, step: stride, zero: 0 };
+        let source = Sheet { samples: Samples { data: &samples[..] }, width: w, height: h, step: stride, zero: 0 };
         let result = dest.transfer(source, x, y);
-        println!("{} {:?}", result.is_ok(), dest.samples);
+        println!("{} {:?}", result.is_ok(), dest.samples.data);
     }
 }
 """
@@ -96,12 +97,12 @@ impl BaTrait_Read<u8> for Sheet<Vec<u8>, u8> {
     fn width(v: Self) -> u32 { v.width }
     fn height(v: Self) -> u32 { v.height }
     fn read(v: Self, move x: u32, move y: u32) -> u8 {
-        v.samples[(v.width * y + x).to_u64() * v.step]
+        v.samples.data[(v.width * y + x).to_u64() * v.step]
     }
 }
 impl BaTrait_Edit<u8> for Sheet<Vec<u8>, u8> {
     fn put(mut v: Self, move x: u32, move y: u32, move item: u8) -> () {
-        v.samples[(v.width * y + x).to_u64()] = item
+        v.samples.data[(v.width * y + x).to_u64()] = item
     }
 }
 """
@@ -139,12 +140,12 @@ class SliceReader(unittest.TestCase):
                 ok, data = outcome.split(" ", 1)
                 code.append(f'''
 test "strided copy {index}" {{
-    let dst = Sheet<Vec<u8>, u8> {{ samples: [99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8], width: 4, height: 3, step: 1, zero: 0 }}
-    let src = Sheet<Vec<u8>, u8> {{ samples: [11u8,12u8,13u8,14u8,15u8,16u8,17u8,18u8,19u8,20u8,21u8,22u8], width: {w}, height: {h}, step: {step}, zero: 0 }}
+    let dst = Sheet<Vec<u8>, u8> {{ samples: Samples<Vec<u8>> {{ data: [99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8,99u8] }}, width: 4, height: 3, step: 1, zero: 0 }}
+    let src = Sheet<Vec<u8>, u8> {{ samples: Samples<Vec<u8>> {{ data: [11u8,12u8,13u8,14u8,15u8,16u8,17u8,18u8,19u8,20u8,21u8,22u8] }}, width: {w}, height: {h}, step: {step}, zero: 0 }}
     let result = try transfer<u8, Sheet<Vec<u8>, u8>, Sheet<Vec<u8>, u8>>(mut dst, src, {x}u32, {y}u32)
     assert result.is_ok() == {ok}
     let expected: Vec<u8> = {data}
-    assert dst.samples == expected
+    assert dst.samples.data == expected
 }}
 ''')
             (port / "copy_test.blood").write_text("\n".join(code))
