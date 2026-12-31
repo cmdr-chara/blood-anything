@@ -1378,6 +1378,7 @@ pub struct ChunkSource {
 pub struct Types<'tcx> {
     pub mutable_chunk_sources: HashMap<DefId, ChunkSource>,
     pub parameterized_traits: RefCell<HashMap<DefId, bool>>,
+    pub boxed_callbacks: HashMap<(DefId, rustc_span::Symbol), crate::lower::BoxedCallback>,
     pub key_tables: HashSet<(DefId, rustc_span::Symbol)>,
     pub narrowed_slices: HashSet<(DefId, rustc_span::Symbol)>,
     pub variant_slots: HashMap<rustc_span::def_id::DefId, crate::program::variant_slot::SlotMethod<'tcx>>,
@@ -5434,7 +5435,9 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                let storage = if let Some(inner) = ceded {
+                let storage = if let Some(callback) = self.boxed_callbacks.get(&(id, field.name)) {
+                    callback.name.clone()
+                } else if let Some(inner) = ceded {
                     self.blood(inner)?
                 } else if let Some(element) = self.static_slice_field(id, ty) {
                     format!("Option<Vec<{}>>", self.blood(element)?)

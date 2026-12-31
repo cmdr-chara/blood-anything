@@ -47,6 +47,8 @@ pub fn write_int<I: View>(_image: I, c: i32) -> Option<<I::Pixel as Pixel>::Subp
     let _max = <I::Pixel as Pixel>::Subpixel::DEFAULT_MAX_VALUE;
     NumCast::from(c)
 }
+pub fn as_float<S: Primitive>(n: S) -> f32 { NumCast::from(n).unwrap() }
+pub fn forward_float<T: Primitive>(n: T) -> f32 { as_float(n) }
 pub fn forward<J: View>(x: J) -> f32 { contrast(x) }
 pub fn first(x: u8) -> f32 { contrast(x) }
 pub fn second(x: u16) -> Option<i32> { brighten(x) }
@@ -75,11 +77,15 @@ fn check<T: std::fmt::Display>(call: &str, value: Option<T>, suffix: &str) {
 
 fn main() {
     println!("namespace baport");
+    println!("{}", r#"impl BaTrait_num_traits_NumCast for u32 {
+    fn baNumCastToF32(arg0: u32) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+}"#);
     println!(r#"test "projected limits" {{"#);
     for call in ["contrast<i8, u8, u8>(move 0u8)",
                  "forward<i8, u8, u8>(move 0u8)", "contrast__u8(0u8)", "first(0u8)"] {
         println!("    assert {call}.to_bits() == {}", first(0).to_bits());
     }
+    println!("    assert forward_float<u32>(move 33554435u32).to_bits() == {}", forward_float(33554435u32).to_bits());
     println!("    assert contrast<i16, u16, u32>(move 0u16).to_bits() == {}", contrast(0u16).to_bits());
     for call in ["brighten<i16, u16, u32>(move 0u16)", "brighten__u16(0u16)", "second(0u16)"] {
         check(call, second(0), "i32");

@@ -5,6 +5,8 @@ mod atomic;
 mod branch_choice;
 mod branch_match;
 mod box_dispatch;
+mod boxed_callback;
+pub(crate) use boxed_callback::BoxedCallback;
 pub(crate) use box_dispatch::{BoxDispatch, BoxReceiver};
 mod byte_cursor;
 mod byte_order;
@@ -18741,6 +18743,10 @@ let {pair} = {value}[{at}].clone()
                 };
                 let mut entries = Vec::new();
                 for field in fields {
+                    if let Some(entry) = self.boxed_callback_field(ty, field) {
+                        entries.push(entry?);
+                        continue;
+                    }
                     if let Some(entry) = self.narrowed_field(ty, field) {
                         entries.push(entry?);
                         continue;
@@ -18914,6 +18920,12 @@ let {pair} = {value}[{at}].clone()
                     && matches!(self.check.expr_ty(fun).kind(), ty::Param(_)) =>
             {
                 self.stored_callback(e, fun, args)
+            }
+            E::Call(fun, [arg])
+                if let E::Field(base, field) = fun.kind
+                    && let Some(result) = self.boxed_callback_call(base, field.name, arg) =>
+            {
+                result
             }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => {

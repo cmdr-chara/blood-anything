@@ -2703,6 +2703,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             let access = format!("{}[{} + {index}]", alias.base, alias.start);
             return Ok(Some((access, alias.length())));
         }
+        // A local accessor returning exactly &mut self.array can lend that
+        // field to an indexed loop. Keep the writes on the original owner.
+        if let E::MethodCall(_, receiver, [], _) = expr.kind
+            && let ty::Ref(_, slice, hir::Mutability::Mut) = *self.check.expr_ty(expr).kind()
+            && matches!(slice.kind(), ty::Slice(item) if item.is_primitive() && !wide_int(*item))
+            && let ty::Adt(def, _) = *self.check.expr_ty(receiver).kind()
+            && def.is_struct() && def.did().is_local() && self.program.types.names.contains_key(&def.did())
+            && self.expr_local(receiver).is_some()
+            && crate::program::builtin_reborrow(self.check.expr_adjustments(receiver))
+            && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+            && let (target, _) = self.resolved(method, self.check.node_args(expr.hir_id))
+            && target.as_local().is_some_and(|id| self.tcx.hir_maybe_body_owned_by(id).is_some())
+            && let Some(field) = crate::program::projected_slice_field(self.tcx, target)
+            && let Some(base) = self.exclusive_place(receiver, setup)?
+        {
+            let place = format!("{base}.{field}");
+            return Ok(Some((format!("{place}[{index}]"), format!("{place}.len()"))));
+        }
         // Method resolution may reach slice::iter_mut through an overloaded
         // DerefMut. Write through the backing Vec field instead of invoking
         // the overload in the generated iteration place.

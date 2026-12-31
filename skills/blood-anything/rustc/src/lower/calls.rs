@@ -2308,6 +2308,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Some(cycle_key);
         }
+        // A concrete receiver may fix the element of its own associated
+        // storage while the source record is still generic. Resolve the
+        // receiver's trait locally and keep the method's own binders open.
+        if let [_, source] = inputs
+            && let ty::Ref(_, other, hir::Mutability::Not) = *source.kind()
+            && receiver.ty_adt_def() == other.ty_adt_def()
+            && tcx.generics_of(target).parent_count == 1
+            && fields.contains(&identity[0]) && fields.has_aliases()
+            && let Some(concrete) = args[0].as_type()
+            && let ty::Adt(def, params) = *concrete.kind()
+            && def.did().is_local() && def.is_struct()
+            && params.iter().all(|arg| arg.as_type().is_some_and(|t| t.is_numeric() && !wide_int(t)))
+            && self.program.types.is_copy(concrete)
+            && args.iter().skip(1).all(|arg| arg.as_type().is_some_and(|ty| ty.has_non_region_param()))
+        {
+            let mut mixed = identity.to_vec();
+            mixed[0] = args[0];
+            return Some(Key {
+                id: target,
+                args: Some(tcx.mk_args(&mixed)),
+                array_views: 0,
+            });
+        }
         // A snapshot of the concrete receiver can satisfy the operations
         // that required Copy in the generic body. Other type parameters
         // (e.g. a visitor) stay in the callee's own parameter space.
@@ -7086,7 +7109,7 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                     params.push(name);
                 }
                 generic_suffix = format!("<{}>", params.join(", "));
-            } else if view.projected_write() && !view.unchecked_write()
+            } else if (view.projected_write() || view.returns_slice()) && !view.unchecked_write()
                 && view.element.has_aliases() && function.generics.len() == 2
                 && let Some(site) = instantiation
                 && let Some(element) = self.projected_vec_write(view, site)

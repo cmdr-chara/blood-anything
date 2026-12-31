@@ -12948,6 +12948,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         imported_variants: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
+        boxed_callbacks: Default::default(),
         key_tables: Default::default(),
         narrowed_slices: Default::default(),
         map_entries: Default::default(),
@@ -13178,6 +13179,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     types.register_variant_slots();
     let mut diagnostics = Vec::new();
     let mut definitions = Vec::new();
+    definitions.extend(types.register_boxed_callbacks(&data, &body_owners, |name| unique_name(name, &mut used)));
     // A set's visit order is supplied by Rust at the input boundary.
     // Keep this representation distinct from both Vec<K> and Set<K>.
     if data.iter().any(|&id| {

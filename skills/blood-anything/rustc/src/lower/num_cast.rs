@@ -327,6 +327,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if owner.is_local() {
             return None;
         }
+        // A supertrait can prove NumCast without an explicit bound on
+        // the channel parameter. The Blood operation still needs its row.
+        if let ty::Param(param) = channel.kind()
+            && !f.traits.contains(&(owner, param.index))
+        {
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(tcx, owner, [channel]));
+        }
         let result = format!("Option<{output}>");
         self.operations.push(Operation {
             owner,
