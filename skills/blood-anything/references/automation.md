@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-On Linux x86-64 with Blood 0.0.28, the experimental `translate --rustc` driver generated 6,271 of 6,692 active function bodies (93.71%) across ten Rust libraries. The other 421 bodies have TODOs. All ten packages passed `blood check`. All 2,603 native tests in the main fixtures passed on these packages. See the [per-library inventory](../../../docs/status.md#typed-library-inventory).
+On Linux x86-64 with Blood 0.0.28, the experimental `translate --rustc` driver generated 6,283 of 6,692 active function bodies (93.89%) across ten Rust libraries. The other 409 bodies have TODOs. All ten packages passed `blood check`. All 2,603 native tests in the main fixtures passed on these packages. See the [per-library inventory](../../../docs/status.md#typed-library-inventory).
 
 The `tokens` estimate sums Rust input tokens and Blood output tokens for translated functions. It counts shared Rust source locations once and excludes TODOs, generated helpers, extra specializations and retries. It uses a local heuristic. Actual model tokenization varies.
 

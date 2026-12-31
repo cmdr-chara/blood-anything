@@ -331,15 +331,15 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.71% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 421 bodies (6.29%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.89% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 409 bodies (6.11%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
+| Rust | 1,337 | 1,296 | 41 | 96.93% | 486 |
 | imageproc | 504 | 467 | 37 | 92.66% | 93 |
-| itertools | 914 | 858 | 56 | 93.87% | 63 |
+| itertools | 914 | 861 | 53 | 94.20% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
@@ -347,9 +347,15 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | json | 1,009 | 1,009 | 0 | 100% | 621 |
 | image | 1,441 | 1,163 | 278 | 80.71% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,271** | **421** | **93.71%** | **2,603** |
+| **Total** | **6,692** | **6,283** | **409** | **93.89%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 100 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 112 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+
+The [ndarray tests](../tests/test_ndarray.py) cover all seven methods of the support vector classifier in TheAlgorithms/Rust. The driver accepts owned one- and two-dimensional `f64` arrays from the verified `ndarray` 0.17.2 release without BLAS. Supply values in logical index order and preserve the signed vector stride. Contiguous dot products use the crate's eight-lane reduction. The 51 array comparisons check rounding, strides, broadcasting and matrix indexing. Another 22 cases check fitted coefficients, offsets, predictions, input independence and error handling. Five invalid shapes and indices must trap. Other ranks, storage types and path replacements stay unsupported.
+
+The [mapped iterator tests](../tests/test_mapped_terminal.py) compare the return values and key visitation order of `position_min_by_key`, `position_max_by_key` and `position_minmax_by_key` in 30 cases. The caller supplies the projection state and the mapped iterator's trait implementations. The generated `BaMapState` holds the source and projection, and `baMapNext` applies the projection on each successful poll. The minimum and maximum methods use the mapped iterator's fold after the first poll. The combined method uses successive polls. The fixture reverses the remaining elements during fold so an incorrect traversal changes the result.
+
+The [record ordering tests](../tests/test_record_sort.py) cover Kruskal's algorithm and job scheduling in 36 cases. A `BaUnstableKey` service sorts the original records using the generated integer field accessor and direction. The caller must preserve Rust's ordering of equal keys for the same record type. The test service checks each key and replays the permutation from Rust, including cases where equal keys change order. The job scheduler consumes the vector of optional names and moves each present name into the result. Capturing key functions and user-defined `Reverse` wrappers stay unsupported on this path.
 
 [Regex replacements](../tests/test_regex_replace.py) use the caller's match and capture cursors. The translated code peeks once, consumes matches lazily and respects the replacement limit. The 60 Rust comparisons check text and byte output, the `Cow` variant and stateful replacements. The byte literal fixture owns its buffer because the mutable replacer must satisfy `std.Storable`. The compiled search engine is still external.
 
@@ -732,6 +738,7 @@ To repeat the focused comparisons from the repository root with the same checkou
 export BA_ALGORITHMS_CHECKOUT="$PWD/../clones/Rust" BA_IMAGE_CHECKOUT="$PWD/../clones/image"
 export BA_ITERTOOLS_CHECKOUT="$PWD/../clones/itertools" BA_IMAGEPROC_CHECKOUT="$PWD/../clones/imageproc"
 export BA_REGEX_SOURCE="$PWD/../clones/regex" BLOOD_ANYTHING_SERDE_JSON="$PWD/../clones/json"
+PYTHONPATH=tests python3 -m unittest test_ndarray test_mapped_terminal test_record_sort
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
 PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold test_array_edit
 PYTHONPATH=tests python3 -m unittest test_json_boundaries test_once_chain test_iterator_query
