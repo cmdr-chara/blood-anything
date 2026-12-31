@@ -3295,6 +3295,7 @@ impl<'tcx> Types<'tcx> {
                     return Ok(format!("(Vec<{element}>, (u64, u64))"));
                 }
                 if self.contiguous_into_iter_item(ty).is_some()
+                    || self.deque_into_iter_item(ty).is_some()
                     || self.tree_set_into_iter_item(ty).is_some()
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
@@ -4219,6 +4220,17 @@ impl<'tcx> Types<'tcx> {
             "alloc::vec::IntoIter" | "std::vec::IntoIter"
         ) && self.global_allocator(args))
         .then(|| args.type_at(0))
+    }
+
+    // A deque cursor owns its remaining elements in logical order. Keep
+    // this separate from Vec cursors, which also expose contiguous slices.
+    pub fn deque_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else { return None };
+        (self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+            && matches!(self.tcx.def_path_str(def.did()).as_str(),
+                "std::collections::vec_deque::IntoIter" | "alloc::collections::vec_deque::IntoIter")
+            && self.global_allocator(args))
+            .then(|| args.type_at(0))
     }
 
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {

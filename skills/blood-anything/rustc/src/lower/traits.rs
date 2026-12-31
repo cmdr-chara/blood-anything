@@ -2715,6 +2715,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(tr) = self.tcx.trait_of_assoc(method) {
+            // VecDeque is stored in logical order and its owning iterator
+            // has the same representation, including after a rotation.
+            if self.tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr)
+                && self.tcx.item_name(method).as_str() == "into_iter"
+                && self.check.expr_adjustments(receiver).is_empty()
+                && let ty::Adt(def, types) = self.check.expr_ty(receiver).kind()
+                && self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                && self.program.types.global_allocator(types)
+                && self.program.types.deque_into_iter_item(self.check.expr_ty(e)) == Some(types.type_at(0))
+            {
+                return Some(self.value(receiver));
+            }
             // `vec::IntoIter<T>` is represented by its backing Vec, so the
             // initial conversion of an owned Vec is the identity. This must
             // not become a synthetic operation on the owner of `T`: cloning

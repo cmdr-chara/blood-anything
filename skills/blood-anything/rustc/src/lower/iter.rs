@@ -6100,7 +6100,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let receiver_ty = self.check.expr_ty(receiver);
         let peekable = crate::types::is_std_iter_peekable(self.tcx, receiver_ty);
-        let fused = if peekable {
+        let skip = crate::types::std_iter_adaptor(self.tcx, receiver_ty) == Some("skip");
+        let fused = if peekable || skip {
             let ty::Adt(_, args) = receiver_ty.kind() else { return Ok(None) };
             args.type_at(0)
         } else {
@@ -6127,14 +6128,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             false
         };
         if !crate::types::is_std_iter_fuse(self.tcx, fused)
-            || (reverse && peekable)
+            || (reverse && (peekable || skip))
+            || (skip && (self.expr_local(receiver).is_none() || !matches!(callback.kind, E::Closure(_))))
             || !(terminal_field || self.moved_field(receiver) || self.expr_local(receiver).is_some()
                 || (peekable && matches!(receiver.kind, E::Field(base, _)
                     if self.expr_local(base).is_some()
                         && self.check.expr_adjustments(base).is_empty()
                         && self.check.expr_ty(base).ty_adt_def().is_some_and(|def| def.is_struct()))))
             || (partial.is_none() && !self.check.expr_adjustments(receiver).is_empty())
-            || self.expr_local(init).is_none()
+            || (self.expr_local(init).is_none() && !(skip && matches!(init.kind, E::Lit(_))))
             || self.tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(self.tcx, self.id),
                 receiver_ty,
@@ -6169,6 +6171,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let next = method(poll)?;
         let try_fold = method(reduction)?;
+        if skip {
+            self.require_skip_defaults(inner)?;
+        }
         if partial.is_some() {
             self.require_default_fuse(inner)?;
         } else {
@@ -6227,6 +6232,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(acc);
             return Ok(Some(block(&setup)));
         }
+        if skip {
+            let pending = self.unique_local("baSkip".into());
+            setup.push(format!("let {pending} = {source}.n"));
+            steps.insert(0, format!("if {pending} > 0 {{ {pending} -= 1; continue }}"));
+        }
         let next_call = format!("{name}.{poll}(mut {cursor})");
         let body = Self::opaque_loop(&next_call, &item, &steps);
         if peekable {
@@ -6240,7 +6250,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "if {more} {{ match move {source}.iter.iter {{ .None => {{}}, .Some({cursor}) => {{ {body} }} }} }}"
             ));
         } else {
-            setup.push(format!("match move {source}.iter {{ .None => {{}}, .Some({cursor}) => {{ {body} }} }}"));
+            let fuse = if skip { format!("{source}.iter") } else { source };
+            setup.push(format!("match move {fuse}.iter {{ .None => {{}}, .Some({cursor}) => {{ {body} }} }}"));
         }
         setup.push(acc);
         Ok(Some(block(&setup)))
@@ -7025,6 +7036,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // Skip::next uses nth and Skip::fold can advance the inner cursor.
+    // Repeated next calls are equivalent only for default dispatch. Vec
+    // growth can also observe a custom size_hint while collecting.
+    fn require_skip_defaults(&mut self, inner: Ty<'tcx>) -> Result<(), String> {
+        let ty::Param(param) = inner.kind() else { return Err("unresolved Skip cursor".into()) };
+        self.require_default_fuse(inner)?;
+        let owner = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        for method in self.tcx.associated_items(owner).in_definition_order() {
+            if matches!(method.name().as_str(), "fuse" | "nth" | "advance_by" | "try_fold" | "size_hint") {
+                self.default_reductions.insert((method.def_id, param.index));
+            }
+        }
+        Ok(())
+    }
+
     fn drain_limited_fuse(
         &mut self,
         source: &'tcx Expr<'tcx>,
@@ -7041,11 +7067,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::MethodCall(_, base, [], _) = borrowed.kind else {
             return Ok(None);
         };
+        if !self.iterator_method(source, "take") || !self.iterator_method(borrowed, "by_ref") {
+            return Ok(None);
+        }
         let ty = self.check.expr_ty(base).peel_refs();
+        let skip = crate::types::std_iter_adaptor(tcx, ty) == Some("skip");
+        let ty = if skip {
+            let ty::Adt(_, types) = ty.kind() else { return Ok(None) };
+            if receiver.is_some() || self.expr_local(base).is_none()
+                || self.check.expr_ty(base) != ty
+                || self.check.node_args(borrowed.hir_id).type_at(0) != ty
+                || !matches!(self.check.node_args(source.hir_id).type_at(0).kind(),
+                    ty::Ref(_, target, hir::Mutability::Mut) if *target == ty)
+                || !self.check.expr_adjustments(source).is_empty()
+            {
+                return Ok(None);
+            }
+            types.type_at(0)
+        } else {
+            ty
+        };
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        if !self.iterator_method(source, "take")
-            || !self.iterator_method(borrowed, "by_ref")
-            || !crate::types::is_std_iter_fuse(tcx, ty)
+        if !crate::types::is_std_iter_fuse(tcx, ty)
             || recv_item(tcx, env, ty) != Some(element)
         {
             return Ok(None);
@@ -7061,7 +7104,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         else {
             return Ok(None);
         };
-        if self.bound_trait(next, args.type_at(0)).is_none() || args.type_at(0).is_ref() {
+        if skip {
+            let inner = args.type_at(0);
+            if !matches!(inner.kind(), ty::Param(_)) || !self.trait_bound_proven(owner, inner) {
+                return Ok(None);
+            }
+            self.require_skip_defaults(inner)?;
+            self.propagated_refs.borrow_mut().push(ty::TraitRef::new(tcx, owner, [inner]));
+        } else if self.bound_trait(next, args.type_at(0)).is_none() || args.type_at(0).is_ref() {
             return Ok(None);
         }
         // VecDeque can consult size_hint while growing. Its traversal must
@@ -7095,9 +7145,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let item = self.unique_local(format!("baElement{n}"));
         let witness = self.iterator_next_witness(owner, next);
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
+        let (place, skipped) = if skip {
+            // A zero limit must leave the pending skip intact. Otherwise,
+            // Skip::next takes the counter before asking the inner iterator.
+            let pending = self.unique_local(format!("baSkip{n}"));
+            setup.push(format!("let {pending} = {place}.n"));
+            setup.push(format!("if {count} > 0 {{ {place}.n = 0 }}"));
+            (format!("{place}.iter"), format!("if {pending} > 0 {{ {pending} -= 1; continue }}\n            "))
+        } else {
+            (place, String::new())
+        };
         setup.push(format!(
             "while {count} > 0 {{
-    {count} -= 1
     let {current} = match move {place}.iter {{
         .None => {{ {place}.iter = .None; break }},
         .Some({inner}) => {inner}
@@ -7106,6 +7165,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         .None => {{ {place}.iter = .None; break }},
         .Some({item}) => {{
             {place}.iter = .Some({current})
+            {skipped}{count} -= 1
             {destination}.push({item})
         }}
     }}
@@ -9624,6 +9684,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(keys) = self.collect_text_keys(recv, out)?
         {
             return Ok(keys);
+        }
+        if name == "collect" && self.iterator_method(e, "collect")
+            && let ty::Adt(def, types) = out.kind()
+            && self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+            && self.program.types.global_allocator(types)
+            && let Some(items) = self.collect_option(recv, types.type_at(0))?
+        {
+            return Ok(items);
         }
         if name == "collect" && self.iterator_method(e, "collect")
             && let Some(element) = self.program.types.vec_element(out)
@@ -12377,6 +12445,99 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         Ok(len)
     }
 
+    // Zip polls the left cursor first, even on the final pull when the
+    // right side runs out. Do not truncate a local iterator to a slice size.
+    fn local_chunk_zip(
+        &mut self,
+        head: hir::HirId,
+        source: &'tcx Expr<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, left, [right], _) = source.kind else { return Ok(None) };
+        let iterator = self.check.expr_ty(left);
+        if !self.iterator_method(source, "zip")
+            || !iterator.ty_adt_def().is_some_and(|def| def.did().is_local())
+            || !self.check.expr_adjustments(left).is_empty()
+        {
+            return Ok(None);
+        }
+        let lazy = self.expr_local(right)
+            .and_then(|id| self.lazy_iterators.get(&id).map(|&init| (id, init)));
+        let chunks = lazy.map_or(right, |(_, init)| init);
+        let E::MethodCall(_, receiver, [], _) = chunks.kind else { return Ok(None) };
+        if !self.check.type_dependent_def_id(chunks.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+        {
+            return Ok(None);
+        }
+        let (base, width) = if let Some((base, size, _)) = self.direct_mutable_array_chunks_parts(chunks) {
+            (base, format!("{size}u64"))
+        } else if let Some((base, size)) = self.symbolic_array_chunks(receiver, "as_chunks_mut") {
+            (base, self.const_param(size)?)
+        } else {
+            return Ok(None);
+        };
+        let PatKind::Tuple([first, second], dots) = pattern.kind else {
+            return Err("local chunk zip pair".into());
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = second.kind else {
+            return Err("local chunk zip binding".into());
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let zip = self.check.type_dependent_def_id(source.hir_id).ok_or("zip method")?;
+        if dots.as_opt_usize().is_some() || iterator.needs_drop(self.tcx, env)
+            || traits::iterator_method_overridden(self.tcx, env, zip, iterator)
+            || !self.tcx.type_is_copy_modulo_regions(env, self.check.pat_ty(first))
+        {
+            return Err("unsupported local chunk zip".into());
+        }
+        let next = self.tcx.lang_items().get(crate::LangItem::IteratorNext)
+            .ok_or("missing iterator next")?;
+        let (target, types) = self.resolved(next, self.tcx.mk_args(&[iterator.into()]));
+        if !target.is_local() || track_caller(self.tcx, target) {
+            return Err("unsupported local chunk cursor".into());
+        }
+        if let Some((id, _)) = lazy {
+            self.lazy_iterators.remove(&id);
+        }
+        let (place, total, offset) = self.mutable_array_chunk_owner(base)?
+            .ok_or("local chunk zip owner")?;
+        let suffix = source.hir_id.local_id.as_u32();
+        let cursor = self.unique_local(format!("baZipCursor{suffix}"));
+        let at = self.unique_local(format!("baZipAt{suffix}"));
+        let current = self.unique_local(format!("baZipIndex{suffix}"));
+        let len = self.unique_local(format!("baZipChunksLen{suffix}"));
+        let binder = self.unique_local(format!("baZipItem{suffix}"));
+        let mut setup = vec![
+            format!("let {cursor}: {} = {}", self.ty(iterator)?, self.direct_value(left)?),
+            format!("let {len}: u64 = {total} / {width}"),
+            format!("let {at}: u64 = 0"),
+        ];
+        let next_key = self.call_key(target, types)?;
+        let advance = self.invoke_instantiated(
+            next_key, &[left], None, Some(types), Some(&[&cursor]), None,
+        )?;
+        let mut steps = vec![
+            format!("if {at} == {len} {{ break }}"),
+            format!("let {current}: u64 = {at}"),
+            format!("{at} += 1"),
+        ];
+        self.bind_pattern(first, &binder, &mut steps)?;
+        self.mutable_slice_chunks.insert(key, crate::lower::MutableSliceChunk {
+            source: place, width, at: current,
+            window: offset.map(|start| {
+                let end = format!("({start}) + ({total})");
+                (start, end)
+            }),
+        });
+        let lowered = self.labeled(head, false, |this| this.expr(body));
+        self.mutable_slice_chunks.remove(&key);
+        steps.push(lowered?);
+        setup.push(Self::opaque_loop(&advance, &binder, &steps));
+        Ok(Some(block(&setup)))
+    }
+
     pub(crate) fn for_loop_step(
         block: &'tcx hir::Block<'tcx>,
     ) -> Result<(&'tcx Expr<'tcx>, &'tcx hir::Arm<'tcx>), String> {
@@ -12512,6 +12673,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             return Ok(code);
         }
         if let Some(code) = self.reader_lines_loop(head, source, field.pat, some.body)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.local_chunk_zip(head.hir_id, source, field.pat, some.body)? {
             return Ok(code);
         }
         if let Some(code) = self.mutable_projected_for_loop(head, source, field.pat, some.body)? {
