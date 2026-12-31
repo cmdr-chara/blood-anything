@@ -11157,6 +11157,40 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         {
             return self.heap_from_vec(e, source);
         }
+        // A bound Record<T>: From<U> places the operation on a constructed
+        // type. Rust's blanket Into implementation exposes the same conversion
+        // on the input parameter U, which can carry the witness in Blood.
+        // Keep concrete specializations on the resolved From implementation.
+        if self.key.is_original()
+            && let [source] = args
+            && let Some(owner) = tcx.trait_of_assoc(id)
+            && tcx.is_diagnostic_item(sym::From, owner)
+            && tcx.item_name(id).as_str() == "from"
+            && let input = self.check.expr_ty(source)
+            && matches!(input.kind(), ty::Param(_))
+            && self.check.expr_adjustments(source).is_empty()
+            && let output = self.check.expr_ty(e)
+            && let ty::Adt(def, fields) = output.kind()
+            && def.did().is_local() && def.is_struct()
+            && !fields.is_empty() && fields.iter().all(|arg| {
+                arg.as_type().is_some_and(|ty| matches!(ty.kind(), ty::Param(_)))
+            })
+            && !self.program.types.is_partial_view(output)
+            && tcx.param_env(self.id).caller_bounds().any(|clause| {
+                clause.as_trait_clause().and_then(|b| b.no_bound_vars()).is_some_and(|bound| {
+                    bound.polarity == ty::ClausePolarity::Positive
+                        && bound.def_id() == owner && bound.self_ty() == output
+                        && bound.trait_ref.args.type_at(1) == input
+                })
+            })
+            && let Some(into) = tcx.get_diagnostic_item(sym::Into)
+            && let Some(method) = tcx.associated_items(into)
+                .in_definition_order().find(|item| item.is_fn() && item.name().as_str() == "into")
+        {
+            let bound = ty::TraitRef::new(tcx, into, [input, output]);
+            self.propagated_refs.borrow_mut().push(bound);
+            return self.call_operation_with_site(e, into, method.def_id, &[source], false, Some(bound.args));
+        }
         // <String as From<&str>>::from is exactly a text copy, while
         // <String as From<char>>::from encodes exactly one Unicode scalar.
         // Both impls live in alloc and the call resolves to the trait method,
