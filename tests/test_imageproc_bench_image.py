@@ -12,7 +12,7 @@ from test_imageproc_mir_oracle import CLI, IMAGEPROC, ROOT, installed
 
 @unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGEPROC_CHECKOUT")
 class ImageprocBenchImage(unittest.TestCase):
-    def test_gray_and_rgb_bench_images_match_rust(self):
+    def test_bench_images_match_rust(self):
         checkout = IMAGEPROC.resolve()
         pinned = json.loads((ROOT / "benchmarks/sources.json").read_text())
         actual = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=checkout, text=True).strip()
@@ -25,11 +25,12 @@ class ImageprocBenchImage(unittest.TestCase):
             items = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(items["utils::gray_bench_image"]["todo"])
             self.assertIsNone(items["utils::rgb_bench_image"]["todo"])
+            self.assertIsNone(items["utils::luma32f_bench_image"]["todo"])
 
             oracle_src = root / "src"
             oracle_src.mkdir()
             (oracle_src / "main.rs").write_text(r"""
-use imageproc::utils::{gray_bench_image, rgb_bench_image};
+use imageproc::utils::{gray_bench_image, luma32f_bench_image, rgb_bench_image};
 
 fn main() {
     for (w, h) in [(1u32, 1u32), (5, 4)] {
@@ -39,6 +40,8 @@ fn main() {
         let rgb = rgb_bench_image(w, h);
         println!("R {w} {h} {} {}", rgb.width(), rgb.height());
         println!("{}", rgb.as_raw().iter().map(|v| v.to_string()).collect::<Vec<_>>().join(","));
+        let luma = luma32f_bench_image(w, h);
+        println!("{}", luma.as_raw().iter().map(|v| v.to_bits().to_string()).collect::<Vec<_>>().join(","));
     }
 }
 """)
@@ -56,7 +59,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
             )
             self.assertEqual(oracle.returncode, 0, oracle.stderr)
             lines = oracle.stdout.splitlines()
-            self.assertEqual(len(lines), 8)
+            self.assertEqual(len(lines), 10)
 
             def blood_vec(values):
                 return ", ".join(f"{value}u8" for value in values.split(",") if value)
@@ -65,11 +68,12 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "namespace baport",
                 'test "bench image constructors match Rust" {',
             ]
-            for index in range(0, len(lines), 4):
+            for index in range(0, len(lines), 5):
                 gray_header = lines[index].split()
                 gray_values = lines[index + 1]
                 rgb_header = lines[index + 2].split()
                 rgb_values = lines[index + 3]
+                luma_values = lines[index + 4].split(",")
                 self.assertEqual(gray_header[0], "G")
                 self.assertEqual(rgb_header[0], "R")
                 width, height = gray_header[1], gray_header[2]
@@ -85,7 +89,13 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                     f"    assert rgb{index}.height == {height}u32",
                     f"    let expectedRgb{index}: Vec<u8> = [{blood_vec(rgb_values)}]",
                     f"    assert rgb{index}.data == expectedRgb{index}",
+                    f"    let luma{index} = luma32f_bench_image({width}u32, {height}u32)",
+                    f"    assert luma{index}.width == {width}u32",
+                    f"    assert luma{index}.height == {height}u32",
+                    f"    assert luma{index}.data.len() == {len(luma_values)}u64",
                 ])
+                for at, bits in enumerate(luma_values):
+                    test_lines.append(f"    assert luma{index}.data[{at}].to_bits() == {bits}u32")
             test_lines.append("}")
             (port / "bench_image_test.blood").write_text("\n".join(test_lines) + "\n")
 

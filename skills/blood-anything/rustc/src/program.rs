@@ -23,6 +23,7 @@ pub(crate) mod field_slice;
 pub(crate) use field_slice::inert_debug as inert_debug_format;
 mod entry_fold;
 mod group_fold;
+mod format_iter;
 mod tuple_closure;
 mod enum_dispatch;
 pub(crate) use group_fold::some_binding;
@@ -45,6 +46,7 @@ mod initial_record;
 use variant_output::VariantOutput;
 mod virtual_input;
 mod cursor;
+pub(crate) mod cursor_loop;
 pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, object_reborrow};
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
@@ -215,6 +217,9 @@ pub struct Function<'tcx> {
     pub record_loan: Option<record_loan::Loan>,
     pub nested_loan: Option<record_loan::Nested>,
     pub wrapper_reborrow: bool,
+    // At this Ok((value, self)) site the caller already owns the exclusive
+    // place. Only the visitor's value travels back over the success channel.
+    pub loan_pair: Option<hir::HirId>,
     pub regroup_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
     pub map_entry: Option<map_entry::MapEntry<'tcx>>,
@@ -224,7 +229,10 @@ pub struct Function<'tcx> {
     pub reference_receivers: HashSet<hir::HirId>,
     pub(super) cursor: Option<cursor::Cursor>,
     pub consuming_projection: Option<String>,
+    pub format_iter: Option<format_iter::Plan>,
     pub cursor_constructor: Option<String>,
+    pub cursor_witness: Option<String>,
+    pub cursor_loop: Option<cursor_loop::Plan>,
     pub boxed_receiver: Option<hir::HirId>,
     // Direct Ok and None constructors never transport their opaque payload.
     pub output_constructor: Option<hir::HirId>,
@@ -1603,6 +1611,17 @@ fn forwards_input_slice<'tcx>(
     forwarded_output_expr(tcx, check, &inputs, optional, body.value)
 }
 
+// Only forward a generic tuple comparison if the two values can be
+// materialized once without invoking a clone or retaining a loan.
+pub(crate) fn copy_tuple_ne<'tcx>(tcx: TyCtxt<'tcx>, owner: DefId, ty: Ty<'tcx>) -> bool {
+    matches!(ty.kind(), ty::Tuple(fields)
+        if fields.len() >= 2
+            && fields.iter().any(|field| matches!(field.kind(), ty::Param(_)))
+            && fields.iter().all(|field| matches!(field.kind(), ty::Param(_))
+                || field.is_primitive() && !wide_int(field))
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, owner), ty))
+}
+
 // Both the bound scan and the operator lowering must agree on which
 // Option<&H> payloads may be represented by value in Blood. The Rust
 // reference itself is Copy even when H is not, but the flattened value
@@ -2564,6 +2583,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(elem) = vec_eq_param(ty)
                     {
                         self.record(elem, tr);
+                    } else if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                        && self.tcx.item_name(method).as_str() == "ne"
+                        && ty == self.check.expr_ty(right)
+                        && copy_tuple_ne(self.tcx, self.owner, ty)
+                        && let ty::Tuple(fields) = ty.kind()
+                    {
+                        for field in fields.iter() {
+                            self.record(field, tr);
+                        }
                     } else if self.native_comparison(tr, ty).is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.comparisons.insert(param.index);
@@ -5312,6 +5340,7 @@ impl<'tcx> Function<'tcx> {
         self.todo.is_none()
             && !self.erased_borrows
             && !self.wrapper_reborrow
+            && self.loan_pair.is_none()
             && self.stateful_reborrow.is_none()
             && self.regroup_body.is_none()
             && self.row_body.is_none()
@@ -5529,6 +5558,10 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         types.nested_projections.borrow_mut().clear();
+        if let Some(plan) = format_iter::prove(types, key, body, sig, self) {
+            self.format_iter = Some(plan);
+            return Ok(());
+        }
         if let Some(code) = cursor::constructor(types, key, body, sig, self) {
             self.cursor_constructor = Some(code);
             return Ok(());
@@ -6580,6 +6613,14 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
+                    _ if index == 0 && key.is_original() && self.generics.is_empty()
+                        && let Some(proof) = crate::lower::HostField::formatter(types, body, sig) =>
+                    {
+                        let input = proof.input.clone();
+                        self.host_field = Some(proof);
+                        self.erased_borrows = true;
+                        input
+                    }
                     Err(_) if index == 0 && key.is_original() && self.generics.is_empty()
                         && let Some(field) = virtual_input::object_field(types, body, sig) =>
                     {
@@ -7326,6 +7367,22 @@ impl<'tcx> Function<'tcx> {
             *element = format!("[{element}]");
             self.shared_view_input = Some(0);
             self.stateful_reborrow = Some((ident(loan), ident(state), flag));
+            return Ok(());
+        }
+        if self.error.is_some() && key.is_original()
+            && let [owner, visitor] = sig.inputs()
+            && let ty::Tuple(parts) = output.kind()
+            && parts.len() == 2 && parts[1] == *owner
+            && crate::types::loan_wrapper_inner(tcx, *owner).is_some()
+            && self.effects.mutable.contains(&0) && self.owned.contains(&1)
+            && matches!(visitor.kind(), ty::Param(_))
+            && let ty::Alias(_, projection) = parts[0].kind()
+            && matches!(projection.kind, ty::AliasTyKind::Projection { .. })
+            && projection.args.type_at(0) == *visitor
+            && let Some(site) = crate::lower::loan_pair_site(tcx, body)
+        {
+            self.output = types.signature_type(parts[0])?;
+            self.loan_pair = Some(site);
             return Ok(());
         }
         // A loan wrapper inside any other return type cannot be represented: the
@@ -9585,6 +9642,10 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(plan) = &self.functions[&key].format_iter {
+            plan.render(self, &mut lower)
+        } else if let Some(code) = lower.prefix_drop(body) {
+            Ok(code)
         } else if !self.functions[&key].callback_record.is_empty() {
             lower.local_effect_machine()
         } else if let Some(view) = &self.functions[&key].tree_delete {
@@ -9682,6 +9743,8 @@ impl<'tcx> Program<'tcx> {
             Ok(format!(
                 "{{ match {owner}.{field} {{ .None => .None, .Some(baCause) => .Some(baCause) }} }}"
             ))
+        } else if let Some(cursor_loop::Plan::Forward(id, limit)) = self.functions[&key].cursor_loop {
+            lower.cursor_forward(id, limit)
         } else if let Some(code) = &self.functions[&key].cursor_constructor {
             Ok(code.clone())
         } else if let Some(witness) = &self.functions[&key].consuming_projection {
@@ -12652,6 +12715,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         program.functions.insert(key, f);
     }
+    cursor_loop::prepare(&mut program, &ids);
     for &id in &ids {
         program.component_variant(id);
     }
@@ -12679,6 +12743,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut composite_edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     let mut fused_items = Vec::new();
     let mut enumerate_blanket_traits = Vec::new();
+    let mut fuse_blanket_users = Vec::new();
     let mut external_polls = BTreeMap::new();
     while cursor < ids.len() {
         let id = ids[cursor];
@@ -12689,6 +12754,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let mut lowered = program.body(id);
         if lowered.0.is_err()
             && program.functions[&id].copy_relaxed
+            && program.functions[&id].cursor_loop.is_none()
             && lowered.1.request.is_none()
             && !lowered.1.fatal
         {
@@ -12767,6 +12833,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 (index, lower.caller_param_has_trait(index, clone))
             })
             .collect();
+        fuse_blanket_users.extend(lower.fuse_blanket_rows.borrow().iter().map(|&tr| (id, tr)));
         for tr in lower.enumerate_blanket_rows.borrow().iter() {
             if !enumerate_blanket_traits.contains(tr) {
                 enumerate_blanket_traits.push(*tr);
@@ -13535,6 +13602,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 f.todo = Some(
                     "unique blanket trait operation not representable in witness rows".into(),
                 );
+            }
+        }
+    }
+    // A marker on Fuse cannot implement dynamic operations on the
+    // extension. Keep those existing operations and refuse the adapter
+    // caller when a method would be missing from the generated impl.
+    let mut fuse_blanket_traits = HashSet::new();
+    if !fuse_blanket_users.is_empty() {
+        let dynamic: HashSet<_> = program.functions.values()
+            .filter(|f| f.todo.is_none())
+            .flat_map(|f| f.operations.iter().map(|op| op.owner))
+            .collect();
+        for (key, tr) in fuse_blanket_users {
+            let f = program.functions.get_mut(&key).unwrap();
+            if f.todo.is_none() {
+                if dynamic.contains(&tr) {
+                    f.todo = Some("Fuse extension requires dynamic dispatch".into());
+                } else {
+                    fuse_blanket_traits.insert(tr);
+                }
             }
         }
     }
@@ -15078,10 +15165,19 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
         {
             definitions.push(implementation);
         }
-        // A demanded blanket row over the enumerate cursor is a pure marker:
+        // A demanded blanket row over an adapter is a pure marker:
         // coherence confines the dispatch to the single blanket, the blanket
         // implements no items, and Blood resolves every method through the
         // trait defaults, so the row carries no bodies at all.
+        if fuse_blanket_traits.contains(&id)
+            && let Some(fuse) = &fuse_type
+        {
+            let iterator = tcx.lang_items().iterator_trait().expect("Iterator is a lang item");
+            let iterator_name = trait_name(tcx, iterator);
+            definitions.push(format!(
+                "impl<I_Item, I: {iterator_name}<I_Item>> {name}<I_Item> for {fuse}<I> {{}}"
+            ));
+        }
         if enumerate_blanket_traits.contains(&id)
             && let Some(enumerate) = &enumerate_type
         {

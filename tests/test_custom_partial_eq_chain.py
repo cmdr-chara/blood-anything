@@ -47,6 +47,61 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class CustomPartialEqChain(unittest.TestCase):
+    def test_generic_tuple_ne_preserves_override_and_short_circuit(self):
+        source = """
+#[derive(Clone, Copy)]
+pub struct Item { pub value: u8 }
+impl PartialEq for Item {
+    fn eq(&self, rhs: &Self) -> bool { self.value == rhs.value }
+    fn ne(&self, rhs: &Self) -> bool {
+        assert!(self.value != 99);
+        self.value < rhs.value
+    }
+}
+pub fn differs<T: PartialEq + Copy>(a: (u32, u32, T), b: (u32, u32, T)) -> bool {
+    a != b
+}
+pub fn affine<T: PartialEq>(a: (u32, T), b: (u32, T)) -> bool { a != b }
+pub fn probe(x: u32, a: u8, b: u8) -> bool {
+    differs((1, x, Item { value: a }), (1, 0, Item { value: b }))
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            path, port = root / "input.rs", root / "port"
+            path.write_text(source)
+            subprocess.run([*CLI, path, port], check=True, stdout=subprocess.PIPE)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            self.assertIsNone(todos["differs"])
+            self.assertIsNone(todos["probe"])
+            self.assertTrue(todos["affine"])
+
+            path.write_text(source + """
+fn main() {
+    for (x, a, b) in [(0, 3, 5), (0, 5, 3), (0, 5, 5), (1, 99, 1)] {
+        println!("{x} {a} {b} {}", probe(x, a, b));
+    }
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "+" + TOOLCHAIN, path, "-o", binary], check=True)
+            rows = subprocess.check_output([binary], text=True).splitlines()
+            self.assertEqual(len(rows), 4)
+            lines = ['namespace baport', 'test "tuple inequality" {']
+            for row in rows:
+                x, a, b, result = row.split()
+                lines.append(f"    assert probe({x}, {a}, {b}) == {result}")
+                lines.append(f"    assert differs<Item>((1u32, {x}u32, Item {{ value: {a} }}), "
+                             f"(1u32, 0u32, Item {{ value: {b} }})) == {result}")
+            (port / "tuple_test.blood").write_text("\n".join(lines + ["}"]))
+            runtime = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "db", "tuple_test.blood"],
+                cwd=port, env=dict(os.environ, BLOOD_NO_VERDICT_CACHE="1"), capture_output=True, text=True,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", runtime.stdout)
+
     def test_recursive_chain_and_float_semantics(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

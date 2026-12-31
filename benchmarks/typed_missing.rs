@@ -1866,6 +1866,7 @@ fn print_point_specializations() {
     crate::typed_floats::original::rotate_to_value(&mut points, key);
     println!("{}", r#"impl BaTrait_std_cmp_PartialEq for Point<i32> {
     fn eq(arg0: Self, arg1: Self) -> bool { arg0.x == arg1.x && arg0.y == arg1.y }
+    fn ne(arg0: Self, arg1: Self) -> bool { arg0.x != arg1.x || arg0.y != arg1.y }
 }
 test "generic and specialized point conversions and rotation" {
     let a = point__Point_T__new<u64>(move 2147483647u64, move 11u64)

@@ -1,5 +1,7 @@
 //! Keep scalar adapter state local while calling an opaque dependency field.
 //! The caller binds the token to the same live object across every call.
+mod formatter;
+
 use super::*;
 use crate::program::builtin_reborrow;
 use crate::types::Types;
@@ -8,7 +10,9 @@ use rustc_middle::ty::TypeVisitableExt;
 
 pub(crate) struct HostField {
     pub(crate) input: String,
-    forwarded: HashSet<hir::HirId>,
+    // At each verified reborrow, require the same target representation
+    // and arity as the original call (including its receiver).
+    forwarded: HashMap<hir::HirId, (String, usize)>,
     calls: HashMap<hir::HirId, String>,
 }
 
@@ -205,6 +209,20 @@ impl HostField {
             input.clone(),
             format!("pub struct {input} {{ {} }}", fields.join(", ")),
         ));
+        let forwarded = uses
+            .forwarded
+            .into_iter()
+            .map(|id| (id, (input.clone(), 1)))
+            .collect();
+        Self {
+            input,
+            calls,
+            forwarded,
+        }
+        .register(types, declarations)
+    }
+
+    fn register(self, types: &Types<'_>, declarations: Vec<(String, String)>) -> Option<Self> {
         let mut existing = types.witness_declarations.borrow_mut();
         if declarations
             .iter()
@@ -213,16 +231,13 @@ impl HostField {
             return None;
         }
         existing.extend(declarations);
-        Some(Self {
-            input,
-            calls,
-            forwarded: uses.forwarded,
-        })
+        Some(self)
     }
 
     pub(super) fn forwards(&self, target: &Self, args: &[&Expr<'_>]) -> bool {
-        self.input == target.input
-            && matches!(args, [receiver] if self.forwarded.contains(&receiver.hir_id))
+        args.first()
+            .and_then(|expr| self.forwarded.get(&expr.hir_id))
+            .is_some_and(|(input, arity)| input == &target.input && args.len() == *arity)
     }
 }
 

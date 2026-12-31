@@ -193,6 +193,7 @@ impl BaOwned_BaTrait_image_Pixel_channels<u8> for {pixel} {{
 }}
 impl BaTrait_std_cmp_PartialEq for {pixel} {{
     fn eq(a: Self, b: Self) -> bool {{ a.field0 == b.field0 }}
+    fn ne(a: Self, b: Self) -> bool {{ a.field0 != b.field0 }}
 }}
 """ + mutable_view(pixel, channels, "u8")
 

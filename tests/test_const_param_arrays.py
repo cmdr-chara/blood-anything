@@ -236,6 +236,30 @@ fn main() {
 }
 '''
 
+PREFIX_SOURCE = r'''
+use std::mem::MaybeUninit;
+pub struct Prefix<T, const N: usize> { slots: [MaybeUninit<T>; N], used: usize }
+
+unsafe fn initialized<T>(slice: &mut [MaybeUninit<T>]) -> &mut [T] {
+    unsafe { &mut *(slice as *mut [MaybeUninit<T>] as *mut [T]) }
+}
+impl<T, const N: usize> AsMut<[T]> for Prefix<T, N> {
+    fn as_mut(&mut self) -> &mut [T] {
+        let start = &mut self.slots[..self.used];
+        unsafe { initialized(start) }
+    }
+}
+impl<T, const N: usize> Drop for Prefix<T, N> {
+    fn drop(&mut self) {
+        unsafe { std::ptr::drop_in_place(self.as_mut()) }
+    }
+}
+pub fn empty<T, const N: usize>() {
+    let _prefix: Prefix<T, N> = Prefix { slots: [(); N].map(|_| MaybeUninit::uninit()), used: 0 };
+}
+pub fn noncopy<const N: usize>() { empty::<String, N>(); }
+'''
+
 REAL_ORACLE = r'''
 extern crate alloc;
 use itertools::Itertools;
@@ -253,10 +277,27 @@ mod windows {
     }
 
     pub fn circular<const N: usize>(n: u64) {
+        for skip in [0, 1] {
+            let mut cursor = array_windows::<_, N>((0..n).map(Tick));
+            if skip == 1 { let _ = cursor.next(); }
+            let mut step = 0u64;
+            let total = cursor.fold(17u64, |acc, window| {
+                step += 1;
+                acc * 3 + step + window.iter().map(|t| t.0).sum::<u64>()
+            });
+            println!("fold{N}_{n}_{skip}:{total}");
+        }
+        let mut linear = array_windows::<_, N>((0..n).map(Tick));
         let mut it = circular_array_windows::<_, N>((0..n).map(Tick));
         for step in 0..n + 2 {
             let window = it.next();
             let values = |a: &[Tick; N]| a.iter().map(|t| t.0).collect::<Vec<_>>();
+            let plain = linear.next();
+            print!("linear{N}_{n}_{step}:{}", plain.as_ref().map_or("none".into(), |a| format!("{:?}", values(a))));
+            if let Some(inner) = &linear.inner {
+                print!(":{}:{:?}", inner.window_start, values(&inner.window));
+            }
+            println!();
             print!("round{N}_{n}_{step}:{}", window.as_ref().map_or("none".into(), |a| format!("{:?}", values(a))));
             if let Some(inner) = &it.inner {
                 print!(":{}:{}:{:?}:{:?}", inner.prefix_pos, inner.arraywin.window_start,
@@ -284,6 +325,10 @@ mod windows {
 }
 fn opt(x: Option<usize>) -> String { x.map(|v| v.to_string()).unwrap_or_else(|| "none".into()) }
 fn aw<const N: usize>(n: u64, label: &str) {
+    let mut cursor = 0..n;
+    let next = cursor.next_array::<N>();
+    let exact = (0..n).collect_array::<N>();
+    println!("prefix{label}_{n}:{next:?}:{}:{exact:?}", cursor.start);
     let it = (0..n).array_windows::<N>();
     let h = it.size_hint();
     println!("aw{label}_{n}:{}:{}", h.0, opt(h.1));
@@ -618,6 +663,75 @@ test "formatter at {start}" {{
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("picked=4 executed=4 passed=4 failed=0 skipped=0 refused=0", native.stdout)
 
+    def test_fuse_dynamic_calls_and_owned_field_folds(self):
+        source_text = r"""
+pub trait Pull: Iterator {
+    fn read(&mut self) -> Option<Self::Item> { self.next() }
+}
+impl<I: Iterator> Pull for I {}
+pub fn first<I: Pull>(it: &mut I) -> Option<I::Item> { it.read() }
+pub fn poll<I: Iterator>(it: &mut std::iter::Fuse<I>) -> Option<I::Item> { first(it) }
+pub struct Wrapper<I> { cursor: std::iter::Fuse<I>, value: u64 }
+impl<I: Iterator<Item = u64>> Wrapper<I> {
+    pub fn reduce(mut self, init: u64) -> u64 {
+        self.value += 1;
+        self.cursor.fold(init, |acc, item| acc + item)
+    }
+    pub fn capture(mut self, init: u64) -> u64 {
+        self.value += 1;
+        self.cursor.fold(init, |acc, item| { self.value += item; acc + self.value })
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "extension.rs"
+            for name, body in [
+                ("default", ""),
+                ("override", "fn read(&mut self) -> Option<Self::Item> { None }"),
+            ]:
+                with self.subTest(name=name):
+                    source.write_text(source_text.replace("for I {}", "for I { " + body + " }"))
+                    port = root / name
+                    translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+                    self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+                    report = json.loads((port / "translation.json").read_text())
+                    todo = {item["name"]: item["todo"] for item in report["functions"]}
+                    self.assertIsNone(todo["first"])
+                    self.assertIsNotNone(todo["poll"])
+                    self.assertIsNone(todo["Wrapper_I__reduce"])
+                    self.assertIsNotNone(todo["Wrapper_I__capture"])
+                    self.assertIn("BaTrait_Pull.read(mut it)", (port / "port.blood").read_text())
+                    check = subprocess.run(["blood", "check", "--all-errors"], cwd=port, capture_output=True, text=True)
+                    self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
+    def test_initialized_prefix_drop_requires_copy_and_pure_conversion(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "prefix.rs"
+            for name, program in [
+                ("plain", PREFIX_SOURCE),
+                ("drop_effect", PREFIX_SOURCE.replace("unsafe { std::ptr", "assert!(self.used > 0); unsafe { std::ptr")),
+                ("view_effect", PREFIX_SOURCE.replace("let start =", "assert!(self.used > 0); let start =")),
+                ("cast_effect", PREFIX_SOURCE.replace("unsafe { &mut", "assert!(!slice.is_empty()); unsafe { &mut")),
+            ]:
+                with self.subTest(name=name):
+                    source.write_text(program)
+                    port = root / name
+                    translated = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+                    self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
+                    report = json.loads((port / "translation.json").read_text())
+                    todo = {item["name"]: item["todo"] for item in report["functions"]}
+                    self.assertIsNotNone(todo["noncopy"])
+                    for function in ("Prefix_T__N__drop", "empty"):
+                        self.assertEqual(todo[function] is None, name == "plain", todo)
+                    if name == "plain":
+                        code = (port / "port.blood").read_text()
+                        self.assertIn("assert this.used <= this.slots.len()", code)
+                        self.assertIn("defer Prefix_T__N__drop(mut _prefix)", code)
+                        check = subprocess.run(["blood", "check", "--all-errors"], cwd=port, capture_output=True, text=True)
+                        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the pinned itertools checkout")
     def test_itertools_array_constructors_size_hints_and_ring(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -651,12 +765,19 @@ test "formatter at {start}" {{
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             for name in [
+                "<next_array::ArrayBuilder<T, N> as std::ops::Drop>::drop",
+                "next_array::next_array",
+                "Itertools::next_array",
+                "Itertools::collect_array",
+                "array_impl::ArrayWindowsInner::<T, N>::new",
                 "array_impl::ArrayWindowsInner::<T, N>::add_to_buffer",
                 "array_impl::ArrayWindowsInner::<T, N>::make_window",
                 "lazy_buffer::LazyBuffer::<I>::get_array",
                 "<[usize; K] as combinations::PoolIndex<T>>::extract_item",
                 "combinations::array_combinations",
                 "Itertools::array_combinations",
+                "<array_impl::ArrayWindows<I, N> as std::iter::Iterator>::next",
+                "<array_impl::ArrayWindows<I, N> as std::iter::Iterator>::fold",
                 "<array_impl::ArrayWindows<I, N> as std::iter::Iterator>::size_hint",
                 "array_impl::array_windows",
                 "array_impl::circular_array_windows",
@@ -727,6 +848,15 @@ struct Tick { value: u64 }
 impl BaTrait_std_clone_Clone for Tick {
     fn clone_op(arg0: Tick) -> Tick { Tick { value: arg0.value + 100 } }
 }
+struct FoldTicks { step: u64 }
+impl BaFnMutVV<u64, Vec<Tick>, u64> for FoldTicks {
+    fn invoke(mut this: Self, move acc: u64, move window: Vec<Tick>) -> u64 {
+        this.step += 1
+        let result = acc * 3 + this.step
+        for t in move window { result += t.value }
+        result
+    }
+}
 struct Ticks { index: u64, end: u64 }
 impl BaTrait_std_iter_Iterator<Tick> for Ticks {
     fn all_G(mut arg0: Self, arg1: (move Tick) -> bool) -> bool { loop { match BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => { if !arg1(move v) { return false } }, .None => return true } } }
@@ -777,6 +907,21 @@ impl BaTrait_std_iter_Iterator<Tick> for Ticks {
 
             for n in [0, 1, 2, 4]:
                 for k in [0, 1, 2, 3, 5]:
+                    next_array, position, exact = oracle_rows[f"prefix{k}_{n}"]
+                    cursor = f"cursor_{k}_{n}"
+                    lines.append(f"    let {cursor} = {nums_expr(n)}")
+                    for call, expected in [
+                        (f"next_array_2<u64, Nums, K{k}>(mut {cursor})", next_array),
+                        (f"collect_array<u64, Nums, K{k}>(move {nums_expr(n)})", exact),
+                    ]:
+                        if expected == "None":
+                            lines.append(f"    assert {call}.is_none()")
+                        else:
+                            values = json.loads(expected.removeprefix("Some(").removesuffix(")"))
+                            checks = [f"a.len() == {len(values)}"]
+                            checks.extend(f"a[{i}] == {v}" for i, v in enumerate(values))
+                            lines.append(f"    assert match {call} {{ .Some(a) => {' && '.join(checks)}, .None => false }}")
+                    lines.append(f"    assert {cursor}.index == {position}")
                     low, up = oracle_rows[f"aw{k}_{n}"]
                     local = f"aw_{k}_{n}"
                     lines.append(f"    let {local} = array_windows<u64, Nums, K{k}>(move {nums_expr(n)})")
@@ -887,10 +1032,34 @@ impl BaTrait_std_iter_Iterator<Tick> for Ticks {
             for n in [0, 1, 2, 4, 6]:
                 for k in [0, 1, 3, 5]:
                     lines.extend([
-                        f'test "circular array length {k} input {n}" {{',
+                        f'test "linear and circular array length {k} input {n}" {{',
+                        f"    let linear = array_windows<Tick, Ticks, K{k}>(move Ticks {{ index: 0, end: {n} }})",
                         f"    let it = circular_array_windows<Tick, Ticks, K{k}>(move Ticks {{ index: 0, end: {n} }})",
                     ])
+                    for skip in [0, 1]:
+                        lines.append(f"    let fold{skip} = array_windows<Tick, Ticks, K{k}>(move Ticks {{ index: 0, end: {n} }})")
+                        if skip:
+                            lines.append(f"    let prior = array_impl__ArrayWindows_I__N__next<Tick, Ticks, K{k}>(mut fold1)")
+                        total, = oracle_rows[f"fold{k}_{n}_{skip}"]
+                        lines.append(
+                            f"    assert array_impl__ArrayWindows_I__N__fold<Tick, Ticks, K{k}, u64, FoldTicks>("
+                            f"move fold{skip}, move 17u64, move FoldTicks {{ step: 0 }}) == {total}"
+                        )
                     for step in range(n + 2):
+                        window, *state = oracle_rows[f"linear{k}_{n}_{step}"]
+                        found = "false" if window == "none" else ticks("v", window)
+                        lines.append(
+                            f"    assert match array_impl__ArrayWindows_I__N__next<Tick, Ticks, K{k}>(mut linear)"
+                            f" {{ .Some(v) => {found}, .None => {str(window == 'none').lower()} }}"
+                        )
+                        if state:
+                            start, ring = state
+                            lines.append(
+                                f"    assert match linear.inner {{ .Some(s) => s.window_start == {start}"
+                                f" && {ticks('s.window', ring)}, .None => false }}"
+                            )
+                        else:
+                            lines.append("    assert linear.inner.is_none()")
                         window, *state = oracle_rows[f"round{k}_{n}_{step}"]
                         found = "false" if window == "none" else ticks("v", window)
                         lines.append(

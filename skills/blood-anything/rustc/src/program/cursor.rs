@@ -568,6 +568,7 @@ pub(super) fn constructor<'tcx>(
             "pub trait {witness}<I> {{\n    fn start(this: Self, data: {view}{limit}) -> I\n}}"
         ),
     );
+    function.cursor_witness = Some(witness.clone());
     function.generics = vec![format!("BaEngine: {witness}<BaIter>"), "BaIter".into()];
     function.erased_borrows = true;
     function.output = format!("{pair}<BaEngine, BaIter>");

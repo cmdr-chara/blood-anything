@@ -13,6 +13,105 @@ use super::*;
 use rustc_middle::mir;
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
+    pub(crate) fn register_drop_defer(&mut self, local: hir::HirId, ident: rustc_span::Ident) {
+        self.drop_defers.insert(local, (ident.name.to_string(), ident.span));
+    }
+
+    // The destructor of an initialized prefix of [MaybeUninit<T>; N]
+    // drops only those T values. For Copy items this leaves the bounds
+    // check of the borrow, and the Blood options retain initialization
+    // state. Check both local bodies before replacing the unsafe operation.
+    pub(crate) fn prefix_drop(&mut self, body: &'tcx hir::Body<'tcx>) -> Option<String> {
+        fn tail<'tcx>(mut e: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+            while let E::Block(block, _) = e.kind {
+                if !block.stmts.is_empty() || block.targeted_by_break {
+                    return None;
+                }
+                e = block.expr?;
+            }
+            Some(e)
+        }
+        let tcx = self.tcx;
+        let E::Call(fun, [arg]) = tail(body.value)?.kind else { return None };
+        let ty::FnDef(drop, args) = *self.check.expr_ty(fun).kind() else { return None };
+        let ty::Slice(item) = *args.skip_binder().get(0)?.as_type()?.kind() else { return None };
+        let E::MethodCall(_, receiver, [], _) = arg.kind else { return None };
+        let [param] = body.params else { return None };
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else { return None };
+        let method = self.check.type_dependent_def_id(arg.hir_id)?;
+        if !matches!(fun.kind, E::Path(_))
+            || !tcx.is_diagnostic_item(sym::ptr_drop_in_place, drop)
+            || tcx.impl_trait_ref(tcx.trait_impl_of_assoc(self.id)?).skip_binder().def_id
+                != tcx.lang_items().drop_trait()?
+            || self.expr_local(receiver) != Some(key)
+            || !tcx.is_diagnostic_item(sym::AsMut, tcx.trait_of_assoc(method)?)
+            || self.check.expr_ty(arg).peel_refs() != args.skip_binder().type_at(0)
+            || !(matches!(item.kind(), ty::Param(_)) || item.is_primitive() && !wide_int(item))
+        {
+            return None;
+        }
+        // Resolve AsMut to the actual impl, then prove a single borrow of
+        // &mut self.storage[..self.count] followed by the converting call.
+        let (id, site) = self.resolved(method, self.check.node_args(arg.hir_id));
+        let view = tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+        let check = Checked { raw: tcx.typeck_body(view.id()), tcx, args: Some(site) };
+        let E::Block(block, None) = view.value.kind else { return None };
+        let [stmt] = block.stmts else { return None };
+        let StmtKind::Let(local) = stmt.kind else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, valid, _, None) = local.pat.kind else { return None };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, access) = local.init?.kind else { return None };
+        let E::Index(base, range, _) = access.kind else { return None };
+        let E::Struct(_, [end], hir::StructTailExpr::None) = range.kind else { return None };
+        let E::Field(lhs, storage) = base.kind else { return None };
+        let E::Field(rhs, count) = end.expr.kind else { return None };
+        let ty::Array(slot, _) = *check.expr_ty(base).kind() else { return None };
+        let ty::Adt(maybe, params) = *slot.kind() else { return None };
+        let [param] = view.params else { return None };
+        let PatKind::Binding(_, this, _, None) = param.pat.kind else { return None };
+        let own = |expr: &Expr<'tcx>, key| {
+            matches!(expr.kind, E::Path(ref p) if check.qpath_res(p, expr.hir_id) == Res::Local(key))
+        };
+        let E::Call(cast, [slice]) = tail(block.expr?)?.kind else { return None };
+        let ty::FnDef(callee, subst) = *check.expr_ty(cast).kind() else { return None };
+        if !own(lhs, this) || !own(rhs, this) || !own(slice, valid) || local.els.is_some()
+            || !matches!(cast.kind, E::Path(_))
+            || !tcx.is_lang_item(maybe.did(), crate::LangItem::MaybeUninit)
+            || params.type_at(0) != item
+            || !tcx.is_lang_item(check.expr_ty(range).ty_adt_def()?.did(), crate::LangItem::RangeTo)
+            || !check.expr_ty(end.expr).is_usize()
+            || check.expr_ty(lhs).peel_refs() != self.check.expr_ty(receiver).peel_refs()
+            || [lhs, rhs, base].iter().any(|e| check.expr_adjustments(e)
+                .iter().any(|a| matches!(a.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))))
+            || check.type_dependent_def_id(access.hir_id)?.is_local()
+        {
+            return None;
+        }
+        // Only a length-preserving raw slice cast. No additional statements,
+        // pointer offsets, user conversions or calls in the unsafe helper.
+        let helper = tcx.hir_maybe_body_owned_by(callee.as_local()?)?;
+        let [param] = helper.params else { return None };
+        let PatKind::Binding(_, input, _, None) = param.pat.kind else { return None };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, deref) = tail(helper.value)?.kind else { return None };
+        let E::Unary(UnOp::Deref, outer) = deref.kind else { return None };
+        let E::Cast(inner, _) = outer.kind else { return None };
+        let E::Cast(src, _) = inner.kind else { return None };
+        let check = Checked { raw: tcx.typeck_body(helper.id()), tcx, args: Some(subst.skip_binder()) };
+        let before = Ty::new_slice(tcx, slot);
+        let after = Ty::new_slice(tcx, item);
+        if !matches!(src.kind, E::Path(ref p) if check.qpath_res(p, src.hir_id) == Res::Local(input))
+            || !matches!(check.expr_ty(src).kind(), ty::Ref(_, t, hir::Mutability::Mut) if *t == before)
+            || !matches!(check.expr_ty(inner).kind(), ty::RawPtr(t, hir::Mutability::Mut) if *t == before)
+            || !matches!(check.expr_ty(outer).kind(), ty::RawPtr(t, hir::Mutability::Mut) if *t == after)
+        {
+            return None;
+        }
+        self.method_witnesses.push((rustc_span::Symbol::intern("Copy"), tcx.mk_args(&[item.into()])));
+        let name = &self.program.functions[&self.key].params.first()?.0;
+        let count = ident(count);
+        let storage = ident(storage);
+        Some(format!("{{\n    assert {name}.{count} <= {name}.{storage}.len()\n}}"))
+    }
+
     // A proved chain drain only releases its nodes, which dropping the flat
     // storage already does.
     fn explicit_drop(&self, def: ty::AdtDef<'tcx>) -> bool {

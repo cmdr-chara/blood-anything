@@ -220,6 +220,47 @@ impl BaLoan_wrapper_consume<State<u32>, std.Result<u32, u32>> for Count {
     "requires native Blood and pinned rustc-dev",
 )
 class LoanOperations(unittest.TestCase):
+    def test_returned_visitor_loan_must_be_the_input(self):
+        source = SOURCE + """
+pub fn same<T, V: Visitor>(s: Loan<T>, v: V) -> Result<(V::Output, Loan<T>), u32> {
+    let value = match v.consume(&mut *s.0) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    Ok((value, s))
+}
+pub fn early<T, V: Visitor>(s: Loan<T>, v: V) -> Result<(V::Output, Loan<T>), u32> {
+    let value = match v.consume(&mut *s.0) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    if s.0.n == 1 { return Ok((value, Loan(s.0))); }
+    Ok((value, s))
+}
+pub fn stored<T, V: Visitor>(s: Loan<T>, v: V) -> Result<(V::Output, Loan<T>), u32> {
+    let value = match v.consume(&mut *s.0) {
+        Ok(x) => x,
+        Err(e) => return Err(e),
+    };
+    let saved = Ok((value, s));
+    saved
+}
+pub fn forward_pair<T, V: Visitor>(s: Loan<T>, v: V) -> Result<V::Output, u32> {
+    same(s, v).map(|p| p.0)
+}
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            path, port = root / "source.rs", root / "port"
+            path.write_text(source)
+            subprocess.run([*CLI, path, port], check=True, stdout=subprocess.PIPE)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {f["name"]: f["todo"] for f in report["functions"]}
+            self.assertIsNone(todos["same"])
+            for name in ("early", "stored", "forward_pair"):
+                self.assertTrue(todos[name], name)
+            subprocess.run(["blood", "check", "--db", root / "db"], cwd=port, check=True)
+
     def test_cursor_constructor_requires_inert_state(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -14,6 +14,9 @@ mod calls;
 mod component;
 pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
+mod color_profile;
+mod image_cast;
+mod mask_rows;
 mod random;
 mod constants;
 mod global_objects;
@@ -32,6 +35,7 @@ pub(crate) use rc_projection::RcProjection;
 pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
+mod cursor_loop;
 mod decimal;
 mod derived_debug;
 mod dynamic_field;
@@ -54,6 +58,7 @@ mod map_visit;
 pub(crate) use map_visit::MapVisit;
 mod map_tree;
 mod loan_operation;
+pub(crate) use loan_operation::loan_pair_site;
 pub(crate) mod narrowed;
 mod state_loan;
 mod state_default;
@@ -541,6 +546,7 @@ pub struct Lower<'a, 'tcx> {
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub external_polls: RefCell<Vec<(String, String, Ty<'tcx>)>>,
     pub enumerate_blanket_rows: RefCell<Vec<rustc_span::def_id::DefId>>,
+    pub fuse_blanket_rows: RefCell<Vec<DefId>>,
     pub method_witnesses: Vec<(rustc_span::Symbol, ty::GenericArgsRef<'tcx>)>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
     pub open_witnesses: RefCell<Vec<(Key<'tcx>, ty::GenericArgsRef<'tcx>)>>,
@@ -1204,6 +1210,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fused_iterator_params: RefCell::new(BTreeSet::new()),
             external_polls: RefCell::new(Vec::new()),
             enumerate_blanket_rows: RefCell::new(Vec::new()),
+            fuse_blanket_rows: RefCell::new(Vec::new()),
             iterator_methods: Vec::new(),
             method_witnesses: Vec::new(),
             propagated_refs: RefCell::new(Vec::new()),
@@ -12675,7 +12682,10 @@ let {pair} = {value}[{at}].clone()
                 {
                     let local = self.local_name(key);
                     let source = &self.program.functions[&self.key].params[index].0;
-                    lines.push(format!("let {local} = {source}"));
+                    let mode = if self.program.functions[&self.key].cursor_loop.is_some()
+                        && self.program.functions[&self.key].owned.contains(&index)
+                    { "move " } else { "" };
+                    lines.push(format!("let {local} = {mode}{source}"));
                     self.bindings.insert(key, local);
                 }
             }
@@ -12692,6 +12702,10 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if let Some(step) = self.start_cursor(local) {
+                        lines.extend(step);
+                        continue;
+                    }
                     if let Some(step) = self.rev_zip_inner_next(local)? {
                         lines.extend(step);
                         continue;
@@ -14074,7 +14088,7 @@ let {pair} = {value}[{at}].clone()
                         let place = self.local_name(key);
                         if let Some(defer) = self.custom_drop_defer(ty, &place)? {
                             lines.push(format!("defer {defer}"));
-                            self.drop_defers.insert(key, (ident.name.to_string(), ident.span));
+                            self.register_drop_defer(key, ident);
                         }
                     }
                 }
@@ -15994,6 +16008,11 @@ let {pair} = {value}[{at}].clone()
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
+        if function.loan_pair == Some(e.hir_id)
+            && let E::Tup([value, _]) = e.kind
+        {
+            return self.value(value);
+        }
         if function.output_constructor == Some(e.hir_id) && function.output == "()" {
             return Ok("()".into());
         }
@@ -16703,7 +16722,29 @@ let {pair} = {value}[{at}].clone()
                     let n = e.hir_id.local_id.as_u32();
                     let a = self.unique_local(format!("baEqL{n}"));
                     let b = self.unique_local(format!("baEqR{n}"));
-                    let mut comparison_code = self.structural_comparison(&a, comparison, &b);
+                    // Tuple ne calls ne on each field in order, even when a
+                    // custom ne differs from !eq. typed_equality_test yields
+                    // !ne for a type parameter. Negating the conjunction below
+                    // preserves the standard tuple impl's early exit.
+                    let tuple_ne = op.node.as_str() == "!="
+                        && crate::program::copy_tuple_ne(self.tcx, self.id, self.check.raw.expr_ty(x));
+                    let mut comparison_code = if tuple_ne && let ty::Tuple(fields) = left.kind() {
+                        // A callback's consumer can acquire Copy requirements
+                        // after its enclosing call has already been lowered.
+                        // Retry this form with the conservative Copy signature.
+                        if self.in_closure && self.program.functions[&self.key].copy_relaxed {
+                            return Err("tuple comparison callback requires Copy".into());
+                        }
+                        let mut tests = Vec::new();
+                        for (index, field) in fields.iter().enumerate() {
+                            tests.push(self.typed_equality_test(
+                                &[x, y], field, &format!("{a}.{index}"), &format!("{b}.{index}"),
+                            )?);
+                        }
+                        Ok((self.ty(left)?, tests.join(" && ")))
+                    } else {
+                        self.structural_comparison(&a, comparison, &b)
+                    };
                     if comparison_code.is_err() && optional {
                         let l = self.unique_local(format!("baSomeL{n}"));
                         let r = self.unique_local(format!("baSomeR{n}"));
@@ -20014,6 +20055,31 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
             return false;
         };
+        // A window can be the payload itself, rather than a subrecord.
+        // Store it back immediately after the update. A read may return
+        // the owned window array, but never a loan into the detached copy.
+        if self.array_state
+            && let E::MethodCall(_, recv, args, _) = place.kind
+            && recv.hir_id == path.hir_id
+            && let Some(method) = self.check.type_dependent_def_id(place.hir_id)
+            && method.is_local() && self.tcx.inherent_impl_of_assoc(method).is_some()
+            && let ty::Ref(_, inner, mode) = *self.check.expr_ty_adjusted(path).kind()
+            && inner == self.check.expr_ty(path).peel_refs()
+        {
+            if mode.is_mut() && self.check.expr_ty(place).is_unit() {
+                self.writes.push(place.hir_id);
+                return true;
+            }
+            if !mode.is_mut() && args.is_empty()
+                && let ty::Adt(option, ty_args) = self.check.expr_ty(
+                    self.tcx.hir_body_owned_by(self.check.raw.hir_owner.def_id).value,
+                ).kind()
+                && self.tcx.is_lang_item(option.did(), crate::LangItem::Option)
+                && self.check.expr_ty(place) == ty_args.type_at(0)
+            {
+                return true;
+            }
+        }
         // An inherent read through &self can only expose a scalar here.
         if let E::MethodCall(_, recv, ..) = place.kind
             && recv.hir_id == path.hir_id

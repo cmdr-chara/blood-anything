@@ -32,8 +32,11 @@ INTRINSICS = {
         ("2.8.4", "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36", "src/memchr.rs"),
         ("2.8.3", "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98", "src/memchr.rs"),
     ],
+    "image": [("0.25.9", "e6506c6c10786659413faa717ceebcb8f70731c0a60cbae39795fdf114519c1a", "src/images/dynimage.rs")],
+    "itertools": [("0.15.0", "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc", "src/lib.rs")],
     "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
+    "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
     "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],
 }
 
@@ -96,11 +99,18 @@ def verify_intrinsics(command, cwd, env):
     for name, releases in INTRINSICS.items():
         for release in releases:
             try:
-                verified = verified_source(units, name, *release)
+                candidates = units
+                if name == "itertools":
+                    # imageproc also depends indirectly on itertools 0.14.
+                    # The driver checks the defining file of each call.
+                    candidates = [u for u in units if u["pkg_id"].endswith(f"#{name}@{release[0]}")]
+                verified = verified_source(candidates, name, *release)
             except (OSError, ValueError, KeyError, IndexError, tarfile.TarError):
                 continue
             if verified:
                 env["BA_VERIFIED_" + name.upper().replace("-", "_")] = verified
+                if name == "image":
+                    env["BA_VERIFIED_IMAGE_BUFFER"] = str(Path(verified).with_name("buffer.rs"))
                 break
     verify_rand_config(units, env)
 
@@ -128,6 +138,7 @@ def analyze(source, stage, edition, workspace=False):
     env.pop("BA_WORKSPACE", None)
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
+    env.pop("BA_VERIFIED_IMAGE_BUFFER", None)
     env.pop("BA_RAND_0_10_5_BIASED", None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")

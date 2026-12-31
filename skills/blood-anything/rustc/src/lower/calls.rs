@@ -3188,13 +3188,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return true;
         }
+        self.iterator_blanket_forwarded(tr, ty, param.index, &self.enumerate_blanket_rows)
+    }
+
+    fn iterator_blanket_forwarded(
+        &self,
+        tr: DefId,
+        ty: Ty<'tcx>,
+        index: u32,
+        rows: &RefCell<Vec<DefId>>,
+    ) -> bool {
         if !crate::types::unique_blanket_trait(self.tcx, tr) {
             return false;
         }
         let Some(iterator) = self.tcx.lang_items().iterator_trait() else {
             return false;
         };
-        if !self.caller_param_has_trait(param.index, iterator) {
+        if !self.caller_param_has_trait(index, iterator) {
             return false;
         }
         let Some(imp) = self.tcx.all_impls(tr).next() else {
@@ -3208,7 +3218,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // every method through the trait defaults, so the row carries no
         // bodies at all.
         if self.trait_bound_proven(tr, ty) {
-            let mut rows = self.enumerate_blanket_rows.borrow_mut();
+            let mut rows = rows.borrow_mut();
             if !rows.contains(&tr) {
                 rows.push(tr);
             }
@@ -3234,7 +3244,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if iterator {
             self.fused_iterator_params.borrow_mut().insert(param.index);
         }
-        iterator || clone
+        // A local extension with an empty blanket impl inherits exactly
+        // the adapter's item. Fuse preserves the item type of the input.
+        iterator || clone || (tr.is_local() && self.tcx.generics_of(tr).count() == 1
+            && matches!(crate::types::associated_types(self.tcx, tr).as_slice(),
+                [item] if self.tcx.is_diagnostic_item(sym::IteratorItem, *item))
+            && self.iterator_blanket_forwarded(tr, ty, param.index, &self.fuse_blanket_rows))
     }
 
     // A custom Rust Ord implementation can reverse the natural ordering.
@@ -4291,6 +4306,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ));
                 }
                 return Err("unsupported function callback".into());
+            }
+            // Ord's default methods can be overridden. Only primitive
+            // integer implementations have the value semantics used here.
+            if matches!(self.tcx.item_name(id).as_str(), "min" | "max")
+                && self.tcx.trait_of_assoc(id).is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Ord, tr))
+                && let Some(item) = fn_args.types().next()
+                && item.is_integral() && !wide_int(item)
+            {
+                let t = self.ty(item)?;
+                let op = if self.tcx.item_name(id).as_str() == "min" { "<=" } else { ">" };
+                let mode = |i| if expected_moves.is_some_and(|m| m.get(i) == Some(&true)) { "move " } else { "" };
+                return Ok(format!(
+                    "{{ ({}baLeft: {t}, {}baRight: {t}) -> {t} => if baLeft {op} baRight {{ baLeft }} else {{ baRight }} }}",
+                    mode(0), mode(1),
+                ));
             }
             if self.tcx.item_name(id).as_str() == "cmp"
                 && self
@@ -5419,7 +5449,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !function.callback_record.is_empty() {
             return Err("record callback requires MIR dispatch".into());
         }
-        if function.cursor_constructor.is_some() {
+        if function.format_iter.is_some() {
+            return Err("iterator formatter requires its mutable state and witnesses".into());
+        }
+        if function.cursor_constructor.is_some() || function.cursor_loop.is_some() {
             return Err("cursor constructor requires a projected engine".into());
         }
         if function.consuming_projection.is_some() {
@@ -5434,7 +5467,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("lent map row requires a direct consumer".into());
         }
-        if function.wrapper_reborrow || function.stateful_reborrow.is_some() || function.cursor_fields.is_some() {
+        if function.wrapper_reborrow || function.loan_pair.is_some()
+            || function.stateful_reborrow.is_some() || function.cursor_fields.is_some()
+        {
             return Err("loan wrapper requires a direct reborrow".into());
         }
         if function.field_slice.as_ref().is_some_and(|view| view.projected())
@@ -11106,6 +11141,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if !target.is_local() {
+            if let Some(code) = self.profile_call(site, target, args)? {
+                return Ok(code);
+            }
             if let Some(code) = self.external_mir_call(target, types, site, args)? {
                 return Ok(code);
             }
@@ -21896,12 +21934,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !self.plain_copy_data(ty) && !text {
                 return Err("to_owned receiver".into());
             }
+            // A range produces an owned str in value position, whereas a
+            // named view still needs to_owned. Materialize each leaf once,
+            // including when the enclosing expression already requests it.
+            if text && self.text_view_expr(receiver) {
+                return self.owned_text_expr(receiver);
+            }
             let recv = self.expr(receiver)?;
             if ty.is_slice() {
                 return Ok(format!("({recv}).to_vec()"));
-            }
-            if text && self.text_view_expr(receiver) {
-                return Ok(format!("({recv}).to_owned()"));
             }
             if vector || ty.is_array() || text || ty.is_primitive() {
                 return Ok(format!("({recv}).clone()"));
@@ -22522,6 +22563,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let value = self.expr(source_expr);
                 self.temporary_loan_roots.remove(&owner.hir_id);
                 value?
+            } else if crate::types::cow_byte_slice(tcx, source_ty) {
+                // Keep the deref coercion on &Cow so both variants expose
+                // their payload and the owner remains available for reuse.
+                self.expr(source)?
             } else {
                 self.expr(source_expr)?
             };
@@ -23087,6 +23132,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             if !target.is_local() {
+                if args.is_empty() && let Some(code) = self.image_float_cast(e, target, receiver)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.profile_call(e, target, &all)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.external_mir_call(target, types, e, &all)? {
                     return Ok(code);
                 }
@@ -24805,6 +24856,7 @@ let {mapped}: {output_text} = {value}
         let content = if name.ends_with("_str") || name == "replace_range" {
             let ty = self.check.expr_ty(item).peel_refs();
             if !ty.is_str()
+                && !crate::types::cow_str(self.tcx, ty)
                 && !ty
                     .ty_adt_def()
                     .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))

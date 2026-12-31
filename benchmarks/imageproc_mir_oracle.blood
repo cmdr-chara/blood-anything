@@ -65,6 +65,7 @@ impl BaTrait_std_clone_Clone for Ext_image__Luma<u32> {
 
 impl BaTrait_std_cmp_PartialEq for Ext_image__Luma<u32> {
     fn eq(arg0: Self, arg1: Self) -> bool { arg0.field0 == arg1.field0 }
+    fn ne(arg0: Self, arg1: Self) -> bool { arg0.field0[0] != arg1.field0[0] }
 }
 
 impl BaTrait_integral_image_ArrayData<[u32; 1]> for Ext_image__Luma<u32> {

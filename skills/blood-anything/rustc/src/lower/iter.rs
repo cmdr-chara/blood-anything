@@ -5979,7 +5979,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // it is absent. Poll only a proven default fold on the inner iterator.
     fn fused_fold(
         &mut self,
-        call: &Expr<'tcx>,
+        call: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
         init: &'tcx Expr<'tcx>,
         callback: &'tcx Expr<'tcx>,
@@ -6035,9 +6035,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             receiver_ty
         };
+        // A terminal fold may move a field of an owned mutable argument
+        // after earlier mutations. The seed is a plain local (checked
+        // below), and the closure must not capture any part of the owner.
+        let terminal_field = if !reverse && !peekable && partial.is_none() && mapper.is_none()
+            && let E::Field(base, _) = receiver.kind
+            && let E::Closure(closure) = callback.kind
+            && let Some(key) = self.expr_local(base)
+            && self.is_body_tail(call)
+        {
+            let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            body.params.first().is_some_and(|p| p.pat.hir_id == key)
+                && self.program.functions[&self.key].owned.contains(&0)
+                && self.check.expr_adjustments(base).is_empty()
+                && self.check.expr_ty(base).ty_adt_def()
+                    .is_some_and(|d| d.is_struct() && !d.has_dtor(self.tcx))
+                && self.tcx.closure_captures(closure.def_id).iter().all(|cap| cap.is_by_ref())
+                && !self.tcx.upvars_mentioned(closure.def_id).is_some_and(|vars| vars.contains_key(&key))
+        } else {
+            false
+        };
         if !crate::types::is_std_iter_fuse(self.tcx, fused)
             || (reverse && peekable)
-            || !(self.moved_field(receiver) || self.expr_local(receiver).is_some()
+            || !(terminal_field || self.moved_field(receiver) || self.expr_local(receiver).is_some()
                 || (peekable && matches!(receiver.kind, E::Field(base, _)
                     if self.expr_local(base).is_some()
                         && self.check.expr_adjustments(base).is_empty()
@@ -12231,6 +12251,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
+        if for_label.is_none()
+            && let Some(code) = self.grouped_row_updates(source, field.pat, some.body)?
+        {
+            return Ok(code);
+        }
+        if let Some(code) = self.cursor_for(head.hir_id, source.hir_id, field.pat, some.body)? {
+            return Ok(code);
+        }
         // IntoIterator for &mut ChunksExact advances the original cursor,
         // never a copied slice. Advance before the body so break and continue
         // leave its front offset at the same place as Rust.
