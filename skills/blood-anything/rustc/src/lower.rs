@@ -13263,6 +13263,9 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if self.split_initialization(local, &mut lines)? {
+                        continue;
+                    }
                     if let Some(set) = self.borrowed_set_local(b, local)? {
                         lines.push(set);
                         continue;
@@ -16721,6 +16724,9 @@ let {pair} = {value}[{at}].clone()
                 format!("assert {name} != 0"),
                 format!("{output} {{ data: {data}, width: {name}, taken: 0, reverse: {reverse} }}"),
             ]));
+        }
+        if function.split_loan.is_some() && let Some(code) = self.split_literal(e) {
+            return code;
         }
         if function.split_loan.as_ref().is_some_and(|plan| plan.returned(e.hir_id))
             && let E::Tup([_, shared]) = e.kind

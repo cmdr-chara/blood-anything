@@ -1,6 +1,7 @@
 //! Preserve an exclusive dependency field across a fallible call that also
 //! lends a shared record. The exclusive loan stays in the receiver. Only
 //! the scalar fields of the shared record can be observed by a consumer.
+mod builder;
 use super::*;
 use crate::program::{builtin_reborrow, loan_path_local};
 use crate::types::Types;
@@ -8,6 +9,7 @@ use hir::intravisit::Visitor;
 use hir::{BindingMode, HirId, Mutability};
 
 pub(crate) struct SplitLoan {
+    builder: Option<builder::Builder>,
     pub input: String,
     pub bound: String,
     pub output: Option<String>,
@@ -149,15 +151,18 @@ impl SplitLoan {
         sig: ty::FnSig<'tcx>,
     ) -> Option<Self> {
         let tcx = types.tcx;
-        let ty::Ref(_, owner, Mutability::Mut) = *sig.inputs().first()?.kind() else {
-            return None;
+        let (owner, result, building) = match *sig.inputs().first()?.kind() {
+            ty::Ref(_, owner, Mutability::Mut) => {
+                (owner, result_parts(tcx, sig.output())?.0, false)
+            }
+            ty::Param(p) if p.index == 0 => (sig.output(), sig.output(), true),
+            _ => return None,
         };
         let ty::Adt(record, params) = *owner.kind() else {
             return None;
         };
         let view = types.views.get(&record.did())?;
         let root = local(body.params.first()?.pat)?;
-        let (result, _) = result_parts(tcx, sig.output())?;
         if !record.is_struct()
             || !record.did().is_local()
             || record.has_dtor(tcx)
@@ -236,6 +241,7 @@ impl SplitLoan {
         let owner_name = format!("BaSplit_{}", types.external_name(record.did()));
         let bound = format!("BaField_{}", types.external_name(target));
         let mut plan = Self {
+            builder: None,
             input: format!("{owner_name}<{}>", types.blood(params.type_at(0)).ok()?),
             bound,
             target,
@@ -248,19 +254,27 @@ impl SplitLoan {
             producers: producers.into_keys().collect(),
             sites: HashSet::new(),
         };
-        if plan.output.is_none() && (types.borrowed(result) || result.has_non_region_param()) {
-            return None;
-        }
-        let mut uses = Uses {
-            plan: &mut plan,
-            tcx,
-            check,
-            shared,
-            invalid: false,
-        };
-        uses.visit_expr(body.value);
-        if uses.invalid || (plan.sites.is_empty() && plan.output.is_none()) {
-            return None;
+        if building {
+            let builder = builder::Builder::prove(types, body, owner, target_ty, &plan.place)?;
+            plan.output = Some(plan.input.clone());
+            plan.input = types.blood(params.type_at(0)).ok()?;
+            plan.bound = builder.bound.clone();
+            plan.builder = Some(builder);
+        } else {
+            if plan.output.is_none() && (types.borrowed(result) || result.has_non_region_param()) {
+                return None;
+            }
+            let mut uses = Uses {
+                plan: &mut plan,
+                tcx,
+                check,
+                shared,
+                invalid: false,
+            };
+            uses.visit_expr(body.value);
+            if uses.invalid || (plan.sites.is_empty() && plan.output.is_none()) {
+                return None;
+            }
         }
         let decl = format!("pub struct {owner_name}<T> {{ {} }}", fields.join(", "));
         let mut declarations = types.witness_declarations.borrow_mut();
@@ -277,7 +291,18 @@ impl SplitLoan {
         Some(plan)
     }
 
+    pub(crate) fn builds(&self) -> bool {
+        self.builder.is_some()
+    }
+
     pub(super) fn forwards(&self, callee: &Self, args: &[&Expr<'_>]) -> bool {
+        if let Some(target) = &callee.builder {
+            return self.output == callee.output
+                && self
+                    .builder
+                    .as_ref()
+                    .is_some_and(|b| b.forwards(target, args));
+        }
         self.input == callee.input
             && args.len() == 1
             && self.sites.contains(&args[0].hir_id)

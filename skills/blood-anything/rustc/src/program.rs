@@ -7736,8 +7736,8 @@ impl<'tcx> Function<'tcx> {
                 output = value;
             }
         }
-        if let Some(output) = self.split_loan.as_ref().and_then(|plan| plan.output.as_ref()) {
-            if self.error.is_none() {
+        if let Some(plan) = &self.split_loan && let Some(output) = &plan.output {
+            if self.error.is_none() && !plan.builds() {
                 return Err("split loan needs a fail channel".into());
             }
             self.output = output.clone();
