@@ -7490,6 +7490,28 @@ impl<'tcx> Function<'tcx> {
                 self.output = "()".into();
                 return Ok(());
             }
+            // A direct field of a fully represented record can stay borrowed.
+            // Keep the lender in the signature, including for non-Clone items.
+            // Reject coercions, nested snapshots and overloaded dereferences.
+            if key.is_original()
+                && self.error.is_none()
+                && let [input] = sig.inputs()
+                && let ty::Ref(_, owner, hir::Mutability::Not) = *input.kind()
+                && let ty::Ref(_, item, hir::Mutability::Not) = *output.kind()
+                && [owner, item].into_iter().all(|t| {
+                    t.ty_adt_def().is_some_and(|d| d.is_struct() && d.did().is_local())
+                        && !types.is_partial_view(t)
+                        && !types.borrowed(t)
+                })
+                && let Some((_, field)) = borrowed_field(tcx, id, hir::Mutability::Not)
+                && field == item
+                && let Some(tail) = direct_tail(body.value)
+                && builtin_reborrow(tcx.typeck_body(body.id()).expr_adjustments(tail))
+            {
+                self.output = format!("view {}", self.blood_with_current_projections(types, item)?);
+                self.shared_view_input = Some(0);
+                return Ok(());
+            }
             return Err("escaping borrow".into());
         }
         // Copy-out loans keep priority whenever their body projection really

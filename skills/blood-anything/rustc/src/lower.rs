@@ -18141,6 +18141,16 @@ let {pair} = {value}[{at}].clone()
                 } else {
                     ident(field)
                 };
+                // A custom Deref can run code and select a different owner.
+                // Looking up the field on the wrapper would bypass that call.
+                if self.check.expr_ty(x).peel_refs().ty_adt_def()
+                    .is_some_and(|d| d.did().is_local())
+                    && self.check.expr_adjustments(x).iter().any(|a| {
+                        matches!(a.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                    })
+                {
+                    return Err("custom field dereference".into());
+                }
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
             E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_str() => {

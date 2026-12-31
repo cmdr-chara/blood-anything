@@ -35,6 +35,54 @@ class TypedBorrowTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_generic_field_keeps_its_owner(self):
+        source = self.root / "borrow_record.rs"
+        source.write_text(r'''
+pub struct Pool<T> { pub items: Vec<T>, pub it: std::iter::Fuse<T> }
+pub struct Holder<T> { pub pool: Pool<T> }
+impl<T> Holder<T> {
+    pub fn src(&self) -> &Pool<T> { &self.pool }
+}
+pub struct Wrapped<T>(Holder<T>);
+impl<T> std::ops::Deref for Wrapped<T> {
+    type Target = Holder<T>;
+    fn deref(&self) -> &Holder<T> { panic!() }
+}
+pub fn unproven<T>(w: &Wrapped<T>) -> &Pool<T> { &w.pool }
+pub fn choose<T>(holder: &Holder<T>, alternative: &Holder<T>) -> bool {
+    holder.src().items.len() == alternative.src().items.len()
+}
+''')
+        port = self.root / "port"
+        report, items = self.translate(source, port)
+        getter = next(f for f in report["functions"] if f["rust"].endswith("::src"))
+        self.assertIsNone(getter["todo"])
+        self.assertTrue(items["unproven"]["todo"])
+        self.assertIsNone(items["choose"]["todo"])
+        name = getter["name"]
+        module = (port / "port.blood").read_text()
+        self.assertIn("-> view Pool<T> from { this }", module)
+        probe = port / "borrow_test.blood"
+        probe.write_text(f'''namespace baport
+
+test "view reads through the original holder" {{
+    let holder = Holder<u8> {{ pool: Pool<u8> {{ items: [7u8, 8u8], it: Ext_std__iter__Fuse<u8> {{ iter: .None }} }} }}
+    let other = Holder<u8> {{ pool: Pool<u8> {{ items: [7u8], it: Ext_std__iter__Fuse<u8> {{ iter: .None }} }} }}
+    let view1 = {name}<u8>(holder)
+    assert view1.items[1] == 8u8
+    assert !choose<u8>(holder, other)
+    holder.pool.items.push(9u8)
+    assert {name}<u8>(holder).items[2] == 9u8
+}}
+''')
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
+        probe.write_text(probe.read_text().replace(
+            "assert view1.items[1]", "holder.pool.items.push(0u8)\n    assert view1.items[1]"
+        ))
+        rejected = subprocess.run(["blood", "check", "--json"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(rejected.returncode, 0)
+        self.assertIn("rejected live_view:", rejected.stdout)
+
     def test_static_text_fields_copy_by_value(self):
         source = self.root / "static_text.rs"
         source.write_text(r'''
