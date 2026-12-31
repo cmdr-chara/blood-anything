@@ -685,8 +685,11 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(_, args) = ty.kind() else {
             return Err(format!("expected struct view for {ty}"));
         };
+        // An owned table record can have no partial view at all when the
+        // entries are its only field. Probing that optional ABI must be safe.
+        let view = self.views.get(&id).ok_or_else(|| format!("unavailable struct view for {ty}"))?;
         let mut params = Vec::new();
-        for &index in &self.views[&id].params {
+        for &index in &view.params {
             let arg = args.type_at(index);
             if self.borrowed(arg)
                 || (!matches!(arg.kind(), ty::Param(_)) && !self.cloneable_data(arg))
@@ -695,7 +698,7 @@ impl<'tcx> Types<'tcx> {
             }
             params.push(self.blood(arg)?);
         }
-        Ok(applied(&self.views[&id].name, &params))
+        Ok(applied(&view.name, &params))
     }
 
     // At a host entry point the caller passes Some(state) iff try_borrow_mut

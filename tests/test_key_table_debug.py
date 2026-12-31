@@ -204,7 +204,8 @@ class KeyTableDebug(unittest.TestCase):
             rust = root / "input.rs"
             rust.write_text(SOURCE)
             port = root / "port"
-            subprocess.run([*CLI, rust, port], check=True, capture_output=True)
+            translation = subprocess.run([*CLI, rust, port], text=True, capture_output=True)
+            self.assertEqual(translation.returncode, 0, translation.stderr[-2500:] + translation.stdout[-1200:])
             funcs = json.loads((port / "translation.json").read_text())["functions"]
             for name in ("Alias", "Receiver", "Other", "Overloaded", "Marker"):
                 row = next(f for f in funcs if f["rust"].startswith(f"<{name}<")
@@ -274,7 +275,8 @@ test "invalid order {i}" {{
             phantom = rows.pop(0)
             self.assertEqual(len(rows), 33)
             port = root / "port"
-            subprocess.run([*CLI, CHECKOUT / "Cargo.toml", port], check=True, capture_output=True)
+            translation = subprocess.run([*CLI, CHECKOUT / "Cargo.toml", port], text=True, capture_output=True)
+            self.assertEqual(translation.returncode, 0, translation.stderr[-2500:] + translation.stdout[-1200:])
             funcs = json.loads((port / "translation.json").read_text())["functions"]
             for name in ("UniqueBy", "Unique", "DuplicatesBy"):
                 row = next(f for f in funcs if f"::{name}<" in f["rust"]
