@@ -23,6 +23,10 @@ pub fn observe(set: &HashSet<i32>) -> (Vec<i32>, Vec<i32>, i32) {
     (a, b, *set.iter().next().unwrap())
 }
 
+pub fn pair(left: &HashSet<i32>, right: &HashSet<i32>) -> (Vec<i32>, Vec<i32>) {
+    (left.iter().copied().collect(), right.iter().copied().collect())
+}
+
 pub fn mutable(set: &mut HashSet<i32>) -> Vec<i32> {
     set.iter().copied().collect()
 }
@@ -98,7 +102,26 @@ test "one visit order per argument per invocation" {
         assert result{i}.0 == mapped{i} && result{i}.1 == keys{i} && result{i}.2 == {first}i32
         assert Audit.calls() == {i+1}u64
 """)
-            native(root, port, ["\n".join(body + ["    }\n}"])])
+            independent = """
+layer Separate: BaSetOrder_i32 {
+    fn snapshot(parameter: u64, members: [i32]) -> Vec<i32> {
+        if parameter == 0u64 { [1, 2] } else { [2, 1] }
+    }
+}
+test "separate set parameters with identical membership" {
+    let a = Set.new<i32>()
+    let b = Set.new<i32>()
+    for key in 1i32..3i32 {
+        a.insert(key)
+        b.insert(key)
+    }
+    provide { Separate } {
+        let both = pair(a, b)
+        assert both.0 == [1i32, 2] && both.1 == [2i32, 1]
+    }
+}
+"""
+            native(root, port, ["\n".join(body + ["    }\n}"]), independent])
 
             # Reject short, repeated and foreign entries even if the body would
             # otherwise return a perfectly usable first element.

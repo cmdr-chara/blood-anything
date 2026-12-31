@@ -341,9 +341,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(Some(order.clone()));
         }
         let source = self.expr(recv)?;
-        let order = self.unique_local("baVisitOrder".into());
-        let item = self.unique_local("baMember".into());
-        let seen = self.unique_local("baSeen".into());
+        // All snapshots live in the same prologue, including parameters
+        // with equal members but independent Rust iteration orders.
+        let order = self.unique_local(format!("baVisitOrder{slot}"));
+        let item = self.unique_local(format!("baMember{slot}"));
+        let seen = self.unique_local(format!("baSeen{slot}"));
         let ty = self.ty(key)?;
         let service = format!("{kind}_{ty}");
         self.program.types.witness_declarations.borrow_mut().insert(
