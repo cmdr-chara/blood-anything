@@ -10374,7 +10374,10 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
         if matches!(fun.kind, E::Path(_))
             && let ty::FnDef(id, site) = *self.check.expr_ty(fun).kind()
-            && let Some(code) = self.grid_constructor(e, id, site.skip_binder(), args)?
+            && let Some(code) = self.grid_constructor(
+                e, self.parallel_grid_read(id, site.skip_binder(), args).unwrap_or(id),
+                site.skip_binder(), args,
+            )?
         {
             return Ok(code);
         }

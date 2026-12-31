@@ -133,6 +133,7 @@ def verify_intrinsics(command, cwd, env):
                     env["BA_VERIFIED_BYTEMUCK_ALLOCATION"] = str(Path(verified).with_name("allocation.rs"))
                 if name == "image":
                     env["BA_VERIFIED_IMAGE_BUFFER"] = str(Path(verified).with_name("buffer.rs"))
+                    env["BA_VERIFIED_IMAGE_BUFFER_PAR"] = str(Path(verified).with_name("buffer_par.rs"))
                     env["BA_VERIFIED_IMAGE_TRAITS"] = str(Path(verified).parents[1] / "traits.rs")
                 break
     verify_rand_config(units, env)
@@ -163,6 +164,7 @@ def analyze(source, stage, edition, workspace=False):
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
     env.pop("BA_VERIFIED_IMAGE_BUFFER", None)
+    env.pop("BA_VERIFIED_IMAGE_BUFFER_PAR", None)
     env.pop("BA_VERIFIED_IMAGE_TRAITS", None)
     env.pop("BA_RAND_0_10_5_BIASED", None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
