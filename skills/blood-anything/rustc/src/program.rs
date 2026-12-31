@@ -6280,6 +6280,15 @@ impl<'tcx> Function<'tcx> {
             return Ok(());
         }
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
+        // Preserve the fixed input's witness name before alias normalization.
+        // Leave the conversion and the scalar equality on the same parameter.
+        if self.callback_projection.is_some() {
+            for part in sig.inputs().iter().flat_map(|ty| ty.walk()).filter_map(|arg| arg.as_type()) {
+                if let Some(name) = self.fixed_input_projection(tcx, part) {
+                    types.nested_projections.borrow_mut().insert(part, (None, name));
+                }
+            }
+        }
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             if self.object_forward.is_some() {
                 break;
@@ -6959,16 +6968,6 @@ impl<'tcx> Function<'tcx> {
                     self.owned.insert(index);
                 }
             }
-            let mapped = if self.callback_projection.is_some()
-                && ty.walk().filter_map(|arg| arg.as_type()).any(|part| self.fixed_input_projection(tcx, part))
-            {
-                let saved = types.typing_env.take();
-                let rendered = types.blood(ty);
-                types.typing_env.replace(saved);
-                rendered?
-            } else {
-                mapped
-            };
             self.params.push((name, mapped));
         }
         if !self.callback_record.is_empty() {
@@ -7920,14 +7919,13 @@ impl<'tcx> Function<'tcx> {
         self.blood_with_current_projections(types, argument).ok()
     }
 
-    fn fixed_input_projection(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
-        let ty::Alias(_, alias) = ty.kind() else { return false };
-        let ty::AliasTyKind::Projection { def_id } = alias.kind else { return false };
-        let ty::Param(p) = alias.args.type_at(0).kind() else { return false };
+    fn fixed_input_projection(&self, tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<String> {
+        self.callback_projection?;
+        let ty::Alias(_, alias) = ty.kind() else { return None };
+        let ty::AliasTyKind::Projection { def_id } = alias.kind else { return None };
+        let ty::Param(p) = alias.args.type_at(0).kind() else { return None };
         let name = projection_name(tcx, p.name, def_id);
-        self.callback_projection.is_some()
-            && self.projections.contains(&name)
-            && self.projection_terms.contains_key(&name)
+        (self.projections.contains(&name) && self.projection_terms.contains_key(&name)).then_some(name)
     }
 
     // A type-only trait may provide a separate callback input. Keep that
@@ -7960,7 +7958,7 @@ impl<'tcx> Function<'tcx> {
         let owner = tcx.parent(item);
         let env = ty::TypingEnv::post_analysis(tcx, id);
         if a.def_id != owner || b.def_id != owner || !owner.is_local()
-            || a.self_ty() != b.self_ty() || (a.args != alias.args && b.args != alias.args)
+            || a.self_ty() != b.self_ty() || a.args == b.args || (a.args != alias.args && b.args != alias.args)
             || tcx.associated_items(owner).in_definition_order().any(|i| i.def_id != item)
             || ![a, b].iter().all(|tr| {
                 tr.args.len() == 2 && tr.args[1].as_type().is_some_and(|ty| ty.is_integral())
@@ -8322,6 +8320,21 @@ impl<'tcx> Function<'tcx> {
         } else {
             format!(" + {}<{}>", trait_name(tcx, owner), arguments.join(", "))
         };
+        // A type-only relation is still part of the caller's contract.
+        // Give the second instance a separate, scalar-indexed witness so
+        // the callback cannot choose an unrelated associated type.
+        if let Some(term) = self.callback_projection
+            && let ty::Alias(_, alias) = term.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && tcx.parent(def_id) == owner && is_param(alias.args.type_at(0))
+            && let Some((_, projected)) = self.nested_projections.get(&term)
+        {
+            let marker = format!("BaProjection_{}_{}", trait_name(tcx, owner), alias.args.type_at(1));
+            types.witness_declarations.borrow_mut().insert(
+                marker.clone(), format!("pub trait {marker}<T> {{}}")
+            );
+            text.push_str(&format!(" + {marker}<{projected}>"));
+        }
         if iterator_identity
             && let Some(iterator) = tcx.lang_items().get(crate::LangItem::Iterator)
             && !self.traits.contains(&(iterator, param.index))
@@ -13315,7 +13328,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 // a concrete iterator witness for the borrowed receiver.
                 let caller_env = ty::TypingEnv::post_analysis(tcx, caller.id);
                 let f = &program.functions[caller];
-                let instantiated = if raw_instantiated.types().any(|ty| f.fixed_input_projection(tcx, ty)) {
+                let instantiated = if raw_instantiated.types().any(|ty| f.fixed_input_projection(tcx, ty).is_some()) {
                     raw_instantiated
                 } else if matches!(kind, Witness::Method(_)) && raw_instantiated.has_aliases() {
                     tcx.try_normalize_erasing_regions(
@@ -14558,7 +14571,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             imp.is_local() && tcx.generics_of(imp).count() == 0
                 && tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().args == site
         }) {
-            program.types.trait_implementations.entry(owner).or_default().push(imp);
+            let implementations = program.types.trait_implementations.entry(owner).or_default();
+            if !implementations.contains(&imp) {
+                implementations.push(imp);
+            }
         }
     }
     program.validate_concrete_witnesses(&ids, &transitive_witnesses, &supplied);

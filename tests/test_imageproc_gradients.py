@@ -64,6 +64,7 @@ GENERIC_WITNESSES = WITNESS + channel_witness("i16", -32768, 32767) + channel_wi
 impl BaTrait_std_convert_Into<i32> for u8 {
     fn into_T(move x: u8) -> i32 { x.to_i32() }
 }
+impl BaProjection_BaTrait_map_WithChannel_u16<Ext_image__Luma<u16>> for Ext_image__Luma<u8> {}
 impl BaTrait_map_WithChannel<i16, Ext_image__Luma<i16>> for Ext_image__Luma<u8> {
     fn pixel_CHANNEL_COUNT() -> u8 { 1u8 }
 }
@@ -246,6 +247,8 @@ def traps():
     bl = image("u8", 1, 1, [255])
     small, large = kernels([1], 1), kernels([2147483647], 1)
     for (rx, bx), (ry, by) in [(large, small), (small, large)]:
+        yield (f"gradients({rs}, {rx}, {ry}, |p| Luma([p[0] / 2]))",
+               f"gradients{GENERIC}({bl}, {bx}, {by}, halve)", "BaTrait_std_ops_Mul_i32_for_i32")
         yield (f"gradients_grayscale({rs}, {rx}, {ry})",
                f"gradients_grayscale({bl}, {bx}, {by})", "accumulate__image__Luma_u8__i32")
     yield ("zip_channels(&[1, 32767], &[5, 0], 7, zip_combine)",
