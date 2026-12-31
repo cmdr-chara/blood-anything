@@ -1,13 +1,12 @@
 """Scoped edits of EitherOrBoth payloads, with Rust checking the final variant."""
 
-import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-from test_key_table import ITERTOOLS, native, translate
-from test_typed import TOOLCHAIN, installed
+from test_key_table import ITERTOOLS, itertools_oracle, native, translate
+from test_typed import installed
 
 ORACLE = """
 use itertools::EitherOrBoth::{self, *};
@@ -108,15 +107,7 @@ class PairLoanTest(unittest.TestCase):
             for method, _ in METHODS:
                 self.assertIn(method, names)
 
-            (root / "Cargo.toml").write_text(
-                '[package]\nname="pair_oracle"\nversion="0.1.0"\nedition="2021"\n'
-                f'[dependencies]\nitertools={{path={json.dumps(str(ITERTOOLS.resolve()))}}}\n'
-            )
-            (root / "src").mkdir()
-            (root / "src/main.rs").write_text(ORACLE)
-            lines = subprocess.check_output(
-                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "--offline"], cwd=root, text=True
-            ).splitlines()
+            lines = itertools_oracle(root, ORACLE)
             self.assertEqual(len(lines), len(METHODS) * len(INPUTS))
             native(self, out, VISITORS + "".join(comparison(line, names) for line in lines), len(lines))
 

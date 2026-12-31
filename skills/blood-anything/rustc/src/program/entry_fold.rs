@@ -6,6 +6,7 @@ use hir::ExprKind as E;
 use rustc_span::sym;
 
 mod cursor;
+mod default_state;
 mod extend;
 mod set;
 
@@ -20,6 +21,7 @@ enum Update {
 
 pub(crate) enum EntryFold<'tcx> {
     Build(Build),
+    DefaultState(default_state::Forward<'tcx>),
     Extend(extend::Extend),
     Cursor(cursor::Cursor),
     Flag(cursor::flag::Flag),
@@ -31,6 +33,7 @@ impl<'tcx> EntryFold<'tcx> {
     pub(super) fn signature(&self, function: &mut Function<'_>) {
         match self {
             Self::Build(fold) => fold.signature(function),
+            Self::DefaultState(fold) => fold.signature(function),
             Self::Extend(fold) => fold.signature(function),
             Self::Cursor(fold) => fold.signature(function),
             Self::Flag(fold) => fold.signature(function),
@@ -42,6 +45,7 @@ impl<'tcx> EntryFold<'tcx> {
     pub(super) fn render(&self, program: &Program<'tcx>, lower: &mut Lower<'_, 'tcx>) -> Code {
         Ok(match self {
             Self::Build(fold) => fold.render(),
+            Self::DefaultState(fold) => return fold.render(program, lower),
             Self::Extend(fold) => fold.render(),
             Self::Cursor(fold) => fold.render(),
             Self::AllInserted(fold) => fold.render(),
@@ -141,6 +145,19 @@ impl Build {
 // Prove both the generic signature and every concrete instantiation. The
 // default builder type comes from the actual diagnostic HashMap definition.
 pub(super) fn prove<'tcx>(
+    types: &Types<'tcx>,
+    key: Key<'tcx>,
+    sig: ty::FnSig<'tcx>,
+) -> Option<EntryFold<'tcx>> {
+    if key.is_original()
+        && let Some(fold) = default_state::prove(types, key, sig)
+    {
+        return Some(EntryFold::DefaultState(fold));
+    }
+    explicit_state(types, key, sig)
+}
+
+fn explicit_state<'tcx>(
     types: &Types<'tcx>,
     key: Key<'tcx>,
     sig: ty::FnSig<'tcx>,
