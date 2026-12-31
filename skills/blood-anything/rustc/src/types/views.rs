@@ -1370,7 +1370,13 @@ impl<'tcx> Types<'tcx> {
 
     // A borrowed Result slot must travel with the independent cursor on
     // mutable calls. Keep the ordinary read-only projection for shared calls.
-    fn result_slot(&self, root: DefId, inner: Ty<'tcx>) -> Option<(Symbol, String)> {
+    pub(crate) fn result_slot(&self, root: DefId, inner: Ty<'tcx>) -> Option<(Symbol, String)> {
+        self.result_slot_with(root, inner, |state, _| self.blood(state))
+    }
+
+    pub(crate) fn result_slot_with(
+        &self, root: DefId, inner: Ty<'tcx>, cursor_type: impl FnOnce(Ty<'tcx>, Ty<'tcx>) -> Code,
+    ) -> Option<(Symbol, String)> {
         let tcx = self.tcx;
         let def = tcx.adt_def(root);
         if !root.is_local() || !def.is_struct() || def.has_dtor(tcx)
@@ -1402,7 +1408,7 @@ impl<'tcx> Types<'tcx> {
                 {
                     return None;
                 }
-                let mapped = applied(&name, &[self.blood(state).ok()?, self.blood(error).ok()?]);
+                let mapped = applied(&name, &[cursor_type(state, error).ok()?, self.blood(error).ok()?]);
                 self.witness_declarations.borrow_mut().entry(name.clone()).or_insert_with(|| {
                     format!("pub struct {name}<I, E> {{ {}: I, {}: std.Result<(), E> }}",
                         ident(cursor), ident(slot))

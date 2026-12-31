@@ -4246,6 +4246,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.closure_literal_body(expr, body, None, ClosureForm::Exclusive)
     }
 
+    fn result_slot_call(
+        &mut self, fun: &'tcx Expr<'tcx>, args: &'tcx [Expr<'tcx>], root: DefId,
+    ) -> Code {
+        let [arg] = args else { return Err("result callback arguments".into()) };
+        let E::Struct(_, [first, second], hir::StructTailExpr::None) = arg.kind else {
+            return Err("result callback needs a fresh view".into());
+        };
+        let owner = self.check.expr_ty(arg);
+        if !owner.ty_adt_def().is_some_and(|def| def.did() == root) {
+            return Err("result callback record".into());
+        }
+        let (slot, view) = self.program.types.result_slot(root, owner).ok_or("result callback view")?;
+        let (loan, state) = if first.ident.name == slot { (first, second) } else { (second, first) };
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, local) = loan.expr.kind else {
+            return Err("result callback loan".into());
+        };
+        if !self.fixed_local(fun) || !self.fixed_local(state.expr)
+            || self.expr_local(local).is_none() || self.origin(local).is_some()
+        {
+            return Err("result callback requires independent local bindings".into());
+        }
+        // rustc can reborrow the fresh &mut for the duration of this call.
+        if !crate::program::builtin_reborrow(self.check.expr_adjustments(loan.expr))
+            || self.check.expr_ty(loan.expr) != self.check.expr_ty_adjusted(loan.expr)
+            || [fun, arg, local, state.expr].iter().any(|e| !self.check.expr_adjustments(e).is_empty())
+        {
+            return Err("result callback argument adjustment".into());
+        }
+        let callee = self.expr(fun)?;
+        let place = self.expr(local)?;
+        let cursor = self.expr(state.expr)?;
+        let state = ident(state.ident.name);
+        let slot = ident(slot);
+        let temp = self.unique_local("baResultView".into());
+        let value = self.unique_local("baProcessed".into());
+        Ok(block(&[
+            format!("let {temp} = {view} {{ {state}: move {cursor}, {slot}: move {place} }}"),
+            format!("let {value} = {callee}(mut {temp})"),
+            format!("{place} = move {temp}.{slot}"),
+            format!("move {value}"),
+        ]))
+    }
+
     fn exclusive_callback_item(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
         if let E::Closure(closure) = arg.kind {
             let body = self.tcx.hir_body(closure.body);
@@ -6773,7 +6816,16 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                     .is_some_and(|ty| matches!(ty.kind(), ty::Slice(_)))
                     || stored_payload.is_some_and(|payload| callable_param.is_some_and(|param|
                         self.callback_payload(key.id, param) == Some(payload)));
-                if callable_param.is_some_and(|param| function.callables[&param].exclusive) {
+                if let Some(view) = callable_param.and_then(|p| function.callables[&p].result_view) {
+                    if !self.fixed_local(arg)
+                        || !matches!(self.check.expr_ty(arg).kind(), ty::Param(p)
+                            if self.program.functions[&self.key].callables.get(&p.index)
+                                .is_some_and(|cb| cb.result_view == Some(view)))
+                    {
+                        return Err("result callback forwarding".into());
+                    }
+                    self.expr(arg)?
+                } else if callable_param.is_some_and(|param| function.callables[&param].exclusive) {
                     self.exclusive_callback_item(arg)?
                 } else if slice_snapshot {
                     self.callback_value(arg, moves.as_deref(), true)?
@@ -9025,6 +9077,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 .contains_key(&param.index)
         {
             let callable = &self.program.functions[&self.key].callables[&param.index];
+            if let Some(view) = callable.result_view {
+                return self.result_slot_call(fun, args, view);
+            }
             let exclusive = callable.exclusive;
             let moves = callable.moves.clone();
             let args = args

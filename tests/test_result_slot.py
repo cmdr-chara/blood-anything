@@ -39,8 +39,55 @@ pub fn swap<'a>(a:&mut Stream<'a,u8,u32>, b:&mut Stream<'a,u8,u32>) {
 }
 """
 
+PROCESSOR = """
+pub struct Window<'a,E,I> { pub items: I, pub result: &'a mut Result<(),E> }
+
+pub fn use_once<I,F,E,R>(items: I, f: F) -> Result<R,E>
+where F: FnOnce(Window<'_,E,I>) -> R {
+    let mut result = Ok(());
+    let value = f(Window { items, result: &mut result });
+    result.map(|_| value)
+}
+
+pub fn forward<I,F,E,R>(items: I, f: F) -> Result<R,E>
+where F: FnOnce(Window<'_,E,I>) -> R {
+    use_once(items, f)
+}
+
+pub fn rebound<I,F,E,R>(items: I, f: F) -> Result<R,E>
+where F: FnOnce(Window<'_,E,I>) -> R {
+    let mut status = Ok(());
+    let p = Window { result: &mut status, items };
+    let value = f(p);
+    status.map(|_| value)
+}
+
+pub fn projected<I,F,E,R>(items: I, f: F) -> Result<R,E>
+where F: FnOnce(Window<'_,E,I>) -> R {
+    let mut status = (Ok(()), false);
+    let value = f(Window { result: &mut status.0, items });
+    status.0.map(|_| value)
+}
+
+pub struct Dropping<'a,E,I> { pub items: I, pub result: &'a mut Result<(),E> }
+impl<E,I> Drop for Dropping<'_,E,I> {
+    fn drop(&mut self) { *self.result = Ok(()); }
+}
+
+pub fn drops<I,F,E,R>(items: I, f: F) -> Result<R,E>
+where F: FnOnce(Dropping<'_,E,I>) -> R {
+    let mut status = Ok(());
+    let value = f(Dropping { result: &mut status, items });
+    status.map(|_| value)
+}
+
+pub fn nested<I,E>(items: I) -> Result<i32,E> {
+    use_once(items, |_| 42)
+}
+"""
+
 ORACLE = """
-use itertools::process_results;
+use itertools::{Itertools, process_results};
 
 #[derive(Clone, Copy)]
 struct Batch<'a>(&'a [Result<i32,i32>]);
@@ -65,8 +112,37 @@ impl DoubleEndedIterator for Batch<'_> {
     }
 }
 
+struct Input<'a>(&'a [Result<i32,i32>]);
+impl<'a> IntoIterator for Input<'a> {
+    type Item = Result<i32,i32>;
+    type IntoIter = Batch<'a>;
+    fn into_iter(self) -> Self::IntoIter { Batch(&self.0[1..]) }
+}
+
 fn main() {
     let rows = [Ok(1), Err(7), Err(8), Ok(2), Err(9), Ok(3)];
+    for n in 1..=rows.len() {
+        for stop in [0, 1, 2, 5] {
+            for direct in [true, false] {
+                let mut calls = 0;
+                let mut trace = 0;
+                let consume = |mut it: itertools::structs::ProcessResults<'_,Batch<'_>,i32>| {
+                    calls += 1;
+                    for _ in 0..stop {
+                        trace = 10 * trace + it.next().unwrap_or(0);
+                    }
+                    42 + trace
+                };
+                let result = if direct {
+                    process_results(Input(&rows[..n]), consume)
+                } else {
+                    Batch(&rows[..n]).process_results(consume)
+                };
+                let kind = if direct { "direct" } else { "method" };
+                println!("once {kind} {n} {stop} {calls} {trace} {}", result.unwrap_or_else(|e| -e));
+            }
+        }
+    }
     for n in 0..=rows.len() {
         for pattern in ["ffffffff", "bbbbbbbb", "fbbffbbf", "bfbfbfbf"] {
             for stop in 1..=pattern.len() {
@@ -156,10 +232,28 @@ impl BaTrait_std_iter_DoubleEndedIterator<std.Result<i32, i32>> for Batch {
     }
     fn nth_back(mut it: Self, move n: u64) -> Option<std.Result<i32, i32>> { assert false }
 }
+pub struct Input { n: u64 }
+impl BaTrait_Itertools<std.Result<i32, i32>> for Batch {}
 fn error_code(status: std.Result<(), i32>) -> i32 {
     match status { .Ok(_) => 0, .Err(e) => e }
 }
 """
+
+def into_iter_witness(source, conversion):
+    return """
+impl BaTrait_std_iter_IntoIterator<std.Result<i32, i32>, Batch> for SOURCE {
+    fn into_iter(move source: Self) -> Batch { CONVERT }
+    fn into_iter_intersperse(move arg0: Batch, move arg1: std.Result<i32, i32>) -> IntersperseWith<Batch, IntersperseElementSimple<std.Result<i32, i32>>, std.Result<i32, i32>> { assert false }
+    fn into_iter_join(mut arg0: Batch, sep: str) -> str { assert false }
+    fn into_iter_max(move arg0: Batch) -> Option<std.Result<i32, i32>> { assert false }
+    fn into_iter_min(move arg0: Batch) -> Option<std.Result<i32, i32>> { assert false }
+    fn into_iter_next(mut arg0: Batch) -> Option<std.Result<i32, i32>> { assert false }
+    fn into_iter_rev(move arg0: Batch) -> Ext_std__iter__Rev<Batch> { assert false }
+    fn into_iter_sorted(move arg0: Batch) -> Vec<std.Result<i32, i32>> { assert false }
+    fn into_iter_sorted_unstable(move arg0: Batch) -> Vec<std.Result<i32, i32>> { assert false }
+}
+""".replace("SOURCE", source).replace("CONVERT", conversion)
+
 
 REDUCTIONS = """
 #![feature(try_trait_v2)]
@@ -228,6 +322,51 @@ class ResultSlotTest(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn(f"executed={count} passed={count} failed=0 skipped=0 refused=0", native.stdout)
+
+    def test_once_writeback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source = root / "lib.rs"
+            source.write_text(PROCESSOR)
+            main = root / "main.rs"
+            main.write_text(PROCESSOR + """
+fn main() {
+    for n in [0i32, 1, 7] {
+        let mut calls = 0;
+        let result = forward(n, |v| {
+            calls += 1;
+            if v.items != 0 { *v.result = Err(v.items + 1); }
+            v.items + 5
+        });
+        println!("{n} {calls} {}", result.unwrap_or_else(|e| -e));
+    }
+}
+""")
+            subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", main], cwd=root, check=True)
+            rows = subprocess.check_output([root / "main"], text=True).splitlines()
+            todo = self.translate(root, source)
+            for name in ("use_once", "forward"):
+                self.assertIsNone(todo[name], name)
+            for name in ("rebound", "projected", "drops", "nested"):
+                self.assertTrue(todo[name], name)
+            tests = ""
+            for row in rows:
+                n, calls, expected = row.split()
+                tests += f"""
+test "once {n}" {{
+    let calls = 0i32
+    let out = forward<i32, i32, i32>(move {n}i32,
+        {{ (mut v: BaWindowViewMut<i32, i32>) -> i32 => {{
+            calls += 1
+            if v.items != 0 {{ v.result = .Err(v.items + 1) }}
+            v.items + 5
+        }} }})
+    assert calls == {calls}
+    let code = match out {{ .Ok(x) => x, .Err(x) => -x }}
+    assert code == {expected}
+}}
+"""
+            self.native(root, tests, len(rows))
 
     def test_exclusive_write(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -331,8 +470,37 @@ test "{name} {method} {item}" {{
             prefix = "process_results_impl__ProcessResults_____I__E__"
             for method in ("next", "next_back", "next_body", "fold", "rfold"):
                 self.assertIsNone(todo[prefix + method])
+            for name in ("process_results", "process_results_2"):
+                self.assertIsNone(todo[name], name)
             tests = WITNESS
+            tests += into_iter_witness("Input", "Batch { lo: 1, hi: source.n, folding: false }")
+            tests += into_iter_witness("Batch", "source")
             for row in rows:
+                if row.startswith("once "):
+                    _, kind, n, stop, calls, trace, expected = row.split()
+                    if kind == "direct":
+                        call = "process_results<Batch, Input, i32, i32, i32>"
+                        source = f"Input {{ n: {n} }}"
+                    else:
+                        call = "process_results_2<std.Result<i32, i32>, Batch, i32, i32, i32>"
+                        source = f"Batch {{ lo: 0, hi: {n}, folding: false }}"
+                    tests += f"""
+test "once {kind} {n} {stop}" {{
+    let calls = 0i32
+    let trace = 0i32
+    let out = {call}(move {source},
+        {{ (mut s: BaProcessResultsViewMut<Batch, i32>) -> i32 => {{
+            calls += 1
+            for i in 0u64..{stop}u64 {{
+                trace = 10 * trace + {prefix}next<Batch, i32, i32>(mut s).unwrap_or(0)
+            }}
+            42 + trace
+        }} }})
+    let code = match out {{ .Ok(x) => x, .Err(x) => -x }}
+    assert calls == {calls} && trace == {trace} && code == {expected}
+}}
+"""
+                    continue
                 if row.startswith(("fold ", "rfold ")):
                     method, n, front, back, result, trace, error = row.split()
                     tests += f"""
@@ -371,4 +539,4 @@ test "process results {n} {pattern}" {{
 """
                 if int(stop) == len(pattern):
                     tests += "}\n"
-            self.native(root, tests, 76)
+            self.native(root, tests, 124)

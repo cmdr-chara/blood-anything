@@ -214,6 +214,7 @@ pub struct Callable {
     // inputs and Copy inputs keep Blood's default read convention.
     pub moves: Vec<bool>,
     pub exclusive: bool,
+    pub result_view: Option<DefId>,
 }
 
 #[derive(Clone)]
@@ -962,6 +963,43 @@ fn callable<'tcx>(
         .iter()
         .map(|ty| tcx.erase_and_anonymize_regions(ty))
         .collect();
+    // A higher-ranked FnOnce cannot return its argument's local Result loan.
+    // The cursor moves into a temporary view, which the callback exclusively
+    // borrows for its single invocation. Only the Result field comes back.
+    if key.is_original() && kinds == [ty::ClosureKind::FnOnce]
+        && matches!(output.kind(), ty::Param(_))
+        && let ty::Tuple(args) = arguments.kind()
+        && args.len() == 1
+        && let ty::Adt(def, fields) = *args[0].kind()
+        && fields.len() == 3 && fields.types().count() == 2
+        && fields.regions().any(|r| matches!(r.kind(), ty::ReBound(..)))
+        && let Ok(sig) = normalized_signature(tcx, key)
+        && let [source, callback] = sig.inputs()
+        && matches!(source.kind(), ty::Param(_)) && is_param(*callback)
+        && let Some((ok, error)) = result_parts(tcx, sig.output())
+        && ok == output && matches!(error.kind(), ty::Param(_))
+        && let [input] = inputs.as_slice()
+        && let Some((_, mapped)) = types.result_slot_with(def.did(), *input, |state, error_type| {
+            if error_type != error { return Err("result callback error type".into()); }
+            if state != *source && !matches!(state.kind(), ty::Alias(_, alias)
+                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id }
+                    if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+                        && tcx.item_name(def_id).as_str() == "IntoIter")
+                    && alias.args.type_at(0) == *source)
+            {
+                return Err("result callback cursor".into());
+            }
+            function.blood_with_current_projections(types, state)
+        })
+    {
+        return Ok(Some(Callable {
+            text: format!("(mut {mapped}) -> {}", types.blood(output)?),
+            exclusive: true,
+            result_view: Some(def.did()),
+            moves: vec![false],
+            ..Callable::default()
+        }));
+    }
     let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
     // A function value has no fail channel. Only the outer Result travels
     // as a value, and only its success payload can be a tied snapshot.
@@ -1192,6 +1230,7 @@ fn callable<'tcx>(
         snapshot_param,
         moves,
         exclusive,
+        result_view: None,
     }))
 }
 
@@ -1341,6 +1380,7 @@ pub(crate) fn item_callback<'tcx>(
         snapshot_param: None,
         moves: vec![false],
         exclusive: false,
+        result_view: None,
     })
 }
 
@@ -14033,7 +14073,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         writable = false;
                         break;
                     };
-                    if ty.has_non_region_param() && !heads.contains(&value) {
+                    // The blanket impl preserves Iterator::Item. A Result
+                    // assembled from two declared parameters needs no extra
+                    // projection parameter in the forwarding signature.
+                    let result_item = iterator_identity && tcx.item_name(item).as_str() == "Item"
+                        && result_parts(tcx, ty).is_some_and(|(ok, err)| {
+                            [ok, err].iter().all(|t| matches!(t.kind(), ty::Param(p)
+                                if heads.contains(&type_param_name(p.name, p.index))))
+                        });
+                    if ty.has_non_region_param() && !heads.contains(&value) && !result_item {
                         writable = false;
                         break;
                     }
