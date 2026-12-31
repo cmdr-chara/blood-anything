@@ -1531,15 +1531,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         .then_some((table, index))
     }
 
-    // Into's blanket impl alone is not proof: it can delegate to a user
-    // From impl. Resolve both steps with the instantiated HIR types, and
-    // require either the blanket signatures or alloc's concrete text
-    // conversion. A user impl cannot cover an unconstrained source
-    // parameter for these foreign types.
-    fn opaque_error_conversion(
-        &self,
-        call: &'tcx Expr<'tcx>,
-    ) -> Option<(&'tcx Expr<'tcx>, String)> {
+    fn opaque_error_target(&self, call: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
         let tcx = self.tcx;
         let dest = self.check.expr_ty(call);
         // Instantiating a generic Into bound can retain an unsize adjustment
@@ -1553,6 +1545,90 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
+        Some(dest)
+    }
+
+    // An abstract E: Into<Box<dyn Error + Send + Sync>> may select a
+    // user-defined conversion. Retain the operation on the consuming
+    // parameter. Concrete instances still prove both blanket impls below.
+    fn parameter_error_conversion(&mut self, call: &'tcx Expr<'tcx>) -> Option<Code> {
+        let E::MethodCall(_, input, [], _) = call.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let method = self.check.type_dependent_def_id(call.hir_id)?;
+        let owner = tcx.trait_of_assoc(method)?;
+        let source = self.check.expr_ty(input);
+        let ty::Param(param) = *source.kind() else {
+            return None;
+        };
+        let dest = self.opaque_error_target(call)?;
+        if !self.key.is_original()
+            || !tcx.is_diagnostic_item(sym::Into, owner)
+            || !self.check.expr_adjustments(input).is_empty()
+            || !self.program.functions[&self.key]
+                .owned
+                .contains(&self.parameter_index(input)?)
+        {
+            return None;
+        }
+        let bound = tcx.param_env(self.id).caller_bounds().find_map(|clause| {
+            let b = clause.as_trait_clause()?.no_bound_vars()?;
+            if b.polarity != ty::ClausePolarity::Positive
+                || b.def_id() != owner
+                || !b.self_ty().is_param(param.index)
+            {
+                return None;
+            }
+            let t = b.trait_ref.args.type_at(1);
+            (tcx.erase_and_anonymize_regions(t) == tcx.erase_and_anonymize_regions(dest)).then_some(t)
+        })?;
+        let ty::Adt(_, args) = *bound.kind() else {
+            return None;
+        };
+        let ty::Dynamic(predicates, region) = *args.type_at(0).kind() else {
+            return None;
+        };
+        if !region.is_static()
+            || predicates.len() != 3
+            || !["Send", "Sync"].iter().all(|&name| {
+                predicates.auto_traits().any(|id| {
+                    tcx.crate_name(id.krate).as_str() == "core" && tcx.item_name(id).as_str() == name
+                })
+            })
+        {
+            return None;
+        }
+        let witness = "BaIntoSendSyncError";
+        let carrier = self.program.types.opaque_error_carrier();
+        let decl =
+            format!("pub trait {witness} {{\n    fn into_error(move value: Self) -> {carrier}\n}}");
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .insert(witness.into(), decl);
+        self.method_witnesses.push((
+            rustc_span::Symbol::intern(witness),
+            tcx.mk_args(&[source.into()]),
+        ));
+        Some(
+            self.expr(input)
+                .map(|value| format!("Option<{carrier}>.Some({witness}.into_error(move {value}))")),
+        )
+    }
+
+    // Into's blanket impl alone is not proof: it can delegate to a user
+    // From impl. Resolve both steps with the instantiated HIR types, and
+    // require either the blanket signatures or alloc's concrete text
+    // conversion. A user impl cannot cover an unconstrained source
+    // parameter for these foreign types.
+    fn opaque_error_conversion(
+        &self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, String)> {
+        let tcx = self.tcx;
+        let dest = self.opaque_error_target(call)?;
         let (method, args, input) = match call.kind {
             E::MethodCall(_, receiver, [], _) => (
                 self.check.type_dependent_def_id(call.hir_id)?,
@@ -10613,6 +10689,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
+                    if let Some(code) = self.parameter_error_conversion(arg) {
+                        return code;
+                    }
                     if matches!(fun.kind, E::Path(_))
                         && let Some((input, name)) = self.opaque_error_conversion(arg)
                     {
