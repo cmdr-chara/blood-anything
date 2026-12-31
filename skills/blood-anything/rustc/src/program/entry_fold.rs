@@ -362,7 +362,7 @@ pub(super) fn declare_entry_key(types: &Types<'_>) {
         });
 }
 
-pub(super) fn by_value(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
+pub(crate) fn by_value(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
     match pattern.kind {
         PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, id, _, None) => Some(id),
         _ => None,

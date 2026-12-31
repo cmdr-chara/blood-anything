@@ -1,0 +1,38 @@
+// Specialize this probe for both formatting modes. The external Serialize
+// witness drives the generated sequence, element and string operations.
+struct ProbeFORMATTER {}
+
+impl BaLoan_Ext_serde__Serialize__serialize_Ref<bool, Serializer<BUFFER, FORMATTER>, Error> for ProbeFORMATTER {
+    fn run(value: bool, mut loan: Serializer<BUFFER, FORMATTER>) -> std.Result<(), Error> {
+        match (try __a_mut_ser__Serializer_W__F__serialize_bool<BUFFER, FORMATTER>(mut loan, value)) {
+            .Ok(()) => .Ok(()), .Err(e) => .Err(e.value)
+        }
+    }
+}
+
+impl BaLoan_Ext_serde__Serialize__serialize_Ref_borrowed<Value, Serializer<BUFFER, FORMATTER>, Error> for ProbeFORMATTER {
+    fn run(value: Value, mut loan: Serializer<BUFFER, FORMATTER>) -> std.Result<(), Error> {
+        match value {
+            .Array { field0: items } => {
+                let state = match (try __a_mut_ser__Serializer_W__F__serialize_seq<BUFFER, FORMATTER, BaWitness<FORMATTER, BUFFER>>(mut loan, .Some(items.len()))) {
+                    .Ok(s) => s, .Err(e) => { return .Err(e.value) }
+                }
+                for item in items {
+                    let b = match item { .Bool { field0: v } => v, _ => { assert false } }
+                    match (try ser__Compound__a__W__F__serialize_element<BUFFER, FORMATTER, bool, BaWitness<FORMATTER, BUFFER>, ProbeFORMATTER>(mut loan, b, mut state)) {
+                        .Ok(()) => (), .Err(e) => { return .Err(e.value) }
+                    }
+                }
+                match (try ser__Compound__a__W__F__end<BUFFER, FORMATTER, BaWitness<FORMATTER, BUFFER>>(mut loan, move state)) {
+                    .Ok(()) => .Ok(()), .Err(e) => .Err(e.value)
+                }
+            },
+            .String { field0: s } => {
+                match (try __a_mut_ser__Serializer_W__F__serialize_str<BUFFER, FORMATTER>(mut loan, s)) {
+                    .Ok(()) => .Ok(()), .Err(e) => .Err(e.value)
+                }
+            },
+            _ => { assert false }
+        }
+    }
+}

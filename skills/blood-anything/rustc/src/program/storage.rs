@@ -26,7 +26,7 @@ fn identifier(text: &str) -> &str {
 }
 
 // Words with their byte offset, excluding text literals.
-fn words(text: &str) -> Vec<(usize, &str)> {
+pub(super) fn words(text: &str) -> Vec<(usize, &str)> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let mut at = 0;

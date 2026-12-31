@@ -30,6 +30,12 @@ impl<'tcx> Visitor<'tcx> for Mentions<'tcx> {
     }
 }
 
+pub(super) fn sites<'tcx>(tcx: TyCtxt<'tcx>, body: &'tcx hir::Body<'tcx>, binding: hir::HirId) -> Vec<&'tcx Expr<'tcx>> {
+    let mut mentions = Mentions { tcx, binding, sites: Vec::new() };
+    mentions.visit_expr(body.value);
+    mentions.sites
+}
+
 struct Fields<'b, 'a, 'tcx> {
     lower: &'b Lower<'a, 'tcx>,
     replaced: bool,
@@ -87,7 +93,7 @@ impl<'tcx> Visitor<'tcx> for Fields<'_, '_, 'tcx> {
             ),
             E::Struct(_, fields, _) => {
                 let ty = lower.check.expr_ty(e);
-                self.reused |= fields.iter().any(|field| {
+                self.reused |= !lower.format_adapters.constructors.contains(&e.hir_id) && fields.iter().any(|field| {
                     lower.ceded_field(ty, field.ident.name) && !lower.ceded_argument(field.expr)
                 });
                 (None, Vec::new())
@@ -307,13 +313,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let param = body.params.iter().position(|param| {
             matches!(param.pat.kind, PatKind::Binding(hir::BindingMode(hir::ByRef::No, _), id, _, None) if id == binding)
         });
-        let mut mentions = Mentions {
-            tcx: self.tcx,
-            binding,
-            sites: Vec::new(),
-        };
-        mentions.visit_expr(body.value);
-        let sites = mentions.sites;
+        let sites = sites(self.tcx, body, binding);
         let function = &self.program.functions[&self.key];
         if let Some(name) = field {
             // The record is taken apart field by field, this one once.

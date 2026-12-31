@@ -60,7 +60,7 @@ pub struct VisitorOperation {
     pub name: Option<String>,
     pub initial_flag: Option<bool>,
     // An associated function without a receiver only borrows its input.
-    pub detached: bool,
+    pub detached: Option<DefId>,
     pub receiver: String,
     pub bound: String,
 }
@@ -144,7 +144,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             site: borrow.hir_id,
             name: None,
             initial_flag: None,
-            detached: false,
+            detached: None,
             receiver,
             bound,
         });
@@ -156,7 +156,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(call)
     }
 
-    fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
+    pub(super) fn parameter_index(&self, expr: &Expr<'tcx>) -> Option<usize> {
         let E::Path(ref path) = expr.kind else {
             return None;
         };
@@ -323,7 +323,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let operation = VisitorOperation {
             site: call.hir_id,
             initial_flag: None,
-            detached: true,
+            detached: Some(owner),
             bound: format!(
                 "{name}<{}, std.Result<{receiver}, {}>>",
                 types.signature_type(target).ok()?,
@@ -503,7 +503,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let operation = VisitorOperation {
             site: call.hir_id,
             initial_flag,
-            detached: false,
+            detached: None,
             receiver: type_param_name(param.name, param.index),
             bound: format!(
                 "{name}<{}, std.Result<{}, {}>>",

@@ -24,8 +24,9 @@ mod hook_dispatch;
 mod callback_builder;
 pub(crate) use callback_builder::CallbackBuilder;
 mod field_dispatch;
+mod format_adapter;
 mod host_field;
-pub(crate) use host_field::HostField;
+pub(crate) use host_field::{Buffer, HostField};
 mod field_reader;
 pub(crate) use field_dispatch::FieldDispatch;
 mod field_take;
@@ -53,6 +54,7 @@ mod set_visit;
 mod map_cursor;
 mod reader_lines;
 mod tree_cursor;
+mod tree_hash;
 mod map_projection;
 mod map_visit;
 pub(crate) use map_visit::MapVisit;
@@ -613,6 +615,7 @@ pub struct Lower<'a, 'tcx> {
     mutable_tail_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_range_aliases: HashMap<hir::HirId, MutableRangeAlias>,
     byte_order_calls: HashMap<hir::HirId, byte_order::SliceIo>,
+    format_adapters: format_adapter::Scoped,
     indexed_reborrows: HashMap<hir::HirId, (MutableRangeAlias, Vec<String>)>,
     // Locals whose Rust type is a mutable unit reference and whose value is
     // the one-element mutable slice representation (bound from a matched or
@@ -1173,6 +1176,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             mutable_tail_views: HashMap::new(),
             mutable_range_aliases: HashMap::new(),
             byte_order_calls: HashMap::new(),
+            format_adapters: Default::default(),
             indexed_reborrows: HashMap::new(),
             unit_view_locals: HashSet::new(),
             suppress_deref_adjust_error: false,
@@ -1251,6 +1255,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn ty(&self, ty: Ty<'tcx>) -> Code {
+        if let Some(buffer) = &self.program.functions[&self.key].buffer
+            && ty.ty_adt_def().is_some_and(|d| d.did() == buffer.record)
+        {
+            return Ok(buffer.ty.clone());
+        }
         if let Some((id, name)) = &self.program.functions[&self.key].text_record {
             let inner = self.program.types.option_payload(ty);
             if inner.unwrap_or(ty).ty_adt_def().is_some_and(|def| def.did() == *id) {
@@ -12880,10 +12889,18 @@ let {pair} = {value}[{at}].clone()
                         continue;
                     }
                     let ty = self.check.pat_ty(local.pat);
+                    if let Some(buffer) = &self.program.functions[&self.key].buffer
+                        && local.init.is_some_and(|init| init.hir_id == buffer.init)
+                    {
+                        self.format_adapters.constructors.insert(buffer.init);
+                        lines.push(format!("let {} = {} {{ {} }}", self.local_name(buffer.binding), buffer.ty, buffer.fields));
+                        continue;
+                    }
                     if local.els.is_none()
                         && let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
-                        && self.bind_byte_order_slice(b, key, init, &mut lines)?
+                        && (self.bind_byte_order_slice(b, key, init, &mut lines)?
+                            || self.bind_format_adapter(b, key, init, &mut lines)?)
                     {
                         continue;
                     }
@@ -16021,7 +16038,11 @@ let {pair} = {value}[{at}].clone()
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(alias) = self.format_adapters.uses.get(&e.hir_id) { return Ok(alias.clone()); }
         let function = &self.program.functions[&self.key];
+        if function.buffer.as_ref().is_some_and(|buffer| buffer.alternate == e.hir_id) {
+            return Ok(function.params[2].0.clone());
+        }
         if function.loan_pair == Some(e.hir_id)
             && let E::Tup([value, _]) = e.kind
         {
@@ -18583,7 +18604,24 @@ let {pair} = {value}[{at}].clone()
                 Ok(code)
             }
             E::If(cond, yes, no) => {
-                let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
+                let condition = self.expr(cond)?;
+                // Blood matches an enum field by view. A Rust by-value
+                // I/O payload must detach the stored text at this exit.
+                let branch = if let E::Let(local) = cond.kind
+                    && let PatKind::TupleStruct(_, [payload], _) = local.pat.kind
+                    && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = payload.kind
+                    && let Some(tail) = crate::program::direct_tail(yes)
+                    && self.expr_local(tail) == Some(key)
+                    && self.check.expr_ty(tail) == self.check.expr_ty(yes)
+                    && self.check.expr_adjustments(tail).is_empty()
+                    && self.check.expr_ty(tail).ty_adt_def().is_some_and(|d| crate::types::is_io_error(self.tcx, d.did()))
+                {
+                    let err = self.expr(tail)?;
+                    format!("{{ BaIoError {{ kind: {err}.kind, message: {err}.message.clone() }} }}")
+                } else {
+                    self.expr(yes)?
+                };
+                let mut code = format!("if {condition} {branch}");
                 if let Some(no) = no {
                     code.push_str(&format!(" else {}", self.expr(no)?));
                 }
@@ -19418,6 +19456,19 @@ let {pair} = {value}[{at}].clone()
                                         }
                                     }
                                     destructured_error = Some(format!(".Err({outer})"));
+                                }
+                                // A unit struct constructor (e.g. fmt::Error) matches
+                                // every value of its type and binds no fields.
+                                PatKind::Expr(pat)
+                                    if let hir::PatExprKind::Path(ref path) = pat.kind
+                                        && let Res::Def(DefKind::Ctor(..), ctor) =
+                                            self.check.qpath_res(path, pat.hir_id)
+                                        && let Some(def) = self.check.pat_ty(inner).ty_adt_def()
+                                        && def.did() == self.tcx.parent(ctor)
+                                        && def.is_struct() && def.non_enum_variant().fields.is_empty()
+                                        && !def.has_dtor(self.tcx) =>
+                                {
+                                    destructured_error = Some(".Err(_)".to_string());
                                 }
                                 PatKind::Expr(_) if self.check.pat_ty(inner).is_integral() => (),
                                 _ if option_error && arm.guard.is_none()

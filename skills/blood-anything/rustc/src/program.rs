@@ -16,12 +16,15 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
+mod io_source;
+mod write_parts;
+mod input_provider;
 pub(crate) use generic_impls::covering_impl;
 mod direct_result;
 pub(crate) mod field_callback;
 pub(crate) mod field_slice;
 pub(crate) use field_slice::inert_debug as inert_debug_format;
-mod entry_fold;
+pub(crate) mod entry_fold;
 mod group_fold;
 mod format_iter;
 mod pair_loan;
@@ -43,7 +46,7 @@ pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
 mod variant_output;
 mod variant_loan;
-mod initial_record;
+pub(crate) mod initial_record;
 use variant_output::VariantOutput;
 mod virtual_input;
 mod cursor;
@@ -269,6 +272,7 @@ pub struct Function<'tcx> {
     pub hook_dispatch: Option<crate::lower::HookDispatch>,
     pub callback_builder: Option<crate::lower::CallbackBuilder<'tcx>>,
     pub field_dispatch: Option<crate::lower::FieldDispatch>,
+    pub buffer: Option<crate::lower::Buffer>,
     pub host_field: Option<crate::lower::HostField>,
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub dynamic_field: Option<crate::lower::DynamicField<'tcx>>,
@@ -363,6 +367,8 @@ pub struct Function<'tcx> {
     pub shared_view_input: Option<usize>,
     pub slice_view_sources: Vec<usize>,
     pub opaque_error_view: Option<String>,
+    pub io_source: Option<io_source::Source>,
+    pub write_parts: std::cell::OnceCell<(Key<'tcx>, [String; 3])>,
     // A packed chain requires a proof of the projection before the backing
     // vector can be used as the source of a shared view or indexed loan.
     pub chain_view: Option<hir::Mutability>,
@@ -4015,7 +4021,7 @@ fn wrapper_reborrow<'tcx>(types: &Types<'tcx>, id: DefId, body: &'tcx hir::Body<
         if check.qpath_res(path, source.hir_id) == Res::Local(root))
 }
 
-fn loan_path_local<'tcx>(
+pub(crate) fn loan_path_local<'tcx>(
     check: &TypeckResults<'tcx>,
     expr: &hir::Expr<'tcx>,
 ) -> Option<hir::HirId> {
@@ -6961,6 +6967,19 @@ impl<'tcx> Function<'tcx> {
             self.output = format!("Option<view {}>", types.opaque_error_carrier());
             return Ok(());
         }
+        if key.is_original()
+            && let [input] = sig.inputs()
+            && let Some(source) = io_source::Source::prove(types, body, *input, output)
+        {
+            self.io_source = Some(source);
+            self.shared_view_input = Some(0);
+            let carrier = types.opaque_error_carrier();
+            self.output = format!("Option<view {carrier}>");
+            types.witness_declarations.borrow_mut().insert("BaIoSource".into(),
+                format!("pub struct BaIoSource<T> {{ value: T, io_source: Option<{carrier}> }}"));
+            self.params[0].1 = format!("BaIoSource<{}>", self.params[0].1);
+            return Ok(());
+        }
         if let Some((snapshot, result)) = chunk_snapshot(types, body, output) {
             self.chunk_snapshot = Some(snapshot);
             self.output = result;
@@ -7147,7 +7166,17 @@ impl<'tcx> Function<'tcx> {
             self.output = result;
             return Ok(());
         }
-        if display_fmt {
+        if display_fmt && key.is_original() && self.generics.is_empty()
+            && matches!(sig.inputs()[0].kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && let Some(buffer) = crate::lower::Buffer::prove(types, body, &self.params[1].0)
+        {
+            self.display_fmt = false;
+            self.fmt_param = None;
+            self.params[1].1 = "BaFmtSink".into();
+            self.owned.insert(1);
+            self.params.push(("baAlternate".into(), "bool".into()));
+            self.buffer = Some(buffer);
+        } else if display_fmt {
             self.output = "str".into();
             return Ok(());
         }
@@ -8325,62 +8354,17 @@ impl<'tcx> Function<'tcx> {
             let bounds = self.state_methods.keys().cloned().collect::<Vec<_>>().join(" + ");
             generics.push(format!("BaDispatch: {bounds}"));
         }
-        if !self.loan_operations.is_empty() {
-            let bounds = self.loan_operations.iter().map(crate::lower::LoanOperation::dispatch_bound).collect::<Vec<_>>().join(" + ");
-            generics.push(format!("BaProvider: {bounds}"));
+        let mut providers = BTreeMap::<_, Vec<_>>::new();
+        for operation in &self.loan_operations {
+            providers.entry(operation.provider()).or_default().push(operation.dispatch_bound());
+        }
+        for (provider, bounds) in providers {
+            generics.push(format!("{provider}: {}", bounds.join(" + ")));
         }
         if !generics.is_empty() {
             head.push_str(&format!("<{}>", generics.join(", ")));
         }
-        let args = self
-            .params
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| self.fmt_lower_hex || self.fmt_param != Some(*i))
-            .map(|(i, (param, ty))| {
-                let mode = if self.effects.mutable.contains(&i) {
-                    "mut "
-                } else if !read_dispatch && self.owned.contains(&i) {
-                    "move "
-                } else {
-                    ""
-                };
-                format!("{mode}{param}: {ty}")
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        head.push_str(&format!("({args})"));
-        if self.output != "()" {
-            head.push_str(&format!(" -> {}", self.output));
-        }
-        if self.any_type_id.is_some() {
-            head.push_str(" from { this }");
-        } else if let Some(LoanProjection {
-            kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
-            input,
-            ..
-        }) = &self.loan_projection
-        {
-            head.push_str(&format!(" from {{ {} }}", self.params[*input].0));
-        } else if self.cursor_fields.is_some() || self.cursor_constructor.is_some() {
-            head.push_str(&format!(" from {{ {}, {} }}", self.params[0].0, self.params[1].0));
-        } else if let Some(input) = self.shared_view_input {
-            head.push_str(&format!(" from {{ {} }}", self.params[input].0));
-        } else if !self.slice_view_sources.is_empty() && !self.effects.mutable.is_empty() && self.output.starts_with('[') {
-            let names = self.slice_view_sources.iter().map(|&input| self.params[input].0.as_str()).collect::<Vec<_>>();
-            head.push_str(&format!(" from {{ {} }}", names.join(", ")));
-        }
-        for (kind, effects) in [
-            ("needs", &self.effects.needs),
-            ("fails", &self.effects.fails),
-        ] {
-            if !effects.is_empty() {
-                head.push_str(&format!(
-                    " {kind} {{ {} }}",
-                    effects.iter().cloned().collect::<Vec<_>>().join(", ")
-                ));
-            }
-        }
+        let head = self.finish_header(head, read_dispatch);
         // Cow parameters whose only uses are variant-insensitive extractions
         // keep the erased signature (plain str / Vec<u8>) and are wrapped as
         // Owned at entry: the variant is unobservable in either world, so the
@@ -8479,6 +8463,59 @@ impl<'tcx> Function<'tcx> {
             }
         }
         format!("{head} {body}")
+    }
+
+    fn finish_header(&self, mut head: String, read_dispatch: bool) -> String {
+        let args = self
+            .params
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.fmt_lower_hex || self.fmt_param != Some(*i))
+            .map(|(i, (param, ty))| {
+                let mode = if self.effects.mutable.contains(&i) {
+                    "mut "
+                } else if !read_dispatch && self.owned.contains(&i) {
+                    "move "
+                } else {
+                    ""
+                };
+                format!("{mode}{param}: {ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        head.push_str(&format!("({args})"));
+        if self.output != "()" {
+            head.push_str(&format!(" -> {}", self.output));
+        }
+        if self.any_type_id.is_some() {
+            head.push_str(" from { this }");
+        } else if let Some(LoanProjection {
+            kind: LoanProjectionKind::Indexed(_) | LoanProjectionKind::MapValue(_),
+            input,
+            ..
+        }) = &self.loan_projection
+        {
+            head.push_str(&format!(" from {{ {} }}", self.params[*input].0));
+        } else if self.cursor_fields.is_some() || self.cursor_constructor.is_some() {
+            head.push_str(&format!(" from {{ {}, {} }}", self.params[0].0, self.params[1].0));
+        } else if let Some(input) = self.shared_view_input {
+            head.push_str(&format!(" from {{ {} }}", self.params[input].0));
+        } else if !self.slice_view_sources.is_empty() && !self.effects.mutable.is_empty() && self.output.starts_with('[') {
+            let names = self.slice_view_sources.iter().map(|&input| self.params[input].0.as_str()).collect::<Vec<_>>();
+            head.push_str(&format!(" from {{ {} }}", names.join(", ")));
+        }
+        for (kind, effects) in [
+            ("needs", &self.effects.needs),
+            ("fails", &self.effects.fails),
+        ] {
+            if !effects.is_empty() {
+                head.push_str(&format!(
+                    " {kind} {{ {} }}",
+                    effects.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        head
     }
 }
 
@@ -9746,6 +9783,8 @@ impl<'tcx> Program<'tcx> {
             fold.render(self, &mut lower)
         } else if let Some(fold) = &self.functions[&key].group_fold {
             Ok(fold.render(self.types.tcx.sess.overflow_checks()))
+        } else if let Some(source) = &self.functions[&key].io_source {
+            Ok(source.render(&self.functions[&key].params[0].0))
         } else if let Some(field) = &self.functions[&key].opaque_error_view {
             let owner = &self.functions[&key].params[0].0;
             Ok(format!(
@@ -13787,6 +13826,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut loan_operations = BTreeMap::new();
     let mut loan_bounds = HashMap::<Key<'_>, Vec<(String, String)>>::new();
     let mut loan_forwards = HashMap::new();
+    let mut detached = HashMap::new();
+    let mut input_helpers = HashMap::new();
     let mut generic_calls = Vec::new();
     let mut iterator_methods = HashMap::new();
     let mut composite_indices: HashMap<Key, HashSet<(DefId, u32)>> = HashMap::new();
@@ -13901,7 +13942,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         );
                         loan_bounds.entry(id).or_default().push((operation.receiver, operation.bound));
                         if let Some(name) = operation.name {
-                            loan_operations.insert(name, (id, operation.initial_flag.is_some(), operation.detached));
+                            if let Some(owner) = operation.detached {
+                                detached.insert(name.clone(), owner);
+                            }
+                            loan_operations.insert(name, (id, operation.initial_flag.is_some(), operation.detached.is_some()));
                         }
                     }
                     if !methods.is_empty() {
@@ -13957,6 +14001,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     loans.next().is_some_and(|(callee, _)| *callee == target) && loans.next().is_none()
                 }))
         {
+            if let Some((param, code)) = input_provider::plan(
+                &program, caller, &bodies, &loan_bounds, &loan_forwards, &detached, &mut input_helpers,
+            ) {
+                program.functions.get_mut(&caller).unwrap().generics.push(param);
+                bodies.insert(caller, code);
+                continue;
+            }
             program.functions.get_mut(&caller).unwrap().todo =
                 Some("unresolved loan operation witness".into());
         }
@@ -14272,6 +14323,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 Some("unproven scalar constructor witness".into());
         }
     }
+    let mut part_helpers = HashMap::new();
+    for &id in &ids {
+        let f = &program.functions[&id];
+        if f.todo.is_none() && let Some((target, fields)) = f.write_parts.get() {
+            let code = bodies.get(target).and_then(|body| {
+                write_parts::helper(&program.functions[target], body, fields)
+            });
+            if let Some(code) = code && part_helpers.get(target).is_none_or(|old| *old == code) {
+                part_helpers.insert(*target, code);
+            } else {
+                program.functions.get_mut(&id).unwrap().todo =
+                    Some("formatter adapter requires disjoint receiver fields".into());
+            }
+        }
+    }
     program.propagate(&ids);
     crate::lower::emit_state_methods(&mut program, &ids, &mut definitions);
     program.propagate(&ids);
@@ -14524,6 +14590,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .sess
             .source_map()
             .span_to_diagnostic_string(tcx.def_span(id.id).source_callsite());
+        if f.todo.is_none() && let Some(code) = part_helpers.remove(&id) {
+            definitions.push(code);
+        }
+        if f.todo.is_none() && let Some((head, body)) = input_helpers.remove(&id) {
+            definitions.push(format!("{} {body}", f.finish_header(head, false)));
+        }
         if f.todo.is_none() && f.read_dispatch.get() {
             definitions.push(f.code(&bodies[&id], false, true, None, true));
         }

@@ -5662,8 +5662,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         } else if let Some(host) = &function.host_field {
             if bound_args.is_some() || payload.is_some()
-                || !self.program.functions[&self.key].host_field.as_ref()
+                || !(self.program.functions[&self.key].host_field.as_ref()
                     .is_some_and(|caller| caller.forwards(host, args))
+                    || self.program.functions[&self.key].buffer.as_ref()
+                        .is_some_and(|buffer| buffer.forwards(host, args)))
             {
                 return Err("host field requires its live owner".into());
             }
@@ -5723,6 +5725,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("unproved optional box receiver".into());
             }
+        } else if function.buffer.is_some() {
+            return Err("caller does not supply a live formatter".into());
+        } else if function.io_source.is_some() {
+            return Err("caller does not carry the original I/O error source".into());
         } else if let Some(read) = &function.indexed_read {
             if bound_args.is_some() || payload.is_some()
                 || !self.program.functions[&self.key].indexed_read.as_ref()
@@ -9343,6 +9349,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .ty_adt_def()
                         .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
                 {
+                    if self.local_io_message(message) {
+                        let kind = self.expr(kind)?;
+                        let value = self.expr(message)?;
+                        let text = self.fmt_display_text(message, value)?;
+                        return Ok(format!("BaIoError {{ kind: {kind}, message: {text} }}"));
+                    }
                     return Err("non-text io error payload".into());
                 }
                 let kind = self.expr(kind)?;
@@ -11086,6 +11098,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         types: ty::GenericArgsRef<'tcx>,
         args: &[&'tcx Expr<'tcx>],
     ) -> Code {
+        if self.program.functions[&self.key].buffer.as_ref().is_some_and(|buffer| buffer.loans.contains(&site.hir_id)) {
+            return self.loan_writeback(site, Key::original(target), types, args)
+                .ok_or_else(|| "unproved formatter buffer writeback".into());
+        }
         if let Some(code) = self.num_bigint_call(site, target, args)? {
             return Ok(code);
         }
@@ -13607,6 +13623,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         };
         self.option_or_value(e, receiver, payload, &default)
+    }
+
+    // A concrete Error impl selects the standard boxing conversion.
+    // The stored message is observable only through ordinary Display.
+    fn local_io_message(&self, message: &Expr<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let ty = self.check.expr_ty(message);
+        let ty::Adt(def, args) = *ty.kind() else { return false };
+        if !def.did().is_local() || !args.is_empty() || self.expr_local(message).is_none()
+            || !self.check.expr_adjustments(message).is_empty()
+            || self.program.types.is_partial_view(ty)
+        {
+            return false;
+        }
+        if !self.program.types.stored_error_data(ty, 0)
+            || !crate::program::quiet::stored_display(tcx, ty)
+        {
+            return false;
+        }
+        tcx.get_diagnostic_item(rustc_span::Symbol::intern("Error")).is_some_and(|owner|
+            tcx.all_impls(owner).any(|imp| imp.is_local()
+                && tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().self_ty() == ty))
     }
 
     fn quiet_display(&self, ty: Ty<'tcx>) -> bool {
@@ -22908,6 +22946,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("{left} == {right}"),
                 ]));
             }
+        }
+        if name == "hash"
+            && let [state] = args
+            && let Some(code) = self.tree_map_hash(e, receiver, state, id)?
+        {
+            return Ok(code);
         }
         if self.program.types.tree_map(ty)
             && name == "eq"

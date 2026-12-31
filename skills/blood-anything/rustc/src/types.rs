@@ -4887,6 +4887,27 @@ impl<'tcx> Types<'tcx> {
         false
     }
 
+    // A stored error message may contain the I/O error representation,
+    // immutable text, scalars and plain local records. No shared state or
+    // user destructor can observe when the message is rendered.
+    pub(crate) fn stored_error_data(&self, ty: Ty<'tcx>, depth: u8) -> bool {
+        if depth > 12 { return false; }
+        let ty::Adt(def, args) = *ty.kind() else {
+            return ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str();
+        };
+        let tcx = self.tcx;
+        if tcx.is_lang_item(def.did(), crate::LangItem::String) || is_io_error(tcx, def.did()) {
+            return true;
+        }
+        if def.is_box() && self.global_allocator(args) {
+            return self.stored_error_data(args.type_at(0), depth + 1);
+        }
+        def.did().is_local() && args.is_empty() && !def.has_dtor(tcx) && !def.is_union()
+            && !self.is_partial_view(ty) && def.all_fields().all(|field| {
+                self.stored_error_data(field.ty(tcx, args).skip_normalization(), depth + 1)
+            })
+    }
+
     pub fn opaque_error_box(&self, ty: Ty<'tcx>) -> bool {
         matches!(*ty.kind(), ty::Adt(def, args)
             if def.is_box() && self.global_allocator(args)

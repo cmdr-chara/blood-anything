@@ -21,7 +21,7 @@ impl<'tcx> Visitor<'tcx> for SinkUses<'tcx> {
     }
 }
 
-fn formatter(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+pub(super) fn formatter(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
     matches!(*ty.kind(), ty::Ref(_, t, hir::Mutability::Mut)
         if t.ty_adt_def().is_some_and(|adt| !adt.did().is_local()) && crate::types::fmt_sink(tcx, t))
 }

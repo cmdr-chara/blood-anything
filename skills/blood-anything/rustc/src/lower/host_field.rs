@@ -1,6 +1,8 @@
 //! Keep scalar adapter state local while calling an opaque dependency field.
 //! The caller binds the token to the same live object across every call.
 mod formatter;
+mod buffer;
+pub(crate) use buffer::Buffer;
 
 use super::*;
 use crate::program::builtin_reborrow;

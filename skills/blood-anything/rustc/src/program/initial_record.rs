@@ -3,7 +3,7 @@ use super::*;
 use crate::types::owned_chain::{binding, last};
 use hir::ExprKind as E;
 
-pub(super) fn zero(expr: &Expr<'_>) -> bool {
+pub(crate) fn zero(expr: &Expr<'_>) -> bool {
     matches!(expr.kind, E::Lit(lit) if matches!(lit.node, rustc_ast::LitKind::Int(n, _) if n.get() == 0))
 }
 
