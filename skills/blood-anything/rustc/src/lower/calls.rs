@@ -5409,6 +5409,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if bound_args.is_none() && function.field_slice.as_ref().is_some_and(|view| view.consumed()) {
             return Err("unproven slice holder".into());
         }
+        if function.object_callback.is_some() || function.object_forward.is_some() {
+            return Err("unproved trait object callback".into());
+        }
         if function.mapped_terminal.is_some() {
             return Err("mapped iterator requires a concrete callback state".into());
         }
@@ -8607,6 +8610,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         let function = &self.program.functions[&self.key];
+        if function.object_callback.as_ref().is_some_and(|cb| cb.site == e.hir_id) {
+            self.std_results.insert(e.hir_id);
+            return Ok(format!("{}(mut {})", function.params[3].0, function.params[2].0));
+        }
         if let Some(record) = function.query.as_ref().and_then(|query| query.record.as_ref())
             .or_else(|| function.cursor.as_ref().and_then(|cursor| cursor.record.as_ref()))
             && record.site == e.hir_id
@@ -14623,6 +14630,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             code
         }
+    }
+
+    // A sole mem::replace through a unary variant binding ends the loan
+    // immediately. Swap the whole enum at the call site so a later store to
+    // the owner cannot be overwritten by a deferred payload writeback.
+    pub(super) fn replace_payload_arm(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arm: &'tcx hir::Arm<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::Block(body, None) = arm.body.kind else { return Ok(None) };
+        if arm.guard.is_some()
+            || !self.fixed_local(head)
+            || !matches!(self.check.expr_ty(head).kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        {
+            return Ok(None);
+        }
+        let Some(binding) = self.enum_payload_place(head, arm.pat) else { return Ok(None) };
+        if !self.direct_payload(head, binding.key) || self.local_use_count(body, binding.key) != 1 {
+            return Ok(None);
+        }
+        for stmt in body.stmts {
+            let hir::StmtKind::Let(local) = stmt.kind else { continue };
+            let Some(call) = local.init else { continue };
+            let E::Call(fun, [dest, value]) = call.kind else { continue };
+            if !matches!(fun.kind, E::Path(_))
+                || self.expr_local(dest) != Some(binding.key)
+                || !Self::builtin_read(&self.check, dest)
+                || !matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                    if matches!(self.tcx.def_path_str(*id).as_str(), "core::mem::replace" | "std::mem::replace"))
+            {
+                continue;
+            }
+            let owner = self.bindings.get(&binding.scrut).cloned()
+                .unwrap_or_else(|| self.local_name(binding.scrut));
+            if !owner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return Ok(None);
+            }
+            let ty = self.check.expr_ty(head).peel_refs();
+            self.require_storable(ty)?;
+            let name = self.ty(ty)?;
+            let variant = binding.variant;
+            let old = self.unique_local(format!("baReplaced{}", call.hir_id.local_id.as_u32()));
+            let replacement = self.expr(value)?;
+            self.expr_substitutions.insert(call.hir_id, format!(
+                "match move std.mem.replace(mut {owner}, {name}.{variant} {{ field0: move {replacement} }}) {{ .{variant} {{ field0: {old} }} => {old}, _ => {{ assert false }} }}"
+            ));
+            let code = self.direct_value(arm.body)?;
+            return Ok(Some(format!(".{variant} {{ field0: _ }} => {code}")));
+        }
+        Ok(None)
     }
 
     fn require_storable(&mut self, ty: Ty<'tcx>) -> Result<(), String> {

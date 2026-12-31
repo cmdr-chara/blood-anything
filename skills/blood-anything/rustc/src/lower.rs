@@ -9156,6 +9156,43 @@ let {pair} = {value}[{at}].clone()
             })
     }
 
+    // Only the explicit Clone call may read this binding. Cloning the
+    // payload again for a deferred writeback would change Vec capacity.
+    fn payload_clone_pattern(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        arm: &'tcx hir::Arm<'tcx>,
+    ) -> Option<String> {
+        if arm.guard.is_some() || !self.fixed_local(head) {
+            return None;
+        }
+        let binding = self.enum_payload(head, arm.pat)?;
+        if !self.direct_payload(head, binding.key) || binding.key.owner.to_def_id() != self.id {
+            return None;
+        }
+        let mut expr = arm.body;
+        while let E::Call(fun, [first, ..]) = expr.kind
+            && matches!(fun.kind, E::Path(_))
+            && matches!(self.check.expr_ty(fun).kind(), ty::FnDef(..))
+        {
+            expr = first;
+        }
+        let E::MethodCall(_, receiver, [], _) = expr.kind else { return None };
+        if self.expr_local(receiver) != Some(binding.key)
+            || !Self::builtin_read(&self.check, receiver)
+            || self.check.type_dependent_def_id(expr.hir_id) != self.tcx.lang_items().clone_fn()
+            || self.check.expr_ty(expr) != self.check.expr_ty(receiver).peel_refs()
+            || !crate::program::only_borrow_uses(
+                self.tcx.hir_body_owned_by(self.id.expect_local()),
+                binding.key,
+                &HashSet::from([receiver.hir_id]),
+            )
+        {
+            return None;
+        }
+        Some(format!(".{} {{ field0: {} }}", binding.variant, self.local_name(binding.key)))
+    }
+
     fn refmut_writeback(
         &self,
         head: &'tcx Expr<'tcx>,
@@ -9213,6 +9250,16 @@ let {pair} = {value}[{at}].clone()
     }
 
     fn enum_payload(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Option<Writeback<'tcx>> {
+        let binding = self.enum_payload_place(head, pat)?;
+        let payload = self.check.instantiate(self.check.node_type(binding.key)).peel_refs();
+        self.program.types.cloneable_data(payload).then_some(binding)
+    }
+
+    fn enum_payload_place(
         &self,
         head: &'tcx Expr<'tcx>,
         pat: &'tcx Pat<'tcx>,
@@ -9283,13 +9330,6 @@ let {pair} = {value}[{at}].clone()
             return None;
         };
         if !adt.did().is_local() || !adt.is_enum() {
-            return None;
-        }
-        let payload = self
-            .check
-            .instantiate(self.check.node_type(key))
-            .peel_refs();
-        if !self.program.types.cloneable_data(payload) {
             return None;
         }
         let ctor = self.check.qpath_res(path, pat.hir_id).opt_def_id()?;
@@ -19615,6 +19655,19 @@ let {pair} = {value}[{at}].clone()
                         cases.push(format!(
                             ".{variant} {{ field0: {keep} }} => {{ {subject} = {enum_ty}.{variant} {{ field0: move {keep} }} }}"
                         ));
+                        continue;
+                    }
+                    if peer.is_none() && !move_payload
+                        && let Some(pattern) = self.payload_clone_pattern(owner, arm)
+                    {
+                        let body = self.direct_value(arm.body)?;
+                        cases.push(format!("{pattern} => {body}"));
+                        continue;
+                    }
+                    if peer.is_none() && !move_payload
+                        && let Some(case) = self.replace_payload_arm(owner, arm)?
+                    {
+                        cases.push(case);
                         continue;
                     }
                     if let Some(writeback) = self.refmut_writeback(owner, pat, arm) {

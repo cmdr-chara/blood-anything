@@ -50,6 +50,7 @@ mod variant_loan;
 pub(crate) mod initial_record;
 use variant_output::VariantOutput;
 mod virtual_input;
+mod object_callback;
 mod cursor;
 pub(crate) mod cursor_loop;
 pub(crate) use virtual_input::{FormatObject, GetterTransform, builtin_reborrow, mutable_object_argument, object_reborrow};
@@ -261,6 +262,8 @@ pub struct Function<'tcx> {
     pub format_object: Option<FormatObject>,
     pub virtual_calls: HashMap<hir::HirId, usize>,
     pub object_field: bool,
+    pub object_forward: Option<object_callback::Forward>,
+    pub object_callback: Option<object_callback::Callback>,
     pub mutable_virtual_calls: HashMap<hir::HirId, DefId>,
     pub object_names: HashMap<DefId, String>,
     pub shared_operation: Option<virtual_input::SharedOperation>,
@@ -5475,6 +5478,14 @@ impl<'tcx> Function<'tcx> {
             self.nested_loan = Some(loan);
             return Ok(());
         }
+        if let Some((owner, path, output)) = reference_field::shared_record(types, key) {
+            self.params.push(("this".into(), owner));
+            self.output = output;
+            self.shared_view_input = Some(0);
+            self.reference_field = Some(path);
+            self.erased_borrows = true;
+            return Ok(());
+        }
         if let Some(field) = reference_field::prove(tcx, key.id) {
             let element = if let Some(args) = key.args {
                 let ty::Ref(_, referent, mode) = *args.type_at(0).kind() else {
@@ -6036,6 +6047,15 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
+        if key.is_original() && self.generics.is_empty()
+            && let Some((forward, state)) = object_callback::forward(types, body, sig)
+        {
+            forward.signature(tcx, self, state);
+            self.object_forward = Some(forward);
+        }
+        if key.is_original() && self.generics.is_empty() {
+            self.object_callback = object_callback::prove(types, body, sig);
+        }
         self.hook_dispatch = crate::lower::HookDispatch::prove(types, body);
         if sig.output().is_unit() {
             self.thread_notify = crate::lower::ThreadNotify::prove(types, body);
@@ -6213,6 +6233,9 @@ impl<'tcx> Function<'tcx> {
         }
         self.rc_projection = crate::lower::RcProjection::prove(types, body);
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
+            if self.object_forward.is_some() {
+                break;
+            }
             let view_tail = match &view_loan {
                 Some(LoanProjection {
                     input,
@@ -6337,6 +6360,18 @@ impl<'tcx> Function<'tcx> {
             if let Some(projection) = &self.rc_projection
                 && let Some(input) = projection.input(types, index)
             {
+                self.params.push((name, input));
+                self.erased_borrows = true;
+                continue;
+            }
+            if index >= 2 && let Some(callback) = &self.object_callback {
+                let input = if index == 2 {
+                    self.generics.push("BaObject".into());
+                    self.effects.mutable.insert(index);
+                    "BaObject".into()
+                } else {
+                    format!("(mut BaObject) -> {}", callback.result)
+                };
                 self.params.push((name, input));
                 self.erased_borrows = true;
                 continue;
@@ -9684,6 +9719,8 @@ impl<'tcx> Program<'tcx> {
             Err(reason)
         } else if dispatch_only {
             Err(REPEATED_BOUND.into())
+        } else if let Some(plan) = &self.functions[&key].object_forward {
+            plan.render(self, key, &mut lower)
         } else if let Some(target) = self.functions[&key].mapped_terminal {
             mapped_terminal::render(self, key, target, &mut lower)
         } else if let Some(plan) = &self.functions[&key].pair_loan {
