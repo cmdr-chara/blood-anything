@@ -635,6 +635,7 @@ pub struct Lower<'a, 'tcx> {
     loan_receivers: HashMap<hir::HirId, String>,
     tree_call_fields: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     visit_reads: HashSet<hir::HirId>,
+    hash_orders: HashMap<hir::HirId, String>,
     indexed_steps: HashMap<hir::HirId, map_tree::Step<'tcx>>,
     map_steps: HashMap<hir::HirId, map_cursor::Step<'tcx>>,
     tree_steps: HashMap<hir::HirId, tree_cursor::Step<'tcx>>,
@@ -1190,6 +1191,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loan_receivers: HashMap::new(),
             tree_call_fields: HashMap::new(),
             visit_reads: HashSet::new(),
+            hash_orders: HashMap::new(),
             indexed_steps: HashMap::new(),
             map_steps: HashMap::new(),
             tree_steps: HashMap::new(),
@@ -16166,6 +16168,19 @@ let {pair} = {value}[{at}].clone()
             .or_else(|| self.expr_substitutions.get(&e.hir_id))
         {
             return Ok(code.clone());
+        }
+        if let E::Unary(UnOp::Deref, unwrap) = e.kind
+            && let E::MethodCall(_, next, [], _) = unwrap.kind
+            && self.check.type_dependent_def_id(unwrap.hir_id).is_some_and(|id| self.is_option_unwrap(id))
+            && let E::MethodCall(_, iter, [], _) = next.kind
+            && self.iterator_method(next, "next")
+            && let E::MethodCall(_, set, [], _) = iter.kind
+            && self.inherent_std_call(iter, "iter")
+            && let Some(order) = self.set_order(set)?
+        {
+            // The key is copied immediately. Indexing the empty snapshot
+            // traps on precisely the empty-set branch of unwrap().
+            return Ok(format!("{order}[0u64]"));
         }
         if let E::MethodCall(_, row, [key], _) = e.kind
             && self.visit_reads.contains(&row.hir_id)

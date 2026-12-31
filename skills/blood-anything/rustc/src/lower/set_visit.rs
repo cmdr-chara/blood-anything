@@ -227,6 +227,143 @@ impl<'tcx> Visitor<'tcx> for Uses<'_, '_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A snapshot stores values, so no reference into the host set may
+    // escape. Require the very first adapter to copy the integer key.
+    pub(super) fn copies_set_item(&self, iter: &Expr<'tcx>) -> bool {
+        let hir::Node::Expr(parent) = self.tcx.parent_hir_node(iter.hir_id) else {
+            return false;
+        };
+        let E::MethodCall(_, receiver, args, _) = parent.kind else { return false };
+        if receiver.hir_id != iter.hir_id {
+            return false;
+        }
+        if self.iterator_method(parent, "copied") && args.is_empty() {
+            return true;
+        }
+        let [callback] = args else { return false };
+        let E::Closure(closure) = callback.kind else { return false };
+        let [param] = self.tcx.hir_body(closure.body).params else { return false };
+        let PatKind::Ref(binding, ..) = param.pat.kind else { return false };
+        self.iterator_method(parent, "map")
+            && matches!(binding.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+    }
+
+    pub(super) fn set_order(&mut self, recv: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let set = self.check.expr_ty(recv).peel_refs();
+        if !self.program.types.hash_set(set) {
+            return Ok(None);
+        }
+        let ty::Adt(_, args) = *set.kind() else { return Ok(None) };
+        let key = args.type_at(0);
+        if !key.is_integral() || wide_int(key) {
+            return Ok(None);
+        }
+        self.hash_order(recv, key, "BaSetOrder", "items_view")
+    }
+
+    // Rust keys() yields a reference. Only substitute host-owned strings
+    // when every use goes through String's own Clone implementation.
+    pub(super) fn cloned_key_order(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        pat: &Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, recv, [], _) = source.kind else { return Ok(None) };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pat.kind else {
+            return Ok(None);
+        };
+        let map = self.check.expr_ty(recv).peel_refs();
+        if !self.inherent_std_call(source, "keys") || !self.program.types.hash_map(map) {
+            return Ok(None);
+        }
+        let ty::Adt(_, args) = *map.kind() else { return Ok(None) };
+        let text = args.type_at(0);
+        if !text.ty_adt_def().is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String)) {
+            return Ok(None);
+        }
+        struct Clones<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            text: Ty<'tcx>,
+            valid: bool,
+            used: bool,
+        }
+        impl<'tcx> Visitor<'tcx> for Clones<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if matches!(e.kind, E::Closure(..)) {
+                    self.valid = false;
+                } else if self.lower.expr_local(e) == Some(self.key) {
+                    self.used = true;
+                    let tcx = self.lower.tcx;
+                    let check = &self.lower.check;
+                    self.valid &= matches!(tcx.parent_hir_node(e.hir_id),
+                        hir::Node::Expr(parent)
+                            if matches!(parent.kind, E::MethodCall(_, receiver, [], _) if receiver.hir_id == e.hir_id)
+                            && check.expr_ty(parent) == self.text
+                            && check.type_dependent_def_id(parent.hir_id).is_some_and(|id| tcx.lang_items().clone_fn() == Some(id)));
+                } else {
+                    intravisit::walk_expr(self, e);
+                }
+            }
+        }
+        let mut uses = Clones { lower: self, key, text, valid: true, used: false };
+        uses.visit_expr(body);
+        if !uses.used || !uses.valid {
+            return Ok(None);
+        }
+        self.hash_order(recv, text, "BaMapOrder", "keys_view")
+    }
+
+    // At a shared parameter boundary the host can supply the actual Rust
+    // iterator for this invocation. The sequence belongs to the argument
+    // occurrence, not to the unordered set of keys. In particular two new
+    // RandomStates with equal membership can have different visit orders.
+    // Reuse it for every read while this invocation holds the shared borrow.
+    fn hash_order(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        key: Ty<'tcx>,
+        kind: &str,
+        view: &str,
+    ) -> Result<Option<String>, String> {
+        if !matches!(self.check.expr_ty(recv).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !self.fixed_local(recv)
+        {
+            return Ok(None);
+        }
+        let Some(local) = self.expr_local(recv) else { return Ok(None) };
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        let Some(slot) = body.params.iter().position(|p| p.pat.hir_id == local) else {
+            return Ok(None);
+        };
+        if let Some(order) = self.hash_orders.get(&local) {
+            return Ok(Some(order.clone()));
+        }
+        let source = self.expr(recv)?;
+        let order = self.unique_local("baVisitOrder".into());
+        let item = self.unique_local("baMember".into());
+        let seen = self.unique_local("baSeen".into());
+        let ty = self.ty(key)?;
+        let service = format!("{kind}_{ty}");
+        self.program.types.witness_declarations.borrow_mut().insert(
+            service.clone(),
+            format!("pub service {service} {{\n    fn snapshot(parameter: u64, members: [{ty}]) -> Vec<{ty}>;\n}}"),
+        );
+        self.effects.needs.insert(service.clone());
+        self.prologues.push(format!(
+            "let {order} = {service}.snapshot({slot}u64, {source}.{view}())
+assert {order}.len() == {source}.len()
+let {seen} = Set.new<{ty}>()
+for {item} in {order} {{
+    assert {source}.contains({item}) && !{seen}.contains({item})
+    {seen}.insert({item}.clone())
+}}"
+        ));
+        self.hash_orders.insert(local, order.clone());
+        Ok(Some(order))
+    }
+
     pub(super) fn remove_visit_key(
         &mut self,
         row: &'tcx Expr<'tcx>,

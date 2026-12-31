@@ -3872,6 +3872,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
             {
                 if self.hash_reduce == 0 {
+                    if op.as_str() == "iter" && self.copies_set_item(x)
+                        && let Some(order) = self.set_order(recv)?
+                    {
+                        return Ok((order, true));
+                    }
                     return Err("hash iteration order".into());
                 }
                 // Order-independence also constrains what the terminal may
@@ -14254,7 +14259,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.order_free_validation_loop(field.pat, some.body);
         let order_free = validation || self.order_free_rebuild_loop(source, field.pat, some.body);
         self.hash_reduce = if order_free { 6 } else { 0 };
-        let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        let pipelined = if !order_free
+            && let Some(order) = self.cloned_key_order(source, field.pat, some.body)?
+        {
+            Ok((order, false))
+        } else {
+            self.pipeline(source, false, &mut setup, &mut steps, &mut item)
+        };
         let pipelined = pipelined.or_else(|error| {
             if self.check.expr_ty(source) == self.check.expr_ty(head)
                 && setup.is_empty()
