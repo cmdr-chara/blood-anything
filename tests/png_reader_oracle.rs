@@ -65,7 +65,20 @@ fn main() {
             layout.width, layout.height, layout.color
         );
     }
+    for max_alloc in [32_768, 4_294_967_297, u64::MAX] {
+        let mut limits = Limits::no_limits();
+        limits.max_image_width = Some(2);
+        limits.max_image_height = Some(1);
+        limits.max_alloc = Some(max_alloc);
+        let mut d = PngDecoder::with_limits(Cursor::new(fixture(0)), limits);
+        let layout = d.prepare_image().unwrap().layout;
+        assert_eq!(
+            (layout.width, layout.height, layout.color),
+            (2, 1, image::ColorType::Rgb8)
+        );
+    }
     let mut limits = Limits::no_limits();
+    limits.max_alloc = Some(65_536);
     limits.max_image_width = Some(1);
     let mut d = PngDecoder::with_limits(Cursor::new(fixture(1)), limits);
     assert!(matches!(d.gamma_value(), Err(ImageError::Limits(_))));

@@ -6742,7 +6742,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 continue;
             }
             if index == 0 && let Some(reader) = &function.staged_reader && !reader.initializes() {
-                if reader.projection.is_some() {
+                if reader.factory_output().is_some() {
+                    values.push(format!("move {}", self.program.functions[&self.key].params[0].0));
+                } else if reader.projection.is_some() {
                     values.push(self.local_name(self.expr_local(arg).ok_or("reader token")?));
                 } else {
                     values.push(format!("mut {}", self.program.functions[&self.key].params[0].0));
@@ -11660,6 +11662,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             }
         }
         if !target.is_local() {
+            if let Some(code) = self.ravif_call(site, target, args)? {
+                return Ok(code);
+            }
             if let Some(code) = self.profile_call(site, target, args)? {
                 return Ok(code);
             }
@@ -23950,6 +23955,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(code);
                 }
                 if args.is_empty() && let Some(code) = self.image_float_cast(e, target, receiver)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.ravif_call(e, target, &all)? {
                     return Ok(code);
                 }
                 if let Some(code) = self.profile_call(e, target, &all)? {

@@ -3,6 +3,7 @@
 //! Only the dependency operations use tokens. Check all uses of each token,
 //! including captures, before erasing the returned exclusive loan.
 mod configured;
+mod factory;
 use super::*;
 use crate::program::{builtin_reborrow, loan_path_local};
 use crate::types::Types;
@@ -23,6 +24,7 @@ enum Receiver {
 #[derive(Clone, Copy)]
 pub(super) enum Step {
     Cached,
+    Create(Id, Id),
     Take(Id, Id),
     Consume(Id, Id),
     Borrow(Id, Id),
@@ -32,6 +34,7 @@ pub(super) enum Step {
 #[derive(Default)]
 pub(crate) struct StagedReader {
     initialization: Option<configured::Initialization>,
+    factory: Option<factory::Factory>,
     source_field: Option<rustc_span::Symbol>,
     transfer: Option<configured::Transfer>,
     pub(super) projection: Option<DefId>,
@@ -66,6 +69,10 @@ fn parent(tcx: TyCtxt<'_>, id: Id) -> Option<&Expr<'_>> {
 }
 
 impl StagedReader {
+    pub(crate) fn factory_output(&self) -> Option<&str> {
+        self.factory.as_ref().map(|plan| plan.output.as_str())
+    }
+
     pub(super) fn initializes(&self) -> bool {
         self.initialization.is_some()
     }
@@ -83,7 +90,8 @@ impl StagedReader {
             return matches!(args, [arg] if self.projections.get(&arg.hir_id) == Some(&method));
         }
         args.first().is_some_and(|arg| {
-            self.input == target.input
+            self.factory_output() == target.factory_output()
+                && self.input == target.input
                 && self.whole.contains(&arg.hir_id)
                 && self.loans.contains(&arg.hir_id) == target.lends()
         })
@@ -109,7 +117,8 @@ impl StagedReader {
         let tcx = types.tcx;
         let ty::Ref(_, owner, hir::Mutability::Mut) = *sig.inputs().first()?.kind() else {
             return configured::projection(types, body, sig)
-                .or_else(|| configured::initialization(types, body, sig));
+                .or_else(|| configured::initialization(types, body, sig))
+                .or_else(|| factory::prove(types, body, sig));
         };
         let ty::Adt(record, params) = *owner.kind() else {
             return None;
@@ -628,6 +637,8 @@ fn dependency_call<'tcx>(
         }
         [_, ..] if mode == Receiver::Snapshot => return None,
         [] => "",
+        [arg] if matches!(arg.kind, E::Lit(_)) && check.expr_ty(arg).is_bool()
+            && check.expr_adjustments(arg).is_empty() => ", value: bool",
         [arg]
             if check.expr_ty_adjusted(arg) == check.expr_ty(arg)
                 && matches!(check.expr_ty(arg).kind(),ty::Ref(_,s,hir::Mutability::Mut)
@@ -768,7 +779,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let token = self.unique_local("baReaderToken".into());
                 lines.push(format!("let {name}: u64 = match {captured} {{ .Ok({token}) => {token}, .Err(_) => return .None }}"));
             }
-            Step::Borrow(key, init) => {
+            Step::Create(key, init) | Step::Borrow(key, init) => {
                 let name = self.local_name(key);
                 let value = self.expr(self.tcx.hir_expect_expr(init))?;
                 lines.push(format!("let {name}: u64 = {value}"));
@@ -792,6 +803,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "match {owner}.source {{ .Some({name}) => {yes}, .None => {no} }}"
                 ))
             })());
+        }
+        if let Some(factory) = &plan.factory && let Some(code) = factory.expr(self, e) {
+            return Some(code);
         }
         if let Some(init) = &plan.initialization {
             return init.expr(self, e);
@@ -865,7 +879,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             );
         }
         if let [arg] = args
-            && (matches!(arg.kind, E::Struct(..)) || mode == Receiver::Snapshot)
+            && (matches!(arg.kind, E::Struct(..) | E::Lit(_)) || mode == Receiver::Snapshot)
         {
             match self.expr(arg) {
                 Ok(value) => extra = format!(", {value}"),

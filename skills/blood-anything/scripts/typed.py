@@ -43,6 +43,7 @@ INTRINSICS = {
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
     "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
     "jpeg-encoder": [("0.7.1", "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6", "src/encoder.rs")],
+    "ravif": [("0.13.0", "e52310197d971b0f5be7fe6b57530dcd27beb35c1b013f29d66c1ad73fbbcc45", "src/av1encoder.rs")],
     "qoi": [("0.4.1", "7f6d64c71eb498fe9eae14ce4ec935c555749aef511cca85b5568910d6e48001", "src/decode.rs")],
     "ndarray": [("0.17.2", "520080814a7a6b4a6e9070823bb24b4531daac8c4627e08ba5de8c5ef2f2752d", "src/lib.rs")],
     "num-bigint": [("0.4.8", "c89e69e7e0f03bea5ef08013795c25018e101932225a656383bd384495ecc367", "src/lib.rs")],

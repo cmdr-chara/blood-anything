@@ -19,6 +19,7 @@ pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
 mod color_profile;
 mod qoi;
+mod ravif;
 mod image_cast;
 mod mask_rows;
 mod successors;

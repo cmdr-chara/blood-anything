@@ -11,7 +11,7 @@ from test_pnm_bwbit_forwarding import CLI, IMAGE, TOOLCHAIN, installed
 import png_text_cases
 
 PREFIX = "codecs__png__PngDecoder_R__"
-METHODS = ("ensure_reader_and_header", "gamma_value", "is_apng", "icc_profile",
+METHODS = ("new", "with_limits", "ensure_reader_and_header", "gamma_value", "is_apng", "icc_profile",
            "exif_metadata", "prepare_image", "read_image", "set_limits",
            "xmp_metadata", "iptc_metadata")
 
@@ -101,18 +101,67 @@ priv layer PngProbeInfo: BaReader_Ext_png__Reader___R___info {
         metadata(n - 10)
     }
 }
+priv layer PngProbeCreate: BaReader_Ext_png__Decoder___R___new_with_limits {
+    fn invoke(move raw: u64, config: Ext_png__Limits) -> u64 {
+        assert raw >= 100 && raw <= 112
+        let expected: u64 = match raw {
+            108 => 65536,
+            110 => 32768,
+            111 => 4294967297,
+            _ => 18446744073709551615
+        }
+        assert config.bytes == expected
+        if raw >= 110 { return 0 }
+        raw - 100
+    }
+}
+priv layer PngProbeTextMode: BaReader_Ext_png__Decoder___R___set_ignore_text_chunk {
+    fn invoke(token: u64, ignore: bool) -> () { assert token < 10 && !ignore }
+}
 fn fresh(n: u64) -> BaStaged_Ext_codecs__png__PngDecoder {
-    let limits = Limits { max_image_width: .None, max_image_height: .None, max_alloc: .None }
-    if n == 8 { limits.max_image_width = .Some(1) }
-    BaStaged_Ext_codecs__png__PngDecoder {
-        state: PngDecoderView { color_type: .L8, limits: limits },
-        source: .Some(n), reader: .None
+    provide { PngProbeCreate, PngProbeTextMode } {
+        let raw = n + 100
+        if n == 8 {
+            let limits = Limits { max_image_width: .Some(1), max_image_height: .None, max_alloc: .Some(65536) }
+            return codecs__png__PngDecoder_R__with_limits<u8>(move raw, move limits)
+        }
+        return codecs__png__PngDecoder_R__new<u8>(move raw)
     }
 }
 """
 
 NEGATIVES = r"""
+trait LocalSetting { fn set_chunk_mode(&mut self, mode: bool); }
+impl<R: BufRead + Seek> LocalSetting for png::Decoder<R> {
+    fn set_chunk_mode(&mut self, mode: bool) { self.set_ignore_text_chunk(!mode); }
+}
+
 impl<R: BufRead + Seek> PngDecoder<R> {
+    fn local_setter(r: R, limits: Limits) -> Self {
+        let mut d = png::Decoder::new_with_limits(r, png::Limits { bytes: 42 });
+        d.set_chunk_mode(false);
+        Self { decoder: Some(d), color_type: ColorType::L8, reader: None, limits }
+    }
+
+    fn captured_source(r: R, limits: Limits) -> Self {
+        let bytes = (|| { let _source = &r; 27usize })();
+        let mut d = png::Decoder::new_with_limits(r, png::Limits { bytes });
+        d.set_ignore_text_chunk(false);
+        Self { decoder: Some(d), color_type: ColorType::L8, reader: None, limits }
+    }
+
+    fn moved_decoder(r: R, limits: Limits) -> Self {
+        let mut d = png::Decoder::new_with_limits(r, png::Limits { bytes: 52 });
+        d.set_ignore_text_chunk(false);
+        let renamed = d;
+        Self { decoder: Some(renamed), color_type: ColorType::L8, reader: None, limits }
+    }
+
+    fn redirected_input(r: R, alternate: R) -> Self {
+        drop(r);
+        Self::with_limits(alternate, Limits::no_limits())
+    }
+
     fn alias_escapes(&mut self) -> ImageResult<&png::Info<'static>> {
         let reader = self.ensure_reader_and_header()?;
         Ok(reader.info())
@@ -144,6 +193,29 @@ def expected_bytes(data):
 
 def cases(rows):
     yield PROVIDERS
+    for raw, amount in enumerate((32768, 4294967297, 18446744073709551615), 110):
+        yield f"""
+test "png configured source {raw}" {{
+    provide {{ PngProbeCreate, PngProbeTextMode, PngProbeHeader, PngProbeExpand,
+              PngProbeStart, PngProbeLayout, PngProbeRelease, PngProbeInfo }} {{
+        let settings = Limits {{
+            max_image_width: .Some(2), max_image_height: .Some(1), max_alloc: .Some({amount}u64)
+        }}
+        let d = {PREFIX}with_limits<u8>(move {raw}u64, move settings)
+        assert d.source == .Some(0) && d.reader == .None
+        assert match d.state.color_type {{ .L8 => true, _ => false }}
+        assert d.state.limits.max_image_width == .Some(2)
+        assert d.state.limits.max_image_height == .Some(1)
+        assert d.state.limits.max_alloc == .Some({amount}u64)
+        let prepared = try {PREFIX}prepare_image<u8>(mut d)
+        assert match prepared {{
+            .Ok(v) => v.layout.width == 2 && v.layout.height == 1
+                && match v.layout.color {{ .Rgb8 => true, _ => false }},
+            _ => false
+        }}
+        assert d.source == .None && d.reader == .Some(10)
+    }}
+}}"""
     for row in rows:
         meta, icc, exif, pixels = row.split("|")
         n, gamma, animated, w, h, color = meta.split()
@@ -151,6 +223,10 @@ def cases(rows):
         yield f"""
 test "png staged reader {n}" {{
     let d = fresh({n})
+    assert d.source == .Some({n}) && d.reader == .None
+    assert match d.state.color_type {{ .L8 => true, _ => false }}
+    assert d.state.limits.max_image_width == .None && d.state.limits.max_image_height == .None
+    assert d.state.limits.max_alloc == .None
     provide {{ PngProbeHeader, PngProbeExpand, PngProbeStart, PngProbeLayout, PngProbeRelease, PngProbeInfo, PngProbeFrame }} {{
         let g = try {PREFIX}gamma_value<u8>(mut d)
         assert match g {{ {test_gamma}, _ => false }}
@@ -252,7 +328,11 @@ class PngReader(unittest.TestCase):
             self.assertTrue(funcs["codecs__png__ApngDecoder_R__through_alias"]["todo"])
             for name in METHODS:
                 self.assertIsNone(funcs[PREFIX + name]["todo"], name)
-            for name in ("alias_escapes", "moved_alias", "redirected",
+            self.assertIn(PREFIX + "with_limits", funcs[PREFIX + "new"]["calls"])
+            self.assertIn("BaReader_Ext_png__Decoder___R___set_ignore_text_chunk",
+                          funcs[PREFIX + "with_limits"]["needs"])
+            for name in ("local_setter", "captured_source", "moved_decoder", "redirected_input",
+                         "alias_escapes", "moved_alias", "redirected",
                          "source_alias", "source_redirect", "borrowed_text"):
                 self.assertTrue(funcs[PREFIX + name]["todo"], name)
             checks = [*cases(rows), *png_text_cases.cases(PREFIX, text_rows)]
@@ -264,7 +344,7 @@ class PngReader(unittest.TestCase):
             )
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, 0, output[:4000])
-            self.assertIn("executed=15 passed=15 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=18 passed=18 failed=0 skipped=0 refused=0", output)
 
 
 if __name__ == "__main__":

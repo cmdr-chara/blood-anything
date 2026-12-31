@@ -7743,6 +7743,10 @@ impl<'tcx> Function<'tcx> {
             self.output = output.clone();
             return Ok(());
         }
+        if let Some(adapter) = self.staged_reader.as_ref().and_then(|reader| reader.factory_output()) {
+            self.output = adapter.into();
+            return Ok(());
+        }
         if self.error.is_some() && self.staged_reader.as_ref().is_some_and(|reader| reader.lends()) {
             self.output = "u64".into();
             return Ok(());
