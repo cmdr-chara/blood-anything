@@ -357,9 +357,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let at = self.unique_local("baPodIndex".into());
         let bits = self.unique_local("baPodBits".into());
         let cast = if element.is_floating_point() {
-            ".to_bits()"
+            ".to_bits()".to_owned()
+        } else if element.is_signed() {
+            format!(".to_u{width}()")
         } else {
-            ""
+            String::new()
         };
         let mut body = vec![format!("let {bits}: u{width} = {source}[{at}]{cast}")];
         let big = self.tcx.data_layout.endian == rustc_abi::Endian::Big;

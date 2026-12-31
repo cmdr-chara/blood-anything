@@ -1962,6 +1962,7 @@ pub fn imageproc() {
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for TinyCanvas {{");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ BaTrait_image_GenericImageView.get_pixel(arg0, move x, move y) }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");

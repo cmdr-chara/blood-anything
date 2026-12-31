@@ -16,21 +16,21 @@ struct Rows<'tcx> {
     op: Node<'tcx>,
 }
 
-fn name(p: &Pat<'_>) -> Option<HirId> {
+pub(super) fn name(p: &Pat<'_>) -> Option<HirId> {
     let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = p.kind else {
         return None;
     };
     Some(id)
 }
 
-fn pair<'tcx>(p: &Pat<'tcx>) -> Option<(&'tcx Pat<'tcx>, &'tcx Pat<'tcx>)> {
+pub(super) fn pair<'tcx>(p: &Pat<'tcx>) -> Option<(&'tcx Pat<'tcx>, &'tcx Pat<'tcx>)> {
     let PatKind::Tuple([a, b], dots) = p.kind else {
         return None;
     };
     dots.as_opt_usize().is_none().then_some((a, b))
 }
 
-fn binding<'tcx>(s: &hir::Stmt<'tcx>) -> Option<(HirId, Node<'tcx>)> {
+pub(super) fn binding<'tcx>(s: &hir::Stmt<'tcx>) -> Option<(HirId, Node<'tcx>)> {
     let StmtKind::Let(v) = s.kind else {
         return None;
     };
@@ -40,7 +40,7 @@ fn binding<'tcx>(s: &hir::Stmt<'tcx>) -> Option<(HirId, Node<'tcx>)> {
     Some((name(v.pat)?, v.init?))
 }
 
-fn body<'tcx>(e: Node<'tcx>) -> Option<(&'tcx [hir::Stmt<'tcx>], Node<'tcx>)> {
+pub(super) fn body<'tcx>(e: Node<'tcx>) -> Option<(&'tcx [hir::Stmt<'tcx>], Node<'tcx>)> {
     let E::Block(b, None) = e.kind else {
         return None;
     };
@@ -54,7 +54,7 @@ fn body<'tcx>(e: Node<'tcx>) -> Option<(&'tcx [hir::Stmt<'tcx>], Node<'tcx>)> {
     Some((stmts, tail))
 }
 
-fn loop_parts<'tcx>(e: Node<'tcx>) -> Option<(Node<'tcx>, &'tcx Pat<'tcx>, Node<'tcx>)> {
+pub(super) fn loop_parts<'tcx>(e: Node<'tcx>) -> Option<(Node<'tcx>, &'tcx Pat<'tcx>, Node<'tcx>)> {
     let E::Match(head, [outer], MatchSource::ForLoopDesugar) = strip_trivial_hir(e).kind else {
         return None;
     };

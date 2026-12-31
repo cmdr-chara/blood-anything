@@ -163,6 +163,7 @@ fn print_canvas_probe() {
     println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for CanvasProbe {{");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ BaTrait_image_GenericImageView.get_pixel(arg0, move x, move y) }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
@@ -312,6 +313,7 @@ fn canvas_projection_snapshots() {
     println!("    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, other: Ext_image__Luma<u8>) -> () {{ arg0 = other }}");
     println!("}}");
     println!("impl BaTrait_drawing_canvas_Canvas<Ext_image__Luma<u8>> for StarProbe {{");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {{ BaTrait_image_GenericImageView.get_pixel(arg0, move x, move y) }}");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");

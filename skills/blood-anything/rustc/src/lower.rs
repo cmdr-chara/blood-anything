@@ -1,5 +1,7 @@
 mod any_error;
 mod glyph;
+mod glyph_raster;
+mod pixel_alpha;
 mod ceded;
 pub(crate) use any_error::DEBUG as ANY_ERROR_DEBUG;
 mod atomic;
@@ -19,9 +21,12 @@ pub(crate) use component::{ComponentKind, ComponentOp};
 mod clock;
 mod color_profile;
 mod qoi;
+mod webp;
 mod ravif;
 mod image_cast;
+mod image_open;
 mod mask_rows;
+mod packed_zip;
 mod successors;
 mod returned_scan;
 pub(crate) use returned_scan::ReturnedScan;
@@ -75,6 +80,7 @@ pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod exact_chunks;
 mod jpeg_encoder;
+mod png_encoder;
 mod key_table;
 mod set_visit;
 mod generic_hash;
@@ -98,6 +104,8 @@ pub(crate) mod narrowed;
 mod nested_option;
 mod optional_reader;
 pub(crate) use optional_reader::OptionalReader;
+mod staged_writer;
+pub(crate) use staged_writer::StagedWriter;
 mod staged_reader;
 pub(crate) use staged_reader::StagedReader;
 mod state_loan;
@@ -116,6 +124,8 @@ mod tree_lookup;
 pub(crate) use tree_lookup::{PointerLookup, TreeLookup};
 mod pointer_cursor;
 mod pod;
+mod pod_rows;
+pub(crate) use pod_rows::PodRows;
 pub(crate) use pointer_cursor::PointerCursor;
 mod slice_order;
 mod slice_origin;
@@ -13245,6 +13255,8 @@ let {pair} = {value}[{at}].clone()
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
                     && self.program.functions[&self.key].byte_cursor_input != Some(index)
                     && !(index == 0 && self.program.functions[&self.key].result_loan.is_some())
+                    && !(index == 0 && self.program.functions[&self.key].staged_reader.as_ref()
+                        .is_some_and(|reader| reader.wraps()))
                     // Keep a moved owner as the declared lender. A
                     // shadow binding would end the input loan on early Err.
                     && !self.program.functions[&self.key].field_slice.as_ref()
@@ -13260,10 +13272,15 @@ let {pair} = {value}[{at}].clone()
                 {
                     let local = self.local_name(key);
                     let source = &self.program.functions[&self.key].params[index].0;
-                    let mode = if self.program.functions[&self.key].cursor_loop.is_some()
+                    let writer = self.program.functions[&self.key].staged_writer.as_ref()
+                        .filter(|writer| index == 0 && writer.owned.is_some());
+                    let mode = if (self.program.functions[&self.key].cursor_loop.is_some() || writer.is_some())
                         && self.program.functions[&self.key].owned.contains(&index)
                     { "move " } else { "" };
                     lines.push(format!("let {local} = {mode}{source}"));
+                    if let Some(writer) = writer {
+                        self.drop_writer(writer, &local, &mut lines);
+                    }
                     self.bindings.insert(key, local);
                 }
             }
@@ -13273,14 +13290,29 @@ let {pair} = {value}[{at}].clone()
         let mut statements = b.stmts.iter().enumerate();
         while let Some((statement_index, stmt)) = statements.next() {
             if let StmtKind::Let(local) = stmt.kind
-                && let Some(&key) = self.program.functions[&self.key].optional_reader.as_ref()
-                    .and_then(|reader| reader.steps.get(&local.hir_id))
+                && let Some(reader) = self.program.functions[&self.key].optional_reader.as_ref()
+                && let Some(&key) = reader.steps.get(&local.hir_id)
             {
                 let owner = &self.program.functions[&self.key].params[0].0;
                 let name = self.local_name(key);
+                if reader.factory_output().is_some() {
+                    let init = self.expr(local.init.ok_or("reader construction")?)?;
+                    lines.push(format!("let {name}: u64 = {init}"));
+                    continue;
+                }
                 let value = self.unique_local("baReaderToken".into());
                 let otherwise = self.statements(local.els.ok_or("reader fallback")?)?;
                 lines.push(format!("let {name}: u64 = match {owner}.reader {{ .Some({value}) => {value}, .None => {otherwise} }}"));
+                continue;
+            }
+            if scope.is_none() && branch_writeback.is_none()
+                && self.png_stream(b, statement_index, &mut lines)?
+            {
+                break;
+            }
+            if let Some(writer) = &self.program.functions[&self.key].staged_writer
+                && self.writer_step(writer, stmt.hir_id, &mut lines)?
+            {
                 continue;
             }
             if let Some(step) = self.program.functions[&self.key].staged_reader.as_ref()
@@ -13297,6 +13329,11 @@ let {pair} = {value}[{at}].clone()
             }
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if let Some(step) = self.tiff_planes(&b.stmts[statement_index..]) {
+                        lines.extend(step?);
+                        statements.next();
+                        continue;
+                    }
                     if self.split_initialization(local, &mut lines)? {
                         continue;
                     }
@@ -14545,6 +14582,11 @@ let {pair} = {value}[{at}].clone()
                             None if ty.ty_adt_def().is_some_and(|def| {
                                 self.tcx.is_lang_item(def.did(), crate::LangItem::String)
                             }) => "\"\"".into(),
+                            // An empty byte vector has the same initialization
+                            // property, for the standard allocator only.
+                            None if self.program.types.vec_element(ty) == Some(self.tcx.types.u8)
+                                && matches!(ty.kind(), ty::Adt(_, args)
+                                    if self.program.types.global_allocator(args)) => "[]".into(),
                             None => match self.copy_adt_placeholder(ty) {
                                 Ok(value) => value,
                                 Err(error) => match self.plain_default(ty) {
@@ -14854,6 +14896,8 @@ let {pair} = {value}[{at}].clone()
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         if let Some(code) = self.slot_search(b) { return code; }
         if let Some(code) = self.bounded_heap(b) { return code; }
+
+        if let Some(code) = self.packed_zip(b)? { return Ok(code); }
         if let Some(code) = self.locked_rows(b)? { return Ok(code); }
         if let Some(code) = self.locked_table(b)? { return Ok(code); }
         if let Some(code) = self.nested_option_tail(b)? {
@@ -16744,6 +16788,11 @@ let {pair} = {value}[{at}].clone()
         }
         if let Some(plan) = &function.optional_reader
             && let Some(code) = self.optional_reader_expr(plan, e)
+        {
+            return code;
+        }
+        if let Some(writer) = &function.staged_writer
+            && let Some(code) = self.writer_expr(writer, e)
         {
             return code;
         }
@@ -18936,6 +18985,12 @@ let {pair} = {value}[{at}].clone()
                         continue;
                     }
                     if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
+                        if self.program.functions[&self.key].output_constructor == Some(e.hir_id)
+                            && self.webp_opened_field(field.expr)
+                        {
+                            entries.push(format!("baHost: {}", self.expr(field.expr)?));
+                            continue;
+                        }
                         if !def_has_drop
                             && (self.representation_empty_expr(field.expr)
                                 || self.empty_field_constructor(field.expr).is_some())
@@ -19666,6 +19721,9 @@ let {pair} = {value}[{at}].clone()
                 };
                 // The desugared head is Try::branch, whose return type is
                 // ControlFlow. Check the original operand of `?` instead.
+                if let Some(inlined) = self.png_buffer(value)? {
+                    return Ok(inlined);
+                }
                 if let Some(inlined) = self.projected_check(value)? {
                     return Ok(inlined);
                 }
@@ -20331,6 +20389,8 @@ let {pair} = {value}[{at}].clone()
                                     destructured_error = Some(".Err(_)".to_string());
                                 }
                                 PatKind::Expr(_) if self.check.pat_ty(inner).is_integral() => (),
+                                PatKind::TupleStruct(..) if arm.guard.is_none()
+                                    && self.reader_error_pattern(head, inner) => (),
                                 _ if option_error && arm.guard.is_none()
                                     && (self.none_pattern(inner) || self.some_binding(inner).is_some()) => (),
                                 _ => return Err("destructured error".into()),
@@ -20784,7 +20844,9 @@ let {pair} = {value}[{at}].clone()
                         && self.program.functions[&self.key].snapshot_text
                         && !self.check.expr_ty(arm.body).is_never()
                         && !self.contains_text_view(e);
-                    let body = if copy_index || snapshot_text {
+                    let body = if copy_index || snapshot_text
+                        || (result && self.snapshot_reader_tag(head, arm))
+                    {
                         format!("({body}).clone()")
                     } else {
                         body

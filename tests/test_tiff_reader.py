@@ -11,7 +11,8 @@ from test_pnm_bwbit_forwarding import CLI, IMAGE, TOOLCHAIN, installed
 
 PREFIX = "codecs__tiff__TiffDecoder_R__"
 METHODS = ("peek_info", "reset_info_from_current_image", "redistribute_limits",
-           "prepare_image", "set_limits", "icc_profile", "more_images")
+           "prepare_image", "set_limits", "icc_profile", "more_images", "xmp_metadata", "new",
+           "interleave_planes", "load_length", "sample_bytes")
 
 
 def oracle(root):
@@ -33,8 +34,59 @@ tiff = "0.11"
     ).splitlines()
 
 
-NEGATIVES = r"""
+EXTRA_METHODS = r"""
 impl<R: BufRead + Seek> TiffDecoder<R> {
+    fn uninstalled(r: R) -> Result<TiffDecoder<R>, ImageError> {
+        let _inner = Decoder::new(r).map_err(ImageError::from_tiff_decode)?;
+        Ok(TiffDecoder {
+            info: ImageState::Initial,
+            limits: tiff::decoder::Limits::default(),
+            inner: None,
+            buffer: DecodingResult::U8(vec![]),
+        })
+    }
+
+    fn destructure_tag(&mut self) -> ImageResult<Option<Tag>> {
+        let Some(reader) = &mut self.inner else { return Ok(None) };
+        match reader.get_tag(TAG_XML_PACKET) {
+            Ok(_) => Ok(None),
+            Err(tiff::TiffError::FormatError(tiff::TiffFormatError::RequiredTagNotFound(tag))) => Ok(Some(tag)),
+            Err(e) => Err(ImageError::from_tiff_decode(e)),
+        }
+    }
+
+    fn load_length(&mut self) -> ImageResult<usize> {
+        let Some(reader) = &mut self.inner else { return Ok(0) };
+        let layout = reader.read_image_to_buffer(&mut self.buffer)
+            .map_err(ImageError::from_tiff_decode)?;
+        if self.buffer.as_buffer(0).as_bytes().len() < layout.complete_len {
+            return Err(ImageError::Limits(LimitError::from_kind(
+                LimitErrorKind::InsufficientMemory,
+            )));
+        }
+        Ok(layout.planes)
+    }
+
+    fn sample_bytes(&mut self, samples: &Vec<i16>, words: [u16; 3], out: &mut [u8]) -> [u8; 6] {
+        let Some(reader) = &mut self.inner else { return [0; 6] };
+        if reader.more_images() {
+            out.copy_from_slice(bytemuck::cast_slice(samples));
+        }
+        bytemuck::cast(words)
+    }
+
+    fn redirected(&mut self, buffer: &mut DecodingResult) -> ImageResult<usize> {
+        let Some(reader) = &mut self.inner else { return Ok(0) };
+        let layout = reader.read_image_to_buffer(buffer).map_err(ImageError::from_tiff_decode)?;
+        Ok(layout.planes)
+    }
+
+    fn bytes_twice(&mut self, width: usize) -> usize {
+        let loan = self.buffer.as_buffer(0);
+        let planes = loan.as_bytes().chunks_exact(width).collect::<Vec<_>>();
+        planes.len() + loan.as_bytes().len()
+    }
+
     fn escapes(&mut self) -> Option<&mut Decoder<R>> {
         self.inner.as_mut()
     }
@@ -86,6 +138,31 @@ priv layer TiffSampleText: BaDebug_Ext_tiff__tags__SampleFormat {
         "Uint".clone()
     }
 }
+priv layer TiffOpen: BaReader_Ext_tiff__decoder__Decoder___R___new {
+    fn invoke(move raw: u64) -> std.Result<u64, Ext_tiff__TiffError> {
+        if raw == 99 { return .Err(.FormatError { field0: .TiffSignatureInvalid }) }
+        assert raw >= 100
+        .Ok(raw - 100)
+    }
+}
+priv layer TiffXmp: BaReader_Ext_tiff__decoder__Decoder___R___get_tag {
+    fn invoke(n: u64, tag: Ext_tiff__tags__Tag) -> std.Result<Ext_tiff__decoder__ifd__Value, Ext_tiff__TiffError> {
+        assert tag is .Unknown { field0: 700 }
+        if n == 98 { return .Err(.FormatError { field0: .InvalidTag }) }
+        if n == 99 { return .Err(.LimitsExceeded) }
+        if n == 97 { return .Ok(.Short { field0: 300 }) }
+        if n % 10 % 4 < 2 { return .Err(.FormatError { field0: .RequiredTagNotFound { field0: tag } }) }
+        .Ok(.Byte { field0: (n % 10 + 20).to_u8() })
+    }
+}
+priv layer TiffBytes: BaReader_Ext_tiff__decoder__ifd__Value__into_u8_vec {
+    fn invoke(move v: Ext_tiff__decoder__ifd__Value) -> std.Result<Vec<u8>, Ext_tiff__TiffError> {
+        match v {
+            .Byte { field0: b } => .Ok(move [b]),
+            _ => .Err(.FormatError { field0: .InvalidTypeForTag })
+        }
+    }
+}
 priv layer TiffIcc: BaReader_Ext_tiff__decoder__Decoder___R___get_tag_u8_vec {
     fn invoke(n: u64, tag: Ext_tiff__tags__Tag) -> std.Result<Vec<u8>, Ext_tiff__TiffError> {
         assert tag is .IccProfile
@@ -130,6 +207,29 @@ priv layer TiffColor: BaReader_Ext_tiff__decoder__Decoder___R___colortype {
         if n == 91 { return .Ok(.RGB { field0: 12 }) }
         if n >= 92 && n <= 94 { return .Ok(.YCbCr { field0: 8 }) }
         .Ok(.RGB { field0: 8 })
+    }
+}
+fn planeLayout() -> Ext_tiff__decoder__BufferLayoutPreference {
+    Ext_tiff__decoder__BufferLayoutPreference {
+        len: 2, sample_format: .Uint, sample_type: .Some(.U8), row_stride: .Some(2),
+        planes: 3, plane_stride: .Some(2), complete_len: 6
+    }
+}
+priv layer TiffRead: BaReader_Ext_tiff__decoder__Decoder___R___read_image_to_buffer {
+    fn invoke(n: u64, mut buffer: Ext_tiff__decoder__DecodingResult) -> std.Result<Ext_tiff__decoder__BufferLayoutPreference, Ext_tiff__TiffError> {
+        buffer = .U8 { field0: [1, 4, 2] }
+        if n == 98 { return .Err(.FormatError { field0: .InvalidTag }) }
+        if n != 99 { buffer = .U8 { field0: [1, 4, 2, 5, 3, 6] } }
+        .Ok(planeLayout())
+    }
+}
+priv layer TiffSnapshot: BaReader_Ext_tiff__decoder__DecodingResult__as_buffer__as_bytes {
+    fn invoke(buffer: Ext_tiff__decoder__DecodingResult, start: u64) -> Vec<u8> {
+        assert start == 0
+        match buffer {
+            .U8 { field0: b } => b.clone(),
+            _ => { assert false }
+        }
     }
 }
 priv layer TiffLayout: BaReader_Ext_tiff__decoder__Decoder___R___image_buffer_layout {
@@ -199,13 +299,45 @@ fn freshTiff(n: u64) -> BaOptional_Ext_codecs__tiff__TiffDecoder {
 
 LAYERS = """TiffText, TiffColorText, TiffSampleText, TiffIcc,
     TiffMore, TiffDefault, TiffReplace, TiffNext, TiffSize, TiffColor, TiffLayout,
-    TiffFind, TiffShort, TiffShorts"""
+    TiffFind, TiffShort, TiffShorts, TiffOpen, TiffXmp, TiffBytes, TiffRead, TiffSnapshot"""
 
 
 def cases(rows):
     yield PROVIDERS
+    planar, signed, words, *rows = rows
+    check = " && ".join(f"out[{i}] == {v}" for i, v in enumerate(json.loads(planar)))
+    signed_check = " && ".join(f"out[{i}] == {v}" for i, v in enumerate(json.loads(signed)))
+    words_check = " && ".join(f"raw[{i}] == {v}" for i, v in enumerate(json.loads(words)))
+    yield f"""
+test "planar RGB and partial reads" {{
+    provide {{ {LAYERS} }} {{
+        let d = freshTiff(8)
+        let loaded = try {PREFIX}load_length<u8>(mut d)
+        assert match loaded {{ .Ok(3) => true, _ => false }}
+        let out: Vec<u8> = [0, 0, 0, 0, 0, 0]
+        let info = ImageInfo {{ dimensions: (2, 1), color_type: .Rgb8, original_color_type: .Rgb8, ycbcr_coefficients: [0.0f32, 0.0f32, 0.0f32] }}
+        let ok = try {PREFIX}interleave_planes<u8>(mut d.state, info, move planeLayout(), mut out[..])
+        assert match ok {{ .Ok(_) => true, _ => false }}
+        assert {check}
+        let samples: Vec<i16> = [-32767, -1, 1234]
+        let words: [u16; 3] = [65535, 32768, 769]
+        let raw = {PREFIX}sample_bytes<u8>(mut d, samples, words, mut out[..])
+        assert {signed_check}
+        assert {words_check}
+        d.reader = .Some(98)
+        let failed = try {PREFIX}load_length<u8>(mut d)
+        assert match failed {{ .Err(e) => match e.value {{ .Decoding {{ field0: _ }} => true, _ => false }}, _ => false }}
+        assert match d.state.buffer {{ .U8 {{ field0: b }} => b.len() == 3, _ => false }}
+        d.reader = .Some(99)
+        let short = try {PREFIX}load_length<u8>(mut d)
+        assert match short {{ .Err(e) => match e.value {{ .Limits {{ field0: _ }} => true, _ => false }}, _ => false }}
+        let fewer = try {PREFIX}interleave_planes<u8>(mut d.state, info, move planeLayout(), mut out[..])
+        assert match fewer {{ .Err(e) => match e.value {{ .Decoding {{ field0: _ }} => true, _ => false }}, _ => false }}
+        assert {signed_check}
+    }}
+}}"""
     for row in rows:
-        meta, icc = row.split("|")
+        meta, icc, xmp = row.split("|")
         n, width, height, color, more = meta.split()
         advance = (
             ".Ok(v) => v.layout.width == 1 && v.layout.height == 3 && (v.layout.color is .L16)"
@@ -213,8 +345,13 @@ def cases(rows):
         )
         yield f"""
 test "optional TIFF reader {n}" {{
-    let d = freshTiff({n})
     provide {{ {LAYERS} }} {{
+        let raw: u64 = {100 + int(n)}
+        let made = try {PREFIX}new<u8>(move raw)
+        let d = match move made {{ .Ok(value) => move value, _ => {{ assert false }} }}
+        assert d.state.info is .Initial
+        assert match d.reader {{ .Some(token) => token == {n}, _ => false }}
+        assert match d.state.buffer {{ .U8 {{ field0: b }} => b.len() == 0, _ => false }}
         let allow = Limits {{ max_image_width: .None, max_image_height: .None, max_alloc: .Some(4096) }}
         let deny = Limits {{ max_image_width: .Some(1), max_image_height: .None, max_alloc: .None }}
         let set = try {PREFIX}set_limits<u8>(mut d, move allow)
@@ -231,6 +368,8 @@ test "optional TIFF reader {n}" {{
         assert match d.reader {{ .Some(token) => token == {10+int(n)}, _ => false }}
         let profile = try {PREFIX}icc_profile<u8>(mut d)
         assert match profile {{ {expected_bytes(icc)}, _ => false }}
+        let packet = try {PREFIX}xmp_metadata<u8>(mut d)
+        assert match packet {{ {expected_bytes(xmp)}, _ => false }}
         assert {PREFIX}more_images<u8>(d) is .{more}
         d.state.info = .Consumed
         let advanced = try {PREFIX}prepare_image<u8>(mut d)
@@ -241,6 +380,9 @@ test "optional TIFF reader {n}" {{
 test "TIFF missing slot and dependency failures" {{
     let d = freshTiff(91)
     provide {{ {LAYERS} }} {{
+        let raw: u64 = 99
+        let bad = try {PREFIX}new<u8>(move raw)
+        assert match bad {{ .Err(e) => match e.value {{ .Decoding {{ field0: _ }} => true, _ => false }}, _ => false }}
         let unsupported = try {PREFIX}prepare_image<u8>(mut d)
         assert match unsupported {{ .Err(e) => match e.value {{ .Unsupported {{ field0: _ }} => true, _ => false }}, _ => false }}
         d.reader = .Some(93)
@@ -266,7 +408,16 @@ test "TIFF missing slot and dependency failures" {{
         d.reader = .Some(99)
         let limit = try {PREFIX}prepare_image<u8>(mut d)
         assert match limit {{ .Err(e) => match e.value {{ .Limits {{ field0: _ }} => true, _ => false }}, _ => false }}
+        let xmpLimit = try {PREFIX}xmp_metadata<u8>(mut d)
+        assert match xmpLimit {{ .Err(e) => match e.value {{ .Limits {{ field0: _ }} => true, _ => false }}, _ => false }}
+        for i in 97u64..99u64 {{
+            d.reader = .Some(i)
+            let invalid = try {PREFIX}xmp_metadata<u8>(mut d)
+            assert match invalid {{ .Err(e) => match e.value {{ .Decoding {{ field0: _ }} => true, _ => false }}, _ => false }}
+        }}
         d.reader = .None
+        let xmpEmpty = try {PREFIX}xmp_metadata<u8>(mut d)
+        assert match xmpEmpty {{ .Ok(.None) => true, _ => false }}
         assert {PREFIX}more_images<u8>(d) is .None
         let profile = try {PREFIX}icc_profile<u8>(mut d)
         assert match profile {{ .Ok(.None) => true, _ => false }}
@@ -285,7 +436,7 @@ class TiffReader(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             rows = oracle(root / "oracle")
-            self.assertEqual(len(rows), 8)
+            self.assertEqual(len(rows), 11)
             source = root / "image"
             for folder in ("src", "benches", "examples"):
                 shutil.copytree(IMAGE / folder, source / folder)
@@ -297,14 +448,15 @@ class TiffReader(unittest.TestCase):
                 'default = ["rayon", "default-formats"]', 'default = ["tiff"]'
             ))
             with (source / "src/codecs/tiff.rs").open("a") as out:
-                out.write(NEGATIVES)
+                out.write(EXTRA_METHODS)
             port = root / "port"
             subprocess.run([*CLI, source / "Cargo.toml", port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             funcs = {item["name"]: item for item in report["functions"]}
             for name in METHODS:
                 self.assertIsNone(funcs[PREFIX + name]["todo"], name)
-            for name in ("escapes", "moved_alias", "captured", "removed"):
+            for name in ("escapes", "moved_alias", "captured", "removed", "uninstalled", "destructure_tag",
+                         "redirected", "bytes_twice"):
                 self.assertTrue(funcs[PREFIX + name]["todo"], name)
             (port / "tiff_reader_test.blood").write_text("\n".join(cases(rows)))
             run = subprocess.run(
@@ -314,7 +466,7 @@ class TiffReader(unittest.TestCase):
             )
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, 0, output[:4000])
-            self.assertIn("executed=9 passed=9 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=10 passed=10 failed=0 skipped=0 refused=0", output)
 
 
 if __name__ == "__main__":

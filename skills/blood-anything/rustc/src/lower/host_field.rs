@@ -77,23 +77,18 @@ impl<'tcx> Visitor<'tcx> for Uses<'tcx> {
 }
 
 impl HostField {
-    pub(crate) fn prove<'tcx>(
+    // A constructor and each subsequent operation must agree on both the
+    // dependency being retained and the visible fields of the adapter.
+    pub(super) fn layout<'tcx>(
         types: &Types<'tcx>,
-        body: &'tcx hir::Body<'tcx>,
-        sig: ty::FnSig<'tcx>,
-    ) -> Option<Self> {
+        owner: Ty<'tcx>,
+    ) -> Option<(DefId, String, String)> {
         let tcx = types.tcx;
-        let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
-            return None;
-        };
         let ty::Adt(record, params) = *owner.kind() else {
             return None;
         };
         let view = types.views.get(&record.did())?;
-        if !matches!(
-            body.params.first()?.pat.kind,
-            PatKind::Binding(hir::BindingMode::NONE, _, _, None)
-        ) || !record.is_struct()
+        if !record.is_struct()
             || !record.did().is_local()
             || record.has_dtor(tcx)
             || record.repr().packed()
@@ -102,8 +97,6 @@ impl HostField {
                 .types()
                 .next()
                 .is_some_and(|t| matches!(t.kind(), ty::Param(_)))
-            || sig.output().has_non_region_param()
-            || types.borrowed(sig.output())
         {
             return None;
         }
@@ -125,6 +118,29 @@ impl HostField {
             }
         }
         let target = target?;
+        let input = format!("BaHost{}", types.external_name(record.did()));
+        let declaration = format!("pub struct {input} {{ {} }}", fields.join(", "));
+        Some((target, input, declaration))
+    }
+
+    pub(crate) fn prove<'tcx>(
+        types: &Types<'tcx>,
+        body: &'tcx hir::Body<'tcx>,
+        sig: ty::FnSig<'tcx>,
+    ) -> Option<Self> {
+        let tcx = types.tcx;
+        let ty::Ref(_, owner, _) = *sig.inputs().first()?.kind() else {
+            return None;
+        };
+        let (target, input, declaration) = Self::layout(types, owner)?;
+        if !matches!(
+            body.params.first()?.pat.kind,
+            PatKind::Binding(hir::BindingMode::NONE, _, _, None)
+        ) || sig.output().has_non_region_param()
+            || types.borrowed(sig.output())
+        {
+            return None;
+        }
         let check = tcx.typeck_body(body.id());
         let mut uses = Uses {
             tcx,
@@ -141,7 +157,6 @@ impl HostField {
         }
         let mut calls = HashMap::new();
         let mut declarations = Vec::new();
-        let input = format!("BaHost{}", types.external_name(record.did()));
         let env = ty::TypingEnv::post_analysis(tcx, body.id().hir_id.owner.def_id);
         for call in uses.calls {
             let E::MethodCall(_, receiver, args, _) = call.kind else {
@@ -207,10 +222,7 @@ impl HostField {
             declarations.push((name.clone(), decl));
             calls.insert(call.hir_id, name);
         }
-        declarations.push((
-            input.clone(),
-            format!("pub struct {input} {{ {} }}", fields.join(", ")),
-        ));
+        declarations.push((input.clone(), declaration));
         let forwarded = uses
             .forwarded
             .into_iter()

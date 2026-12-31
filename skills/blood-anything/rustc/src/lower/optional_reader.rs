@@ -6,10 +6,15 @@ use crate::program::{builtin_reborrow, loan_path_local};
 use crate::types::Types;
 use hir::{BindingMode, HirId as Id, Mutability};
 
+mod buffer;
+mod factory;
+mod samples;
+
 #[derive(Default)]
 pub(crate) struct OptionalReader {
     pub(crate) input: String,
     helper: bool,
+    factory: Option<factory::Factory>,
     whole: HashSet<Id>,
     forwarded: HashSet<Id>,
     slots: HashSet<Id>,
@@ -42,12 +47,17 @@ fn reader(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
 }
 
 impl OptionalReader {
+    pub(crate) fn factory_output(&self) -> Option<&str> {
+        self.factory.as_ref().map(|plan| plan.output.as_str())
+    }
+
     pub(super) fn forwards(&self, target: &Self, args: &[&Expr<'_>]) -> bool {
-        matches!(args, [arg] if if target.helper {
-            self.forwarded.contains(&arg.hir_id)
-        } else {
-            self.input == target.input && self.whole.contains(&arg.hir_id)
-        })
+        target.factory.is_none()
+            && matches!(args, [arg] if if target.helper {
+                self.forwarded.contains(&arg.hir_id)
+            } else {
+                self.input == target.input && self.whole.contains(&arg.hir_id)
+            })
     }
 
     pub(crate) fn prove<'tcx>(
@@ -57,7 +67,7 @@ impl OptionalReader {
     ) -> Option<Self> {
         let tcx = types.tcx;
         let ty::Ref(_, owner, mode) = *sig.inputs().first()?.kind() else {
-            return None;
+            return factory::prove(types, body, sig);
         };
         let ty::Adt(record, params) = *owner.kind() else {
             return None;
@@ -138,6 +148,14 @@ impl OptionalReader {
                             && check.type_dependent_def_id(field.hir_id)?.is_local() =>
                     {
                         plan.whole.insert(site.hir_id);
+                        continue;
+                    }
+                    // A regular local method receives the visible view. The
+                    // call verifier still requires a proof to reborrow a token.
+                    E::MethodCall(_, base, _, _)
+                        if base.hir_id == site.hir_id
+                            && check.type_dependent_def_id(field.hir_id)?.is_local() =>
+                    {
                         continue;
                     }
                     E::Field(_, name) if name.name == hidden => (),
@@ -316,6 +334,92 @@ impl OptionalReader {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // In a nested error match Blood treats the successful binding as
+    // borrowed. Detach the tag data only for an immediate value conversion,
+    // where no caller can observe its storage identity or allocation.
+    pub(super) fn snapshot_reader_tag(&self, head: &Expr<'tcx>, arm: &hir::Arm<'tcx>) -> bool {
+        if !self.program.functions[&self.key]
+            .optional_reader
+            .as_ref()
+            .is_some_and(|plan| plan.methods.contains(&head.hir_id))
+        {
+            return false;
+        }
+        let PatKind::TupleStruct(ref path, [item], _) = arm.pat.kind else {
+            return false;
+        };
+        let PatKind::Binding(BindingMode::NONE, key, _, None) = item.kind else {
+            return false;
+        };
+        let Some(matched) = parent(self.tcx, head.hir_id) else {
+            return false;
+        };
+        let hir::Node::LetStmt(local) = self.tcx.parent_hir_node(matched.hir_id) else {
+            return false;
+        };
+        let PatKind::Binding(BindingMode::NONE, result, _, None) = local.pat.kind else {
+            return false;
+        };
+        let function = self.tcx.hir_body_owned_by(self.id.expect_local());
+        let uses = ceded::sites(self.tcx, function, result);
+        let [tag] = uses.as_slice() else {
+            return false;
+        };
+        let Some(call) = parent(self.tcx, tag.hir_id) else {
+            return false;
+        };
+        if ceded::captured(self.tcx, tag.hir_id, result) {
+            return false;
+        }
+        let ty = self.check.expr_ty(tag);
+        arm.guard.is_none()
+            && local.els.is_none()
+            && self.expr_local(arm.body) == Some(key)
+            && ty
+                .ty_adt_def()
+                .is_some_and(|def| dependency(self.tcx, def.did(), "tiff::decoder::ifd::Value"))
+            && matches!(call.kind,E::MethodCall(_,recv,[],_) if recv.hir_id==tag.hir_id)
+            && self
+                .check
+                .type_dependent_def_id(call.hir_id)
+                .is_some_and(|id| {
+                    !id.is_local() && self.tcx.item_name(id).as_str() == "into_u8_vec"
+                })
+            && matches!(self.check.qpath_res(path,arm.pat.hir_id),Res::Def(DefKind::Ctor(..),id)
+                if self.tcx.is_lang_item(self.tcx.parent(id),crate::LangItem::ResultOk))
+            && self.check.expr_adjustments(arm.body).is_empty()
+            && self.pattern_moves_value(item)
+    }
+
+    // Constructor-only paths ending in a wildcard test discriminants without
+    // extracting, cloning or borrowing any field of the dependency error.
+    pub(super) fn reader_error_pattern(&self, head: &Expr<'tcx>, p: &Pat<'tcx>) -> bool {
+        if !self.program.functions[&self.key]
+            .optional_reader
+            .as_ref()
+            .is_some_and(|plan| plan.methods.contains(&head.hir_id))
+            || !self.program.types.io_error_enum(self.check.pat_ty(p))
+        {
+            return false;
+        }
+        let mut current = p;
+        while let PatKind::TupleStruct(ref path, [next], rest) = current.kind {
+            let Some(def) = self.check.pat_ty(current).ty_adt_def() else {
+                return false;
+            };
+            if rest.as_opt_usize().is_some()
+                || !def.is_enum()
+                || def.has_dtor(self.tcx)
+                || !matches!(self.check.qpath_res(path,current.hir_id),Res::Def(DefKind::Ctor(..),id)
+                  if self.tcx.parent(self.tcx.parent(id)) == def.did())
+            {
+                return false;
+            }
+            current = next;
+        }
+        matches!(current.kind, PatKind::Wild)
+    }
+
     pub(super) fn optional_reader_expr(
         &mut self,
         plan: &OptionalReader,
@@ -323,8 +427,20 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         let f = &self.program.functions[&self.key];
         let owner = &f.params[0].0;
-        if !plan.helper && matches!(e.kind, E::Path(_)) && self.parameter_index(e) == Some(0) {
+        if let Some(factory) = &plan.factory
+            && let Some(code) = factory.expr(self, e)
+        {
+            return Some(code);
+        }
+        if !plan.helper
+            && plan.factory.is_none()
+            && matches!(e.kind, E::Path(_))
+            && self.parameter_index(e) == Some(0)
+        {
             return Some(Ok(format!("{owner}.state")));
+        }
+        if let Some(code) = self.reader_sample_bytes(e) {
+            return Some(code);
         }
         if plan.slots.contains(&e.hir_id) {
             return Some(Ok(format!("{owner}.reader")));
@@ -391,6 +507,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Some(Ok(format!("{service}.invoke()")));
         }
         if let E::MethodCall(_, receiver, args, _) = e.kind {
+            if args.is_empty()
+                && matches!(receiver.kind, E::MethodCall(..))
+                && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                && self.inherent_slice_method(id, &["len"])
+                && let E::MethodCall(_, loan, [], _) = receiver.kind
+                && let Some(bytes) = self.tiff_snapshot(loan, receiver)
+            {
+                return Some(bytes.map(|data| format!("{data}.len()")));
+            }
             if plan.borrowed_map.contains(&e.hir_id) {
                 return Some((|| {
                     let token = self.unique_local("baReaderToken".into());
@@ -537,7 +662,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "dimensions" | "colortype" | "image_buffer_layout" | "next_image" | "more_images" => {
                 !consuming && args.is_empty() && reader(tcx, target)
             }
-            "get_tag" | "get_tag_u8_vec" | "find_tag" => {
+            "read_image_to_buffer" | "get_tag" | "get_tag_u8_vec" | "find_tag" => {
                 !consuming && args.len() == 1 && reader(tcx, target)
             }
             "into_u16" | "into_u16_vec" | "into_u8_vec" => {
@@ -571,6 +696,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         for (i, arg) in args.iter().enumerate() {
             let t = self.check.expr_ty(arg);
+            if tcx.item_name(method).as_str() == "read_image_to_buffer" {
+                // The live read writes the visible buffer even on failure.
+                // This disjoint field must be passed as a place, never copied.
+                let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, field) = arg.kind else {
+                    return Err("buffer requires an exclusive field".into());
+                };
+                let buffer = self.check.expr_ty(field);
+                if !matches!(field.kind,E::Field(base,_) if self.parameter_index(base)==Some(0)
+                    && builtin_reborrow(self.check.expr_adjustments(base)))
+                    || !matches!(t.kind(),ty::Ref(_,inner,Mutability::Mut) if *inner == buffer)
+                    || !buffer.ty_adt_def().is_some_and(|d| {
+                        d.did().krate == def.did().krate
+                            && dependency(tcx, d.did(), "tiff::decoder::DecodingResult")
+                    })
+                    || self.program.types.is_partial_view(buffer)
+                    || !self.check.expr_adjustments(field).is_empty()
+                    || !builtin_reborrow(self.check.expr_adjustments(arg))
+                {
+                    return Err("unproved reader buffer".into());
+                }
+                params.push(format!("mut arg{i}: {}", self.ty(buffer)?));
+                inputs.push(format!("mut {}", self.expr(field)?));
+                continue;
+            }
             if t.has_non_region_param()
                 || self.program.types.borrowed(t)
                 || !self.check.expr_adjustments(arg).is_empty()

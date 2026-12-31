@@ -1277,6 +1277,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
         let function = &self.program.functions[&self.key];
         let type_param = |param: ty::ParamTy| type_param_name(param.name, param.index);
+        if let Some(code) = self.pixel_alpha_flag(id, self_ty) {
+            return code;
+        }
         let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
         if crate::types::contains_opaque_trait_return(tcx, self_ty)
             || crate::types::contains_opaque_trait_return(tcx, raw_ty)
@@ -2934,7 +2937,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .filter_map(|arg| arg.as_type())
                         .any(|part| self.projected_receiver(part))
                 });
-            (self.projected_receiver(receiver_ty) || projected_trait_argument).then_some(tr)
+            let nested_conversion = self.tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+                && self.program.functions[&self.key].nested_projections.contains_key(&receiver_ty)
+                && self.projected_conversion_bound(tr, method, self.check.node_args(e.hir_id)).is_some();
+            (self.projected_receiver(receiver_ty) || projected_trait_argument || nested_conversion).then_some(tr)
         })?;
         if let ty::Param(param) = receiver_ty.peel_refs().kind() {
             let path = self.tcx.def_path_str(tr);
@@ -3041,13 +3047,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let parameter = site[1].as_type()?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        // A scalar constructor on a named nested projection can dispatch
+        // A scalar conversion on a named nested projection can dispatch
         // through its own witness when rustc proves the complete bound.
-        if tr.is_local() && parameter.is_numeric() && !wide_int(parameter)
-            && let Some((Some(_), name)) = self.program.functions[&self.key]
+        let (from, to) = if into { (0, 1) } else { (1, 0) };
+        if parameter.is_numeric() && !wide_int(parameter)
+            && let Some((_, name)) = self.program.functions[&self.key]
                 .nested_projections.get(&site.type_at(0))
             && let sig = tcx.fn_sig(method).instantiate_identity().skip_binder()
-            && matches!(sig.inputs(), [arg] if arg.is_param(1)) && sig.output().is_param(0)
+            && matches!(sig.inputs(), [arg] if arg.is_param(from)) && sig.output().is_param(to)
             && sig.safety().is_safe() && self.program.types.encodes_trait_type_parameters(tr)
             && self.trait_bound_proven_full(method, tr, 0, site)
         {
@@ -3061,7 +3068,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let sig = tcx.fn_sig(method).instantiate_identity().skip_binder();
-        let (from, to) = if into { (0, 1) } else { (1, 0) };
         if !matches!(sig.inputs(), [arg] if arg.is_param(from)) || !sig.output().is_param(to) {
             return None;
         }

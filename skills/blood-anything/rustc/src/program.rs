@@ -16,6 +16,8 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod generic_impls;
+mod forwarded_argument;
+mod forwarded_result;
 mod shared_item_impl;
 mod buffered;
 pub(crate) mod linked_projection;
@@ -287,6 +289,8 @@ pub struct Function<'tcx> {
     pub loan_pair: Option<hir::HirId>,
     pub regroup_body: Option<String>,
     pub boxed_stream_body: Option<String>,
+
+    pub pod_rows: Option<crate::lower::PodRows>,
     pub chunk_stream_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
     pub chunk_builders: HashMap<hir::HirId, (&'tcx Expr<'tcx>, bool)>,
@@ -343,6 +347,7 @@ pub struct Function<'tcx> {
     pub host_field: Option<crate::lower::HostField>,
     pub split_loan: Option<crate::lower::SplitLoan>,
     pub optional_reader: Option<crate::lower::OptionalReader>,
+    pub staged_writer: Option<crate::lower::StagedWriter>,
     pub staged_reader: Option<crate::lower::StagedReader>,
     pub rc_projection: Option<crate::lower::RcProjection>,
     pub rc_owner: Option<crate::lower::RcOwner<'tcx>>,
@@ -419,6 +424,7 @@ pub struct Function<'tcx> {
     pub callables: HashMap<u32, Callable>,
     pub(crate) parallel_item: bool,
     pub mapped_terminal: Option<Key<'tcx>>,
+    pub forwarded_argument: Option<ty::TraitRef<'tcx>>,
     pub callback_record: Vec<Ty<'tcx>>,
     // The body only builds a closure over its callbacks. The generated
     // function takes the closure's inputs too and returns its result.
@@ -2340,6 +2346,20 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 edges: Vec::new(),
                 all_trait_impls: self.all_trait_impls,
             };
+            for param in body.params {
+                let ty = check.pat_ty(param.pat);
+                if let Some((path, _)) = NestedProjection::from_type(ty)
+                    && path.prefix.is_none() && projection_copy(self.tcx, path.second())
+                    && self.tcx.param_env(self.owner).caller_bounds().any(|clause|
+                        clause.as_trait_clause().is_some_and(|bound| {
+                            let bound = bound.skip_binder();
+                            self.tcx.is_diagnostic_item(rustc_span::sym::Into, bound.def_id())
+                                && bound.self_ty() == ty && bound.trait_ref.args.type_at(1).is_numeric()
+                        }))
+                {
+                    nested.record_nested_projection(ty, None);
+                }
+            }
             hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
             self.comparisons.extend(nested.comparisons);
             self.iterator_cursors.extend(nested.iterator_cursors);
@@ -5917,6 +5937,11 @@ impl<'tcx> Function<'tcx> {
             self.cursor_constructor = Some(code);
             return Ok(());
         }
+        if let Some(rows) = crate::lower::PodRows::prove(tcx, key, sig, body) {
+            rows.signature(self);
+            self.pod_rows = Some(rows);
+            return Ok(());
+        }
         if let Some(code) = crate::lower::mutable_regroup(types, key, sig, self) {
             self.regroup_body = Some(code);
             return Ok(());
@@ -5966,6 +5991,10 @@ impl<'tcx> Function<'tcx> {
         let generics = tcx.generics_of(id);
         self.repeated_bound =
             key.args.is_none() && crate::types::repeated_parameterized_bound(types, id);
+        if self.repeated_bound && let Some(selected) = forwarded_argument::select(types, id) {
+            self.forwarded_argument = Some(selected);
+            self.repeated_bound = false;
+        }
         if self.repeated_bound && (tcx.def_kind(id) != DefKind::Fn || generics.count() != 1) {
             self.callback_projection = Some(self.split_callback_projection(types, id).ok_or(REPEATED_BOUND)?);
             // Preserve any fixed input projection in the original signature.
@@ -7135,6 +7164,16 @@ impl<'tcx> Function<'tcx> {
                         input
                     }
                     _ if index == 0 && key.is_original()
+                        && let Some(writer) = crate::lower::StagedWriter::prove(types, body, sig) =>
+                    {
+                        let input = writer.input.clone();
+                        ensure_generic_bound(&mut self.generics, &writer.source, &writer.bound);
+                        ensure_generic_bound(&mut self.generics, &writer.source, "std.Storable");
+                        self.erased_borrows = true;
+                        self.staged_writer = Some(writer);
+                        input
+                    }
+                    _ if index == 0 && key.is_original()
                         && let Some(reader) = crate::lower::StagedReader::prove(types, body, sig) =>
                     {
                         let input = reader.input.clone();
@@ -7768,11 +7807,25 @@ impl<'tcx> Function<'tcx> {
                 output = value;
             }
         }
+        if key.is_original() && self.error.is_some() && self.owned.contains(&0)
+            && types.is_partial_view(output)
+            && let Some((site, name)) = crate::lower::HostField::webp_opening(types, body, sig)
+        {
+            self.output_constructor = Some(site);
+            self.output = name;
+            return Ok(());
+        }
         if let Some(plan) = &self.split_loan && let Some(output) = &plan.output {
             if self.error.is_none() && !plan.builds() {
                 return Err("split loan needs a fail channel".into());
             }
             self.output = output.clone();
+            return Ok(());
+        }
+        if self.error.is_some()
+            && let Some(adapter) = self.optional_reader.as_ref().and_then(|reader| reader.factory_output())
+        {
+            self.output = adapter.into();
             return Ok(());
         }
         if let Some(adapter) = self.staged_reader.as_ref().and_then(|reader| reader.factory_output()) {
@@ -8610,6 +8663,9 @@ impl<'tcx> Function<'tcx> {
                 return None;
             }
             (bound.def_id() == owner
+                && !self.forwarded_argument.is_some_and(|selected|
+                    selected.def_id == owner && selected.self_ty() == bound.self_ty()
+                        && bound.trait_ref != selected)
                 && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == param.index))
             .then_some(bound.trait_ref)
         });
@@ -10594,6 +10650,8 @@ impl<'tcx> Program<'tcx> {
             Ok(code.clone())
         } else if let Some(code) = &self.functions[&key].chunk_stream_body {
             Ok(code.clone())
+        } else if self.functions[&key].pod_rows.is_some() {
+            lower.pod_rows()
         } else if let Some(code) = &self.functions[&key].regroup_body {
             Ok(code.clone())
         } else if let Some(row) = &self.functions[&key].row_body {
@@ -11962,16 +12020,16 @@ fn synthesized_blanket_into_iterators<'tcx>(
     trait_name: &str,
     into_iterator: DefId,
     operations: &BTreeMap<String, Operation<'tcx>>,
-) -> Vec<String> {
+) -> (Vec<String>, bool) {
     if !operations.values().any(|operation| {
         tcx.trait_of_assoc(operation.method) == Some(into_iterator)
             && tcx.item_name(operation.method).as_str() == "into_iter"
     }) || !operations.values().any(|operation| operation.name == "into_iter_next")
     {
-        return Vec::new();
+        return (Vec::new(), false);
     }
     let Some(iterator_trait) = tcx.lang_items().iterator_trait() else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(next) = tcx
         .associated_items(iterator_trait)
@@ -11979,7 +12037,7 @@ fn synthesized_blanket_into_iterators<'tcx>(
         .find(|item| item.name().as_str() == "next")
         .map(|item| item.def_id)
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let Some(item_assoc) = tcx
         .associated_items(iterator_trait)
@@ -11987,15 +12045,16 @@ fn synthesized_blanket_into_iterators<'tcx>(
         .find(|item| item.name().as_str() == "Item")
         .map(|item| item.def_id)
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let requires_fold = operations.values().any(|op| {
         tcx.trait_of_assoc(op.method) == Some(iterator_trait)
             && tcx.item_name(op.method).as_str() == "fold"
     });
     if operations.len() != 2 && !requires_fold {
-        return Vec::new();
+        return (Vec::new(), false);
     }
+    let mut borrows_input = false;
     let mut rows = Vec::new();
     for imp in tcx.all_impls(iterator_trait) {
         if !imp.is_local() {
@@ -12132,13 +12191,16 @@ fn synthesized_blanket_into_iterators<'tcx>(
             }
         }
         if supported && methods.len() == operations.len() {
+            // The blanket identity moves the iterator itself. Any reference
+            // stored in it remains tied to the incoming cursor.
+            borrows_input |= implementor_ty.walk().any(|a| a.as_region().is_some());
             definitions.push(format!(
                 "impl {trait_name}<{item}, {implementor}> for {implementor} {{\n    {}\n}}",
                 methods.join("\n    ")
             ));
         }
     }
-    definitions
+    (definitions, borrows_input)
 }
 
 fn iterator_reduction_trait_default(
@@ -15595,7 +15657,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         f.equalize_projections(tcx, iterator_methods.get(key).map_or(&[], Vec::as_slice));
     }
 
-    let mut callback_impls = BTreeSet::new();
+    forwarded_result::finish(&mut program, &ids, &mut bodies);
+    // A caller can require more of a generic parameter than the generated
+    // implementation. For byte-identical method bodies, prefer an existing
+    // declaration whose bounds are already proved by the other callers.
+    fn covered_by(weaker: &[String], stronger: &[String]) -> bool {
+        weaker.len() == stronger.len() && weaker.iter().zip(stronger).all(|(a, b)| {
+            let (head, needs) = a.split_once(": ").unwrap_or((a, ""));
+            let (other, has) = b.split_once(": ").unwrap_or((b, ""));
+            head == other && (needs.is_empty() || needs.split(" + ").all(|bound|
+                has.split(" + ").any(|candidate| candidate == bound)))
+        })
+    }
+    let mut callback_declarations = BTreeMap::<String, Vec<Vec<String>>>::new();
     for (key, impls) in external_impls {
         let f = &program.functions[&key];
         if f.todo.is_some() {
@@ -15607,7 +15681,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .filter(|p| parameters.iter().any(|name| p.split(':').next() == Some(name)))
                 .cloned()
                 .collect::<Vec<_>>();
-            if parameters.is_empty() {
+            let headers = callback_declarations.entry(text).or_default();
+            if !headers.iter().any(|other| covered_by(other, &params)) {
+                headers.retain(|other| !covered_by(&params, other));
+                headers.push(params);
+            }
+        }
+    }
+    let mut callback_impls = BTreeSet::new();
+    for (text, headers) in callback_declarations {
+        for params in headers {
+            if params.is_empty() {
                 callback_impls.insert(format!("impl {text}"));
             } else {
                 callback_impls.insert(format!("impl<{}> {text}", params.join(", ")));
@@ -15839,9 +15923,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if let Some(path) = nested {
             params.push(path.parameter(tcx));
         }
+        let (blanket_iterators, borrows_input) = if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, id) {
+            synthesized_blanket_into_iterators(tcx, &program, &name, id, &operations)
+        } else {
+            (Vec::new(), false)
+        };
         let declarations: Vec<_> = operations
             .values()
             .map(|operation| {
+                // Blood checks the provenance of every implementation against
+                // the trait declaration, including the identity on a slice cursor.
+                if borrows_input
+                    && tcx.trait_of_assoc(operation.method) == Some(id)
+                    && tcx.item_name(operation.method).as_str() == "into_iter"
+                    && !operation.declaration.contains(" from {")
+                {
+                    return format!("{} from {{ arg0 }}", operation.declaration);
+                }
                 iterator_reduction_trait_default(tcx, operation, &operations)
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
                     .or_else(|| io_write_fmt_trait_default(tcx, operation, &operations))
@@ -16421,13 +16519,7 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
             ));
         }
         if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, id) {
-            definitions.extend(synthesized_blanket_into_iterators(
-                tcx,
-                &program,
-                &name,
-                id,
-                &operations,
-            ));
+            definitions.extend(blanket_iterators);
             // The blanket impl hands a local iterator back unchanged.
             if let [operation] = operations.values().collect::<Vec<_>>().as_slice()
                 && operation.name == "into_iter"

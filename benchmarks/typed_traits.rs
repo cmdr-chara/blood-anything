@@ -565,6 +565,8 @@ pub fn imageproc_trait_defaults() {
     println!("@derive(Copy)\npub struct TestCanvas {{ w: u32, h: u32 }}");
     println!("fn test_canvas_dimensions(this: TestCanvas) -> (u32, u32) {{ (this.w, this.h) }}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for TestCanvas {{");
+    // TestCanvas::get_pixel in the dimension-only Rust fixture always panics.
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ assert false }}");
     println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_canvas_dimensions(this) }}");
     println!("    fn width(this: Self) -> u32 {{ this.w }}");
     println!("    fn height(this: Self) -> u32 {{ this.h }}");

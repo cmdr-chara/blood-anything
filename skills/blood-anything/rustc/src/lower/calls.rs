@@ -4108,7 +4108,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.copied_capture == Some(closure.def_id.to_def_id()) {
                 continue;
             }
-            if self.slice_store_capture(capture, body) {
+            if self.slice_store_capture(capture, body) || self.raster_capture(expr, body, capture) {
                 continue;
             }
             // A direct predicate method mutates the owned parameter itself.
@@ -5784,6 +5784,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             args
         };
+        if function.pod_rows.is_some() {
+            return Err("byte casts require the input address residues".into());
+        }
         if function.regroup_body.is_some() {
             return Err("mutable regroup requires indexed view operations".into());
         }
@@ -6025,6 +6028,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|caller| caller.forwards(reader, args))
             {
                 return Err("unproved optional reader loan".into());
+            }
+        } else if let Some(writer) = &function.staged_writer {
+            if bound_args.is_some() || payload.is_some()
+                || !self.program.functions[&self.key].staged_writer.as_ref()
+                    .is_some_and(|caller| caller.forwards(writer, args))
+            {
+                return Err("unproved writer loan".into());
             }
         } else if let Some(reader) = &function.staged_reader && !reader.initializes() {
             if bound_args.is_some() || payload.is_some()
@@ -6830,6 +6840,13 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             if index == 0 && function.optional_reader.is_some() {
                 let mode = if function.effects.mutable.contains(&0) { "mut " } else { "" };
                 let key = self.expr_local(arg).ok_or("reader argument")?;
+                let slot = self.bindings.get(&key).cloned().unwrap_or_else(|| self.local_name(key));
+                values.push(format!("{mode}{slot}"));
+                continue;
+            }
+            if index == 0 && function.staged_writer.is_some() {
+                let mode = if function.effects.mutable.contains(&0) { "mut " } else { "" };
+                let key = self.expr_local(arg).ok_or("writer argument")?;
                 let slot = self.bindings.get(&key).cloned().unwrap_or_else(|| self.local_name(key));
                 values.push(format!("{mode}{slot}"));
                 continue;
@@ -7954,6 +7971,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
 
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         if let Some(code) = self.jpeg_encode(expr)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.webp_result(expr)? {
             return Ok(code);
         }
         if let Some(code) = self.jpeg_metadata(expr)? {
@@ -9093,6 +9113,12 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
             && let Some(&init) = self.once_tails.get(&key)
         {
             return self.call_once_tail(init, arg);
+        }
+        if let Some(code) = self.png_info(e, fun, args)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.webp_constructor(e, fun, args)? {
+            return Ok(code);
         }
         if let Some(code) = self.jpeg_constructor(e, fun, args)? {
             return Ok(code);
@@ -11436,7 +11462,7 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 let boxed = self.check.expr_ty(e);
                 self.ty(boxed)?;
                 let value = self.expr(arg)?;
-                if self.program.types.boxed_value(boxed).is_some() {
+                if self.program.types.movable_box(boxed).is_some() {
                     return Ok(format!("std.Box.new({value})"));
                 }
                 return Ok(value);
@@ -11600,7 +11626,7 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         ))
     }
 
-    fn caller_location(&mut self, span: rustc_span::Span) -> Code {
+    pub(super) fn caller_location(&mut self, span: rustc_span::Span) -> Code {
         let function = &self.program.functions[&self.key];
         if !self.in_closure
             && let Some(index) = function.caller_context
@@ -11751,7 +11777,12 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                         && self.primitive_vec(actual))
             })
         {
-            if function.callables.values().any(|cb| cb.exclusive) {
+            if function.callables.values().any(|cb| cb.exclusive)
+                || actual.has_non_region_param() && function.nested_projections.keys().any(|&term| {
+                    crate::program::NestedProjection::from_type(term).is_some_and(|(path, index)|
+                        path.root(self.tcx) == owner && types.type_at(index as usize) == actual)
+                })
+            {
                 // The callback also needs dispatch on this receiver. Prove
                 // the blanket implementation once for both call sites.
                 let original = self.check.raw.expr_ty(first).peel_refs();
@@ -16559,7 +16590,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // One conversion step of a map_err chain applied to the operand: a
     // single-field variant constructor, a local function or a closure.
-    fn map_err_conversion(
+    pub(super) fn map_err_conversion(
         &mut self,
         conversion: &'tcx Expr<'tcx>,
         converted_ty: Ty<'tcx>,
@@ -17777,6 +17808,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(code) = self.mapped_exact_call(e, receiver, args) {
             return code;
+        }
+        if let Some(code) = self.raster_draw(e)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.pixel_alpha_method(e, receiver, args)? {
+            return Ok(code);
         }
         if let Some(code) = self.glyph_method(e, receiver, args)? {
             return Ok(code);
@@ -21365,6 +21402,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
         {
+            if let Some(code) = self.image_open_failure(receiver, callback)? {
+                return Ok(code);
+            }
             let representable = |ty: Ty<'tcx>| {
                 self.program.types.cloneable_data(ty) || ty.is_primitive() || ty.is_str()
             };

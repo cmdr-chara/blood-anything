@@ -2358,6 +2358,16 @@ impl<'tcx> Types<'tcx> {
                 if d.did().is_local() && params.is_empty() && !self.recursive_declaration(*d))
     }
 
+    // A standard I/O error cannot be cloned. Its owned box can still be
+    // constructed and transferred intact to a dyn Error carrier.
+    pub fn movable_box(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.boxed_value(ty).or_else(|| {
+            let ty::Adt(def, args) = *ty.kind() else { return None };
+            (def.is_box() && self.global_allocator(args) && self.io_error_enum(args.type_at(0)))
+                .then(|| args.type_at(0))
+        })
+    }
+
     pub fn boxed_value(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
@@ -3234,7 +3244,7 @@ impl<'tcx> Types<'tcx> {
                 if self.erased_box(args) {
                     return self.blood(inner);
                 }
-                if self.boxed_value(ty).is_some() {
+                if self.movable_box(ty).is_some() {
                     return Ok(format!("std.Box<{}>", self.blood(inner)?));
                 }
                 Err(format!("unsupported box {ty}"))
@@ -5091,8 +5101,8 @@ impl<'tcx> Types<'tcx> {
             return Some("str".into());
         }
         // Box<E> implements Error itself, so From boxes the box again.
-        if let Some(inner) = self.boxed_value(ty) {
-            if self.boxed_error_text(inner) || self.boxed_value(inner).is_some() {
+        if let Some(inner) = self.movable_box(ty) {
+            if self.boxed_error_text(inner) || self.movable_box(inner).is_some() {
                 return None;
             }
             return Some(format!("std.Box<{}>", self.opaque_error_payload(inner)?));

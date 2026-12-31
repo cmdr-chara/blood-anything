@@ -4,7 +4,7 @@
 use super::*;
 use rustc_span::Symbol;
 
-fn verified(tcx: TyCtxt<'_>, id: DefId) -> bool {
+pub(super) fn verified(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if id.is_local() || tcx.crate_name(id.krate).as_str() != "ab_glyph" {
         return false;
     }

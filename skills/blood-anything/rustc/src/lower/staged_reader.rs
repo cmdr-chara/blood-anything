@@ -10,6 +10,7 @@ use crate::types::Types;
 
 mod forward;
 mod selection;
+mod sequence;
 
 type Id = hir::HirId;
 
@@ -29,12 +30,14 @@ pub(super) enum Step {
     Consume(Id, Id),
     Borrow(Id, Id),
     Optional(Id, Id),
+    Inspect(Id, Id, Id, Id),
 }
 
 #[derive(Default)]
 pub(crate) struct StagedReader {
     initialization: Option<configured::Initialization>,
     factory: Option<factory::Factory>,
+    wrap: Option<sequence::Wrap>,
     source_field: Option<rustc_span::Symbol>,
     transfer: Option<configured::Transfer>,
     pub(super) projection: Option<DefId>,
@@ -71,6 +74,11 @@ fn parent(tcx: TyCtxt<'_>, id: Id) -> Option<&Expr<'_>> {
 impl StagedReader {
     pub(crate) fn factory_output(&self) -> Option<&str> {
         self.factory.as_ref().map(|plan| plan.output.as_str())
+            .or_else(|| self.wrap.as_ref().map(|plan| plan.output.as_str()))
+    }
+
+    pub(super) fn wraps(&self) -> bool {
+        self.wrap.is_some()
     }
 
     pub(super) fn initializes(&self) -> bool {
@@ -90,7 +98,8 @@ impl StagedReader {
             return matches!(args, [arg] if self.projections.get(&arg.hir_id) == Some(&method));
         }
         args.first().is_some_and(|arg| {
-            self.factory_output() == target.factory_output()
+            (self.factory_output() == target.factory_output()
+                || self.wrap.is_some() && target.lends())
                 && self.input == target.input
                 && self.whole.contains(&arg.hir_id)
                 && self.loans.contains(&arg.hir_id) == target.lends()
@@ -107,6 +116,7 @@ impl StagedReader {
         sig: ty::FnSig<'tcx>,
     ) -> Option<Self> {
         Self::direct(types, body, sig).or_else(|| forward::prove(types, body, sig))
+            .or_else(|| sequence::prove(types, body, sig))
     }
 
     fn direct<'tcx>(
@@ -771,6 +781,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("let {name}: u64 = {value}"));
                 lines.push(format!("let baReaderLive = true\ndefer {{ if baReaderLive {{ {service}.reader({name}) }} }}"));
             }
+            Step::Inspect(key, call, count, getter) => {
+                let call = self.tcx.hir_expect_expr(call);
+                let E::MethodCall(_, field, [], _) = call.kind else {
+                    return Err("missing reader receiver".into());
+                };
+                let method = self.check.type_dependent_def_id(call.hir_id).ok_or("reader method")?;
+                let start = self.calls.len();
+                let invocation = self.invoke_instantiated(
+                    Key::original(method), &[field], None, Some(self.check.node_args(call.hir_id)),
+                    None, Some((call.hir_id, call.span)),
+                ).map_err(|error| format!("reader invocation: {error}"))?;
+                let captured = self.capture_invocation(start, invocation)?;
+                let name = self.local_name(key);
+                let token = self.unique_local("baReaderToken".into());
+                lines.push(format!("let {name}: u64 = match {captured} {{ .Ok({token}) => {token}, .Err(_) => return .None }}"));
+                let name = self.local_name(count);
+                let value = self.expr(self.tcx.hir_expect_expr(getter))
+                    .map_err(|error| format!("reader observation: {error}"))?;
+                lines.push(format!("let {name} = {value}"));
+            }
             Step::Optional(key, call) => {
                 let name = self.local_name(key);
                 let start = self.calls.len();
@@ -803,6 +833,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "match {owner}.source {{ .Some({name}) => {yes}, .None => {no} }}"
                 ))
             })());
+        }
+        if let Some(wrapper) = &plan.wrap && let Some(code) = wrapper.expr(self, e) {
+            return Some(code);
         }
         if let Some(factory) = &plan.factory && let Some(code) = factory.expr(self, e) {
             return Some(code);
