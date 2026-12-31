@@ -39,6 +39,7 @@ pub(crate) use hook_dispatch::HookDispatch;
 pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod cursor_loop;
+mod cow_payload;
 mod decimal;
 mod derived_debug;
 mod dynamic_field;
@@ -19156,6 +19157,9 @@ let {pair} = {value}[{at}].clone()
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if let Some(code) = self.cow_payload_match(e, head, arms)? {
+                    return Ok(code);
+                }
                 let subject = self.check.expr_ty(head);
                 if let E::Call(callee, _) = head.kind
                     && matches!(self.check.expr_ty(callee).peel_refs().kind(), ty::Param(_))
