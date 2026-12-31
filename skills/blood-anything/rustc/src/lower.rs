@@ -69,6 +69,7 @@ mod indexed_slice;
 pub(crate) use indexed_read::IndexedRead;
 mod iter;
 mod exact_chunks;
+mod jpeg_encoder;
 mod key_table;
 mod set_visit;
 mod generic_hash;

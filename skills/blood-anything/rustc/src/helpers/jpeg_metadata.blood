@@ -1,0 +1,26 @@
+priv fn baJpegMetadata<W>(mut enc: Ext_jpeg_encoder__Encoder<W>, bytes: [u8], icc: bool) -> std.Result<(), Ext_jpeg_encoder__EncodingError> {
+    // The segment length includes the two length bytes, but excludes the marker.
+    if !icc {
+        if bytes.len() > 65527u64 {
+            return .Err(Ext_jpeg_encoder__EncodingError.AppSegmentTooLarge { field0: bytes.len() + 6u64 })
+        }
+        let exif: Vec<u8> = [69, 120, 105, 102, 0, 0]
+        for i in 0u64..bytes.len() { exif.push(bytes[i]) }
+        enc.app_segments.push((1u8, move exif))
+        return .Ok(())
+    }
+    let count = (bytes.len() + 65518u64) / 65519u64
+    if count >= 255u64 {
+        return .Err(Ext_jpeg_encoder__EncodingError.IccTooLarge { field0: bytes.len() })
+    }
+    for i in 0u64..count {
+        let chunk: Vec<u8> = [73, 67, 67, 95, 80, 82, 79, 70, 73, 76, 69, 0]
+        chunk.push((i + 1u64).to_u8())
+        chunk.push(count.to_u8())
+        let start = i * 65519u64
+        let end = if bytes.len() - start > 65519u64 { start + 65519u64 } else { bytes.len() }
+        for j in start..end { chunk.push(bytes[j]) }
+        enc.app_segments.push((2u8, move chunk))
+    }
+    .Ok(())
+}

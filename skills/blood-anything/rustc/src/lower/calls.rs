@@ -7858,6 +7858,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
     }
 
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.jpeg_metadata(expr)? {
+            return Ok(code);
+        }
         if let Some(code) = self.qoi_result(expr)? {
             return Ok(code);
         }
@@ -8978,6 +8981,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(code) = self.jpeg_constructor(e, fun, args)? {
+            return Ok(code);
+        }
         if let Some(code) = self.ndarray_constructor(e, fun, args)? {
             return Ok(code);
         }
