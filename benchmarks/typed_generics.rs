@@ -128,9 +128,15 @@ impl imageproc::image::GenericImage for CanvasProbe {
 }
 
 fn print_canvas_probe() {
+    use imageproc::definitions::{HasBlack, HasWhite};
+    use imageproc::image::Luma;
+
+    // The Blood probe represents a Luma<u8> pixel by its single channel.
+    let black = Luma::<u8>::black().0[0];
+    let white = Luma::<u8>::white().0[0];
     println!("@derive(Copy)\npub struct CanvasProbe {{ data: [u8; 16] }}");
-    println!("impl BaTrait_definitions_HasBlack for u8 {{  }}");
-    println!("impl BaTrait_definitions_HasWhite for u8 {{  }}");
+    println!("impl BaTrait_definitions_HasBlack for u8 {{ fn black() -> u8 {{ {black}u8 }} }}");
+    println!("impl BaTrait_definitions_HasWhite for u8 {{ fn white() -> u8 {{ {white}u8 }} }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
     println!("    fn pixels(p: Self) -> Ext_image__Pixels<CanvasProbe> {{");
     println!("        Ext_image__Pixels<CanvasProbe> {{ image: p, x: 0u32, y: 0u32, width: 4u32, height: 4u32 }}");
@@ -146,9 +152,9 @@ fn print_canvas_probe() {
         println!("        arg0.data[at]");
         println!("    }}");
     }
-    println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_black() -> u8 {{ {black}u8 }}");
     println!("    fn pixel_eq(arg0: u8, arg1: u8) -> bool {{ arg0 == arg1 }}");
-    println!("    fn pixel_white() -> u8 {{ 255 }}");
+    println!("    fn pixel_white() -> u8 {{ {white}u8 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
     println!("impl BaTrait_image_GenericImage<u8> for CanvasProbe {{");
