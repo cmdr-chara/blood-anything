@@ -40,14 +40,8 @@ def luma(port, pixel, scalar, alpha):
 
 
 def conversions(port, same):
-    text = witnesses()
-    for scalar in SCALARS:
-        zero = "0.0f32" if scalar == "f32" else f"0{scalar}"
-        text = text.replace(
-            f"fn subpixel_zero() -> {scalar} {{ assert false }}", f"fn subpixel_zero() -> {scalar} {{ {zero} }}"
-        )
     lines = []
-    for block in text.split("\nimpl "):
+    for block in witnesses().split("\nimpl "):
         for pixel in CHANNELS:
             for scalar in SCALARS:
                 if block.startswith("BaNested_") and f" for ImageBuffer<{pixel}<{scalar}>," in block.split("\n")[0]:
