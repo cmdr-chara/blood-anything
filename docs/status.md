@@ -331,7 +331,7 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.02% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 467 bodies (6.98%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 93.25% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in five libraries, `itoa`, `ryu`, `regex`, `log` and `libm`.** It left 452 bodies (6.75%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
 All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. The native column records an earlier run of the main generated fixtures with Clang 19. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). The focused native tests below used Clang 20.1.8. In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
@@ -339,7 +339,7 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 1,287 | 50 | 96.26% | 486 |
 | imageproc | 504 | 467 | 37 | 92.66% | 93 |
-| itertools | 914 | 827 | 87 | 90.48% | 63 |
+| itertools | 914 | 842 | 72 | 92.12% | 63 |
 | itoa | 26 | 26 | 0 | 100% | 304 |
 | ryu | 40 | 40 | 0 | 100% | 66 |
 | regex | 311 | 311 | 0 | 100% | 73 |
@@ -347,13 +347,17 @@ All ten packages passed `blood check --json --all-errors`. The checker ignores T
 | json | 1,009 | 1,001 | 8 | 99.21% | 621 |
 | image | 1,441 | 1,156 | 285 | 80.22% | 229 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,225** | **467** | **93.02%** | **2,603** |
+| **Total** | **6,692** | **6,240** | **452** | **93.25%** | **2,603** |
 
-Compared with `8e87d53e`, the driver emits 54 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+Compared with `8e87d53e`, the driver emits 69 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 [Regex replacements](../tests/test_regex_replace.py) use the caller's match and capture cursors. The translated code peeks once, consumes matches lazily and respects the replacement limit. The 60 Rust comparisons check text and byte output, the `Cow` variant and stateful replacements. The byte literal fixture owns its buffer because the mutable replacer must satisfy `std.Storable`. The compiled search engine is still external.
 
 [Iterator formatting](../tests/test_itertools_format_cell.py) consumes the stored iterator once and stops on the first write error. The caller supplies a cursor whose `next` calls reproduce Rust's default `try_for_each` behavior, a live formatting sink with the original options and any custom callback. The 77 comparisons cover nine formatting traits, custom formatting, empty input, multibyte separators and failed writes. Three more tests check cloning with a `BaCellClone` implementation for each stored type. Formatting a consumed clone traps. A `defer` restores the original cell on structured exits. Blood traps do not unwind, so the tests make no claim about recovery from a panicking `Clone`.
+
+The [`EitherOrBoth` tests](../tests/test_pair_loan.py) exercise ten methods on all three variants. Mutable access runs inside a callback. The generated function writes the edited payloads back before returning the callback result. The caller supplies the `Deref` operations for shared reads and scoped `DerefMut` operations for edits. Payloads and projected values must be `Copy` and `std.Storable`. Escaping references, volatile transfers and extra effects in the insertion sequence remain unsupported.
+
+The [default hash builder tests](../tests/test_default_entry_fold.py) compare `all_unique`, `counts`, `counts_by`, `into_group_map` and `into_group_map_by` with Rust. These functions take the remaining elements of a `Vec` iterator and use primitive keys. Each call requests one seed from `BaHashKeys`, including for empty input. The tests check the remaining elements after a duplicate, callback order and the order of values in each group. The driver requires a direct call to the standard constructor and rejects trait forwarding when an implementation overrides the reduction.
 
 The [grayscale mask tests](../tests/test_imageproc_mask_rows.py) compare dilation, erosion, opening and closing against Rust on 25 image and mask combinations. A further 25 comparisons use wrapping subtraction to detect swapped arguments or reordered operations. The driver verifies `image` 0.25.9 and `itertools` 0.15.0 before translating the grouped row loop. The loop retains the order of the horizontal offsets, clips each row independently and checks for zero width only when processing a nonempty mask.
 
@@ -715,7 +719,7 @@ export BA_ALGORITHMS_CHECKOUT="$PWD/../clones/Rust" BA_IMAGE_CHECKOUT="$PWD/../c
 export BA_ITERTOOLS_CHECKOUT="$PWD/../clones/itertools" BA_IMAGEPROC_CHECKOUT="$PWD/../clones/imageproc"
 export BA_REGEX_SOURCE="$PWD/../clones/regex" BLOOD_ANYTHING_SERDE_JSON="$PWD/../clones/json"
 PYTHONPATH=tests python3 -m unittest test_regex_replace test_const_param_arrays test_json_mapkey_bool test_loan_operations test_json_formatter_writer test_image_bmp_profiles test_image_float_cast test_imageproc_bench_image test_imageproc_pixel_diffs test_imageproc_projected_view test_custom_partial_eq_chain test_string_sort_last
-PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows
+PYTHONPATH=tests python3 -m unittest test_itertools_format_cell test_imageproc_mask_rows test_pair_loan test_default_entry_fold
 PYTHONPATH=tests python3 -m unittest test_tree_insert test_tree_delete test_tree_write test_link_push test_link_pop test_link_remove test_link_drain test_random_state test_group_fold test_key_table test_cursor_loan test_projected_moves test_input_span test_paired_enum_writeback test_typed_nested_projections test_overloaded_compound_place test_image_row_counts test_image_field_slice_views test_image_projected_pixels test_imageproc_hough test_transparent_slice_casts
 ~~~
 
