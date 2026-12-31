@@ -81,3 +81,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 }
+
+// image 0.25.9's Pixel::to_rgb delegates to FromColor. With the same
+// channel type all three components copy the one luminance sample.
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn image_luma_rgb(
+        &mut self,
+        site: &'tcx Expr<'tcx>,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let input = self.check.expr_ty(receiver).peel_refs();
+        let output = self.check.expr_ty(site);
+        let (ty::Adt(gray, a), ty::Adt(rgb, b)) = (input.kind(), output.kind()) else {
+            return Ok(None);
+        };
+        if id.is_local()
+            || tcx.crate_name(id.krate).as_str() != "image"
+            || tcx.item_name(id).as_str() != "to_rgb"
+            || !tcx.trait_of_assoc(id).is_some_and(|tr| tcx.item_name(tr).as_str() == "Pixel")
+            || gray.did().krate != id.krate
+            || rgb.did().krate != id.krate
+            || tcx.item_name(gray.did()).as_str() != "Luma"
+            || tcx.item_name(rgb.did()).as_str() != "Rgb"
+            || a != b || a.len() != 1
+            || a.type_at(0) != tcx.types.u8
+            || !Self::builtin_read(&self.check, receiver)
+            || !verified_definition(
+                tcx, id, "BA_VERIFIED_IMAGE_TRAITS",
+                "md5=30eb6d831075442dd0da6b1fe63bb1af",
+                "sha256=070fbe6aa657a043d56ecbfa129e4f56df58f04ce32cca5cbb4f57c21c0e3d8b",
+            )
+        {
+            return Ok(None);
+        }
+        let source = self.expr(receiver)?;
+        let dest = self.ty(output)?;
+        let y = self.unique_local(format!("baGray{}", site.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {y} = ({source}).field0[0]"),
+            format!("{dest} {{ field0: [{y}, {y}, {y}] }}"),
+        ])))
+    }
+}

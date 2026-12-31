@@ -441,3 +441,131 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 }
+
+// A selection by an external key may split a run of equal keys. Which
+// indices survive is observable even after sorting the prefix by index.
+// Delegate just the partition to Rust and keep the prefix as a live window.
+impl<'tcx> Lower<'_, 'tcx> {
+    fn selection_keys(
+        &self,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let body = tcx.hir_body(closure.body);
+        let [a, b] = body.params else { return None };
+        let cmp = crate::program::strip_trivial_hir(body.value);
+        let E::MethodCall(_, left, [right], _) = cmp.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(cmp.hir_id)?;
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, right) = right.kind else {
+            return None;
+        };
+        let key = self.check.expr_ty(left);
+        if tcx.item_name(method).as_str() != "cmp"
+            || !tcx.trait_of_assoc(method).is_some_and(|id| tcx.is_diagnostic_item(sym::Ord, id))
+            || !key.is_integral()
+            || wide_int(key)
+            || key != self.check.expr_ty(right)
+            || !Self::builtin_read(&self.check, left)
+            || !Self::builtin_read(&self.check, right)
+        {
+            return None;
+        }
+        let source = |expr: &'tcx Expr<'tcx>, param: &'tcx hir::Param<'tcx>| {
+            let PatKind::Binding(hir::BindingMode::NONE, id, _, None) = param.pat.kind else {
+                return None;
+            };
+            let E::Index(base, index, _) = expr.kind else {
+                return None;
+            };
+            let E::Unary(UnOp::Deref, var) = index.kind else {
+                return None;
+            };
+            if self.expr_local(var) != Some(id)
+                || !self.builtin_index(base, index)
+                || !self.local_field_place(base)
+                || !Self::builtin_read(&self.check, base)
+            {
+                return None;
+            }
+            match self.check.expr_ty(base).peel_refs().kind() {
+                ty::Slice(element) if *element == key => {}
+                ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && args.type_at(0) == key && self.program.types.global_allocator(args) => {}
+                _ => return None,
+            }
+            let (root, field) = match base.kind {
+                E::Field(root, field) => (root, Some(field.name)),
+                _ => (base, None),
+            };
+            Some((self.expr_local(root)?, field, base))
+        };
+        let (x, xf, keys) = source(left, a)?;
+        let (y, yf, _) = source(right, b)?;
+        let [capture] = tcx.closure_captures(closure.def_id) else {
+            return None;
+        };
+        (x == y && xf == yf && capture.get_root_variable() == x
+            && matches!(capture.info.capture_kind, ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)))
+            .then_some((keys, key))
+    }
+
+    pub(super) fn select_prefix_binding(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let PatKind::Tuple([prefix, pivot, suffix], dots) = pat.kind else {
+            return Ok(false);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = prefix.kind else {
+            return Ok(false);
+        };
+        let E::MethodCall(_, receiver, [index, callback], _) = init.kind else {
+            return Ok(false);
+        };
+        if dots.as_opt_usize().is_some()
+            || !matches!(pivot.kind, PatKind::Wild)
+            || !matches!(suffix.kind, PatKind::Wild)
+            || !self.check.type_dependent_def_id(init.hir_id).is_some_and(|id|
+                self.inherent_slice_method(id, &["select_nth_unstable_by"]))
+            || self.expr_local(receiver).is_none()
+            || !matches!(self.check.expr_ty(receiver).kind(), ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(args)
+                    && args.type_at(0) == self.tcx.types.usize)
+            || self.check.expr_ty(index) != self.tcx.types.usize
+        {
+            return Ok(false);
+        }
+        let Some((keys, key)) = self.selection_keys(callback) else {
+            return Ok(false);
+        };
+        let base = self.exclusive_place(receiver, lines)?.ok_or("selection owner")?;
+        let n = init.hir_id.local_id.as_u32();
+        let end = self.unique_local(format!("baNth{n}"));
+        let i = self.unique_local(format!("baIndex{n}"));
+        lines.push(format!("let {end}: u64 = {}", self.expr(index)?));
+        lines.push(format!("assert {end} < {base}.len()"));
+        let table = self.expr(keys)?;
+        let ty = self.ty(key)?;
+        let service = format!("BaSelectNthIndices_{ty}");
+        let declaration = format!(
+            "pub service {service} {{\n    fn apply(mut values: [u64], nth: u64, key: (u64) -> {ty});\n}}"
+        );
+        self.program.types.witness_declarations.borrow_mut().insert(service.clone(), declaration);
+        self.effects.needs.insert(service.clone());
+        lines.push(format!(
+            "{service}.apply(mut {base}, {end}, {{ ({i}: u64) -> {ty} => {table}[{i}] }})"
+        ));
+        self.mutable_range_aliases.insert(binding, MutableRangeAlias {
+            base, start: "0u64".into(), end,
+        });
+        Ok(true)
+    }
+}

@@ -734,6 +734,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines.push(format!("while {at} < {place}.len() {step}"));
         Ok(block(&lines))
     }
+    // The chunk and remainder views share the same source. Re-reading a
+    // fixed shared field must not invoke an overloaded Deref or move its Vec.
+    fn shared_chunk_source(&self, receiver: &Expr<'tcx>) -> bool {
+        let source = self.check.expr_ty(receiver);
+        if matches!(source.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()) {
+            return self.fixed_local(receiver);
+        }
+        let E::Field(base, _) = receiver.kind else { return false };
+        self.fixed_local(base)
+            && self.local_field_place(receiver)
+            && matches!(self.check.expr_ty(base).kind(), ty::Ref(_, _, hir::Mutability::Not))
+            && matches!(source.kind(), ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && self.program.types.global_allocator(args)
+                    && args.type_at(0).is_primitive()
+                    && !crate::types::wide_int(args.type_at(0)))
+    }
+
     // Construct the finite remaining-sequence representation of an ordered
     // B-tree cursor. Shared iteration snapshots immutable data; owning
     // iteration moves the backing sequence. Extraction consumes the temporary
@@ -766,9 +784,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let [width] = args
             && name == "chunks_exact"
             && self.inherent_slice_method(id, &[name])
-            && self.fixed_local(receiver)
-            && let ty::Ref(_, inner, hir::Mutability::Not) = self.check.expr_ty(receiver).kind()
-            && inner.is_slice()
+            && self.shared_chunk_source(receiver)
         {
             let serial = e.hir_id.local_id.as_u32();
             let size = self.unique_local(format!("baChunkSize{serial}"));

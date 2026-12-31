@@ -13231,7 +13231,8 @@ let {pair} = {value}[{at}].clone()
                     }
                     if let Some(init) = local.init
                         && local.els.is_none()
-                        && self.mutable_split_at_binding(local.pat, init, &mut lines)?
+                        && (self.mutable_split_at_binding(local.pat, init, &mut lines)?
+                            || self.select_prefix_binding(local.pat, init, &mut lines)?)
                     {
                         continue;
                     }

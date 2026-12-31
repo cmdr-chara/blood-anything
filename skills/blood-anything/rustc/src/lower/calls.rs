@@ -21964,6 +21964,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.handwritten_clone(element) {
                 return Err("clone of a type with a handwritten Clone impl".into());
             }
+            if slice_copy && element.is_primitive()
+                && matches!(receiver.kind, E::Path(_))
+                && let Some(alias) = self.mutable_range_alias(receiver)
+            {
+                let MutableRangeAlias { base, start, end } = alias;
+                return Ok(format!("{base}[{start}..{end}].to_vec()"));
+            }
             let as_ref_owner = match receiver.kind {
                 E::MethodCall(_, owner, [], _)
                     if self
@@ -23271,6 +23278,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             if !target.is_local() {
+                if args.is_empty() && name == "to_rgb"
+                    && let Some(code) = self.image_luma_rgb(e, id, receiver)?
+                {
+                    return Ok(code);
+                }
                 if args.is_empty() && let Some(code) = self.image_float_cast(e, target, receiver)? {
                     return Ok(code);
                 }
