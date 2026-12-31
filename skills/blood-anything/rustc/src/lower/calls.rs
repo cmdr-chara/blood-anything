@@ -8661,6 +8661,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 && self.expr_local(base).is_some(),
                             _ => false,
                         });
+                // A non-capturing unit-returning local closure can borrow
+                // an owned String in place. There is no temporary, copied
+                // owner, escaping result, or computed receiver to re-evaluate.
+                if raw == ty
+                    && let ty::Ref(_, inner, hir::Mutability::Mut) = ty.kind()
+                    && inner.ty_adt_def().is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
+                    && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) = arg.kind
+                    && self.expr_local(place).is_some()
+                    && self.check.expr_ty(place) == *inner
+                    && let E::Closure(local) = closure.kind
+                    && self.tcx.closure_captures(local.def_id).is_empty()
+                    && self.check.expr_ty(e).is_unit()
+                    && self.tcx.hir_body(local.body).params.get(index).is_some_and(|param| {
+                        matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+                    })
+                {
+                    names.push(self.expr(place)?);
+                    continue;
+                }
                 if !scalar && !snapshot && !view {
                     return Err("non-scalar closure argument".into());
                 }
@@ -21538,6 +21557,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
             }
         }
+        if string && name == "clear" && args.is_empty() && self.inherent_string_method(id) {
+            // String is represented by Blood text, not its Rust Vec allocation.
+            // Capacity is outside the text representation; preserve contents
+            // and evaluation of the mutable receiver just as for truncate(0).
+            let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
+            lines.push(format!("{recv} = \"\""));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if string && name == "pop" && args.is_empty() && self.inherent_string_method(id) {
             let mut lines = Vec::new();
             let recv = self.vector_edit_place(receiver, &mut lines)?;
@@ -21870,6 +21899,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let recv = self.expr(receiver)?;
             if ty.is_slice() {
                 return Ok(format!("({recv}).to_vec()"));
+            }
+            if text && self.text_view_expr(receiver) {
+                return Ok(format!("({recv}).to_owned()"));
             }
             if vector || ty.is_array() || text || ty.is_primitive() {
                 return Ok(format!("({recv}).clone()"));
