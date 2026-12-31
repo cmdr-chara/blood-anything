@@ -75,6 +75,7 @@ mod tree_lookup;
 pub(crate) use tree_lookup::{PointerLookup, TreeLookup};
 mod pointer_cursor;
 pub(crate) use pointer_cursor::PointerCursor;
+mod slice_order;
 mod slice_origin;
 mod partial;
 mod range_reader;
@@ -5191,6 +5192,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if !ty.is_primitive() && !ty.is_str() {
                 return miss;
             }
+        }
+        if operator == "!="
+            && let Some(bound) = self.refill_limit(head, left, right)
+        {
+            return Ok(Some(format!(
+                "{{ assert ({} < {}) }}",
+                self.direct_value(left)?,
+                self.expr(bound)?
+            )));
         }
         Ok(Some(format!(
             "{{ assert ({} {} {}) }}",
@@ -14093,6 +14103,10 @@ let {pair} = {value}[{at}].clone()
                     }
                 }
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    if let Some(order) = self.slice_order_statement(x)? {
+                        lines.push(order);
+                        continue;
+                    }
                     if let Some(entry) = self.discarded_entry_insert(x)? {
                         lines.push(entry);
                         continue;

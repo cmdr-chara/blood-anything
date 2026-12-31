@@ -538,10 +538,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     // `if cond { value } else { continuation }`. Only simple sequential lets
     // and a solitary return in the guard are rewritten; arbitrary control
     // flow still stays blocked.
-    fn closure_guard_return(
+    pub(super) fn closure_guard_return(
         &self,
         stmt: &'tcx hir::Stmt<'tcx>,
-    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+    ) -> Option<(&'tcx Expr<'tcx>, Option<&'tcx Expr<'tcx>>)> {
         let expr = match stmt.kind {
             StmtKind::Expr(expr) | StmtKind::Semi(expr) => expr,
             StmtKind::Let(_) | StmtKind::Item(_) => return None,
@@ -564,7 +564,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             return None;
         };
-        let E::Ret(Some(value)) = returned.kind else {
+        let E::Ret(value) = returned.kind else {
             return None;
         };
         Some((cond, value))
@@ -615,7 +615,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let mut lines = self.closure_simple_statements(&stmts[..index])?;
             let cond = self.expr(cond)?;
-            let yes = self.direct_value(returned)?;
+            let yes = match returned {
+                Some(value) => self.direct_value(value)?,
+                None => "()".to_string(),
+            };
             let no = self.closure_guard_value_parts(&stmts[index + 1..], tail)?;
             lines.push(format!("if {cond} {{ {yes} }} else {{ {no} }}"));
             return Ok(block(&lines));
