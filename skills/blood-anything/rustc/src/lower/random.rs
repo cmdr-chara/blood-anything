@@ -133,6 +133,13 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
+        if let [seed] = args
+            && self.pinned_rand_item(target, "rand::SeedableRng::seed_from_u64")
+            && self.program.types.std_rng(self.check.expr_ty(expr))
+        {
+            self.helper("baStdSeed");
+            return Ok(Some(format!("baStdSeed({})", self.expr(seed)?)));
+        }
         if target.is_local()
             || tcx.trait_of_assoc(target).is_some()
             || tcx.impl_of_assoc(target).is_some()
@@ -254,6 +261,40 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
+        if args.is_empty() && tcx.def_path_str(method) == "std::result::Result::<T, E>::unwrap"
+            && let Some(kind) = self.program.types.seeded_distribution(self.check.expr_ty(expr))
+            && let E::Call(callee, [a, b]) = receiver.kind
+            && let ty::FnDef(ctor, _) = *self.check.expr_ty(callee).kind()
+            && matches!(callee.kind, E::Path(_))
+            && !ctor.is_local()
+            && tcx.item_name(ctor).as_str() == "new"
+            && tcx.impl_of_assoc(ctor).is_some()
+            && tcx.crate_name(ctor.krate).as_str() == if kind == "Normal" { "rand_distr" } else { "rand" }
+            && self.check.expr_ty(a) == tcx.types.f64 && self.check.expr_ty(b) == tcx.types.f64
+        {
+            self.helper("baStdSeed");
+            return Ok(Some(format!("baStd{kind}({}, {})", self.expr(a)?, self.expr(b)?)));
+        }
+        if let [arg] = args
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, rng) = arg.kind
+            && self.program.types.std_rng(self.check.expr_ty(rng))
+            && self.expr_local(rng).is_some()
+            && self.expr_local(receiver).is_some()
+            && !method.is_local() && tcx.crate_name(method.krate).as_str() == "rand"
+            && matches!(tcx.def_path_str(method).as_str(),
+                "rand_distr::Distribution::sample" | "rand::distr::Distribution::sample" | "rand::prelude::Distribution::sample")
+            && self.check.expr_ty(expr) == tcx.types.f64
+            && let Some(kind) = self.program.types.seeded_distribution(self.check.expr_ty(receiver))
+        {
+            let helper = if kind == "Normal" {
+                self.effects.needs.insert("BaFfi".into());
+                self.helper("baStdGaussian");
+                "baStdGaussian"
+            } else {
+                "baStdSample"
+            };
+            return Ok(Some(format!("{helper}({}, mut {})", self.expr(receiver)?, self.expr(rng)?)));
+        }
         let method_name = match tcx.def_path_str(method).as_str() {
             "rand::RngExt::random" if self.pinned_rand_item(method, "rand::RngExt::random") => {
                 "random"

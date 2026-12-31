@@ -2412,7 +2412,7 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         };
         let tcx = self.tcx;
         let iterator = self.check.expr_ty(source);
-        let ty::Adt(def, args) = *iterator.kind() else {
+        let ty::Adt(def, _) = *iterator.kind() else {
             return Ok(None);
         };
         if !def.is_struct()
@@ -2504,6 +2504,22 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         if tuple_callback {
             return Err("mutable projection callback tuple".into());
         }
+        self.mutable_chunk_scan(source, target, param.pat, Some(closure), parallel_method, None)
+    }
+
+    fn mutable_chunk_scan(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        target: Ty<'tcx>,
+        pattern: &'tcx Pat<'tcx>,
+        callback: Option<&'tcx hir::Closure<'tcx>>,
+        parallel_method: Option<DefId>,
+        scan: Option<(hir::HirId, &'tcx Expr<'tcx>)>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, owner, [], _) = source.kind else { return Ok(None) };
+        let tcx = self.tcx;
+        let iterator = self.check.expr_ty(source);
+        let ty::Adt(def, args) = *iterator.kind() else { return Ok(None) };
         let cursor = def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO]
             .ty(tcx, args)
             .skip_normalization();
@@ -2567,22 +2583,107 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let end = self.chunk_local("baMutProjectionEnd");
         let current = self.chunk_local("baMutProjectionCurrent");
         setup.push(format!("let {total}: u64 = (({end_base}) - ({start_base})) / {width}"));
-        let mut callback_setup = Vec::new();
-        let callback_code = self.inline_iterator_closure(closure, [(param.pat, current.as_str())], &mut callback_setup)?;
-        setup.extend(callback_setup);
+        let mut actions = Vec::new();
+        let mut writeback = true;
+        if let Some(closure) = callback {
+            let code = self.inline_iterator_closure(closure, [(pattern, current.as_str())], &mut setup)?;
+            actions.push(code);
+        } else if let Some((head, body)) = scan {
+            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = pattern.kind else {
+                return Err("mutable chunk pattern".into());
+            };
+            let E::Block(b, None) = body.kind else { return Err("mutable chunk block".into()) };
+            if !self.single_local_use(b, key) {
+                return Err("mutable chunk escape".into());
+            }
+            // An early continue skips the only write. Evaluate all preceding
+            // statements in the loop, including any stateful draws.
+            if let Some(last) = b.stmts.last()
+                && b.expr.is_none()
+                && let StmtKind::Semi(assignment) = last.kind
+                && matches!(assignment.kind, E::Assign(..))
+            {
+                self.mutable_projection_assignment_rhs(assignment, key)?;
+                self.bind_pattern(pattern, &current, &mut actions)?;
+                actions.push(self.loop_body(head, false, body)?);
+            } else {
+                // A nested mutable slice is a reborrow of the backing
+                // store. Commit each channel before evaluating the next.
+                writeback = false;
+                let nested = match (b.stmts, b.expr) {
+                    ([stmt], None) => match stmt.kind {
+                        StmtKind::Expr(e) | StmtKind::Semi(e) => e,
+                        _ => return Err("mutable chunk statement".into()),
+                    },
+                    ([], Some(e)) => e,
+                    _ => return Err("mutable chunk operations".into()),
+                };
+                let nested = if let E::DropTemps(e) = nested.kind { e } else { nested };
+                let E::Match(inner, [arm], MatchSource::ForLoopDesugar) = nested.kind else {
+                    return Err("mutable chunk nested loop".into());
+                };
+                let E::Call(_, [slice]) = inner.kind else { return Err("mutable chunk slice".into()) };
+                let E::MethodCall(_, pixel, [], _) = slice.kind else { return Err("mutable chunk projection".into()) };
+                let E::Loop(loop_block, None, LoopSource::ForLoop, _) = arm.body.kind else { return Err("mutable chunk inner loop".into()) };
+                let (_, some) = Self::for_loop_step(loop_block)?;
+                let PatKind::Struct(_, [field], _) = some.pat.kind else { return Err("mutable chunk binding".into()) };
+                let ty::Ref(_, sliced, hir::Mutability::Mut) = *self.check.expr_ty(slice).kind() else { return Err("mutable chunk slice type".into()) };
+                let ty::Slice(element) = *sliced.kind() else { return Err("mutable chunk element".into()) };
+                let project = self.check.type_dependent_def_id(slice.hir_id).ok_or("mutable chunk accessor")?;
+                let owner = tcx.trait_of_assoc(project).ok_or("mutable chunk trait")?;
+                let sig = tcx.fn_sig(project).instantiate_identity().skip_normalization().skip_binder();
+                let Some((_, conversion)) = self.method_witnesses.iter().rev().find(|(name, _)| name.as_str() == witness) else {
+                    return Err("mutable chunk witness".into());
+                };
+                if self.expr_local(pixel) != Some(key)
+                    || self.check.expr_ty_adjusted(pixel).peel_refs() != target
+                    || conversion.type_at(1) != element
+                    || self.check.node_args(slice.hir_id).types().collect::<Vec<_>>() != [target]
+                    || !self.trait_bound_proven(owner, target)
+                    || !matches!(field.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+                    || sig.safety().is_unsafe()
+                    || !matches!((sig.inputs(), sig.output().kind()),
+                        ([input], ty::Ref(out, t, hir::Mutability::Mut))
+                        if t.is_slice() && !out.is_static() && matches!(input.kind(),
+                            ty::Ref(region, t, hir::Mutability::Mut) if region == out && t.is_param(0)))
+                {
+                    return Err("unproven mutable chunk reborrow".into());
+                }
+                let view = format!("{witness}_{}_{}", trait_name(tcx, owner), ident(tcx.item_name(project)));
+                self.method_witnesses.push((rustc_span::Symbol::intern(&view), *conversion));
+                self.program.types.witness_declarations.borrow_mut().insert(view.clone(),
+                    format!("pub trait {view}<T> {{
+    fn reborrow(mut data: [T], range: (u64, u64), tag: Option<Self>) -> (u64, u64)
+}}"));
+                let bounds = self.chunk_local("baChunkRange");
+                let item = self.chunk_local("baChannel");
+                self.bind_pattern(field.pat, &item, &mut actions)?;
+                let update = self.labeled(head, false, |this| this.loop_body(inner.hir_id, false, some.body))?;
+                actions.push(format!("let {bounds}: (u64, u64) = {view}.reborrow(mut {backing}, ({start}, {end}), Option<{target_ty}>.None)"));
+                let view = self.chunk_local("baChunkView");
+                self.helper("baChunkMut");
+                actions.push(format!("let {view} = baChunkMut(mut {backing}[{bounds}.0..{bounds}.1])"));
+                actions.push(format!("for {item} in mut {view} {update}"));
+            }
+        }
         let add_base = if start_base == "0u64" {
             format!("{ordinal} * {width}")
         } else {
             format!("({start_base}) + {ordinal} * {width}")
         };
-        let body = block(&[
+        let mut steps = vec![
             format!("let {start}: u64 = {add_base}"),
             format!("let {end}: u64 = {start} + {width}"),
             format!("{witness}.prepare(mut {backing}, {start}, {end}, Option<{target_ty}>.None)"),
-            format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"),
-            callback_code,
-            format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"),
-        ]);
+        ];
+        if writeback {
+            steps.push(format!("let {current}: {target_ty} = {witness}.get({backing}, {start}, {end})"));
+            steps.extend(actions);
+            steps.push(format!("{witness}.put(mut {backing}, {start}, {end}, move {current})"));
+        } else {
+            steps.extend(actions);
+        }
+        let body = block(&steps);
         setup.push(format!("for {ordinal} in 0u64..{total} {body}"));
         Ok(Some(block(&setup)))
     }
@@ -4031,6 +4132,14 @@ impl<'b, 'tcx> Lower<'b, 'tcx> {
         let ty::Adt(def, _) = *iterator.kind() else {
             return Ok(None);
         };
+        if def.non_enum_variant().fields.len() == 1
+            && let ty::Ref(_, target, hir::Mutability::Mut) = *self.check.pat_ty(pattern).kind()
+            && matches!(target.kind(), ty::Param(_))
+            && self.tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), target)
+        {
+            return self.with_projection_witnesses(|lower|
+                lower.mutable_chunk_scan(source, target, pattern, None, None, Some((head.hir_id, body))));
+        }
         if def.non_enum_variant().fields.len() != 4 {
             return Ok(None);
         }

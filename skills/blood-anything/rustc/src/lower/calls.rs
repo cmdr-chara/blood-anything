@@ -3127,6 +3127,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    // A by-value anonymous Into<Vec<E>> input can receive a shared slice
+    // through From<&[E]>. For Copy elements this is an inert snapshot.
+    // Keep the witness distinct from Vec itself, whose local conversions
+    // may have a different target after reference erasure.
+    fn slice_into_vec(
+        &self,
+        target: DefId,
+        owner: DefId,
+        index: u32,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        if !target.is_local() || !tcx.is_diagnostic_item(sym::Into, owner)
+            || !self.program.types.encodes_trait_type_parameters(owner)
+            || !matches!(tcx.generics_of(target).param_at(index as usize, tcx).kind,
+                ty::GenericParamDefKind::Type { synthetic: true, .. })
+            || !tcx.fn_sig(target).skip_binder().inputs().skip_binder().iter()
+                .any(|input| matches!(input.kind(), ty::Param(p) if p.index == index))
+        {
+            return None;
+        }
+        let ty::Ref(_, slice, hir::Mutability::Not) = *args.get(index as usize)?.as_type()?.kind()
+            else { return None };
+        let ty::Slice(element) = *slice.kind() else { return None };
+        if !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), element)
+            || !self.program.types.is_copy(element) || !self.plain_copy_data(element)
+            || self.program.types.borrowed(element) || wide_int(element)
+        {
+            return None;
+        }
+        let mut found = false;
+        for clause in tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else { continue };
+            let bound = bound.skip_binder();
+            if !matches!(bound.self_ty().kind(), ty::Param(p) if p.index == index)
+                || tcx.lang_items().sized_trait() == Some(bound.def_id())
+            {
+                continue;
+            }
+            if bound.def_id() != owner {
+                return None;
+            }
+            let dest = ty::EarlyBinder::bind(tcx, bound.trait_ref.args.type_at(1))
+                .instantiate(tcx, args)
+                .skip_normalization();
+            if self.program.types.vec_element(dest) != Some(element) {
+                return None;
+            }
+            found = true;
+        }
+        found.then_some(element)
+    }
+
     fn into_string_bound(&self, target: DefId, owner: DefId, index: u32) -> bool {
         let tcx = self.tcx;
         let mut found = false;
@@ -3371,6 +3424,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }))
                     || self.external_impls.contains_key(&(tr, arg))
                     || self.forwarded_std_vec_deref(tr, arg)
+                    || (key.is_original() && self.slice_into_vec(target, tr, index, args).is_some())
                     || self.external_poll(tr, arg).is_some()
             });
             if !forwarded {
@@ -5940,6 +5994,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // External trait bounds need a witness for the concrete argument.
         let mut borrowed_text = Vec::new();
+        let mut slice_inputs = HashMap::new();
         if let Some(index) = function.imported_into_string {
             let owner = self.tcx.get_diagnostic_item(sym::Into).ok_or("Into trait")?;
             let actual = instantiation
@@ -5990,6 +6045,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 else {
                     continue;
                 };
+                if let Some(element) = self.slice_into_vec(key.id, owner, index, instantiation) {
+                    let name = crate::types::trait_name(self.tcx, owner);
+                    self.program.types.witness_declarations.borrow_mut().insert(
+                        "BaSliceIntoVec".into(),
+                        format!("pub struct BaSliceIntoVec<T> {{ data: Vec<T> }}
+impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
+    fn into_T(move arg0: Self) -> Vec<T> {{ std.mem.replace(mut arg0.data, move []) }}
+}}"),
+                    );
+                    self.require_storable(element)?;
+                    let param = self.tcx.generics_of(key.id).param_at(index as usize, self.tcx);
+                    let input = type_param_name(param.name, index);
+                    slice_inputs.insert(input, format!("BaSliceIntoVec<{}>", self.ty(element)?));
+                    continue;
+                }
                 // A mutable trait object stored through the temporary-ownership
                 // representation forwards every method of the same object principal
                 // (the standard `impl<W: Trait + ?Sized> Trait for &mut W` shape).
@@ -6619,6 +6689,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 self.direct_value(arg)?
             };
+            if let Some(ty::Param(p)) = declared.get(index).map(|ty| ty.kind())
+                && let Some(wrapper) = slice_inputs.get(&type_param_name(p.name, p.index))
+            {
+                if !function.owned.contains(&index) || payload.is_some() || bound_args.is_some() {
+                    return Err("indirect slice conversion".into());
+                }
+                values.push(format!("move {wrapper} {{ data: ({value}).to_vec() }}"));
+                continue;
+            }
             if let Some((param, view)) = &function.imported_path_view
                 && matches!(declared[index].kind(), ty::Param(p) if p.index == *param)
             {
@@ -6934,7 +7013,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             return Err("callable generic argument".into());
                         }
-                        if matches!(actual.kind(), ty::Slice(_))
+                        if let Some(wrapper) = slice_inputs.get(name) {
+                            mapped.push(wrapper.clone());
+                        } else if matches!(actual.kind(), ty::Slice(_))
                             || stored_payload.is_some_and(|param| all_generic_names
                                 .get(param as usize).is_some_and(|stored| stored == name))
                         {

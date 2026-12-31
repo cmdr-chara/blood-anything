@@ -145,6 +145,7 @@ pub(crate) fn num_cast_impl<'tcx>(
 ) -> Option<String> {
     let (from, to) = match operation.name.as_str() {
         "baToF64" if to_f64_method(tcx, operation.method) => (channel, tcx.types.f64),
+        "baNumCastSelf" => (channel, channel),
         "baNumCastToI32" => (channel, tcx.types.i32),
         "baNumCastToUsize" => (channel, tcx.types.usize),
         "baNumCastToF32" => (channel, tcx.types.f32),
@@ -245,7 +246,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             }));
         }
 
-        let (channel, name, input, output) = if to == tcx.types.i32 {
+        // NumCast::from::<T> for T is reflexive only for the primitive
+        // implementations. Preserve the operation for a caller's witness.
+        let (channel, name, input, output) = if from == to
+            && matches!(from.kind(), ty::Param(_))
+            && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, self.id), from)
+        {
+            (from, "baNumCastSelf", "Self", "Self")
+        } else if to == tcx.types.i32 {
             (from, "baNumCastToI32", "Self", "i32")
         } else if to == tcx.types.f32 {
             (from, "baNumCastToF32", "Self", "f32")

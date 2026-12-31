@@ -1639,7 +1639,33 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
     )
 }
 
+// Read exactly the two normal tables from the verified rand_distr release.
+// Cache once so proof and emission cannot observe different table contents.
+pub fn std_gaussian() -> Option<&'static String> {
+    static SOURCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SOURCE.get_or_init(|| {
+        let path = std::path::PathBuf::from(std::env::var_os("BA_VERIFIED_RAND_DISTR")?);
+        let tables = std::fs::read_to_string(path.with_file_name("ziggurat_tables.rs")).ok()?;
+        let mut source = include_str!("helpers/std_normal.blood").to_string();
+        for table in ["ZIG_NORM_X", "ZIG_NORM_F"] {
+            let (_, rest) = tables.split_once(&format!("pub static {table}: [f64; 257] ="))?;
+            let (values, _) = rest.split_once(';')?;
+            let values = values.trim().strip_prefix('[')?.strip_suffix(']')?;
+            let numbers = values.split(',').map(|x| x.trim().parse::<f64>().ok())
+                .collect::<Option<Vec<_>>>()?;
+            if numbers.len() != 257 || numbers.iter().any(|x| !x.is_finite()) {
+                return None;
+            }
+            source = source.replace(&format!("BA_{table}"), &format!("[{values}]"));
+        }
+        Some(source)
+    }).as_ref()
+}
+
 pub fn sources(name: &str) -> Vec<String> {
+    if name == "baStdGaussian" {
+        return std_gaussian().into_iter().cloned().collect();
+    }
     match name {
         "baUnixPathParts" => return vec![UNIX_PATH_PARTS.to_string()],
         "baWinPathParts" | "baWinPathCmp" | "baWinPathFileName" | "baWinPathExtension" => {
@@ -1763,6 +1789,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFloatDecimal" | "baFloatFormat" => {
             &[WIDE_MUL_U128, include_str!("helpers/float_decimal.blood")]
         }
+        "baStdSeed" => &[include_str!("helpers/std_rng.blood")],
         "baSipNew" => &[include_str!("helpers/sip_hash.blood")],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED_RESULT, PARSE_UNSIGNED],

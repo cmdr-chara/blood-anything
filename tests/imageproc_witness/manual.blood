@@ -138,6 +138,7 @@ impl BaTrait_image_Primitive for u8 {
 impl BaTrait_num_One for u8 {
 }
 impl BaTrait_num_NumCast for u8 {
+    fn baNumCastSelf(x: u8) -> Option<u8> { Option<u8>.Some(x) }
     fn baNumCastFromF64(x: f64) -> Option<u8> {
         if x >= 0.0f64 && x <= 255.0f64 { Option<u8>.Some(x.to_u8()) } else { Option<u8>.None }
     }

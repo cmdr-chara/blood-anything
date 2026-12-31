@@ -15368,7 +15368,14 @@ let {pair} = {value}[{at}].clone()
             && matches!(expr.kind, E::Index(base, ..)
                 if matches!(base.kind, E::Field(owner, _)
                     if self.program.types.tree(self.check.expr_ty(owner).peel_refs()).is_some()));
-        (symbolic_array || symbolic_element || tree_element)
+        // A generic Copy record indexed from a Vec is still a Blood view.
+        // Own the record before mutating its source or returning an array.
+        let record_element = ty.has_non_region_param()
+            && matches!(ty.kind(), ty::Adt(def, _) if def.did().is_local())
+            && matches!(expr.kind, E::Index(base, ..)
+                if self.program.types.vec_element(self.check.expr_ty(base).peel_refs()) == Some(ty))
+            && self.program.types.is_copy(ty);
+        (symbolic_array || symbolic_element || tree_element || record_element)
             && self.tcx.type_is_copy_modulo_regions(
                 ty::TypingEnv::post_analysis(self.tcx, self.id),
                 ty,

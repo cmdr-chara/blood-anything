@@ -448,6 +448,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Err("peekable iterator".into());
             }
             let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if let Some(item) = self.program.types.slice_peekable_element(self.check.expr_ty(e)) {
+                let E::MethodCall(_, source, [], _) = receiver.kind else {
+                    return Err("slice lookahead source".into());
+                };
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !self.tcx.type_is_copy_modulo_regions(env, item)
+                    || !self.check.type_dependent_def_id(receiver.hir_id).is_some_and(|id|
+                        self.program.types.standard_slice_iter_constructor(id, receiver_ty))
+                {
+                    return Err("slice lookahead constructor".into());
+                }
+                let source_ty = self.check.expr_ty(source).peel_refs();
+                let value = self.expr(source)?;
+                let snapshot = if self.program.types.vec_element(source_ty) == Some(item) {
+                    format!("({value}).clone()")
+                } else if matches!(source_ty.kind(), ty::Slice(_) | ty::Array(..)) {
+                    format!("(({value})[..]).to_vec()")
+                } else {
+                    return Err("slice lookahead receiver".into());
+                };
+                return Ok(Some(self.sequence_snapshot(e, self.ty(item)?, snapshot)));
+            }
             let Some(item) = self.program.types.vec_into_iter_item(receiver_ty) else {
                 return Ok(None);
             };
@@ -461,6 +483,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let owner = self.tcx.type_of(imp).instantiate_identity().skip_normalization();
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        if self.program.types.slice_peekable_element(receiver_ty).is_some()
+            && owner.ty_adt_def() == receiver_ty.ty_adt_def()
+        {
+            return self.slice_terminal(e, receiver, name, args);
+        }
         let Some(item) = self.program.types.vec_peekable_item(receiver_ty) else {
             return Ok(None);
         };

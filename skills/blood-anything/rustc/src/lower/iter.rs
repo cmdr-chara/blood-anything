@@ -7703,20 +7703,25 @@ impl<'tcx> Lower<'_, 'tcx> {
     // mutation impossible; advancing only changes the cursor and readout is
     // a copy/clone of inert data, matching delivery of a shared reference
     // after reference erasure.
-    fn slice_terminal(
+    pub(super) fn slice_terminal(
         &mut self,
         call: &'tcx Expr<'tcx>,
         recv: &'tcx Expr<'tcx>,
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
-        if !matches!(name, "next" | "next_back" | "size_hint" | "len") {
+        if !matches!(name, "next" | "next_back" | "size_hint" | "len" | "peek") {
             return Ok(None);
         }
         let recv_ty = crate::types::reveal_local_iterator(
             self.tcx, self.check.expr_ty(recv).peel_refs(),
         );
-        let (element, field) = if let Some(element) = self.program.types.sequence_iter_element(recv_ty) {
+        let peekable = self.program.types.slice_peekable_element(recv_ty);
+        let (element, field) = if let Some(element) = peekable {
+            (element, "")
+        } else if name == "peek" {
+            return Ok(None);
+        } else if let Some(element) = self.program.types.sequence_iter_element(recv_ty) {
             (element, "")
         } else if let Some(element) = self.program.types.copied_slice_element(recv_ty) {
             (element, ".it")
@@ -7724,7 +7729,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         let generic = matches!(element.kind(), ty::Param(_));
-        if wide_int(element) || (!generic && !self.program.types.slice_snapshot_element(element)) {
+        if wide_int(element) || (peekable.is_none() && !generic && !self.program.types.slice_snapshot_element(element)) {
             return Ok(None);
         }
         let n = recv.hir_id.local_id.as_u32();
@@ -7794,7 +7799,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let read = format!("({data})[{index}]");
             if let Some(witness) = &witness {
                 format!("{witness}.copy_value({read})")
-            } else if self.program.types.is_copy(element) {
+            } else if self.program.types.is_copy(element)
+                && !(peekable.is_some() && element.has_non_region_param())
+            {
                 read
             } else {
                 format!("({read}).clone()")
@@ -7802,7 +7809,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let item = self.ty(element)?;
         let value = self.unique_local(format!("baSliceValue{n}"));
-        let result = if name == "next" {
+        let result = if name == "peek" {
+            format!(
+                "if {start} >= {end} {{ Option<{item}>.None }} else {{ Option<{item}>.Some({}) }}",
+                read(start.clone())
+            )
+        } else if name == "next" {
             format!(
                 "if {start} >= {end} {{ Option<{item}>.None }} else {{ let {value}: {item} = {}
     {start} += 1

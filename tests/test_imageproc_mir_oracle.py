@@ -677,6 +677,7 @@ pub fn bad_mutable_capture<T: Pairwise>(x: T, y: T, mut scale: f32) -> T {
 
 I32_NUM_CAST = r'''
 impl BaTrait_num_NumCast for i32 {
+    fn baNumCastSelf(arg0: i32) -> Option<i32> { Option<i32>.Some(arg0) }
     fn baNumCastFromF64(arg0: f64) -> Option<i32> {
         if arg0 > -2147483649.0f64 && arg0 < 2147483648.0f64 { Option<i32>.Some(arg0.to_i32()) } else { Option<i32>.None }
     }
@@ -713,10 +714,8 @@ class ImageprocRotatingCalipers(unittest.TestCase):
             self.assertEqual(translated.returncode, 0, translated.stdout + translated.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
-            self.assertIsNone(
-                items["geometry::rotating_calipers"]["todo"],
-                items["geometry::rotating_calipers"]["todo"],
-            )
+            for name in ("geometry::rotating_calipers", "geometry::convex_hull", "geometry::min_area_rect"):
+                self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
 
             oracle_crate = root / "oracle"
             (oracle_crate / "src").mkdir(parents=True)
@@ -738,14 +737,31 @@ fn main() {
     println!("test \u{22}rotating calipers matches Rust\u{22} {{");
     println!("    provide {{ BaFfi }} {{");
     let cases: Vec<Vec<Point<i32>>> = vec![
+        vec![],
+        vec![Point::new(-1, 3)],
+        vec![Point::new(8, 0), Point::new(-3, 5)],
+        vec![Point::new(1, 1), Point::new(2, 2), Point::new(4, 4), Point::new(-2, -2)],
         vec![Point::new(0, 0), Point::new(4, 0), Point::new(0, 3)],
         vec![Point::new(0, 0), Point::new(2, 0), Point::new(2, 2), Point::new(0, 2)],
         vec![Point::new(1, 0), Point::new(5, 1), Point::new(4, 4), Point::new(2, 5), Point::new(0, 3)],
         vec![Point::new(0, 0), Point::new(6, 0), Point::new(6, 2), Point::new(3, 1), Point::new(0, 2)],
     ];
     for (case, input) in cases.into_iter().enumerate() {
-        let hull = convex_hull(input);
-        assert!(hull.len() > 2);
+        let hull = convex_hull(input.as_slice());
+        println!("    let input{case}: Vec<Point<i32>> = [{}]", input.iter().copied().map(point).collect::<Vec<_>>().join(", "));
+        println!("    let output{case} = convex_hull<i32, BaSliceIntoVec<Point<i32>>>(move BaSliceIntoVec<Point<i32>> {{ data: input{case}.clone() }})");
+        println!("    assert output{case}.len() == {}", hull.len());
+        for (index, value) in hull.iter().enumerate() {
+            println!("    assert output{case}[{index}].x == {}i32", value.x);
+            println!("    assert output{case}[{index}].y == {}i32", value.y);
+        }
+        if input.is_empty() { continue; }
+        println!("    let rect{case} = min_area_rect<i32>(input{case})");
+        for (index, value) in min_area_rect(&input).iter().enumerate() {
+            println!("    assert rect{case}[{index}].x == {}i32", value.x);
+            println!("    assert rect{case}[{index}].y == {}i32", value.y);
+        }
+        if hull.len() <= 2 { continue; }
         let expected = min_area_rect(&hull);
         println!("    let hull{}: Vec<Point<i32>> = [{}]", case, hull.iter().copied().map(point).collect::<Vec<_>>().join(", "));
         println!("    let got{} = rotating_calipers<i32>(hull{})", case, case);

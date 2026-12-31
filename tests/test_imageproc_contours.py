@@ -152,6 +152,7 @@ imageproc = {{ path = {json.dumps(str(checkout))}, default-features = false }}
                 "namespace baport",
                 I32_NUM_CAST,
                 "impl BaTrait_num_NumCast for u64 {",
+                "    fn baNumCastSelf(arg0: u64) -> Option<u64> { Option<u64>.Some(arg0) }",
                 "    fn baNumCastFromF64(arg0: f64) -> Option<u64> {",
                 "        if arg0 > -1.0f64 && arg0 < 18446744073709551616.0f64 {",
                 "            Option<u64>.Some(arg0.to_u64())",

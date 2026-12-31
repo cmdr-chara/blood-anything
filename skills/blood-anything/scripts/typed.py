@@ -21,6 +21,10 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 
 # Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "rand_core": [("0.10.1", "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69", "src/seedable_rng.rs")],
+    "chacha20": [("0.10.2", "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06", "src/lib.rs")],
+    "rand_distr": [("0.6.0", "4d431c2703ccf129de4d45253c03f49ebb22b97d6ad79ee3ecfc7e3f4862c1d8", "src/normal.rs")],
+    "num-traits": [("0.2.19", "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841", "src/lib.rs")],
     "anyhow": [
         ("1.0.87", "10f00e1f6e58a40e807377c75c6a7f97bf9044fab57816f2414e6f5f4499d7b8", "src/lib.rs"),
         ("1.0.91", "c042108f3ed77fd83760a5fd79b53be043192bb3b9dba91d8c574c0ada7850c8", "src/lib.rs"),
@@ -101,6 +105,16 @@ def verify_intrinsics(command, cwd, env):
         for release in releases:
             try:
                 candidates = units
+                # BlockRng's drop hook has observable zeroization semantics
+                # in this configuration. The Blood state has no such hook.
+                if name == "chacha20" and any(
+                    "zeroize" in u["features"] for u in units if u["target"]["name"] == name
+                ):
+                    continue
+                if name == "num-traits":
+                    traits = [u for u in units if u["target"]["name"] == "num_traits"]
+                    if len(traits) != 1 or "std" not in traits[0]["features"]:
+                        continue
                 if name == "ndarray":
                     # BLAS may choose a different dot product reduction order.
                     arrays = [u for u in units if u["target"]["name"] == "ndarray"]

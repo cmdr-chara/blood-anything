@@ -2938,7 +2938,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ).then_some((tr, self.check.instantiate(target)))
     }
 
-    // Both the projection and the other endpoint must be caller generics.
+    // A caller generic or an explicit local f64 conversion bound on a projection.
     // Dispatch on the projection itself so T stays in scope, including
     // when the projection is the source of an Into<T> conversion.
     fn projected_conversion_bound(
@@ -2954,7 +2954,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let parameter = site[1].as_type()?;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
-        if !matches!(parameter.kind(), ty::Param(_))
+        if !(matches!(parameter.kind(), ty::Param(_)) || !into && parameter == tcx.types.f64)
             || !self.program.types.encodes_trait_type_parameters(tr)
             || !tcx.type_is_copy_modulo_regions(env, parameter)
             || (into && !tcx.type_is_copy_modulo_regions(env, site.type_at(0)))

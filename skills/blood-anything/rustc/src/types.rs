@@ -3300,6 +3300,9 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
+                if let Some(item) = self.slice_peekable_element(ty) {
+                    return Ok(format!("(Vec<{}>, (u64, u64))", self.blood(item)?));
+                }
                 if let Some(item) = self.vec_peekable_item(ty) {
                     return Ok(format!("Vec<{}>", self.blood(item)?));
                 }
@@ -3357,6 +3360,13 @@ impl<'tcx> Types<'tcx> {
                 if self.default_hasher(ty) {
                     self.helpers.borrow_mut().insert("baSipNew".into());
                     return Ok("BaSip".into());
+                }
+                if self.std_rng(ty) {
+                    self.helpers.borrow_mut().insert("baStdSeed".into());
+                    return Ok("BaStdRng".into());
+                }
+                if self.seeded_distribution(ty).is_some() {
+                    return Ok("(f64, f64)".into());
                 }
                 if self.thread_rng(ty) {
                     self.witness_declarations.borrow_mut().insert(
@@ -4237,6 +4247,30 @@ impl<'tcx> Types<'tcx> {
         self.vec_into_iter_item(ty).is_some()
     }
 
+    pub fn std_rng(&self, ty: Ty<'tcx>) -> bool {
+        let Some(def) = ty.ty_adt_def() else { return false };
+        !def.did().is_local()
+            && self.tcx.def_path_str(def.did()) == "rand::prelude::StdRng"
+            && rand_0_10_5_biased_configured()
+            && std::env::var_os("BA_VERIFIED_RAND_CORE").is_some()
+            && std::env::var_os("BA_VERIFIED_CHACHA20").is_some()
+    }
+
+    pub fn seeded_distribution(&self, ty: Ty<'tcx>) -> Option<&'static str> {
+        let ty::Adt(def, args) = ty.kind() else { return None };
+        if def.did().is_local() || args.types().next()? != self.tcx.types.f64
+            || !rand_0_10_5_biased_configured()
+        {
+            return None;
+        }
+        match self.tcx.def_path_str(def.did()).as_str() {
+            "rand::distr::Uniform" | "rand_distr::Uniform" if self.tcx.crate_name(def.did().krate).as_str() == "rand" => Some("Uniform"),
+            "rand_distr::Normal" if std::env::var_os("BA_VERIFIED_NUM_TRAITS").is_some()
+                && crate::helpers::std_gaussian().is_some() => Some("Normal"),
+            _ => None,
+        }
+    }
+
     // rand's thread generator handle carries no state Blood can observe:
     // every handle shares the one entropy source behind the BaRandom service.
     // Bind the canonical item while Cargo metadata independently proves the
@@ -4293,6 +4327,25 @@ impl<'tcx> Types<'tcx> {
         let item = args.type_at(0);
         (matches!(item.kind(), ty::Param(_)) || (item.is_primitive() && !wide_int(item)))
             .then_some(item)
+    }
+
+    // A shared slice has no effects on pull. Keep its half-open cursor and
+    // read the front slot without advancing it for lookahead. Restrict
+    // snapshots to Copy values with no embedded loans or mutable cells.
+    pub fn slice_peekable_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        if !is_std_iter_peekable(self.tcx, ty) {
+            return None;
+        }
+        let ty::Adt(_, args) = ty.kind() else { return None };
+        let item = self.slice_iter_element(args.type_at(0))?;
+        let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t);
+        let supported = scalar(item) || matches!(item.kind(), ty::Adt(def, args)
+            if def.did().is_local() && def.is_struct() && self.is_copy(item)
+                && def.all_fields().all(|field| {
+                    let field = field.ty(self.tcx, args).skip_normalization();
+                    scalar(field) || matches!(field.kind(), ty::Param(_))
+                }));
+        supported.then_some(item)
     }
 
     // Peekable<Vec::IntoIter<T>> has the same finite remaining sequence as
