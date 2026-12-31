@@ -1668,8 +1668,30 @@ pub fn std_gaussian() -> Option<&'static String> {
 }
 
 pub fn sources(name: &str) -> Vec<String> {
-    if name == "baStdGaussian" {
-        return std_gaussian().into_iter().cloned().collect();
+    if matches!(name, "baStdGaussian" | "baThreadGaussian") {
+        let Some(template) = std_gaussian() else { return Vec::new() };
+        // StandardNormal samples f64, even for f32. Round the z-score
+        // before applying the caller's f32 shift and scale.
+        let (prefix, pair, params, args, effect, needs, wrapper) = if name == "baThreadGaussian" {
+            ("baThread", "baRandU64()", "", "", "needs { BaRandom }", "BaRandom, BaFfi", r#"
+priv fn baThreadGaussian(dist: (f32, f32)) -> f32 needs { BaRandom, BaFfi } {
+    dist.0 + dist.1 * baThreadZScore().to_f32()
+}
+"#)
+        } else {
+            ("baStd", "baStdPair(mut rng)", "mut rng: BaStdRng", "mut rng", "", "BaFfi", r#"
+priv fn baStdGaussian(dist: (f64, f64), mut rng: BaStdRng) -> f64 needs { BaFfi } {
+    dist.0 + dist.1 * baStdZScore(mut rng)
+}
+"#)
+        };
+        return vec![template.replace("BA_OPEN", &format!("{prefix}Open"))
+            .replace("BA_ZSCORE", &format!("{prefix}ZScore"))
+            .replace("BA_PAIR", pair)
+            .replace("BA_PARAMS", params)
+            .replace("BA_ARGS", args)
+            .replace("BA_EFFECT", effect)
+            .replace("BA_NEEDS", needs) + wrapper];
     }
     match name {
         "baUnixPathParts" => return vec![UNIX_PATH_PARTS.to_string()],

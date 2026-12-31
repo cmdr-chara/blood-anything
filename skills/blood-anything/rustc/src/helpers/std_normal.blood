@@ -1,33 +1,33 @@
 // rand_distr 0.6.0 uses ZIGNOR with 256 strips and an Open01 tail.
-priv fn baStdOpen(mut rng: BaStdRng) -> f64 {
-    let n: u64 = baStdPair(mut rng) >> 12u64
+priv fn BA_OPEN(BA_PARAMS) -> f64 BA_EFFECT {
+    let n: u64 = BA_PAIR >> 12u64
     f64.from_bits(n | 0x3ff0000000000000u64) - 0.9999999999999999f64
 }
 
-priv fn baStdGaussian(dist: (f64, f64), mut rng: BaStdRng) -> f64 needs { BaFfi } {
+priv fn BA_ZSCORE(BA_PARAMS) -> f64 needs { BA_NEEDS } {
     let widths: [f64; 257] = BA_ZIG_NORM_X
     let densities: [f64; 257] = BA_ZIG_NORM_F
     loop {
-        let bits: u64 = baStdPair(mut rng)
+        let bits: u64 = BA_PAIR
         let i: u64 = bits & 255u64
         let u: f64 = f64.from_bits((bits >> 12u64) | 0x4000000000000000u64) - 3.0f64
         let x: f64 = u * widths[i]
-        if x.abs() < widths[i + 1u64] { return dist.0 + dist.1 * x }
+        if x.abs() < widths[i + 1u64] { return x }
         if i == 0u64 {
             let r: f64 = widths[1]
             let a: f64 = 1.0f64
             let b: f64 = 0.0f64
             while -2.0f64 * b < a * a {
-                a = BaFfi.log(baStdOpen(mut rng)) / r
-                b = BaFfi.log(baStdOpen(mut rng))
+                a = BaFfi.log(BA_OPEN(BA_ARGS)) / r
+                b = BaFfi.log(BA_OPEN(BA_ARGS))
             }
             let tail: f64 = if u < 0.0f64 { a - r } else { r - a }
-            return dist.0 + dist.1 * tail
+            return tail
         }
-        let v: f64 = (baStdPair(mut rng) >> 11u64).to_f64() / 9007199254740992.0f64
+        let v: f64 = (BA_PAIR >> 11u64).to_f64() / 9007199254740992.0f64
         let f: f64 = densities[i + 1u64]
         if f + (densities[i] - f) * v < BaFfi.exp((-x * x) / 2.0f64) {
-            return dist.0 + dist.1 * x
+            return x
         }
     }
 }

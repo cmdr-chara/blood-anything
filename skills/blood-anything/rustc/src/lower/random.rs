@@ -146,6 +146,24 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         {
             return Ok(None);
         }
+        if self.pinned_rand_item(target, "rand::make_rng")
+            && args.is_empty()
+            && self.program.types.std_rng(self.check.expr_ty(expr))
+        {
+            // With thread_rng enabled, make_rng::<StdRng> is from_rng(&mut rng()).
+            // Its 32-byte fill consumes eight little-endian thread words.
+            self.random_entropy();
+            self.helper("baStdSeed");
+            self.program.types.witness_declarations.borrow_mut().insert(
+                "baMakeStdRng".into(),
+                r#"priv fn baMakeStdRng() -> BaStdRng needs { BaRandom } {
+    let key: [u32; 8] = [0u32; 8]
+    for i in 0u64..8u64 { key[i] = BaRandom.next_u32() }
+    baStdFromKey(key)
+}"#.into(),
+            );
+            return Ok(Some("baMakeStdRng()".into()));
+        }
         if self.pinned_rand_item(target, "rand::random") {
             if !args.is_empty() {
                 return Ok(None);
@@ -262,36 +280,49 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
         if args.is_empty() && tcx.def_path_str(method) == "std::result::Result::<T, E>::unwrap"
-            && let Some(kind) = self.program.types.seeded_distribution(self.check.expr_ty(expr))
+            && let Some((kind, item)) = self.program.types.rand_distribution(self.check.expr_ty(expr))
             && let E::Call(callee, [a, b]) = receiver.kind
             && let ty::FnDef(ctor, _) = *self.check.expr_ty(callee).kind()
             && matches!(callee.kind, E::Path(_))
             && !ctor.is_local()
             && tcx.item_name(ctor).as_str() == "new"
             && tcx.impl_of_assoc(ctor).is_some()
-            && tcx.crate_name(ctor.krate).as_str() == if kind == "Normal" { "rand_distr" } else { "rand" }
-            && self.check.expr_ty(a) == tcx.types.f64 && self.check.expr_ty(b) == tcx.types.f64
+            && tcx.crate_name(ctor.krate).as_str() == if matches!(kind, "Normal" | "NormalF32") { "rand_distr" } else { "rand" }
+            && self.check.expr_ty(a) == item && self.check.expr_ty(b) == item
         {
             self.helper("baStdSeed");
             return Ok(Some(format!("baStd{kind}({}, {})", self.expr(a)?, self.expr(b)?)));
         }
         if let [arg] = args
             && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, rng) = arg.kind
-            && self.program.types.std_rng(self.check.expr_ty(rng))
             && self.expr_local(rng).is_some()
             && self.expr_local(receiver).is_some()
             && !method.is_local() && tcx.crate_name(method.krate).as_str() == "rand"
             && matches!(tcx.def_path_str(method).as_str(),
                 "rand_distr::Distribution::sample" | "rand::distr::Distribution::sample" | "rand::prelude::Distribution::sample")
-            && self.check.expr_ty(expr) == tcx.types.f64
-            && let Some(kind) = self.program.types.seeded_distribution(self.check.expr_ty(receiver))
+            && let Some((kind, item)) = self.program.types.rand_distribution(self.check.expr_ty(receiver))
+            && self.check.expr_ty(expr) == item
         {
-            let helper = if kind == "Normal" {
+            let rng_ty = self.check.expr_ty(rng);
+            if kind == "NormalF32" && self.program.types.thread_rng(rng_ty) {
+                self.random_entropy();
                 self.effects.needs.insert("BaFfi".into());
-                self.helper("baStdGaussian");
-                "baStdGaussian"
-            } else {
-                "baStdSample"
+                self.helper("baThreadGaussian");
+                return Ok(Some(format!("baThreadGaussian({})", self.expr(receiver)?)));
+            }
+            if !self.program.types.std_rng(rng_ty) {
+                return Ok(None);
+            }
+            self.helper("baStdSeed");
+            let helper = match kind {
+                "Normal" => {
+                    self.effects.needs.insert("BaFfi".into());
+                    self.helper("baStdGaussian");
+                    "baStdGaussian"
+                }
+                "Uniform" => "baStdSample",
+                "UniformU32" => "baStdSampleU32",
+                _ => return Ok(None),
             };
             return Ok(Some(format!("{helper}({}, mut {})", self.expr(receiver)?, self.expr(rng)?)));
         }

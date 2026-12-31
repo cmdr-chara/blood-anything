@@ -3376,8 +3376,9 @@ impl<'tcx> Types<'tcx> {
                     self.helpers.borrow_mut().insert("baStdSeed".into());
                     return Ok("BaStdRng".into());
                 }
-                if self.seeded_distribution(ty).is_some() {
-                    return Ok("(f64, f64)".into());
+                if let Some((_, item)) = self.rand_distribution(ty) {
+                    let element = self.blood(item)?;
+                    return Ok(format!("({element}, {element})"));
                 }
                 if self.thread_rng(ty) {
                     self.witness_declarations.borrow_mut().insert(
@@ -4267,17 +4268,32 @@ impl<'tcx> Types<'tcx> {
             && std::env::var_os("BA_VERIFIED_CHACHA20").is_some()
     }
 
-    pub fn seeded_distribution(&self, ty: Ty<'tcx>) -> Option<&'static str> {
+    pub fn rand_distribution(&self, ty: Ty<'tcx>) -> Option<(&'static str, Ty<'tcx>)> {
         let ty::Adt(def, args) = ty.kind() else { return None };
-        if def.did().is_local() || args.types().next()? != self.tcx.types.f64
-            || !rand_0_10_5_biased_configured()
-        {
+        if def.did().is_local() || !rand_0_10_5_biased_configured() {
             return None;
         }
+        let item = args.types().next()?;
+        let types = &self.tcx.types;
+        let krate = self.tcx.crate_name(def.did().krate);
         match self.tcx.def_path_str(def.did()).as_str() {
-            "rand::distr::Uniform" | "rand_distr::Uniform" if self.tcx.crate_name(def.did().krate).as_str() == "rand" => Some("Uniform"),
-            "rand_distr::Normal" if std::env::var_os("BA_VERIFIED_NUM_TRAITS").is_some()
-                && crate::helpers::std_gaussian().is_some() => Some("Normal"),
+            "rand::distr::Uniform" | "rand_distr::Uniform" if krate.as_str() == "rand" => {
+                if item == types.u32 {
+                    Some(("UniformU32", item))
+                } else {
+                    (item == types.f64).then_some(("Uniform", item))
+                }
+            }
+            "rand_distr::Normal" if krate.as_str() == "rand_distr"
+                && std::env::var_os("BA_VERIFIED_NUM_TRAITS").is_some()
+                && crate::helpers::std_gaussian().is_some() =>
+            {
+                if item == types.f32 {
+                    Some(("NormalF32", item))
+                } else {
+                    (item == types.f64).then_some(("Normal", item))
+                }
+            }
             _ => None,
         }
     }
