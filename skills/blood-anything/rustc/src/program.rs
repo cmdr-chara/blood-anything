@@ -46,6 +46,7 @@ mod record_loan;
 pub(crate) mod map_entry;
 pub(crate) mod variant_slot;
 mod row_cursor;
+mod boxed_stream;
 pub(crate) mod chunk_stream;
 mod directional_chunks;
 mod unsafe_bytes;
@@ -285,6 +286,7 @@ pub struct Function<'tcx> {
     // place. Only the visitor's value travels back over the success channel.
     pub loan_pair: Option<hir::HirId>,
     pub regroup_body: Option<String>,
+    pub boxed_stream_body: Option<String>,
     pub chunk_stream_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
     pub chunk_builders: HashMap<hir::HirId, (&'tcx Expr<'tcx>, bool)>,
@@ -6385,6 +6387,10 @@ impl<'tcx> Function<'tcx> {
         if key.is_original() && crate::lower::RcOwner::signature(types, body, sig, self)? {
             return Ok(());
         }
+        if let Some(code) = boxed_stream::prove(types, key, body, sig, self) {
+            self.boxed_stream_body = Some(code);
+            return Ok(());
+        }
         if let Some(code) = chunk_stream::prove(types, key, body, sig, self) {
             self.chunk_stream_body = Some(code);
             return Ok(());
@@ -10584,6 +10590,8 @@ impl<'tcx> Program<'tcx> {
         } else if let Some(witness) = &self.functions[&key].consuming_projection {
             let root = &self.functions[&key].params[0].0;
             Ok(format!("{{ {witness}.invoke(move {root}) }}"))
+        } else if let Some(code) = &self.functions[&key].boxed_stream_body {
+            Ok(code.clone())
         } else if let Some(code) = &self.functions[&key].chunk_stream_body {
             Ok(code.clone())
         } else if let Some(code) = &self.functions[&key].regroup_body {
