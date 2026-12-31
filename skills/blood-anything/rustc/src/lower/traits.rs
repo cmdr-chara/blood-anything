@@ -2265,7 +2265,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{operation}.extend<{}>(mut {place}, move {value})", self.ty(owner)?))
     }
 
-    fn normalized_item(&self, assoc: DefId, owner: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub(super) fn normalized_item(&self, assoc: DefId, owner: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let projected = Ty::new_projection(self.tcx, ty::IsRigid::No, assoc, [owner]);
         self.tcx.try_normalize_erasing_regions(
             ty::TypingEnv::post_analysis(self.tcx, self.id),
@@ -2627,6 +2627,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
+        if let [predicate] = args && let Some(code) = self.query_any(e, receiver, predicate) {
+            return Some(code);
+        }
+        if args.is_empty() && let Some(code) = self.collect_result(e, receiver) {
+            return Some(code);
+        }
         if let [callback] = args
             && let Some(call) = self.cursor_predicate_call(e, method, receiver, callback)
         {

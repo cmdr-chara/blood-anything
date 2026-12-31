@@ -25,6 +25,8 @@ mod callback_builder;
 pub(crate) use callback_builder::CallbackBuilder;
 mod field_dispatch;
 mod format_adapter;
+mod once_chain;
+mod iterator_query;
 mod host_field;
 pub(crate) use host_field::{Buffer, HostField};
 mod field_reader;

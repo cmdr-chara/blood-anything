@@ -1219,6 +1219,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
+        self.same_type_eq_witness(owner)
+    }
+
+    pub(super) fn same_type_eq_witness(&mut self, owner: DefId) -> Option<String> {
         let method = self.tcx.associated_items(owner).in_definition_order()
             .find(|item| item.name().as_str() == "eq")?.def_id;
         self.operations.push(Operation {

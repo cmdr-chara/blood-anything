@@ -8772,6 +8772,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if args.is_empty() && let Some(value) = self.once_chain_reduction(e, recv, name) {
+            return value;
+        }
         if let ("fold", [seed, callback]) = (name, args)
             && let Some(result) = self.mapped_tuple_fold(e, recv, seed, callback, None)?
         {
