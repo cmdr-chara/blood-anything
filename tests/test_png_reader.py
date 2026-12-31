@@ -50,8 +50,8 @@ fn metadata(n: u64) -> Ext_png__Info {
     Ext_png__Info {
         width: 2, height: 1, bit_depth: .Eight, color_type: .Rgb, interlaced: false,
         sbit: .None, trns: .None, pixel_dims: .None, palette: .None,
-        gama_chunk: .None, chrm_chunk: .None, bkgd: .None, frame_control: .None,
-        animation_control: animation, source_gamma: gamma, source_chromaticities: .None,
+        gama_chunk: gamma, chrm_chunk: .None, bkgd: .None, frame_control: .None,
+        animation_control: animation, source_gamma: .None, source_chromaticities: .None,
         srgb: .None, icc_profile: icc, coding_independent_code_points: .None,
         mastering_display_color_volume: .None, content_light_level: .None, exif_metadata: exif,
         uncompressed_latin1_text: [], compressed_latin1_text: [], utf8_text: []
@@ -90,6 +90,11 @@ priv layer PngProbeFrame: BaReader_Ext_png__Reader___R___next_frame {
 }
 priv layer PngProbeInfo: BaReader_Ext_png__Reader___R___info {
     fn invoke(n: u64) -> Ext_png__Info {
+        if n == 20 {
+            let info = metadata(0)
+            info.source_gamma = .Some(Ext_png__ScaledFloat { field0: 45455 })
+            return info
+        }
         assert n >= 10 && n < 18
         metadata(n - 10)
     }
@@ -109,6 +114,12 @@ impl<R: BufRead + Seek> PngDecoder<R> {
     fn alias_escapes(&mut self) -> ImageResult<&png::Info<'static>> {
         let reader = self.ensure_reader_and_header()?;
         Ok(reader.info())
+    }
+
+    fn moved_alias(&mut self) -> ImageResult<bool> {
+        let reader = self.ensure_reader_and_header()?;
+        let alias = reader;
+        Ok(alias.info().animation_control.is_some())
     }
 
     fn redirected(&mut self, other: &mut png::Reader<R>, flag: bool) -> ImageResult<bool> {
@@ -165,6 +176,17 @@ test "png staged reader {n}" {{
     assert match d.source {{ .None => true, _ => false }}
     assert match d.reader {{ .Some(token) => token == {10+int(n)}, _ => false }}
 }}"""
+    # Exercise the Some branch on a supplied, already-open reader as well.
+    yield f"""
+test "png staged cached source gamma" {{
+    let d = fresh(0)
+    d.source = .None
+    d.reader = .Some(20)
+    provide {{ PngProbeHeader, PngProbeExpand, PngProbeStart, PngProbeLayout, PngProbeRelease, PngProbeInfo }} {{
+        let g = try {PREFIX}gamma_value<u8>(mut d)
+        assert match g {{ .Ok(.Some(v)) => v == 0.45455f64, _ => false }}
+    }}
+}}"""
     for n, reason in [(8, "DimensionError"), (9, "InsufficientMemory")]:
         yield f"""
 test "png staged reader {reason}" {{
@@ -217,7 +239,7 @@ class PngReader(unittest.TestCase):
             funcs = {item["name"]: item for item in report["functions"]}
             for name in METHODS:
                 self.assertIsNone(funcs[PREFIX + name]["todo"], name)
-            for name in ("alias_escapes", "redirected"):
+            for name in ("alias_escapes", "moved_alias", "redirected"):
                 self.assertTrue(funcs[PREFIX + name]["todo"], name)
             (port / "png_reader_test.blood").write_text("\n".join(cases(rows)))
             run = subprocess.run(
@@ -227,7 +249,7 @@ class PngReader(unittest.TestCase):
             )
             output = run.stdout + run.stderr
             self.assertEqual(run.returncode, 0, output[:4000])
-            self.assertIn("executed=10 passed=10 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=11 passed=11 failed=0 skipped=0 refused=0", output)
 
 
 if __name__ == "__main__":

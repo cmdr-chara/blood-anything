@@ -27,7 +27,16 @@ fn fixture(n: u8) -> Vec<u8> {
 
 fn main() {
     for n in 0..8 {
-        let mut decoder = PngDecoder::new(Cursor::new(fixture(n)));
+        let data = fixture(n);
+        // png 0.18.1 records gAMA in gama_chunk, independently of the
+        // source_gamma field that image reads.
+        let reader = png::Decoder::new(Cursor::new(&data)).read_info().unwrap();
+        assert_eq!(
+            reader.info().gama_chunk.map(|g| g.into_scaled()),
+            (n & 1 != 0).then_some(45_455 + n as u32)
+        );
+        assert!(reader.info().source_gamma.is_none());
+        let mut decoder = PngDecoder::new(Cursor::new(data));
         let gamma = decoder.gamma_value().unwrap().unwrap_or(-1.0);
         let animated = decoder.is_apng().unwrap();
         let icc = decoder.icc_profile().unwrap().unwrap_or_default();
