@@ -21,6 +21,8 @@ mod qoi;
 mod image_cast;
 mod mask_rows;
 mod successors;
+mod returned_scan;
+pub(crate) use returned_scan::ReturnedScan;
 mod random;
 mod constants;
 mod global_objects;

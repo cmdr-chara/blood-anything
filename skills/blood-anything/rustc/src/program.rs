@@ -285,6 +285,7 @@ pub struct Function<'tcx> {
     pub chunk_stream_body: Option<String>,
     pub row_body: Option<row_cursor::RowBody>,
     pub chunk_builders: HashMap<hir::HirId, (&'tcx Expr<'tcx>, bool)>,
+    pub returned_scan: Option<crate::lower::ReturnedScan<'tcx>>,
     pub map_entry: Option<map_entry::MapEntry<'tcx>>,
     pub variant_slot: Option<variant_slot::VariantSlot<'tcx>>,
     pub cursor_fields: Option<(String, String)>,
@@ -7723,6 +7724,12 @@ impl<'tcx> Function<'tcx> {
             self.projection_copies.insert(name);
             self.array_state = Some((binding, item));
         }
+        if let Some(scan) = crate::lower::ReturnedScan::prove(types, key, sig, body, self) {
+            self.output = scan.output();
+            self.output_constructor = Some(scan.site);
+            self.returned_scan = Some(scan);
+            return Ok(());
+        }
         if directional_chunks::factory(types, key, sig, body, self).is_some() {
             return Ok(());
         }
@@ -10462,6 +10469,10 @@ impl<'tcx> Program<'tcx> {
             Ok(code.clone())
         } else if let Some(row) = &self.functions[&key].row_body {
             Ok(row.code.clone())
+        } else if let Some(scan) = &self.functions[&key].returned_scan {
+            let code = lower.returned_scan(scan);
+            lower.fatal |= code.is_err();
+            code
         } else if let Some(entry) = &self.functions[&key].map_entry {
             entry.render(&self.types, &mut lower)
         } else if let Some(slot) = &self.functions[&key].variant_slot {

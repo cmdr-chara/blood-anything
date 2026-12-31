@@ -23944,7 +23944,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("(({a}.to_f64() + {b}.to_f64()) * 0.5).to_f32()"),
             ]));
         }
-        let hi = "8.98846567431158e307";
+        // MAX / 2 exactly. Rounding the threshold up to 2^1023 lets two
+        // equal operands at that boundary overflow the initial sum.
+        let hi = "f64.from_bits(9214364837600034815u64)";
         Ok(block(&[
             format!("let {a}: {float} = {}", self.expr(receiver)?),
             format!("let {b}: {float} = {}", self.expr(other)?),
