@@ -5609,7 +5609,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.regroup_body.is_some() {
             return Err("mutable regroup requires indexed view operations".into());
         }
-        if !function.chunk_builders.is_empty() {
+        if !function.chunk_builders.is_empty()
+            && !caller_site.is_some_and(|(site, _)| self.directed.factory == Some(site))
+        {
             return Err("directed chunks require a lending consumer".into());
         }
         if function.row_body.as_ref().is_some_and(|row| row.lends)
@@ -6458,7 +6460,20 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         let mut uninit_writebacks = Vec::new();
         let mut predicate_writeback = None;
         let mut read_name = None;
+        let mut counted_place = None;
         for (index, &arg) in args.iter().enumerate() {
+            if index == 0 && let Some(local) = self.expr_local(arg)
+                && let Some(loan) = self.counted_loans.get(&local)
+            {
+                if payload.is_some() || bound_args.is_some() {
+                    return Err("indirect counted loan".into());
+                }
+                read_name = Some(self.counted_helper(key, arg, loan)?);
+                let mode = if function.effects.mutable.contains(&0) { "mut " } else { "" };
+                values.push(format!("{mode}{}", self.local_name(local)));
+                counted_place = Some(format!("{mode}{}", loan.place));
+                continue;
+            }
             if let Some((position, _)) = function.fallback && position == index {
                 if payload.is_some() || bound_args.is_some() {
                     return Err("indirect dynamic fallback".into());
@@ -6643,7 +6658,15 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
                 && let ty::Param(param) = inputs[index].kind()
                 && let Some(&item) = function.streams.get(&param.index)
             {
-                values.push(self.stream_argument(arg, key.id, index, item)?);
+                if let Some(value) = self.repeat_value(arg) {
+                    if payload.is_some() || bound_args.is_some() || read_name.is_some() {
+                        return Err("indirect repeated stream".into());
+                    }
+                    read_name = Some(self.repeated_stream_helper(key, index, value)?);
+                    values.push(self.expr(value)?);
+                } else {
+                    values.push(self.stream_argument(arg, key.id, index, item)?);
+                }
                 continue;
             }
             let fn_pointer_param = matches!(
@@ -7446,6 +7469,9 @@ impl<T: std.Storable> {name}<Vec<T>> for BaSliceIntoVec<T> {{
         }
         if let Some((_, view)) = &function.imported_path_view {
             generic_suffix = format!("<{view}>");
+        }
+        if let Some(place) = counted_place {
+            values.push(place);
         }
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
         let invocation = self.concrete_array_output(key, instantiation, function, invocation)?;
@@ -23083,7 +23109,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("fill of a non-scalar element".into());
             }
             let mut lines = Vec::new();
-            let subslice = self.subslice_dest(receiver, &mut lines)?;
+            let subslice = if scalar && matches!(receiver.kind, E::Path(_))
+                && let Some(chunk) = self.mutable_slice_chunk(receiver)
+            {
+                let range = chunk.exact_window();
+                Some((range.base, range.start, range.end))
+            } else {
+                self.subslice_dest(receiver, &mut lines)?
+            };
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {
                     Some(place) => Some(place),

@@ -154,6 +154,40 @@ class MutableCursorFields(unittest.TestCase):
         step, = [name for name in items if name.endswith("_next")]
         self.compare_native(CHUNKS + CHUNK_ORACLE, 8, step)
 
+    def test_consume_skipped_chunks(self):
+        items = self.translate(CHUNKS + CONSUMER)
+        self.assertFalse(any(items.values()), items)
+        self.compare_native(CHUNKS + CONSUMER + CONSUMER_ORACLE, 24)
+
+    def test_nested_chunk_replacement(self):
+        items = self.translate(CHUNKS + NESTED)
+        self.assertFalse(any(items.values()), items)
+        self.compare_native(CHUNKS + NESTED + NESTED_ORACLE, 24)
+
+    def test_counted_loan(self):
+        items = self.translate(SOURCE + COUNTED)
+        self.assertFalse(any(items.values()), items)
+        self.compare_native(SOURCE + COUNTED + COUNTED_ORACLE, 3)
+
+    def test_buffered_loan_with_early_failure(self):
+        items = self.translate(SOURCE + BUFFERED)
+        self.assertFalse(any(items.values()), items)
+        self.compare_native(SOURCE + BUFFERED + BUFFERED_ORACLE, 4)
+
+    def test_reject_aliases_and_indirect_repeat(self):
+        items = self.translate(CHUNKS + NESTED.replace("for value in input {",
+                                                       "for value in input.take(1) {"))
+        self.assertTrue(items["nested"], items)
+        items = self.translate(SOURCE + COUNTED.replace("meter.count(n);",
+                                                       "let _other = &mut meter; meter.count(n);"))
+        self.assertTrue(items["counted"], items)
+
+    def test_reject_custom_skip(self):
+        items = self.translate(CHUNKS.replace("fn next(", """
+    fn nth(&mut self, _: usize) -> Option<Self::Item> { self.next() }
+    fn next(""") + CONSUMER)
+        self.assertTrue(items["paint"], items)
+
     def test_reject_skipped_chunks_and_extra_steps(self):
         items = self.translate(CHUNKS.replace("seq.next(),", "seq.nth(1),")
                                .replace("values.chunks_exact_mut(stride).rev()",
@@ -219,6 +253,183 @@ fn main() {
             }
             println!("}}");
         }
+    }
+}
+"""
+
+CONSUMER = r"""
+pub fn paint(values: &mut [u16], width: u32, reverse: bool, skip: usize) -> u16 {
+    let mut seq = rows(values, width, reverse).skip(skip);
+    let mut n = 0u16;
+    while let Some(row) = seq.next() {
+        n += 1;
+        row[0] += n;
+        if let Some(next) = seq.next() {
+            next.fill(n);
+        }
+    }
+    n
+}
+"""
+
+CONSUMER_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    for width in [1, 3, 10] {
+        for reverse in [false, true] {
+            for skip in [0, 1, 2, usize::MAX] {
+                let mut input = [3u16, 5, 7, 11, 13, 17, 19];
+                let n = paint(&mut input, width, reverse, skip);
+                println!("test \"paint {width} {reverse} {skip}\" {{");
+                println!("    let storage: [u16; 7] = [3, 5, 7, 11, 13, 17, 19]");
+                println!("    assert paint(mut storage, {width}u32, {reverse}, {skip}u64) == {n}u16");
+                for (i, value) in input.into_iter().enumerate() {
+                    println!("    assert storage[{i}] == {value}u16");
+                }
+                println!("}}");
+            }
+        }
+    }
+}
+"""
+
+NESTED = r"""
+fn run<'a, I: Iterator<Item = &'a u16>>(parts: &mut ChunksExactMut<u16>, input: I, mut count: usize) -> bool {
+    for value in input {
+        if count == 0 { break; }
+        if let Some(item) = parts.next() {
+            item[0] = *value;
+        } else {
+            return false;
+        }
+        count -= 1;
+    }
+    true
+}
+
+pub fn nested(values: &mut [u16], reverse: bool, skip: usize, first: usize, take: usize) -> bool {
+    let mut seq = rows(values, 5, reverse).skip(skip);
+    while let Some(row) = seq.next() {
+        let mut parts = row.chunks_exact_mut(2);
+        parts.nth(first);
+        let value = 33u16;
+        (&mut parts).take(take).for_each(|p| { p[0] = value; p[1] = 9; });
+        parts.for_each(|p| p.fill(17));
+        if let Some(next) = seq.next() {
+            parts = next.chunks_exact_mut(2);
+        } else {
+            return false;
+        }
+        let ok = run(&mut parts, std::iter::repeat(&value), take);
+        if let Some(pixel) = parts.next() {
+            pixel.fill(42);
+        }
+        seq.for_each(|r| r.fill(0));
+        return ok;
+    }
+    true
+}
+"""
+
+NESTED_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    for reverse in [false, true] {
+        for skip in [0, 1, 2] {
+            for (first, take) in [(0, 0), (0, 1), (2, 2), (usize::MAX, 3)] {
+                let mut input = [5u16; 17];
+                let ok = nested(&mut input, reverse, skip, first, take);
+                println!("test \"nested {reverse} {skip} {first} {take}\" {{");
+                println!("    let storage: [u16; 17] = [5u16; 17]");
+                println!("    assert nested(mut storage, {reverse}, {skip}u64, {first}u64, {take}u64) == {ok}");
+                for (i, value) in input.into_iter().enumerate() {
+                    println!("    assert storage[{i}] == {value}u16");
+                }
+                println!("}}");
+            }
+        }
+    }
+}
+"""
+
+COUNTED = r"""
+impl<R> Meter<'_, R> {
+    fn total(&self) -> u64 { self.total }
+    fn count(&mut self, n: u64) { self.total += n; }
+}
+pub fn counted<R>(owner: &mut Holder<R>, n: u64) -> u64 {
+    let mut meter = resume(&mut owner.data);
+    meter.count(n);
+    meter.count(2);
+    meter.total()
+}
+"""
+
+COUNTED_ORACLE = r"""
+fn main() {
+    println!("namespace baport");
+    for n in [0u64, 17, 100000] {
+        let mut holder = Holder { data: 2u8, tag: 1 };
+        let observed = counted(&mut holder, n);
+        println!("test \"count {n}\" {{");
+        println!("    let h = Holder<u8> {{ data: 2u8, tag: 1u16 }}");
+        println!("    assert counted<u8>(mut h, {n}u64) == {observed}u64");
+        println!("    assert h.data == 2u8");
+        println!("}}");
+    }
+}
+"""
+
+BUFFERED = r"""
+use std::io::{self, BufRead};
+impl<R: BufRead> Meter<'_, R> {
+    fn total(&self) -> u64 { self.total }
+    fn pull(&mut self) -> io::Result<u8> {
+        let buf = self.input.fill_buf()?;
+        if buf.is_empty() {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty input"));
+        }
+        let byte = buf[0];
+        self.input.consume(1);
+        self.total += 1;
+        Ok(byte)
+    }
+}
+pub fn extract<R: BufRead>(owner: &mut Holder<R>, out: &mut [u8]) -> io::Result<u64> {
+    let mut meter = start(&mut owner.data);
+    out[0] = meter.pull()?;
+    out[1] = meter.pull()?;
+    Ok(meter.total())
+}
+"""
+
+BUFFERED_ORACLE = r"""
+fn main() {
+    println!("{}", r#"namespace baport
+struct Tape { data: Vec<u8>, at: u64 }
+impl BaTrait_std_io_BufRead for Tape {
+    fn fill_buf(mut input: Tape) -> std.Result<[u8], BaIoError> {
+        .Ok(input.data[input.at..])
+    }
+    fn consume(mut input: Tape, move n: u64) -> () { input.at += n }
+}"#);
+    for size in 0..=3 {
+        let data = [12u8, 41, 5];
+        let mut out = [77u8, 78u8];
+        let mut h = Holder { data: &data[..size], tag: 9 };
+        let success = extract(&mut h, &mut out);
+        println!("test \"extract {size}\" {{");
+        println!("    let h = Holder<Tape> {{ data: Tape {{ data: {:?}, at: 0 }}, tag: 9u16 }}", &data[..size]);
+        println!("    let out: [u8; 2] = [77, 78]");
+        println!("    match (try extract<Tape>(mut h, mut out)) {{");
+        match success {
+            Ok(n) => println!("        .Ok(n) => {{ assert n == {n}u64 }}, .Err(_) => {{ assert false }}"),
+            Err(_) => println!("        .Ok(_) => {{ assert false }}, .Err(_) => ()"),
+        }
+        println!("    }}");
+        println!("    assert h.data.at == {}u64", size - h.data.len());
+        println!("    assert out[0] == {}u8 && out[1] == {}u8", out[0], out[1]);
+        println!("}}");
     }
 }
 """

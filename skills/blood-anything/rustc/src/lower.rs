@@ -47,6 +47,8 @@ mod cursor_loop;
 mod cow_payload;
 mod decimal;
 mod derived_debug;
+mod directional;
+mod counted_loan;
 mod dynamic_field;
 pub(crate) use dynamic_field::DynamicField;
 mod drop_glue;
@@ -626,6 +628,9 @@ pub struct Lower<'a, 'tcx> {
     array_chunks: HashMap<hir::HirId, ArrayChunks>,
     mutable_array_chunks: HashMap<hir::HirId, MutableArrayChunk>,
     mutable_slice_chunks: HashMap<hir::HirId, MutableSliceChunk>,
+    repeat_input: Option<hir::HirId>,
+    directed: directional::Cursors,
+    counted_loans: HashMap<hir::HirId, counted_loan::Loan>,
     // Active reverse zip cursors dissolved into countdown loops: cursor local
     // -> (index variable, ordered leaf access). Inner next() calls inside the
     // loop body consume the same countdown.
@@ -1194,6 +1199,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             array_chunks: HashMap::new(),
             mutable_array_chunks: HashMap::new(),
             mutable_slice_chunks: HashMap::new(),
+            repeat_input: None,
+            directed: directional::Cursors::default(),
+            counted_loans: HashMap::new(),
             rev_zip_cursors: HashMap::new(),
             mutable_array_views: HashMap::new(),
             mutable_tail_views: HashMap::new(),
@@ -8980,8 +8988,11 @@ let {pair} = {value}[{at}].clone()
         let E::MethodCall(_, receiver, [], _) = local.init.kind else {
             return Ok(None);
         };
-        let ty::Ref(_, cursor, hir::Mutability::Mut) = *self.check.expr_ty(receiver).kind() else {
-            return Ok(None);
+        let cursor = match *self.check.expr_ty(receiver).kind() {
+            ty::Ref(_, ty, hir::Mutability::Mut) => ty,
+            _ if self.expr_local(receiver).is_some_and(|id| self.directed.parts.contains(&id)) =>
+                self.check.expr_ty(receiver),
+            _ => return Ok(None),
         };
         let ty::Adt(def, args) = *cursor.kind() else {
             return Ok(None);
@@ -8997,7 +9008,13 @@ let {pair} = {value}[{at}].clone()
         }
         let key = self.some_binding(local.pat).ok_or("mutable chunk pattern")?;
         let root = self.expr_local(receiver).ok_or("mutable chunk cursor place")?;
-        let index = *self.origins.get(&root).ok_or("mutable chunk cursor parameter")?;
+        let place = if self.directed.parts.contains(&root) {
+            self.local_name(root)
+        } else {
+            let index = *self.origins.get(&root).ok_or("mutable chunk cursor parameter")?;
+            self.effects.mutable.insert(index);
+            self.bindings.get(&root).ok_or("mutable chunk cursor")?.clone()
+        };
         // Rust permits replacing the iterator while the returned slice is
         // live. An offset into the replacement buffer would be incorrect.
         let E::Block(arm, _) = yes.kind else {
@@ -9010,8 +9027,6 @@ let {pair} = {value}[{at}].clone()
         if wide_int(element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
             return Err("mutable chunk element".into());
         }
-        let place = self.bindings.get(&root).ok_or("mutable chunk cursor")?.clone();
-        self.effects.mutable.insert(index);
         let at = self.unique_local(format!("baChunk{}", local.init.hir_id.local_id.as_u32()));
         let chunk = MutableSliceChunk {
             source: format!("{place}.data"),
@@ -13335,7 +13350,9 @@ let {pair} = {value}[{at}].clone()
                     if local.els.is_none()
                         && let Some(init) = local.init
                         && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) = local.pat.kind
-                        && (self.bind_byte_order_slice(b, key, init, &mut lines)?
+                        && (self.bind_directed_cursor(key, init, &mut lines)?
+                            || self.bind_counted_loan(key, init, &mut lines)?
+                            || self.bind_byte_order_slice(b, key, init, &mut lines)?
                             || self.bind_format_adapter(b, key, init, &mut lines)?)
                     {
                         continue;
@@ -14611,6 +14628,10 @@ let {pair} = {value}[{at}].clone()
                     }
                 }
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    if let Some(code) = self.directed_operation(x)? {
+                        lines.push(code);
+                        continue;
+                    }
                     if let Some(order) = self.slice_order_statement(x)? {
                         lines.push(order);
                         continue;
@@ -15644,6 +15665,12 @@ let {pair} = {value}[{at}].clone()
             }
             Res::Local(id) if self.mutable_array_chunks.contains_key(&id) => {
                 Err("mutable array chunk value".into())
+            }
+            Res::Local(id) if self.counted_loans.contains_key(&id) => {
+                Err("escaping counted loan".into())
+            }
+            Res::Local(id) if self.directed.rows.contains(&id) => {
+                Err("escaping directional cursor".into())
             }
             Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
                 Err("mutable slice chunk value".into())
@@ -19130,6 +19157,11 @@ let {pair} = {value}[{at}].clone()
                 Ok(code)
             }
             E::If(cond, yes, no)
+                if let Some(code) = self.directed_next(cond, yes, no, None)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
                 if let Some(code) = self.conditional_mutable_chunk(cond, yes, no)? =>
             {
                 Ok(code)
@@ -19234,6 +19266,9 @@ let {pair} = {value}[{at}].clone()
                 let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
                     return Err("while".into());
                 };
+                if let Some(code) = self.directed_next(cond, body, None, Some((e.hir_id, label.is_some())))? {
+                    return Ok(code);
+                }
                 if let E::Let(local) = cond.kind
                     && let Some(dissolved) =
                         self.rev_zip_while_next(local, body, e.hir_id, label.is_some())?

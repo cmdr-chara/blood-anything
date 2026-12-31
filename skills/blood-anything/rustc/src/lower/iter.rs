@@ -2937,7 +2937,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
-    fn repeat_value(&self, call: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+    pub(super) fn repeat_value(&self, call: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         if let E::Call(fun, [value]) = call.kind
             && matches!(fun.kind, E::Path(_))
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
@@ -12853,6 +12853,18 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
+        if let Some(repeated) = self.repeat_input
+            && self.expr_local(source) == Some(repeated)
+            && for_label.is_none()
+            && matches!(field.pat.kind, PatKind::Binding(hir::BindingMode::NONE, _, _, None))
+        {
+            self.repeat_input = None;
+            let mut steps = Vec::new();
+            let item = self.expr(source)?;
+            self.bind_pattern(field.pat, &item, &mut steps)?;
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            return Ok(format!("while true {}", block(&steps)));
+        }
         // Double-ended zip trims excess items at the back before the
         // first poll. A countdown over the shared prefix keeps both
         // mutable bindings live, including updates before an early exit.
@@ -16066,4 +16078,55 @@ fn drains(tcx: TyCtxt<'_>, id: DefId, index: usize) -> bool {
             matches!(source.kind, E::Path(hir::QPath::Resolved(_, path))
                 if path.res == Res::Local(key))
         })
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // Collecting repeat(&scalar) would diverge before calling the consumer.
+    // Re-lower its single direct for loop as an infinite source, preserving
+    // break, return and the consumer's own bounds checks in their positions.
+    pub(super) fn repeated_stream_helper(
+        &self, key: Key<'tcx>, index: usize, value: &'tcx Expr<'tcx>,
+    ) -> Code {
+        use crate::program::Function;
+        let f = &self.program.functions[&key];
+        let ty::Ref(_, item, hir::Mutability::Not) = *self.check.expr_ty(value).kind() else {
+            return Err("repeated stream element".into());
+        };
+        if !key.is_original() || !key.id.is_local() || !item.is_integral() || wide_int(item)
+            || !self.check.expr_adjustments(value).is_empty() || f.streams.len() != 1
+            || !f.generics.is_empty() || f.error.is_some() || f.shared_view_input.is_some()
+            || !f.effects.needs.is_empty() || f.caller_context.is_some() || f.todo.is_some()
+        {
+            return Err("unsupported repeated stream".into());
+        }
+        let body = self.tcx.hir_body_owned_by(key.id.expect_local());
+        let E::Block(b, None) = body.value.kind else { return Err("repeated stream body".into()) };
+        let PatKind::Binding(hir::BindingMode::NONE, local, _, None) = body.params[index].pat.kind else {
+            return Err("repeated stream parameter".into());
+        };
+        let mut inner = Lower::new(self.program, key);
+        if inner.local_use_count(b, local) != 1 {
+            return Err("repeated stream reuse".into());
+        }
+        inner.repeat_input = Some(local);
+        let code = inner.expr(body.value)?;
+        if inner.repeat_input.is_some() || inner.request.is_some() || inner.blocked.is_some()
+            || !inner.calls.is_empty() || !inner.operations.is_empty()
+        {
+            return Err("repeated stream must feed a direct loop".into());
+        }
+        let mut params = f.params.clone();
+        params[index].1 = self.ty(item)?;
+        let helper = Function {
+            name: format!("baRepeated_{}", f.name),
+            params,
+            output: f.output.clone(),
+            effects: f.effects.clone(),
+            owned: f.owned.clone(),
+            ..Function::default()
+        };
+        let declaration = helper.code(&inner.wrap_prologue(code), false, true, None, false);
+        self.program.types.witness_declarations.borrow_mut().insert(helper.name.clone(), declaration);
+        Ok(helper.name)
+    }
 }
