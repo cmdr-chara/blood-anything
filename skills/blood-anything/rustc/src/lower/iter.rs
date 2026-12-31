@@ -5346,7 +5346,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || (!prefer_indexed && element.has_param()))
             {
                 if vector {
-                    if !matches!(element.kind(), ty::Param(_)) && !self.owned_vector_element(element) {
+                    // A Vec of shared parameter references already stores
+                    // snapshots of T under the translated Copy bound. Move
+                    // those snapshots without invoking a Clone witness.
+                    let shared_copy = matches!(element.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                        if matches!(inner.kind(), ty::Param(p)
+                            if self.program.functions[&self.key].copies.contains(&p.index)))
+                        && self.program.types.vec_element(self.check.expr_ty(x)) == Some(element)
+                        && self.program.types.snapshot_ref(element);
+                    if !matches!(element.kind(), ty::Param(_))
+                        && !shared_copy && !self.owned_vector_element(element)
+                    {
                         return Err("owned Vec iteration element".into());
                     }
                 } else if self.program.types.borrowed(element) {

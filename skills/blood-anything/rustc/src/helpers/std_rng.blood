@@ -109,3 +109,18 @@ priv fn baStdSampleU32(dist: (u32, u32), mut rng: BaStdRng) -> u32 {
         }
     }
 }
+
+// rand 0.10.5 sample_single uses Canon's optional second word. Preserve
+// the precise stream position across subsequent calls on this generator.
+priv fn baStdRangeU32(bounds: (u32, u32), mut rng: BaStdRng) -> u32 {
+    assert bounds.0 < bounds.1
+    let range = (bounds.1 - bounds.0).to_u64()
+    let product = baStdWord(mut rng).to_u64() * range
+    let lo = product & 4294967295u64
+    let result = bounds.0 + (product >> 32u64).to_u32()
+    if lo > 4294967296u64 - range {
+        let next = baStdWord(mut rng).to_u64() * range
+        if lo + (next >> 32u64) >= 4294967296u64 { result += 1u32 }
+    }
+    result
+}

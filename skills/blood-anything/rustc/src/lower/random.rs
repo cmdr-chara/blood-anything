@@ -219,8 +219,25 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
         let Some(kind) = self.rand_range_kind(item) else {
             return Ok(None);
         };
-        self.random_entropy();
         let n = expr.hir_id.local_id.as_u32();
+        if let Some(rng) = receiver
+            && !self.program.types.thread_rng(self.check.expr_ty(rng).peel_refs())
+        {
+            // Only an owned local is a stable mutable place across evaluation
+            // of the bounds. Its stream is independent of the thread handle.
+            if inclusive || item != tcx.types.u32 || self.expr_local(rng).is_none()
+                || !self.program.types.std_rng(self.check.expr_ty(rng))
+            {
+                return Ok(None);
+            }
+            self.helper("baStdSeed");
+            let value = self.unique_local(format!("baRandRange{n}"));
+            return Ok(Some(block(&[
+                format!("let {value}: (u32, u32) = {}", self.expr(range)?),
+                format!("baStdRangeU32({value}, mut {})", self.expr(rng)?),
+            ])));
+        }
+        self.random_entropy();
         let helper = format!("baRand{kind}{}", if inclusive { "Inclusive" } else { "Exclusive" });
         let receiver_effect = receiver.map(|value| self.expr(value)).transpose()?;
         if inclusive {
@@ -337,12 +354,9 @@ priv fn baRandUsizeExclusive(low: u64, high: u64) -> u64 needs { BaRandom } {
             }
             _ => return Ok(None),
         };
-        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-        if !self.program.types.thread_rng(receiver_ty) {
-            return Ok(None);
-        }
         if method_name == "random" {
-            if !args.is_empty() {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if !args.is_empty() || !self.program.types.thread_rng(receiver_ty) {
                 return Ok(None);
             }
             let Some(code) = self.random_float(self.check.expr_ty(expr)) else {

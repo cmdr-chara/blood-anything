@@ -4653,8 +4653,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(_, args) if matches!(access_kind, Lookup::Map(_)) => {
                 let key = args.type_at(0);
                 if self.check.node_args(lookup.hir_id).types().last() != Some(key)
-                    || !args.type_at(1).is_usize()
                     || keys.len() != 1
+                    || !args.type_at(1).is_usize() && !key.is_integral()
                 {
                     return Err("mutable hash map lookup".into());
                 }
@@ -4685,6 +4685,43 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             Lookup::Map(key) => {
                 let query = self.expr(key)?;
                 let values = self.unique_local(format!("baGetMutValues{n}"));
+                // Blood cannot call Vec::push through the values view.
+                // For a single push of an existing shared reference, the
+                // occupied branch can update and replace an owned snapshot.
+                if !element.is_usize() {
+                    let ty::Adt(def, params) = element.kind() else {
+                        return Err("mutable hash map lookup".into());
+                    };
+                    let call = shared_write::single(yes).ok_or("mutable hash bucket")?;
+                    let E::MethodCall(_, bucket, [item], _) = call.kind else {
+                        return Err("mutable hash bucket".into());
+                    };
+                    if !self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                        || !self.program.types.global_allocator(params)
+                        || !self.program.types.snapshot_ref(params.type_at(0))
+                        || self.expr_local(bucket) != Some(keys[0])
+                        || self.expr_local(item).is_none()
+                        || self.check.expr_ty(item) != self.check.expr_ty_adjusted(item)
+                        || !self.check.type_dependent_def_id(call.hir_id)
+                            .is_some_and(|id| self.inherent_vec_method(id, &["push"]))
+                    {
+                        return Err("mutable hash bucket".into());
+                    }
+                    let key_ty = self.ty(self.check.expr_ty(key).peel_refs())?;
+                    let value_ty = self.ty(element)?;
+                    let value = self.value(item)?;
+                    let fallback = no.map(|e| self.expr(e)).transpose()?.unwrap_or_else(|| "()".into());
+                    let hit = block(&[
+                        format!("let {values}: {value_ty} = ({owner}.lookup({at})).unwrap_or([])"),
+                        format!("{values}.push({value})"),
+                        format!("{owner}.insert({at}, {values})"),
+                        "()".into(),
+                    ]);
+                    return Ok(Some(block(&[
+                        format!("let {at}: {key_ty} = {query}"),
+                        format!("if {owner}.contains({at}) {hit} else {{ {fallback} }}"),
+                    ])));
+                }
                 lines.push(format!("let {at}: u64 = {owner}.index_of_opt({query}).unwrap_or({owner}.len())"));
                 lines.push(format!("let {values} = {owner}.values_view_mut()"));
                 owner = values;
