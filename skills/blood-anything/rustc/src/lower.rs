@@ -5654,6 +5654,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // holes start at 0xC0 with option bits for a flags word, width,
     // precision and explicit position, and a zero byte terminates.
     fn fmt_template(bytes: &[u8]) -> Option<Vec<FmtToken>> {
+        Self::fmt_template_with_debug(bytes, false)
+    }
+
+    fn fmt_template_with_debug(bytes: &[u8], pretty: bool) -> Option<Vec<FmtToken>> {
         let mut tokens = Vec::new();
         let mut at = 0;
         let mut implicit = 0u16;
@@ -5719,9 +5723,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     _ => return None,
                 };
                 spec.alternate = flags & (1 << 23) != 0;
-                // Alternate Debug for records can insert newlines and
-                // indentation. Only integer debug-hex has a modeled prefix.
-                if flags & (1 << 22) != 0 || (spec.alternate && spec.debug_hex_upper.is_none()) {
+                // Only typed formatting handles pretty Debug indentation.
+                if flags & (1 << 22) != 0
+                    || (!pretty && spec.alternate && spec.debug_hex_upper.is_none())
+                {
                     return None;
                 }
                 spec.align = ((flags >> 29) & 3) as u8;
@@ -5806,7 +5811,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Template positions index the constructor array, not the source tuple.
     fn fmt_parse_write(
         &self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, FmtOperands<'tcx>)> {
+        self.fmt_parse_with_debug(e, false)
+    }
+
+    fn fmt_parse_with_debug(
+        &self,
         mut e: &'tcx Expr<'tcx>,
+        pretty: bool,
     ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, FmtOperands<'tcx>)> {
         // Only scan rustc's format_args! expansion. Searching a projection,
         // call or statement block can discard effects or select another template.
@@ -5975,7 +5988,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if scan.bad {
             return None;
         }
-        let template = Self::fmt_template(scan.template.as_deref()?)?;
+        let template = Self::fmt_template_with_debug(scan.template.as_deref()?, pretty)?;
         if scan.args.is_empty() && template.iter().any(|t| matches!(t, FmtToken::Hole { .. })) {
             return None;
         }
@@ -6604,6 +6617,43 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some(arms.join(", "))
     }
 
+    fn float_tuple(ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Tuple(fields) if fields.len() >= 2
+            && fields.iter().all(|f| matches!(f.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64))))
+    }
+
+    // Alternate Debug uses four spaces per nesting level and a trailing
+    // comma for every element, including the last field of each tuple.
+    fn pretty_float_debug(
+        &mut self,
+        buf: &str,
+        ty: Ty<'tcx>,
+        value: &str,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if ty.is_floating_point() {
+            lines.push(self.fmt_float_call(buf, ty, value, "?")?);
+            return Ok(());
+        }
+        let item = self.program.types.vec_element(ty)
+            .filter(|&t| Self::float_tuple(t))
+            .ok_or("fmt alternate debug type")?;
+        let ty::Tuple(fields) = *item.kind() else { unreachable!() };
+        let at = self.unique_local("baFmtIndex".into());
+        let mut row = vec![format!(r#"{buf}.push("    (\n")"#)];
+        for (index, field) in fields.iter().enumerate() {
+            row.push(format!(r#"{buf}.push("        ")"#));
+            row.push(self.fmt_float_call(buf, field, &format!("{value}[{at}].{index}"), "?")?);
+            row.push(format!(r#"{buf}.push(",\n")"#));
+        }
+        row.push(format!(r#"{buf}.push("    ),\n")"#));
+        lines.push(format!(r#"{buf}.push("[")"#));
+        lines.push(format!(r#"if {value}.len() > 0 {{ {buf}.push("\n") }}"#));
+        lines.push(format!("for {at} in 0u64..{value}.len() {}", block(&row)));
+        lines.push(format!(r#"{buf}.push("]")"#));
+        Ok(())
+    }
+
     fn fmt_push_typed(
         &mut self,
         buf: &str,
@@ -6616,6 +6666,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        if let Some(spec) = spec
+            && spec.alternate && spec.debug_hex_upper.is_none()
+        {
+            if ctor != FmtCtor::Debug || spec.width.is_some() || spec.sign_plus || spec.zero_pad {
+                return Err("fmt alternate debug spec".into());
+            }
+            return self.pretty_float_debug(buf, ty, &value, lines);
+        }
         if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp)
             || (matches!(ctor, FmtCtor::Display | FmtCtor::Debug)
                 && spec.is_none()

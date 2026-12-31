@@ -569,3 +569,112 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(true)
     }
 }
+
+// Equal projected floats need not mean equal rows. Keep the actual tuple
+// layout and the comparison in the service interface so the host can use
+// Rust's unstable sort, including its comparison schedule on unordered keys.
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn unstable_float_projection(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::Closure(closure) = callback.kind else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let ty::Adt(vec, args) = *self.check.expr_ty(receiver).kind() else {
+            return Ok(None);
+        };
+        if !tcx.is_diagnostic_item(sym::Vec, vec.did())
+            || !self.program.types.global_allocator(args)
+            || self.expr_local(receiver).is_none()
+            || !tcx.closure_captures(closure.def_id).is_empty()
+        {
+            return Ok(None);
+        }
+        let row = args.type_at(0);
+        let ty::Tuple(fields) = *row.kind() else {
+            return Ok(None);
+        };
+        if !Self::float_tuple(row)
+            || !matches!(self.check.expr_ty_adjusted(receiver).peel_refs().kind(), ty::Slice(inner) if *inner == row)
+        {
+            return Ok(None);
+        }
+        let body = tcx.hir_body(closure.body);
+        let [a, b] = body.params else { return Ok(None) };
+        let PatKind::Binding(hir::BindingMode::NONE, first, _, None) = a.pat.kind else {
+            return Ok(None);
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, second, _, None) = b.pat.kind else {
+            return Ok(None);
+        };
+        let result = crate::program::strip_trivial_hir(body.value);
+        let E::MethodCall(_, cmp, message, _) = result.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, lhs, [rhs], _) = cmp.kind else {
+            return Ok(None);
+        };
+        let (Some(unwrap), Some(method)) = (
+            self.check.type_dependent_def_id(result.hir_id),
+            self.check.type_dependent_def_id(cmp.hir_id),
+        ) else {
+            return Ok(None);
+        };
+        if !Self::inherent_lang_method(tcx, unwrap, crate::LangItem::Option, &["unwrap", "expect"])
+            || !matches!(
+                message,
+                [] | [Expr {
+                    kind: E::Lit(_),
+                    ..
+                }]
+            )
+            || tcx.item_name(method).as_str() != "partial_cmp"
+            || !tcx
+                .trait_of_assoc(method)
+                .is_some_and(|id| tcx.is_diagnostic_item(sym::PartialOrd, id))
+        {
+            return Ok(None);
+        }
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, rhs) = rhs.kind else {
+            return Ok(None);
+        };
+        let (E::Field(x, left), E::Field(y, right)) = (lhs.kind, rhs.kind) else {
+            return Ok(None);
+        };
+        let pair = (self.expr_local(x), self.expr_local(y));
+        if left.name != right.name
+            || !(pair == (Some(first), Some(second)) || pair == (Some(second), Some(first)))
+        {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+            return Ok(None);
+        };
+        let a = self.unique_local("baSortLeft".into());
+        let b = self.unique_local("baSortRight".into());
+        let comparison = self.closure(callback, &[&a, &b], &mut lines)?;
+        let item = self.ty(row)?;
+        let ordering = self.ty(self.check.expr_ty(result))?;
+        let mut service = String::from("BaUnstableTuple");
+        for field in fields.iter() {
+            service.push_str(&format!("_{}", self.ty(field)?));
+        }
+        let declaration = format!(
+            "pub service {service} {{\n    fn apply(mut values: [{item}], compare: ({item}, {item}) -> {ordering});\n}}"
+        );
+        self.program
+            .types
+            .witness_declarations
+            .borrow_mut()
+            .insert(service.clone(), declaration);
+        self.effects.needs.insert(service.clone());
+        lines.push(format!(
+            "{service}.apply(mut {place}, {{ ({a}: {item}, {b}: {item}) -> {ordering} => {comparison} }})"
+        ));
+        Ok(Some(block(&lines)))
+    }
+}

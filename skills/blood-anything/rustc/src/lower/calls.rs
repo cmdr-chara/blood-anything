@@ -9684,9 +9684,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             "core::fmt::format" | "std::fmt::format"
         )) && let [template] = args
         {
-            let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
+            let Some((tokens, ctors, mut values)) = self.fmt_parse_with_debug(template, true) else {
                 return Err("fmt format shape".into());
             };
+            // dbg! passes &&tmp as &dyn Debug. References to primitive floats
+            // and tuples of them forward Debug to the same concrete formatter.
+            // Recover only an inert local behind the explicit unsizing cast.
+            for (index, arg) in values.values.iter_mut().enumerate() {
+                if let E::Cast(source, _) = arg.kind
+                    && dynamic(self.check.expr_ty(arg)).is_some_and(|id| tcx.is_diagnostic_item(sym::Debug, id))
+                    && matches!(source.kind, E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _))
+                    && let value = source.peel_borrows()
+                    && self.expr_local(value).is_some()
+                    && let ty = self.check.expr_ty_adjusted(value).peel_refs()
+                    && (ty.is_floating_point() || self.program.types.vec_element(ty).is_some_and(Self::float_tuple))
+                    && ctors.iter().zip(&values.field_by_ctor)
+                        .filter(|(_, field)| **field == index)
+                        .all(|(ctor, _)| *ctor == FmtCtor::Debug)
+                {
+                    *arg = value;
+                }
+            }
             if stream.is_some() && values.values.iter().enumerate().any(|(index, arg)| {
                 let ty = self.check.expr_ty_adjusted(arg).peel_refs();
                 if matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
@@ -9706,7 +9724,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && ctors.iter().zip(&values.field_by_ctor)
                         .filter(|(_, field)| **field == index)
                         .all(|(ctor, _)| *ctor == FmtCtor::Debug)
-                    && self.require_cursor_payload(item, true).is_ok()
+                    && (Self::float_tuple(item) || self.require_cursor_payload(item, true).is_ok())
                 {
                     return false;
                 }
@@ -22815,6 +22833,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let [callback] = args
             && self.inherent_slice_method(id, &["sort_unstable_by"])
         {
+            if let Some(code) = self.unstable_float_projection(receiver, callback)? {
+                return Ok(code);
+            }
             return self.sort_by(e, receiver, callback, true);
         }
         if name == "sort_by"
