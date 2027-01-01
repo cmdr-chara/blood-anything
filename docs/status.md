@@ -331,25 +331,33 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the driver generated all 6,692 active source bodies across the ten [pinned libraries](../benchmarks/sources.json) with `--rustc --mir-fallback`.** The default `--rustc` mode generated 6,538 (97.70%). The optional [MIR fallback](../skills/blood-anything/references/automation.md#mir-fallback) generated the remaining 154, of which 152 require host services. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.30 the driver generated all 6,692 active source bodies across the ten [pinned libraries](../benchmarks/sources.json) with `--rustc --mir-fallback`.** The default `--rustc` mode generated 6,538 (97.70%). The optional [MIR fallback](../skills/blood-anything/references/automation.md#mir-fallback) generated the remaining 154. The number of MIR bodies that need host services fell from 152 to 96, then to 48, 23 and finally zero for the supported inputs. All 154 MIR entries ran in [native tests](../benchmarks/mir) without a provider. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments, so the inventory also checks each original entry in `translation.json`. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) and four [MIR tests](../benchmarks/mir) passed with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
+All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments, so the inventory also checks each original entry in `translation.json`. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) and 67 [MIR tests](../benchmarks/mir) passed with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
-| Library | Active bodies | Default | Added by MIR | Still blocked | Native tests passed |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,318 | 19 | 0 | 487 |
-| imageproc | 504 | 494 | 10 | 0 | 94 |
-| itertools | 914 | 906 | 8 | 0 | 64 |
-| itoa | 26 | 26 | 0 | 0 | 304 |
-| ryu | 40 | 40 | 0 | 0 | 66 |
-| regex | 311 | 311 | 0 | 0 | 73 |
-| log | 81 | 81 | 0 | 0 | 26 |
-| json | 1,009 | 1,009 | 0 | 0 | 621 |
-| image | 1,441 | 1,324 | 117 | 0 | 230 |
-| libm | 1,029 | 1,029 | 0 | 0 | 642 |
-| **Total** | **6,692** | **6,538** | **154** | **0** | **2,607** |
+| Library | Active bodies | Default | Added by MIR | MIR without host | MIR needing host | Still blocked | Native tests passed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1,337 | 1,318 | 19 | 19 | 0 | 0 | 497 |
+| imageproc | 504 | 494 | 10 | 10 | 0 | 0 | 99 |
+| itertools | 914 | 906 | 8 | 8 | 0 | 0 | 67 |
+| itoa | 26 | 26 | 0 | 0 | 0 | 0 | 304 |
+| ryu | 40 | 40 | 0 | 0 | 0 | 0 | 66 |
+| regex | 311 | 311 | 0 | 0 | 0 | 0 | 73 |
+| log | 81 | 81 | 0 | 0 | 0 | 0 | 26 |
+| json | 1,009 | 1,009 | 0 | 0 | 0 | 0 | 621 |
+| image | 1,441 | 1,324 | 117 | 117 | 0 | 0 | 275 |
+| libm | 1,029 | 1,029 | 0 | 0 | 0 | 0 | 642 |
+| **Total** | **6,692** | **6,538** | **154** | **154** | **0** | **0** | **2,670** |
 
-The four additional native tests check field order in the genetic algorithm constructor, a mutable slice of initialized elements, a clipped steep line and all 16 color layout pairs. The [standalone tests](../tests/test_mir_fallback.py) compare a captured loop and 128-bit arithmetic with Rust. They also check mutation through a returned reference, independent copies, a host trait call, an out-of-bounds trap and rejection of an overlapping union and its caller. These checks cover selected behavior. The 100% figure measures source body translation and static checking.
+The MIR columns count source bodies once each, including transitive service requirements. Of the 154 entries without a host, 150 specify layouts or concrete arguments in `mir.layout`. These include a skip list with unsigned 64-bit keys and values, memory-backed readers, sequential pixel consumers, cropped image copies and all 48 combinations of color layout and component type. The [runtime audit](../benchmarks/mir/audit.py) checks imports through the call graph and probes entry into each independent body. A probe detects execution of the entry point. It cannot establish equivalence for all inputs or implementations of a generic trait. The default column includes separate APIs that may also require a host.
+
+The last 23 entries use [concrete Blood implementations](../skills/blood-anything/rustc/src/arena/bindings.rs) selected for the pinned Rust source files. Each exposes its binding in `mir.native_binding` and the original MIR implementation in `mir.hosted_alternative`. Across all runs, 96 entries retain this second path. The most recent audit compared the reachable import sets of all 23 general implementations with the preceding run. None lost a required operation.
+
+The seven new Rust entries include a cooperative implementation of sleep sort with real deadlines, a bit-string genetic solver, small-field examples and a constructor that replays a recorded timestamp. The replay is an educational test fixture. It is unsuitable for generating keys. The [fixture notes](../benchmarks/mir#supported-inputs) describe the differences from the general Rust implementations.
+
+The 16 new image entries cover color transform construction, GIF, ICO, APNG, TIFF, OpenEXR and AVIF. The native AVIF encoder accepts RGB8 sRGB images from 1 to 8 pixels on each side. FFmpeg with dav1d decoded 72 outputs, including all 64 dimensions. The maximum absolute error was one level over 5,424 channel values. The pinned Rust decoder read all f32 channel bytes from RGB and RGBA EXR files written by Blood. The [image fixtures](../benchmarks/mir#image-inputs) document the exact formats and limits. Use the hosted path for other profiles, larger AVIF images and operating-system files.
+
+The [standalone tests](../tests/test_mir_fallback.py) compare a captured loop and 128-bit arithmetic with Rust. They also check mutation through a returned reference, independent copies, generic calls with and without a host, destructor requirements, an out-of-bounds trap and rejection of an overlapping union and its caller. These checks cover selected behavior. The 100% figure measures source body translation and static checking.
 
 Compared with `8e87d53e`, the default mode emits 367 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
@@ -860,7 +868,7 @@ done
 PYTHONPATH=tests python3 -m unittest test_mir_fallback
 ~~~
 
-For the default run, omit `--mir-fallback` and the copy of the four MIR tests. Use fresh output directories for each run. The [native test loop](#runtime-comparisons-in-cargo-packages) below executes all test files in each package.
+For the default run, omit `--mir-fallback` and the copy of the four MIR fixture files. Use fresh output directories for each run. The [native test loop](#runtime-comparisons-in-cargo-packages) below executes all test files in each package.
 
 To repeat the focused comparisons from the repository root with the same checkouts and toolchain, run the following commands.
 

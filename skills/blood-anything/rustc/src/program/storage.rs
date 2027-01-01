@@ -1,4 +1,4 @@
-// Ownership normalization of the generated module. Blood 0.0.28 lets a value
+// Ownership normalization of the generated module. Blood lets a value
 // of generic type be written or moved only when its type is std.Storable, and
 // a returned view be written only when it is a loan of a mutable place.
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -577,7 +577,7 @@ fn returned_view(item: &mut Item, records: &HashMap<String, Record>, helpers: &m
     }
 }
 
-// Blood 0.0.28 treats a slice returned through a generic array field as
+// Blood treats a slice returned through a generic array field as
 // read-only. Expose a scoped edit alongside the ordinary read projection,
 // just as inline_projection keeps a local edit inside the owner's scope.
 // Accept only a complete field or the exact unit view built by the lowerer.

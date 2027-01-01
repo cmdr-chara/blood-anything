@@ -1,0 +1,195 @@
+// One 8x8 intra block, high profile 4:4:4, identity matrix (G,B,R).
+// Use the normative AV1 probability tables for quantizer context 0.
+// Each row holds inverse cumulative probabilities and an update count.
+struct BaMirAv1Range {
+    low: u64,
+    span: u64,
+    bits: u64,
+    carry: Vec<u64>,
+    model: [u64; 221],
+}
+
+fn baMirAv1Emit(mut r: BaMirAv1Range, upper: u64, lower: u64, symbols: u64) {
+    let scale = r.span / 256
+    let high = if upper == 32768 { r.span } else { scale * (upper / 64) / 2 + 4 * symbols }
+    let low = scale * (lower / 64) / 2 + 4 * (symbols - 1)
+    r.low += r.span - high
+    r.span = high - low
+    while r.span < 32768 {
+        r.low *= 2
+        r.span *= 2
+        r.bits += 1
+    }
+    while r.bits >= 9 {
+        let factor = 1u64 << (r.bits + 7)
+        let part = r.low / factor
+        r.carry.push(part)
+        r.low = r.low % factor
+        r.bits -= 8
+    }
+}
+
+fn baMirAv1Stop(mut r: BaMirAv1Range) -> Vec<u8> {
+    let end = ((r.low + 16383) / 16384 * 16384) | 16384
+    let finalWord = end >> (r.bits + 7)
+    r.carry.push(finalWord)
+    if r.bits == 8 { r.carry.push((end >> 7) % 256) }
+    let tile: Vec<u8> = []
+    for i in 0u64..r.carry.len() { tile.push(0) }
+    let c = 0u64
+    let j = r.carry.len()
+    while j > 0 {
+        j -= 1
+        c += r.carry[j]
+        tile[j] = (c % 256).to_u8()
+        c /= 256
+    }
+    tile
+}
+
+fn baMirAv1Bit(mut r: BaMirAv1Range, value: u64) {
+    if value == 0 { baMirAv1Emit(mut r, 32768, 16384, 2) }
+    else { baMirAv1Emit(mut r, 16384, 0, 1) }
+}
+
+fn baMirAv1Symbol(mut r: BaMirAv1Range, start: u64, n: u64, value: u64) {
+    assert value < n && start + n <= 221
+    let a = if value == 0 { 32768u64 } else { r.model[start + value - 1] }
+    let b = r.model[start + value]
+    baMirAv1Emit(mut r, a, b, n - value)
+    let count = r.model[start + n - 1]
+    let rate = (if n < 4 { 4u64 } else { 5u64 }) + count / 16
+    for i in 0u64..n - 1 {
+        let c = r.model[start + i]
+        r.model[start + i] = if i < value { c + ((32768 - c) >> rate) } else { c - (c >> rate) }
+    }
+    if count < 32 { r.model[start + n - 1] = count + 1 }
+}
+
+fn baMirAv1End(mut r: BaMirAv1Range, n: u64) {
+    let token = 0u64
+    while (1u64 << token) < n { token += 1 }
+    baMirAv1Symbol(mut r, 4, 7, token)
+    if token >= 2 {
+        let extra = n - 1 - (1u64 << (token - 1))
+        let shift = token - 2
+        baMirAv1Symbol(mut r, 11 + shift * 2, 2, extra >> shift)
+        while shift > 0 {
+            shift -= 1
+            baMirAv1Bit(mut r, (extra >> shift) & 1)
+        }
+    }
+}
+
+fn baMirAv1Magnitude(coeff: [i64], x: u64, y: u64) -> u64 {
+    if x >= 8 || y >= 8 { return 0 }
+    coeff[8 * x + y].abs().to_u64()
+}
+
+fn baMirAv1Min(x: u64, y: u64) -> u64 { if x < y { x } else { y } }
+
+fn baMirAv1Plane(mut r: BaMirAv1Range, coeff: [i64], luma: bool) {
+    // AV1 scan order, with the column index in the high three bits.
+    let scan: [u64; 64] = [
+        0,8,1,2,9,16,24,17,10,3,4,11,18,25,32,40,
+        33,26,19,12,5,6,13,20,27,34,41,48,56,49,42,35,
+        28,21,14,7,15,22,29,36,43,50,57,58,51,44,37,30,
+        23,31,38,45,52,59,60,53,46,39,47,54,61,62,55,63]
+    let n = 64u64
+    while n > 0 && coeff[scan[n - 1]] == 0 { n -= 1 }
+    baMirAv1Symbol(mut r, 0, 2, if n == 0 { 1u64 } else { 0u64 })
+    if n == 0 { return }
+    if luma { baMirAv1Emit(mut r, 26214, 19661, 4) } // DCT_DCT
+    baMirAv1End(mut r, n)
+    // Code the magnitudes backwards so the decoder knows the five
+    // adjacent levels used to select the probability model.
+    let i = n
+    while i != 0 {
+        i -= 1
+        let pos = scan[i]
+        let x = pos / 8
+        let y = pos % 8
+        let level = baMirAv1Magnitude(coeff, x, y)
+        let a = baMirAv1Magnitude(coeff, x + 1, y)
+        let b = baMirAv1Magnitude(coeff, x, y + 1)
+        let c = baMirAv1Magnitude(coeff, x + 1, y + 1)
+        if i + 1 == n {
+            let ctx = if i == 0 { 0u64 } else if i <= 8 { 1u64 } else if i <= 16 { 2u64 } else { 3u64 }
+            baMirAv1Symbol(mut r, 21 + ctx * 3, 3, baMirAv1Min(3, level) - 1)
+        } else {
+            let d = baMirAv1Magnitude(coeff, x + 2, y)
+            let e = baMirAv1Magnitude(coeff, x, y + 2)
+            let sum = baMirAv1Min(a, 3) + baMirAv1Min(b, 3) + baMirAv1Min(c, 3) + baMirAv1Min(d, 3) + baMirAv1Min(e, 3)
+            let offset = if x + y < 2 { 1u64 } else if x + y < 4 { 6u64 } else { 21u64 }
+            let ctx = if pos == 0 { 0u64 } else { offset + baMirAv1Min(4, (sum + 1) / 2) }
+            baMirAv1Symbol(mut r, 33 + ctx * 4, 4, baMirAv1Min(3, level))
+        }
+        if level >= 3 {
+            let offset = if pos == 0 { 0u64 } else if x < 2 && y < 2 { 7u64 } else { 14u64 }
+            let ctx = offset + baMirAv1Min(6, (a + b + c + 1) / 2)
+            for k in 1u64..5u64 {
+                let v = baMirAv1Min(level - k * 3, 3)
+                baMirAv1Symbol(mut r, 137 + ctx * 4, 4, v)
+                if v < 3 { break }
+            }
+        }
+    }
+    for j in 0u64..n {
+        let v = coeff[scan[j]]
+        if v == 0 { continue }
+        let sign = if v < 0 { 1u64 } else { 0u64 }
+        if j == 0 { baMirAv1Symbol(mut r, 2, 2, sign) } else { baMirAv1Bit(mut r, sign) }
+        let level = v.abs().to_u64()
+        if level > 14 {
+            let code = level - 14
+            let length = 1u64
+            while (1u64 << length) <= code { baMirAv1Bit(mut r, 0); length += 1 }
+            while length > 0 { length -= 1; baMirAv1Bit(mut r, (code >> length) & 1) }
+        }
+    }
+}
+
+// Orthonormal 8x8 DCT with edge replication, DC prediction at 128
+// and unit quantizer steps for both DC and AC (base_q_idx = 1).
+fn baMirAv1Tile(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let r = BaMirAv1Range { low: 0, span: 32768, bits: 0, carry: [], model: BA_AV1_LUMA }
+    // A single, unsplit, non-skipped block with DC intra prediction.
+    baMirAv1Emit(mut r, 32768, 13636, 4)
+    baMirAv1Emit(mut r, 32768, 1097, 2)
+    baMirAv1Emit(mut r, 24875, 16675, 6)
+    baMirAv1Emit(mut r, 32768, 17180, 13)
+    baMirAv1Emit(mut r, 32768, 22361, 14)
+    baMirAv1Emit(mut r, 32768, 1092, 2)
+    baMirAv1Emit(mut r, 32768, 307, 2)
+    let matrix: [f64; 64] = [0.0f64; 64]
+    for k in 0u64..8u64 {
+        for x in 0u64..8u64 {
+            let angle = (2 * x + 1).to_f64() * k.to_f64() * 0.19634954084936207f64
+            matrix[8 * k + x] = if k == 0 { 0.3535533905932738f64 } else { baMirSinAngle(angle + 1.5707963267948966f64) * 0.5f64 }
+        }
+    }
+    for plane in 0u64..3u64 {
+        // Both chroma planes adapt the same probabilities.
+        if plane == 1 { r.model = BA_AV1_CHROMA }
+        let temp: [f64; 64] = [0.0f64; 64]
+        let coeff: [i64; 64] = [0i64; 64]
+        for u in 0u64..8u64 {
+            for y in 0u64..8u64 {
+                let sum = 0.0f64
+                for x in 0u64..8u64 {
+                    let p = baMirAv1Min(y, h - 1) * w + baMirAv1Min(x, w - 1)
+                    let sample = pixels[3 * p + (plane + 1) % 3].to_f64()
+                    sum += matrix[u * 8 + x] * (sample - 128.0f64)
+                }
+                temp[u * 8 + y] = sum
+            }
+            for v in 0u64..8u64 {
+                let sum = 0.0f64
+                for y in 0u64..8u64 { sum += temp[u * 8 + y] * matrix[v * 8 + y] }
+                coeff[u * 8 + v] = if sum < 0.0f64 { (sum - 0.5f64).to_i64() } else { (sum + 0.5f64).to_i64() }
+            }
+        }
+        baMirAv1Plane(mut r, coeff[..], plane == 0)
+    }
+    baMirAv1Stop(mut r)
+}

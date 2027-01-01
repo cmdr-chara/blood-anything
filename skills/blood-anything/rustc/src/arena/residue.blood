@@ -1,0 +1,49 @@
+// Small-prime specialization of the pinned classroom implementation.
+// Bound p so all products of three reduced values fit in a u64.
+fn baMirSmallPower(base: u64, exponent: u64, p: u64) -> u64 {
+    let x = base
+    let n = exponent
+    let result = 1u64
+    while n != 0 {
+        if n % 2 == 1 { result = result * x % p }
+        x = x * x % p
+        n /= 2
+    }
+    result
+}
+
+fn baMirTonelli(mut mem: BaMirMemory, cx: u64, value: BaMirValue, prime: BaMirValue) -> BaMirValue {
+    let p = prime.lo
+    assert p >= 3 && p <= 65521 && p % 2 == 1
+    let signed = value.lo.to_i64()
+    assert signed > 0 - p.to_i64() && signed < p.to_i64() && signed != 0
+    let a = if signed < 0 { (signed + p.to_i64()).to_u64() } else { value.lo }
+    let q = p - 1
+    let r = 0u64
+    while q % 2 == 0 { q /= 2; r += 1 }
+    let rng = baStdSeed(cx)
+    let n = 0u64
+    while n == 0 || baMirSmallPower(n, (p - 1) / 2, p) != p - 1 {
+        n = baStdRangeU32((0u32, p.to_u32()), mut rng).to_u64()
+    }
+    let y = baMirSmallPower(n, q, p)
+    let x = baMirSmallPower(a, (q - 1) / 2, p)
+    let b = a * x * x % p
+    x = a * x % p
+    while b != 1 {
+        let prev = b
+        let m = 1u64
+        while m < r {
+            prev = prev * prev % p
+            if prev == 1 { break }
+            m += 1
+        }
+        if m == r { return baMirScalar(0) }
+        let t = baMirSmallPower(y, 1u64 << (r - m - 1), p)
+        y = t * t % p
+        r = m
+        x = x * t % p
+        b = b * y % p
+    }
+    baMirSome(mut mem, baMirScalar(x))
+}

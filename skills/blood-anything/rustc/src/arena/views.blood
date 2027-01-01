@@ -1,0 +1,168 @@
+// The packed buffer owns or borrows a channel sequence. A flat view always
+// borrows the same slots, retaining both strides even when cropped.
+fn baMirPackedView(mut mem: BaMirMemory, ptr: BaMirValue, channels: u64) -> BaMirValue {
+    let buffer = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(buffer, 0)]
+    let h = mem.slots[baMirField(buffer, 1)]
+    let samples = baMirSampleLoan(mem, baMirField(buffer, 4))
+    let c = baMirChannelCount(channels)
+    let stride = w.lo * channels
+    assert stride == 0 || h.lo <= samples.hi / stride
+    let layout = baMirRecord(mut mem, 0, [c, baMirScalar(1), w, c, h, baMirScalar(stride)])
+    let flat = baMirRecord(mut mem, 0, [samples, layout, baMirScalar(0)])
+    let view = baMirRecord(mut mem, 0, [flat, baMirScalar(0)])
+    baMirSome(mut mem, view)
+}
+
+fn baMirImageSize(mem: BaMirMemory, value: BaMirValue, height: bool, subimage: bool) -> BaMirValue {
+    let field = if height { 1u64 } else { 0u64 }
+    if subimage { return mem.slots[baMirField(value, 3 + field)] }
+    if value.count == 2 && mem.slots[value.first].count == 3 {
+        let flat = mem.slots[value.first]
+        let layout = mem.slots[baMirField(flat, 1)]
+        return mem.slots[baMirField(layout, 2 + field * 2)]
+    }
+    mem.slots[baMirField(value, field)]
+}
+
+fn baMirViewSize(mut mem: BaMirMemory, value: BaMirValue, subimage: bool) -> BaMirValue {
+    let width = baMirImageSize(mem, value, false, subimage)
+    let height = baMirImageSize(mem, value, true, subimage)
+    baMirRecord(mut mem, 0, [width, height])
+}
+
+fn baMirFromChannels(mut mem: BaMirMemory, slice: BaMirValue, channels: u64) -> BaMirValue {
+    let bytes = mem.slots[baMirAddress(slice)]
+    assert slice.hi == channels && bytes.count >= channels
+    let array = BaMirValue { lo: 0, hi: 0, first: bytes.first, count: channels }
+    let pixel = baMirRecord(mut mem, 0, [array])
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = pixel
+    baMirScalar(at)
+}
+
+fn baMirWritePixel(mut mem: BaMirMemory, at: u64, pixel: BaMirValue) -> BaMirValue {
+    let dst = mem.slots[baMirField(mem.slots[at], 0)]
+    let src = mem.slots[baMirField(pixel, 0)]
+    assert dst.count == src.count
+    for i in 0u64..src.count {
+        let sample = mem.slots[src.first + i]
+        mem.slots[dst.first + i] = sample
+    }
+    baMirScalar(0)
+}
+
+fn baMirCopySamples(mut mem: BaMirMemory, to: BaMirValue, from: BaMirValue) -> BaMirValue {
+    assert to.hi == from.hi
+    let dst = mem.slots[baMirAddress(to)]
+    let src = mem.slots[baMirAddress(from)]
+    for i in 0u64..to.hi {
+        let value = mem.slots[baMirField(src, i)]
+        mem.slots[baMirField(dst, i)] = value
+    }
+    baMirScalar(0)
+}
+
+fn baMirCheckedAdd(mut mem: BaMirMemory, a: u64, b: u64) -> BaMirValue {
+    let n = a.wrapping_add(b)
+    if n < a { return baMirScalar(0) }
+    baMirSome(mut mem, baMirScalar(n))
+}
+
+fn baMirBranchOption(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    if value.lo == 0 { return baMirRecord(mut mem, 1, [value]) }
+    let payload = mem.slots[baMirField(value, 0)]
+    baMirRecord(mut mem, 0, [payload])
+}
+
+fn baMirGetTail(mut mem: BaMirMemory, slice: BaMirValue, range: BaMirValue) -> BaMirValue {
+    let start = mem.slots[baMirField(range, 0)].lo
+    if start > slice.hi { return baMirScalar(0) }
+    let source = mem.slots[baMirAddress(slice)]
+    let part = baMirLoan(mut mem, source, start, slice.hi)
+    baMirSome(mut mem, part)
+}
+
+fn baMirSortDims(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let dims = mem.slots[baMirAddress(ptr)]
+    assert ptr.hi <= dims.count
+    for i in 1u64..ptr.hi {
+        let j = i
+        while j > 0 {
+            let a = mem.slots[dims.first + j - 1]
+            let b = mem.slots[dims.first + j]
+            let x = mem.slots[baMirField(a, 0)].lo
+            let y = mem.slots[baMirField(b, 0)].lo
+            if x < y || (x == y && mem.slots[a.first + 1].lo <= mem.slots[b.first + 1].lo) { break }
+            mem.slots[dims.first + j - 1] = b
+            mem.slots[dims.first + j] = a
+            j -= 1
+        }
+    }
+    baMirScalar(0)
+}
+
+// ChunksExactMut stores a sequence of disjoint loans. lo counts emitted
+// elements and hi is the first index paired with a chunk by enumerate/zip.
+fn baMirChunks(mut mem: BaMirMemory, ptr: BaMirValue, width: u64) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    assert width > 0 && ptr.hi <= seq.count
+    let count = ptr.hi / width
+    let at = baMirAlloc(mut mem, count)
+    for i in 0u64..count {
+        let chunk = baMirLoan(mut mem, seq, i * width, (i + 1) * width)
+        mem.slots[at + i] = chunk
+    }
+    BaMirValue { lo: 0, hi: 0, first: at, count: count }
+}
+
+fn baMirZipChunks(mem: BaMirMemory, range: BaMirValue, chunks: BaMirValue) -> BaMirValue {
+    let first = mem.slots[range.first].lo
+    let end = mem.slots[range.first + 1].lo
+    let n = if end > first { end - first } else { 0u64 }
+    let seq = baMirTakeSlots(chunks, n, false)
+    seq.hi = first
+    seq
+}
+
+fn baMirNextChunk(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let chunks = mem.slots[baMirAddress(ptr)]
+    if chunks.lo == chunks.count { return baMirScalar(0) }
+    let chunk = mem.slots[baMirField(chunks, chunks.lo)]
+    mem.slots[ptr.lo].lo += 1
+    let pair = baMirRecord(mut mem, 0, [baMirScalar(chunks.hi + chunks.lo), chunk])
+    baMirSome(mut mem, pair)
+}
+
+fn baMirNewImage(mut mem: BaMirMemory, src: BaMirValue, width: BaMirValue, height: BaMirValue, channels: u64) -> BaMirValue {
+    assert channels > 0 && channels <= 255
+    let size = width.lo * height.lo
+    assert size <= 18446744073709551615u64 / channels
+    let image = mem.slots[baMirAddress(src)]
+    let profile = mem.slots[baMirField(image, 3)]
+    let color = baMirCopy(mut mem, profile)
+    let data = baMirRepeat(mut mem, baMirScalar(0), size * channels)
+    baMirRecord(mut mem, 0, [width, height, baMirScalar(0), color, data])
+}
+
+// RowsMut in the subimage copy is immediately converted to channel slices.
+// Store the disjoint channel loans, keeping the image owner alive throughout.
+fn baMirRows(mut mem: BaMirMemory, ptr: BaMirValue, channels: u64) -> BaMirValue {
+    let image = mem.slots[baMirAddress(ptr)]
+    let stride = mem.slots[baMirField(image, 0)].lo * channels
+    if stride == 0 { return baMirScalar(0) }
+    let samples = baMirSampleLoan(mem, baMirField(image, 4))
+    baMirChunks(mut mem, samples, stride)
+}
+
+fn baMirNextRow(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let pair = mem.slots[baMirAddress(ptr)]
+    let a = mem.slots[baMirField(pair, 0)]
+    let b = mem.slots[baMirField(pair, 1)]
+    if pair.lo >= a.count || pair.lo >= b.count { return baMirScalar(0) }
+    let src = mem.slots[baMirField(a, pair.lo)]
+    let dst = mem.slots[baMirField(b, pair.lo)]
+    mem.slots[ptr.lo].lo += 1
+    let row = baMirRecord(mut mem, 0, [src, dst])
+    baMirSome(mut mem, row)
+}

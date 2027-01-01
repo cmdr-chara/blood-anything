@@ -14,3 +14,93 @@ test "MIR MaybeUninit slice keeps its address, length and writable storage" {
     assert mem.slots[values.first].lo == 17
     assert mem.slots[values.first + 1].lo == 31
 }
+
+test "MIR array builder and lazy buffer return bounded aliases" {
+    let mem = BaMirMemory { slots: [] }
+    let base = baMirAlloc(mut mem, 2)
+    let values = baMirRecord(mut mem, 0, [baMirScalar(17), baMirScalar(23), baMirScalar(99)])
+    let builder = baMirRecord(mut mem, 0, [values, baMirScalar(2)])
+    mem.slots[base] = builder
+    let loan = next_array__ArrayBuilder_T__N__as_mut(mut mem, 0, baMirScalar(base))
+    assert loan.hi == 2 && mem.slots[loan.lo].count == 2
+    let second = baMirField(mem.slots[loan.lo], 1)
+    mem.slots[second] = baMirScalar(35)
+    assert mem.slots[values.first + 1].lo == 35 && mem.slots[values.first + 2].lo == 99
+
+    let lazy = baMirRecord(mut mem, 0, [baMirScalar(0), values])
+    mem.slots[base + 1] = lazy
+    let ptr = baMirScalar(base + 1)
+    let item = lazy_buffer__LazyBuffer_I__index(mut mem, 0, ptr, baMirScalar(1))
+    assert item.lo == second
+    let bounds = baMirRecord(mut mem, 0, [baMirScalar(1), baMirScalar(3)])
+    let slice = lazy_buffer__LazyBuffer_I__index(mut mem, 1, ptr, bounds)
+    assert slice.hi == 2 && mem.slots[slice.lo].first == second
+    let upto = baMirRecord(mut mem, 0, [baMirScalar(1)])
+    let inclusive = lazy_buffer__LazyBuffer_I__index(mut mem, 6, ptr, upto)
+    assert inclusive.hi == 2 && mem.slots[inclusive.lo].first == values.first
+}
+
+test "MIR PeekNth grows on demand, preserves writes and fuses at exhaustion" {
+    let mem = BaMirMemory { slots: [] }
+    let base = baMirAlloc(mut mem, 1)
+    let values = baMirRecord(mut mem, 0, [baMirScalar(17), baMirScalar(23), baMirScalar(99)])
+    let state = baMirRecord(mut mem, 0, [values, baMirScalar(0)])
+    mem.slots[base] = state
+    let ptr = baMirScalar(base)
+    let head = peek_nth__PeekNth_I__peek_mut(mut mem, 0, ptr)
+    let first = baMirUnwrap(mem, head, 1)
+    assert mem.slots[first.lo].lo == 17 && mem.slots[state.first].count == 2
+    mem.slots[first.lo] = baMirScalar(31)
+    let again = peek_nth__PeekNth_I__peek_mut(mut mem, 0, ptr)
+    assert baMirUnwrap(mem, again, 1).lo == first.lo
+    let third = peek_nth__PeekNth_I__peek_nth_mut(mut mem, 0, ptr, baMirScalar(2))
+    assert mem.slots[baMirUnwrap(mem, third, 1).lo].lo == 99
+    assert mem.slots[state.first].count == 0
+    assert peek_nth__PeekNth_I__peek_nth_mut(mut mem, 0, ptr, baMirScalar(5)).lo == 0
+    let buffered = peek_nth__PeekNth_I__peek_mut(mut mem, 0, ptr)
+    assert mem.slots[baMirUnwrap(mem, buffered, 1).lo].lo == 31
+}
+
+fn checkDebugBytes(mem: BaMirMemory, at: u64, text: str) {
+    let buffer = mem.slots[at]
+    let i = 0u64
+    for ch in text.chars() {
+        let c: u32 = ch
+        assert mem.slots[baMirField(buffer, i)].lo == c.to_u64()
+        i += 1
+    }
+    assert i == buffer.count
+}
+
+test "MIR compact Debug output matches Rust chunk_by and chunks on a usize range" {
+    let mem = BaMirMemory { slots: [] }
+    let base = baMirAlloc(mut mem, 4)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let range = baMirRecord(mut mem, 0, [baMirScalar(7), baMirScalar(12)])
+    let inner = baMirRecord(mut mem, 0, [z, range, z, z, z, z, z, z, z, baMirScalar(18446744073709551615u64)])
+    let cell = baMirRecord(mut mem, 0, [inner])
+    let parent = baMirRecord(mut mem, 0, [cell, z])
+    let iterator = baMirRecord(mut mem, 0, [baMirScalar(base)])
+    mem.slots[base] = parent
+    mem.slots[base + 1] = iterator
+    let out = baMirScalar(base + 2)
+    assert groupbylazy__Groups__a__K__I__F__fmt_debug(mut mem, 0, baMirScalar(base + 1), out).lo == 0
+    checkDebugBytes(mem, out.lo, "Groups { parent: ChunkBy { inner: RefCell { value: GroupInner { iter: 7..12, current_key: None, current_elt: None, done: false, top_group: 0, oldest_buffered_group: 0, bottom_group: 0, buffer: [], dropped_group: 18446744073709551615 } }, index: Cell { value: 0 } } }")
+    mem.slots[out.lo] = z
+    assert groupbylazy__Chunks__a__I__fmt_debug(mut mem, 0, baMirScalar(base + 1), out).lo == 0
+    checkDebugBytes(mem, out.lo, "Chunks { parent: IntoChunks { inner: RefCell { value: GroupInner { iter: 7..12, current_key: None, current_elt: None, done: false, top_group: 0, oldest_buffered_group: 0, bottom_group: 0, buffer: [], dropped_group: 18446744073709551615 } }, index: Cell { value: 0 } } }")
+    mem.slots[out.lo] = z
+    let first = baMirSome(mut mem, baMirScalar(7))
+    let group = baMirRecord(mut mem, 0, [baMirScalar(base), z, first])
+    let key = baMirSome(mut mem, baMirScalar(4))
+    let current = baMirSome(mut mem, baMirScalar(8))
+    mem.slots[range.first] = baMirScalar(9)
+    mem.slots[inner.first + 2] = key
+    mem.slots[inner.first + 3] = current
+    mem.slots[inner.first + 5] = one
+    mem.slots[parent.first + 1] = one
+    mem.slots[base + 3] = group
+    assert groupbylazy__Group__a__K__I__F__fmt_debug(mut mem, 0, baMirScalar(base + 3), out).lo == 0
+    checkDebugBytes(mem, out.lo, "Group { parent: ChunkBy { inner: RefCell { value: GroupInner { iter: 9..12, current_key: Some(4), current_elt: Some(8), done: false, top_group: 1, oldest_buffered_group: 0, bottom_group: 0, buffer: [], dropped_group: 18446744073709551615 } }, index: Cell { value: 1 } }, index: 0, first: Some(7) }")
+}

@@ -34,7 +34,7 @@ Build targets include native executables, WASI and Windows x64. Translation is e
 
 ## Run the demo
 
-You’ll need Linux or macOS, Python 3.10+, Rust, [Blood 0.0.28](https://github.com/anomalyco/blood/releases/tag/v0.0.28) and a native linker.
+You’ll need Linux or macOS, Python 3.10+, Rust, [Blood 0.0.30](https://github.com/anomalyco/blood/releases/tag/v0.0.30) and a native linker. On Linux arm64 use Clang 18 or newer. On Apple silicon use Apple Clang 17 or newer, or upstream Clang 18 or newer.
 
 Open a terminal in the folder containing this README.
 
@@ -101,15 +101,17 @@ For a **Cargo workspace**, add `--workspace` to the command above and point it a
 
 The translator is experimental. In Cargo projects, it marks functions it can’t translate with a `TODO` pointing to the Rust source.
 
-The ten-library run used Blood 0.0.28. The earlier pz-rs run used Blood 0.0.23. “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
+The ten-library run used Blood 0.0.30. The earlier pz-rs run used Blood 0.0.23. “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
 
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
 | [Ten libraries](docs/status.md#typed-library-inventory) with `--rustc` | 6,538 / 6,692 (97.70%) | 154 | 2,603 / 2,603 |
-| Same libraries with `--rustc --mir-fallback` | 6,692 / 6,692 (100%) | 0 | 2,607 / 2,607 |
+| Same libraries with `--rustc --mir-fallback` | 6,692 / 6,692 (100%) | 0 | 2,670 / 2,670 |
 | [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 14,780 / 29,796 (49.60%) | 15,016 | 4,573 / 4,573 |
 
-The default translator covers all active bodies in six libraries. The optional [MIR fallback](skills/blood-anything/references/automation.md#mir-fallback) translates the remaining 154 bodies into Blood using a separate representation for Rust values and references. **152 of those 154 require host services** for operations such as trait calls, type conversions and destructors. Native tests cover a subset of the generated code. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
+The default translator covers all active bodies in six libraries. The optional [MIR fallback](skills/blood-anything/references/automation.md#mir-fallback) translates the remaining 154 bodies into Blood using a separate representation for Rust values and references. [Native tests](benchmarks/mir) entered **all 154 MIR bodies without a caller-supplied host**. Of these, 150 require particular data layouts, generic arguments or execution conditions. The last 23 use hand-written Blood implementations for pinned Rust sources, including single-block RGB8 AVIF and a replay of a clock-dependent constructor. Each of the 23 retains the general MIR implementation as a hosted alternative.
+
+The 100% in the table measures source bodies generated and checked. The runtime result applies to the 154 MIR entries under the [documented conditions](benchmarks/mir#supported-inputs). It excludes the 6,538 direct translations and does not measure branch coverage or equivalence on arbitrary inputs. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
 
 ## Convert a command or a scalar function
 

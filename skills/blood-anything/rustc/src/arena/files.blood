@@ -1,0 +1,100 @@
+// Named files live only in an explicitly supplied volume. File handles
+// reference separate slots and remain valid when the directory grows.
+pub fn baMirVolume(mut mem: BaMirMemory) -> BaMirValue {
+    baMirScalar(baMirAlloc(mut mem, 1))
+}
+
+pub fn baMirPath(mut mem: BaMirMemory, volume: BaMirValue, bytes: [u8]) -> BaMirValue {
+    let name = baMirBytes(mut mem, bytes, true)
+    let key = mem.slots[name.lo]
+    let path = baMirRecord(mut mem, 0, [volume, key])
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = path
+    baMirScalar(at)
+}
+
+fn baMirFileSuffix(mem: BaMirMemory, key: BaMirValue) -> bool {
+    if key.count < 5 { return false }
+    let dot = key.first + key.count - 4
+    if mem.slots[dot - 1].lo == 47 || mem.slots[dot].lo != 46 { return false }
+    let ext = [113u64, 111, 105]
+    for i in 0u64..3u64 {
+        let c = mem.slots[dot + 1 + i].lo
+        if c != ext[i] && c != ext[i] - 32 { return false }
+    }
+    true
+}
+
+fn baMirPathFormat(mut mem: BaMirMemory, path: BaMirValue) -> BaMirValue {
+    let info = mem.slots[baMirAddress(path)]
+    let name = mem.slots[baMirField(info, 1)]
+    if baMirFileSuffix(mem, name) { return baMirRecord(mut mem, 0, [baMirQoiFormat()]) }
+    let hint = baMirScalar(3)
+    let i = name.count
+    while i > 0 {
+        i -= 1
+        let c = mem.slots[name.first + i].lo
+        if c == 47 { break }
+        if c == 46 {
+            if i > 0 && mem.slots[name.first + i - 1].lo != 47 {
+                let ext = BaMirValue { lo: 0, hi: 0, first: name.first + i + 1, count: name.count - i - 1 }
+                let owned = baMirCopy(mut mem, ext)
+                hint = baMirRecord(mut mem, 2, [owned])
+            }
+            break
+        }
+    }
+    let cause = baMirRecord(mut mem, 3, [hint])
+    let detail = baMirRecord(mut mem, 0, [hint, cause])
+    let error = baMirRecord(mut mem, 4, [detail])
+    baMirRecord(mut mem, 1, [error])
+}
+
+fn baMirCreateFile(mut mem: BaMirMemory, path: BaMirValue) -> BaMirValue {
+    let info = mem.slots[baMirAddress(path)]
+    let volume = mem.slots[baMirField(info, 0)]
+    let name = mem.slots[baMirField(info, 1)]
+    if name.count == 0 { return baMirRecord(mut mem, 1, [baMirScalar(0)]) }
+    let slot = baMirByteKeySlot(mem, volume, name)
+    let file = baMirScalar(0)
+    if slot == 0 {
+        file = baMirScalar(baMirAlloc(mut mem, 1))
+        let pair = baMirRecord(mut mem, 0, [name, file])
+        let pushed = baMirPush(mut mem, volume, pair)
+    } else {
+        file = mem.slots[slot]
+        mem.slots[baMirAddress(file)] = baMirScalar(0)
+    }
+    baMirRecord(mut mem, 0, [file])
+}
+
+// Snapshot the descriptor, not the file bytes. A later create truncates by
+// replacing the descriptor, so existing readers keep their original data.
+pub fn baMirOpenFile(mut mem: BaMirMemory, path: BaMirValue) -> BaMirValue {
+    let info = mem.slots[baMirAddress(path)]
+    let volume = mem.slots[baMirField(info, 0)]
+    let name = mem.slots[baMirField(info, 1)]
+    let slot = baMirByteKeySlot(mem, volume, name)
+    if slot == 0 { return baMirRecord(mut mem, 1, [baMirScalar(0)]) }
+    let bytes = mem.slots[baMirAddress(mem.slots[slot])]
+    let input = baMirLoan(mut mem, bytes, 0, bytes.count)
+    baMirRecord(mut mem, 0, [input])
+}
+
+fn baMirOpenOptions(mut mem: BaMirMemory, path: BaMirValue) -> BaMirValue {
+    let opened = baMirOpenFile(mut mem, path)
+    if opened.lo == 1 { return opened }
+    let input = baMirUnwrap(mem, opened, 0)
+    let info = mem.slots[baMirAddress(path)]
+    let name = mem.slots[baMirField(info, 1)]
+    let fmt = baMirScalar(0)
+    if baMirFileSuffix(mem, name) {
+        let builtin = baMirRecord(mut mem, 0, [baMirQoiFormat()])
+        fmt = baMirSome(mut mem, builtin)
+    }
+    let maxAlloc = baMirSome(mut mem, baMirScalar(536870912))
+    let z = baMirScalar(0)
+    let limits = baMirRecord(mut mem, 0, [z, z, maxAlloc])
+    let options = baMirRecord(mut mem, 0, [input, fmt, limits, z])
+    baMirRecord(mut mem, 0, [options])
+}

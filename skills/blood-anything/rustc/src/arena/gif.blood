@@ -1,0 +1,157 @@
+// GIF codes are LSB first. A dictionary entry points strictly backwards,
+// so the chain is bounded by the 12-bit code space. Refuse expansions
+// beyond the declared rectangle before publishing any pixels.
+fn baMirGifIndices(bytes: [u8], bits: u64, count: u64) -> Vec<u8> {
+    let bad: Vec<u8> = []
+    let output: Vec<u8> = []
+    if bits < 2 || bits > 8 { return bad }
+    let clear = 1u64 << bits
+    let next = clear + 2
+    let width = bits + 1
+    let last = clear
+    let first = 0u8
+    let prefix: [u16; 4096] = [0u16; 4096]
+    let suffix: [u8; 4096] = [0u8; 4096]
+    let stack: [u8; 4096] = [0u8; 4096]
+    let cursor = 0u64
+    while cursor + width <= bytes.len() * 8 {
+        let code = 0u64
+        for bit in 0u64..width {
+            let at = cursor + bit
+            code |= ((bytes[at / 8].to_u64() >> (at % 8)) & 1) << bit
+        }
+        cursor += width
+        if code == clear {
+            next = clear + 2
+            width = bits + 1
+            last = clear
+            continue
+        }
+        if code == clear + 1 {
+            if output.len() != count { return bad }
+            return output
+        }
+        if code > next || (last == clear && code >= clear) { return bad }
+        let value = code
+        let n = 0u64
+        if value == next {
+            stack[0] = first
+            n = 1
+            value = last
+        }
+        while value >= clear {
+            if value >= next || n >= 4095 { return bad }
+            stack[n] = suffix[value]
+            n += 1
+            value = prefix[value].to_u64()
+        }
+        first = value.to_u8()
+        if output.len() + n + 1 > count { return bad }
+        output.push(first)
+        while n > 0 { n -= 1; output.push(stack[n]) }
+        if last != clear && next < 4096 {
+            prefix[next] = last.to_u16()
+            suffix[next] = first
+            next += 1
+            if next == (1u64 << width) && width < 12 { width += 1 }
+        }
+        last = code
+    }
+    bad
+}
+
+fn baMirGifRead(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, out: BaMirValue) -> BaMirValue {
+    let ready = baMirGifEnsure(mut mem, ptr)
+    if ready.lo != 0 { return baMirBadData(mut mem) }
+    let decoder = mem.slots[baMirAddress(baMirUnwrap(mem, ready, 0))]
+    let bytes = baMirStream(mem, mem.slots[baMirField(decoder, 1)])
+    let width = baMirLE16(bytes[..], 6)
+    let height = baMirLE16(bytes[..], 8)
+    if width == 0 || height == 0 || width * height * 4 != out.hi { return baMirBadData(mut mem) }
+    let palette = 13u64
+    let colors = if bytes[10] >= 128 { 2u64 << (bytes[10].to_u64() % 8) } else { 0u64 }
+    let at = mem.slots[decoder.first + 2].lo
+    if at == 0 { at = palette + colors * 3 }
+    let transparent = 256u64
+    let delay = 0u64
+    let dispose = 0u64
+    while at < bytes.len() && bytes[at] == 33 {
+        if at + 3 > bytes.len() { return baMirBadData(mut mem) }
+        if bytes[at + 1] == 249 {
+            if at + 8 > bytes.len() || bytes[at + 2] != 4 { return baMirBadData(mut mem) }
+            let flags = bytes[at + 3].to_u64()
+            delay = baMirLE16(bytes[..], at + 4)
+            dispose = (flags / 4) % 8
+            if flags % 2 == 1 { transparent = bytes[at + 6].to_u64() }
+        }
+        at += 2
+        while at < bytes.len() && bytes[at] != 0 { at += 1 + bytes[at].to_u64() }
+        at += 1
+    }
+    if at + 10 > bytes.len() || bytes[at] != 44 { return baMirBadData(mut mem) }
+    let left = baMirLE16(bytes[..], at + 1)
+    let top = baMirLE16(bytes[..], at + 3)
+    let w = baMirLE16(bytes[..], at + 5)
+    let h = baMirLE16(bytes[..], at + 7)
+    if w == 0 || h == 0 || left + w > width || top + h > height { return baMirBadData(mut mem) }
+    let flags = bytes[at + 9].to_u64()
+    at += 10
+    if flags >= 128 {
+        colors = 2u64 << (flags % 8)
+        palette = at
+        at += colors * 3
+    }
+    if colors == 0 || at >= bytes.len() { return baMirBadData(mut mem) }
+    let bits = bytes[at].to_u64()
+    at += 1
+    let data: Vec<u8> = []
+    while at < bytes.len() && bytes[at] != 0 {
+        let size = bytes[at].to_u64()
+        at += 1
+        if at + size > bytes.len() { return baMirBadData(mut mem) }
+        for i in at..at + size { data.push(bytes[i]) }
+        at += size
+    }
+    if at >= bytes.len() { return baMirBadData(mut mem) }
+    let indices = baMirGifIndices(data[..], bits, w * h)
+    if indices.len() != w * h { return baMirBadData(mut mem) }
+    for index in indices[..] {
+        if index.to_u64() >= colors && index.to_u64() != transparent { return baMirBadData(mut mem) }
+    }
+    let z = baMirScalar(0)
+    let base = mem.slots[decoder.first + 3]
+    if base.count == 0 { base = baMirRepeat(mut mem, z, out.hi) }
+    let dest = mem.slots[baMirAddress(out)]
+    assert dest.count >= out.hi
+    for i in 0u64..out.hi { mem.slots[dest.first + i] = mem.slots[base.first + i] }
+    let interlaced = (flags & 64) != 0
+    let starts: [u64; 4] = [0, 4, 2, 1]
+    let steps: [u64; 4] = [8, 8, 4, 2]
+    let pos = 0u64
+    for pass in 0u64..4u64 {
+        let y = starts[pass]
+        while y < h {
+            for x in 0u64..w {
+                let index = indices[pos].to_u64()
+                pos += 1
+                let offset = ((y + top) * width + left + x) * 4
+                for c in 0u64..4u64 {
+                    let p = dest.first + offset + c
+                    if index != transparent {
+                        let v = if c == 3 { 255u64 } else { bytes[palette + 3 * index + c].to_u64() }
+                        mem.slots[p] = baMirScalar(v)
+                    }
+                    if dispose <= 1 { mem.slots[base.first + offset + c] = mem.slots[p] }
+                    else if dispose == 2 { mem.slots[base.first + offset + c] = z }
+                }
+            }
+            y += if interlaced { steps[pass] } else { 1u64 }
+        }
+        if !interlaced { break }
+    }
+    mem.slots[decoder.first + 2] = baMirScalar(at + 1)
+    mem.slots[decoder.first + 3] = base
+    let duration = baMirDelay(mut mem, delay * 10, 1)
+    let attrs = baMirAttrs(mut mem, duration, z, z)
+    baMirImageOk(mut mem, attrs)
+}

@@ -1,0 +1,138 @@
+fn baMirPixelView(mem: BaMirMemory, ptr: BaMirValue, channels: u64) -> BaMirValue {
+    let buf = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(buf, 0)].lo
+    let h = mem.slots[baMirField(buf, 1)].lo
+    let data = baMirSampleLoan(mem, baMirField(buf, 4))
+    assert channels > 0 && w * h <= data.hi / channels
+    baMirWords(data.lo, w * h)
+}
+
+fn baMirReadChannel(mem: BaMirMemory, start: u64, size: u64) -> u64 {
+    let low = mem.slots[start].lo
+    if size == 1 { return low }
+    low + 256 * mem.slots[start + 1].lo
+}
+
+fn baMirChannels16(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let cow = mem.slots[baMirAddress(ptr)]
+    let field = baMirField(cow, 0)
+    let storage = mem.slots[field]
+    let raw = if cow.lo == 0 { mem.slots[baMirAddress(storage)] } else { storage }
+    let n = if cow.lo == 0 { storage.hi } else { raw.count / 2 }
+    assert n <= raw.count / 2
+    let data = baMirRepeat(mut mem, baMirScalar(0), n)
+    for i in 0u64..n {
+        let v = baMirReadChannel(mem, raw.first + 2 * i, 2)
+        mem.slots[data.first + i] = baMirScalar(v)
+    }
+    baMirLoan(mut mem, data, 0, n)
+}
+
+fn baMirRowPairs(mut mem: BaMirMemory, rows: BaMirValue, source: BaMirValue) -> BaMirValue {
+    let n = if rows.count < source.count { rows.count } else { source.count }
+    let pairs = baMirRepeat(mut mem, baMirScalar(0), n)
+    for i in 0u64..n {
+        let dst = mem.slots[rows.first + i]
+        let src = mem.slots[source.first + i]
+        let pair = baMirRecord(mut mem, 0, [dst, src])
+        mem.slots[pairs.first + i] = pair
+    }
+    pairs
+}
+
+fn baMirBlendRow(mut mem: BaMirMemory, tag: u64, dst: BaMirValue, src: BaMirValue) -> BaMirValue {
+    assert tag < 8 && dst.hi == src.hi
+    let channels = tag % 4 + 1
+    let size = tag / 4 + 1
+    let step = channels * size
+    let max = if size == 1 { 255.0f32 } else { 65535.0f32 }
+    let a = mem.slots[baMirAddress(dst)]
+    let b = mem.slots[baMirAddress(src)]
+    assert dst.hi <= a.count && src.hi <= b.count && dst.hi % step == 0
+    for i in 0u64..dst.hi / step {
+        let x = a.first + i * step
+        let y = b.first + i * step
+        let alpha = step - size
+        let fg = if channels % 2 == 0 { baMirReadChannel(mem, y + alpha, size).to_f32() / max } else { 1.0f32 }
+        if fg == 1.0f32 {
+            for j in 0u64..step { mem.slots[x + j] = mem.slots[y + j] }
+        } else if fg > 0.0f32 {
+            let bg = baMirReadChannel(mem, x + alpha, size).to_f32() / max
+            let opacity = bg + fg - bg * fg
+            for j in 0u64..channels {
+                let to = x + j * size
+                let l = baMirReadChannel(mem, to, size).to_f32() / max
+                let r = baMirReadChannel(mem, y + j * size, size).to_f32() / max
+                let v = if j + 1 == channels { opacity } else { (r * fg + l * bg * (1.0f32 - fg)) / opacity }
+                let bits = if v >= 1.0f32 { max.to_u64() } else { (v * max + 0.5f32).to_u64() }
+                mem.slots[to] = baMirScalar(bits % 256)
+                if size == 2 { mem.slots[to + 1] = baMirScalar(bits / 256) }
+            }
+        }
+    }
+    baMirScalar(0)
+}
+
+// GIF read_info consumes the header, global palette and leading extensions.
+// The animation metadata path observes only the repeat count, never pixels.
+fn baMirGifRepeat(mem: BaMirMemory, bytes: BaMirValue) -> u64 {
+    let data = mem.slots[baMirAddress(bytes)]
+    let fail = 65536u64
+    if bytes.hi > data.count || bytes.hi < 13 { return fail }
+    let p = data.first
+    let end = p + bytes.hi
+    if mem.slots[p].lo != 71 || mem.slots[p + 1].lo != 73 || mem.slots[p + 2].lo != 70 { return fail }
+    if mem.slots[p + 3].lo != 56 || mem.slots[p + 5].lo != 97 { return fail }
+    if mem.slots[p + 4].lo != 55 && mem.slots[p + 4].lo != 57 { return fail }
+    let flags = mem.slots[p + 10].lo
+    let at = p + 13
+    if flags >= 128 { at += 6u64 << (flags % 8) }
+    let repeat = 0u64
+    let id: [u8; 11] = [78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48]
+    while at < end {
+        let kind = mem.slots[at].lo
+        if kind == 44 && end - at >= 10 { return repeat }
+        if kind != 33 || end - at < 3 { return fail }
+        let app = mem.slots[at + 1].lo == 255
+        at += 2
+        let first = true
+        let loopExt = false
+        while true {
+            if at >= end { return fail }
+            let n = mem.slots[at].lo
+            at += 1
+            if n == 0 { break }
+            if n > end - at { return fail }
+            if first && app && n == 11 {
+                loopExt = true
+                for i in 0u64..11u64 {
+                    if mem.slots[at + i].lo != id[i].to_u64() { loopExt = false }
+                }
+            } else if loopExt && n == 3 && mem.slots[at].lo == 1 {
+                repeat = baMirReadChannel(mem, at + 1, 2)
+            }
+            first = false
+            at += n
+        }
+    }
+    fail
+}
+
+fn baMirGifEnsure(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let decoder = mem.slots[baMirAddress(ptr)]
+    let cached = baMirField(decoder, 2)
+    if mem.slots[cached].lo == 0 {
+        let slot = baMirField(decoder, 1)
+        let reader = mem.slots[slot]
+        if reader.lo != 1 { return baMirScalar(1) }
+        mem.slots[slot] = baMirScalar(0)
+        let bytes = baMirUnwrap(mem, reader, 1)
+        let n = baMirGifRepeat(mem, bytes)
+        if n == 65536 { return baMirScalar(1) }
+        let repeat = baMirRecord(mut mem, 0, [baMirScalar(n), bytes, baMirScalar(0), baMirScalar(0)])
+        let ready = baMirSome(mut mem, repeat)
+        mem.slots[cached] = ready
+    }
+    let loan = baMirScalar(baMirField(mem.slots[cached], 0))
+    baMirRecord(mut mem, 0, [loan])
+}

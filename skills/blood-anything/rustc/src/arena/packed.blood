@@ -1,0 +1,13 @@
+// The bytes of wide samples must alias the original buffer. The descriptor
+// retains its byte count, while the intermediate slice carries a sample count.
+fn baMirPackedSamples(mem: BaMirMemory, ptr: BaMirValue, image: BaMirValue) -> BaMirValue {
+    let tag = mem.slots[baMirAddress(image)].lo
+    let buffer = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(buffer, 0)].lo
+    let h = mem.slots[baMirField(buffer, 1)].lo
+    let data = baMirField(buffer, 4)
+    let size = if tag < 4 { 1u64 } else if tag < 8 { 2u64 } else { 4u64 }
+    let channels = tag % 4 + 1
+    assert tag < 12 && w * h <= mem.slots[data].count / size / channels
+    baMirWords(data, w * h * channels)
+}

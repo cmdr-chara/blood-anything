@@ -1,0 +1,22 @@
+// The source prints the old successor on interior insertion. Use the same
+// aligned arena address exposed to MIR, never a pointer into native storage.
+fn baMirPrintLink(mut mem: BaMirMemory, out: BaMirValue, value: BaMirValue) -> BaMirValue {
+    if value.lo == 0 {
+        baMirText(mut mem, out, "None\n")
+        return baMirScalar(0)
+    }
+    let raw = baMirUnwrap(mem, value, 1)
+    let address = baMirAddress(raw) * 8
+    baMirText(mut mem, out, "Some(0x")
+    let shift = 60u64
+    while shift > 0 && address >> shift == 0 { shift -= 4 }
+    while true {
+        let digit = (address >> shift) % 16
+        let code = if digit < 10 { 48 + digit } else { 87 + digit }
+        let pushed = baMirPush(mut mem, out, baMirScalar(code))
+        if shift == 0 { break }
+        shift -= 4
+    }
+    baMirText(mut mem, out, ")\n")
+    baMirScalar(0)
+}

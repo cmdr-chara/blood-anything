@@ -1,0 +1,49 @@
+fn baMirPointerResize(mut mem: BaMirMemory, ptr: BaMirValue, n: u64, fill: BaMirValue) -> BaMirValue {
+    let old = mem.slots[baMirAddress(ptr)]
+    let value = baMirRepeat(mut mem, fill, n)
+    let keep = if old.count < n { old.count } else { n }
+    for i in 0u64..keep {
+        let v = mem.slots[old.first + i]
+        mem.slots[value.first + i] = v
+    }
+    mem.slots[ptr.lo] = value
+    baMirScalar(0)
+}
+
+fn baMirReverseNext(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let range = mem.slots[baMirAddress(ptr)]
+    let lo = mem.slots[baMirField(range, 0)].lo
+    let hi = mem.slots[baMirField(range, 1)].lo
+    if lo >= hi { return baMirScalar(0) }
+    mem.slots[range.first + 1].lo = hi - 1
+    baMirSome(mut mem, baMirScalar(hi - 1))
+}
+
+fn baMirNextSlot(mut mem: BaMirMemory, ptr: BaMirValue, indexed: bool) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    if seq.lo == seq.count { return baMirScalar(0) }
+    let item = baMirScalar(baMirField(seq, seq.lo))
+    mem.slots[ptr.lo].lo += 1
+    let value = if indexed { baMirRecord(mut mem, 0, [baMirScalar(seq.lo), item]) } else { item }
+    baMirSome(mut mem, value)
+}
+
+fn baMirReplaceOption(mut mem: BaMirMemory, ptr: BaMirValue, value: BaMirValue) -> BaMirValue {
+    let old = mem.slots[baMirAddress(ptr)]
+    let updated = baMirSome(mut mem, value)
+    mem.slots[ptr.lo] = updated
+    old
+}
+
+fn baMirCompareKeys(mem: BaMirMemory, a: BaMirValue, b: BaMirValue) -> BaMirValue {
+    let left = mem.slots[baMirAddress(a)]
+    let right = mem.slots[baMirAddress(b)]
+    let x = left.lo
+    let y = right.lo
+    if x == 1 && y == 1 {
+        x = mem.slots[mem.slots[baMirField(left, 0)].lo].lo
+        y = mem.slots[mem.slots[baMirField(right, 0)].lo].lo
+    }
+    if x == y { return baMirScalar(0) }
+    baMirScalar(if x < y { 255u64 } else { 1u64 })
+}

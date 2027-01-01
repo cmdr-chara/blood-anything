@@ -1,0 +1,32 @@
+// The same immutable transfer descriptors used by ImageBuffer are exposed
+// at the provider boundary. The receiver is a unit struct.
+fn baMirCmsTransform(mut mem: BaMirMemory, cx: u64, receiver: BaMirValue, src: BaMirValue, dst: BaMirValue) -> BaMirValue {
+    baMirMakeTransform(mut mem, src, dst)
+}
+
+fn baMirCmsBuild(mut mem: BaMirMemory, cx: u64, direct: BaMirValue, fallback: BaMirValue, coeff: BaMirValue) -> BaMirValue {
+    let none = baMirScalar(0)
+    if cx > 2 || direct.count != 4 || fallback.count != 4 || coeff.count != 3 { return none }
+    let srgb: [f32; 3] = [0.2126, 0.7152, 0.0722]
+    for i in 0u64..3u64 {
+        if mem.slots[coeff.first + i].lo != srgb[i].to_bits().to_u64() { return none }
+    }
+    let transfer = mem.slots[fallback.first].hi
+    if transfer > 2 { return none }
+    let handles: Vec<BaMirValue> = []
+    for i in 0u64..4u64 {
+        let optional = mem.slots[direct.first + i]
+        if optional.lo != 1 { return none }
+        let handle = baMirUnwrap(mem, optional, 1)
+        let float = mem.slots[fallback.first + i]
+        if handle.hi != transfer || float.hi != transfer { return none }
+        let a = mem.slots[baMirAddress(handle)]
+        let b = mem.slots[baMirAddress(float)]
+        if a.lo != cx * 4 + 2 + i / 2 || a.hi != cx * 4 + 2 + i % 2 || b.lo != 10 + i / 2 || b.hi != 10 + i % 2 { return none }
+        handles.push(handle)
+    }
+    let table = baMirColorTable(mut mem, cx, transfer)
+    let rgb = baMirRecord(mut mem, 0, handles[..])
+    mem.slots[table.first] = rgb
+    baMirSome(mut mem, table)
+}

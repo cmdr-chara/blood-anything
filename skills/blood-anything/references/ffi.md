@@ -51,7 +51,7 @@ Supply a small, trusted, single-file interface containing ordinary public free f
 
 Generated bindings target a single matching runtime. Do not mix builds, edit generated wrappers, nest managed calls, retain pointers, mutate a buffer concurrently, or load untrusted libraries. For C, bracket calls with blood_thread_enter and blood_thread_leave. Check blood_last_trap_code immediately after each call. The other bindings do this per call. The compiler header check targets Blood 0.0.23 syntax. A changed header requires review. If a build fails, do not use previous artifacts as evidence.
 
-See examples/bridge for complete consumers. Rust links using `rustc --edition 2024 -L generated`: statically on Unix, dynamically on Windows (put the generated DLL directory on PATH when running). Blood 0.0.28 has no MSVC staticlib emitter, so use the DLL and import library for Windows. The Windows builder requires lld-link or lib.exe. Python loads a shared library by path. C uses the compiler header and the static library. The helper builds for the native host only. Linux x86-64 was exercised. macOS remains unverified.
+See examples/bridge for complete consumers. Rust links using `rustc --edition 2024 -L generated`: statically on Unix, dynamically on Windows (put the generated DLL directory on PATH when running). Use the DLL and import library for Windows with Blood 0.0.30. The Windows builder requires lld-link or lib.exe. Python loads a shared library by path. C uses the compiler header and the static library. The helper builds for the native host only. Linux x86-64 was exercised. macOS remains unverified.
 
 ## Go and Node.js consumers
 

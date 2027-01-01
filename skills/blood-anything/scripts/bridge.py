@@ -453,8 +453,8 @@ def build(target):
         raise ValueError("use a fresh directory without the old same-name dylib")
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp).resolve()
-        # Blood 0.0.28 has no MSVC staticlib emitter, but its DLL uses
-        # the same exported C ABI. Preserve static linking on Unix.
+        # Windows callers use the DLL's exported C ABI. Unix callers also
+        # get a static library.
         builds = (("cdylib", shared),) if sys.platform == "win32" else (
             ("staticlib", static), ("cdylib", shared))
         for kind, filename in builds:

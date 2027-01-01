@@ -223,3 +223,108 @@ class MirFallback(unittest.TestCase):
                 self.assertNotEqual(run.returncode, 0)
             else:
                 self.assertEqual(run.returncode, 0, output)
+
+    def test_self_contained_graph(self):
+        self.source.write_text("""
+pub fn exchange<'a, T>(a: &'a mut T, b: &mut T) -> &'a mut T {
+    std::mem::swap(a, b);
+    a
+}
+pub fn clip<'a>(a: &'a mut f32, b: &mut f32) -> &'a mut f32 {
+    let v = exchange(a, b);
+    *v = v.abs().clamp(0.0, 5.0);
+    v
+}
+""")
+        report, rows = self.translate("native", "--mir-fallback")
+        self.assertEqual(report["mir_requires_host"], 0)
+        self.assertEqual(report["mir_host_free"], 2)
+        self.assertEqual(report["mir_specialized"], 0)
+        self.assertEqual(rows["clip"]["calls"], ["exchange"])
+        for row in rows.values():
+            self.assertFalse(row["needs"])
+            self.assertEqual(row["mir"]["imports"], {})
+        port = self.root / "native"
+        code = (port / "port.blood").read_text()
+        self.assertNotIn("BaMirCalls", code)
+        self.assertNotIn("BaMirInstances", code)
+        (port / "probe_test.blood").write_text("""
+namespace baport
+
+test "MIR generic call swaps the caller's slots and preserves the returned address" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    mem.slots[at] = baMirScalar(1077936128)
+    mem.slots[at + 1] = baMirScalar(3238002688)
+    let result = clip(mut mem, 0, baMirScalar(at), baMirScalar(at + 1))
+    assert result.lo == at
+    assert f32.from_bits(mem.slots[at].lo.to_u32()) == 5.0f32
+    assert f32.from_bits(mem.slots[at + 1].lo.to_u32()) == 3.0f32
+}
+""")
+        run = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native-test"],
+            cwd=port, text=True, capture_output=True,
+        )
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", run.stdout + run.stderr)
+
+    def test_unresolved_call_keeps_generic_bindings_and_drops(self):
+        self.source.write_text("""
+pub trait Action { fn apply(&mut self, n: u32) -> u32; }
+pub fn exchange<'a, T>(a: &'a mut T, b: &mut T) -> &'a mut T {
+    std::mem::swap(a, b);
+    a
+}
+pub fn run<'a, T: Action>(mut actor: T, a: &'a mut u32, b: &mut u32) -> &'a mut u32 {
+    let v = exchange(a, b);
+    *v = actor.apply(*v);
+    v
+}
+""")
+        report, rows = self.translate("mixed", "--mir-fallback")
+        self.assertEqual(report["mir_host_free"], 1)
+        self.assertEqual(report["mir_requires_host"], 1)
+        self.assertEqual(rows["exchange"]["needs"], [])
+        self.assertEqual(rows["exchange"]["mir"]["imports"], {})
+        self.assertEqual(set(rows["run"]["needs"]), {"BaMirCalls", "BaMirInstances", "BaMirDrops"})
+        self.assertEqual(rows["run"]["mir"]["imports"]["BaMirDrops"], ["T"])
+        self.assertEqual(rows["run"]["mir"]["imports"]["BaMirInstances"], ["exchange::<u32>"])
+        self.assertNotIn("exchange", rows["run"]["calls"])
+        helper, = report["mir_helpers"]
+        self.assertEqual(rows["run"]["calls"], [helper["name"]])
+        self.assertEqual(helper["mir"]["imports"]["BaMirCalls"], ["std::mem::swap::<T>"])
+
+    def test_native_binding_requires_the_pinned_source(self):
+        checkout = os.environ.get("BA_ALGORITHMS_CHECKOUT")
+        if not checkout:
+            self.skipTest("requires the pinned TheAlgorithms/Rust checkout")
+        sample = Path(checkout) / "src/sorting/sleep_sort.rs"
+        original = sample.read_bytes()
+        src = self.root / "src"
+        (src / "sorting").mkdir(parents=True)
+        (src / "lib.rs").write_text("pub mod sorting { pub mod sleep_sort; }\n")
+        module = src / "sorting/sleep_sort.rs"
+        module.write_bytes(original)
+        self.source = self.root / "Cargo.toml"
+        self.source.write_text(
+            '[package]\nname = "the_algorithms_rust"\nversion = "0.1.0"\nedition = "2024"\n'
+            '[workspace]\n'
+        )
+        report, rows = self.translate("pinned", "--mir-fallback")
+        entry = rows["sleep_sort"]
+        self.assertEqual(entry["needs"], [])
+        self.assertEqual(entry["mir"]["native_binding"], "baMirSleepSort")
+        alias = entry["mir"]["hosted_alternative"]
+        hosted = next(r for r in report["mir_helpers"] if r["name"] == alias)
+        self.assertIn("BaMirCalls", hosted["needs"])
+
+        changed = original.replace(b"20 * x", b"30 * x")
+        self.assertNotEqual(original, changed)
+        module.write_bytes(changed)
+        _, rows = self.translate("changed", "--mir-fallback")
+        entry = rows["sleep_sort"]
+        self.assertNotIn("native_binding", entry["mir"])
+        self.assertNotIn("hosted_alternative", entry["mir"])
+        self.assertEqual(entry["needs"], hosted["needs"])
+        self.assertEqual(entry["mir"]["imports"], hosted["mir"]["imports"])

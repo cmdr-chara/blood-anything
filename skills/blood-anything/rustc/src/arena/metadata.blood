@@ -1,0 +1,119 @@
+// The caller validates the byte range before reading each TIFF/ICC field.
+fn baMirMetaWord(mem: BaMirMemory, at: u64, width: u64, le: bool) -> u64 {
+    let n = 0u64
+    for i in 0u64..width {
+        let j = if le { width - i - 1 } else { i }
+        n = n * 256 + mem.slots[at + j].lo
+    }
+    n
+}
+
+fn baMirExif(mut mem: BaMirMemory, bytes: BaMirValue) -> BaMirValue {
+    let none = baMirScalar(0)
+    let data = mem.slots[baMirAddress(bytes)]
+    assert bytes.hi <= data.count
+    if bytes.hi < 8 { return none }
+    let magic = baMirMetaWord(mem, data.first, 4, false)
+    let le = magic == 1229531648
+    if !le && magic != 1296891946 { return none }
+    let pos = baMirMetaWord(mem, data.first + 4, 4, le)
+    if pos + 2 > bytes.hi { return none }
+    let entries = baMirMetaWord(mem, data.first + pos, 2, le)
+    pos += 2
+    for i in 0u64..entries {
+        if pos + 12 > bytes.hi { return none }
+        let at = data.first + pos
+        if baMirMetaWord(mem, at, 2, le) == 274 &&
+            baMirMetaWord(mem, at + 2, 2, le) == 3 &&
+            baMirMetaWord(mem, at + 4, 4, le) == 1 {
+            let code = baMirMetaWord(mem, at + 8, 2, le)
+            if code == 0 || code > 8 { return none }
+            let tags = [0u64, 4, 2, 5, 6, 1, 7, 3]
+            return baMirSome(mut mem, baMirScalar(tags[code - 1]))
+        }
+        pos += 12
+    }
+    none
+}
+
+// Move packed pixels as units, leaving the colour description intact.
+fn baMirOrient(mut mem: BaMirMemory, ptr: BaMirValue, op: u64) -> BaMirValue {
+    if op == 0 { return baMirScalar(0) }
+    let image = mem.slots[baMirAddress(ptr)]
+    assert op <= 7 && image.lo <= 11
+    let channels = image.lo % 4 + 1
+    let buffer = mem.slots[baMirField(image, 0)]
+    let w = mem.slots[baMirField(buffer, 0)].lo
+    let h = mem.slots[baMirField(buffer, 1)].lo
+    let src = mem.slots[baMirField(buffer, 4)]
+    assert w * h <= src.count / channels
+    let transpose = op == 1 || op == 3 || op >= 6
+    let stride = if transpose { h } else { w }
+    let dst = baMirCopy(mut mem, src)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let xx = if op == 2 || op == 3 || op == 4 || op == 7 { w - 1 - x } else { x }
+            let yy = if op == 1 || op == 2 || op == 5 || op == 7 { h - 1 - y } else { y }
+            let target = if transpose { xx * stride + yy } else { yy * stride + xx }
+            for k in 0u64..channels {
+                mem.slots[dst.first + target * channels + k] = mem.slots[src.first + (y * w + x) * channels + k]
+            }
+        }
+    }
+    if transpose {
+        mem.slots[buffer.first] = baMirScalar(h)
+        mem.slots[buffer.first + 1] = baMirScalar(w)
+    }
+    mem.slots[buffer.first + 4] = dst
+    baMirScalar(0)
+}
+
+fn baMirCicpDiffers(mem: BaMirMemory, a: BaMirValue, b: BaMirValue) -> bool {
+    for k in 0u64..4u64 {
+        if mem.slots[baMirField(a, k)].lo != mem.slots[baMirField(b, k)].lo { return true }
+    }
+    false
+}
+
+// Only the optional CICP tag escapes new_from_slice().ok()?.cicp.
+// A failed parse has no observable error payload on this path.
+fn baMirIcc(mut mem: BaMirMemory, bytes: BaMirValue) -> BaMirValue {
+    let failed = baMirScalar(1)
+    let data = mem.slots[baMirAddress(bytes)]
+    let at = data.first
+    let n = bytes.hi
+    assert n <= data.count
+    if n < 132 || n >= 10485760 { return failed }
+    // RGB monitor profile, XYZ connection space, 'acsp' signature.
+    if baMirMetaWord(mem, at, 4, false) != n ||
+        (mem.slots[at + 8].lo != 2 && mem.slots[at + 8].lo != 4) ||
+        baMirMetaWord(mem, at + 12, 4, false) != 1835955314 ||
+        baMirMetaWord(mem, at + 16, 4, false) != 1380401696 ||
+        baMirMetaWord(mem, at + 20, 4, false) != 1482250784 ||
+        baMirMetaWord(mem, at + 36, 4, false) != 1633907568 ||
+        baMirMetaWord(mem, at + 64, 4, false) > 3 { return failed }
+    let count = baMirMetaWord(mem, at + 128, 4, false)
+    if count > (n - 132) / 12 { return failed }
+    let cicp = baMirScalar(0)
+    for i in 0u64..count {
+        let tag = at + 132 + 12 * i
+        let offset = baMirMetaWord(mem, tag + 4, 4, false)
+        let size = baMirMetaWord(mem, tag + 8, 4, false)
+        if offset + size > n { return failed }
+        if baMirMetaWord(mem, tag, 4, false) == 1667851120 && size >= 12 {
+            let payload = at + offset
+            if baMirMetaWord(mem, payload, 4, false) != 1667851120 { return failed }
+            let p = mem.slots[payload + 8]
+            let t = mem.slots[payload + 9]
+            let m = mem.slots[payload + 10]
+            let full = baMirBool(mem.slots[payload + 11].lo == 1)
+            if p.lo == 0 || p.lo == 3 || (p.lo > 12 && p.lo != 22) ||
+                t.lo == 0 || t.lo == 3 || t.lo > 18 || m.lo > 14 { return failed }
+            let fields = baMirRecord(mut mem, 0, [p, t, m, full])
+            cicp = baMirSome(mut mem, fields)
+        }
+    }
+    let profile = baMirRepeat(mut mem, baMirScalar(0), 17)
+    mem.slots[profile.first + 16] = cicp
+    baMirRecord(mut mem, 0, [profile])
+}

@@ -1,0 +1,34 @@
+// Every call borrows the arena exclusively. Keep the read/write guard in
+// the same cell as the map, so both success and early return release it.
+pub fn baMirHookRegistry(mut mem: BaMirMemory) -> u64 {
+    let registry = baMirShared(mut mem, baMirScalar(0))
+    registry.lo
+}
+
+fn baMirLowercase(mut mem: BaMirMemory, bytes: BaMirValue) {
+    for i in 0u64..bytes.count {
+        let c = mem.slots[bytes.first + i].lo
+        if c >= 65 && c <= 90 { mem.slots[bytes.first + i].lo = c + 32 }
+    }
+}
+
+fn baMirHookEntry(mut mem: BaMirMemory, map: BaMirValue, key: BaMirValue) -> BaMirValue {
+    let slot = baMirByteKeySlot(mem, map, key)
+    if slot != 0 { return baMirRecord(mut mem, 0, [baMirScalar(slot)]) }
+    let vacant = baMirRecord(mut mem, 0, [map, key])
+    baMirRecord(mut mem, 1, [vacant])
+}
+
+fn baMirInsertHook(mut mem: BaMirMemory, entry: BaMirValue, value: BaMirValue) -> BaMirValue {
+    let map = mem.slots[baMirField(entry, 0)]
+    let key = mem.slots[baMirField(entry, 1)]
+    let pair = baMirRecord(mut mem, 0, [key, value])
+    let pushed = baMirPush(mut mem, map, pair)
+    baMirScalar(baMirField(pair, 1))
+}
+
+fn baMirGetHook(mut mem: BaMirMemory, map: BaMirValue, key: BaMirValue) -> BaMirValue {
+    let slot = baMirByteKeySlot(mem, map, key)
+    if slot == 0 { return baMirScalar(0) }
+    baMirSome(mut mem, baMirScalar(slot))
+}

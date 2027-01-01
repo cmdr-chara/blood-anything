@@ -1,0 +1,120 @@
+// Plain formatting into an infallible UTF-8 byte vector. Names and format
+// templates come from the original MIR. The helper strings below are ASCII.
+fn baMirWriteBytes(mut mem: BaMirMemory, out: BaMirValue, bytes: BaMirValue) {
+    let source = mem.slots[baMirAddress(bytes)]
+    assert bytes.hi <= source.count
+    for i in 0u64..bytes.hi {
+        let byte = mem.slots[source.first + i]
+        let appended = baMirPush(mut mem, out, byte)
+    }
+}
+
+fn baMirNumber(mut mem: BaMirMemory, out: BaMirValue, word: u64, signed: bool) {
+    let n = word
+    if signed && n >> 63 != 0 {
+        baMirText(mut mem, out, "-")
+        n = 0u64.wrapping_sub(n)
+    }
+    let digits: Vec<u64> = []
+    while true {
+        digits.push(48 + n % 10)
+        n = n / 10
+        if n == 0 { break }
+    }
+    let i = digits.len()
+    while i != 0 {
+        i -= 1
+        let appended = baMirPush(mut mem, out, baMirScalar(digits[i]))
+    }
+}
+
+fn baMirDisplay(mut mem: BaMirMemory, out: BaMirValue, value: BaMirValue, kind: u64) {
+    assert kind <= 2
+    if kind == 2 { baMirWriteBytes(mut mem, out, value) }
+    else { baMirNumber(mut mem, out, value.lo, kind == 1) }
+}
+
+fn baMirDebugOption(mut mem: BaMirMemory, out: BaMirValue, value: BaMirValue) {
+    if value.lo == 0 { baMirText(mut mem, out, "None") }
+    else {
+        baMirText(mut mem, out, "Some(")
+        let item = mem.slots[baMirField(value, 0)]
+        baMirNumber(mut mem, out, item.lo, false)
+        baMirText(mut mem, out, ")")
+    }
+}
+
+fn baMirDebugRange(mut mem: BaMirMemory, out: BaMirValue, value: BaMirValue) {
+    let a = mem.slots[baMirField(value, 0)]
+    let b = mem.slots[baMirField(value, 1)]
+    baMirNumber(mut mem, out, a.lo, false)
+    baMirText(mut mem, out, "..")
+    baMirNumber(mut mem, out, b.lo, false)
+}
+
+fn baMirDebugGroups(mut mem: BaMirMemory, out: BaMirValue, groups: BaMirValue) {
+    baMirText(mut mem, out, "[")
+    for i in 0u64..groups.count {
+        if i != 0 { baMirText(mut mem, out, ", ") }
+        let group = mem.slots[groups.first + i]
+        baMirText(mut mem, out, "IntoIter([")
+        for j in 0u64..group.count {
+            if j != 0 { baMirText(mut mem, out, ", ") }
+            let item = mem.slots[group.first + j]
+            baMirNumber(mut mem, out, item.lo, false)
+        }
+        baMirText(mut mem, out, "])")
+    }
+    baMirText(mut mem, out, "]")
+}
+
+fn baMirDebugStart(mut mem: BaMirMemory, out: BaMirValue, name: BaMirValue) -> BaMirValue {
+    baMirWriteBytes(mut mem, out, name)
+    baMirScalar(out.lo)
+}
+
+fn baMirDebugField(mut mem: BaMirMemory, ptr: BaMirValue, name: BaMirValue, value: BaMirValue) -> BaMirValue {
+    let state = mem.slots[baMirAddress(ptr)]
+    let out = baMirScalar(state.lo)
+    if state.hi == 0 { baMirText(mut mem, out, " { ") }
+    else { baMirText(mut mem, out, ", ") }
+    baMirWriteBytes(mut mem, out, name)
+    baMirText(mut mem, out, ": ")
+    let copied = baMirAppend(mut mem, out, value)
+    mem.slots[ptr.lo].hi += 1
+    ptr
+}
+
+fn baMirDebugFinish(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let state = mem.slots[baMirAddress(ptr)]
+    if state.hi != 0 { baMirText(mut mem, baMirScalar(state.lo), " }") }
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}
+
+// Pinned rustc's unadorned {} arguments are marked 0xc0 in fmt templates.
+// The other supported instructions are short literal runs and the end tag.
+fn baMirWriteFormat(mut mem: BaMirMemory, out: BaMirValue, fmt: BaMirValue) -> BaMirValue {
+    let template = mem.slots[fmt.lo]
+    let args = mem.slots[fmt.hi]
+    let index = 0u64
+    let pos = 0u64
+    while pos < template.count {
+        let tag = mem.slots[template.first + pos].lo
+        pos += 1
+        if tag == 0 { break }
+        if tag == 192 {
+            let item = mem.slots[baMirField(args, index)]
+            let copied = baMirAppend(mut mem, out, item)
+            index += 1
+        } else {
+            assert tag < 128 && pos + tag <= template.count
+            for i in 0u64..tag {
+                let byte = mem.slots[template.first + pos + i]
+                let written = baMirPush(mut mem, out, byte)
+            }
+            pos += tag
+        }
+    }
+    assert index == args.count
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}

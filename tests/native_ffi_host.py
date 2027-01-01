@@ -1,9 +1,8 @@
 """Run original native Rust host witnesses on Unix and Windows.
 
-Blood 0.0.28 has no MSVC static-library emitter. Windows links a real Blood
-DLL to the test executable's exported callbacks. The original host witness
-and its assertions still run in a single process, with identical pointer
-and callback traffic; no emulation or disabling tests.
+On Windows the Blood DLL calls back into exports of the test executable.
+The original host witness and its assertions run in the same process so
+the test observes the actual pointer and callback traffic.
 """
 import os
 from pathlib import Path

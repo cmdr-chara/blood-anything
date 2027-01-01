@@ -1,0 +1,37 @@
+// Specialization for cooperative execution. Each input schedules a real
+// 20 ms * value deadline. A timed receive parks the executor until the
+// next wakeup. No worker threads or caller-supplied clock are required.
+fn baMirSleepSort(mut mem: BaMirMemory, cx: u64, input: BaMirValue) -> BaMirValue {
+    let src = mem.slots[baMirAddress(input)]
+    assert input.hi <= src.count
+    let output = baMirRepeat(mut mem, baMirScalar(0), input.hi)
+    if input.hi == 0 { return output }
+    let timer = std.sync.Channel.new<u64>(1)
+    defer std.sync.Channel.release(move timer)
+    let pending: Vec<u64> = []
+    let epoch = std.perf.now_ns()
+    for i in 0u64..input.hi {
+        let v = mem.slots[src.first + i].lo
+        pending.push(v * 20000000)
+    }
+    // Process equal deadlines in input order. Re-read the clock after
+    // waking in case the scheduler delivered more than one expired timer.
+    let written = 0u64
+    while written < input.hi {
+        let next = std.u64.MAX
+        for t in pending[..] { if t < next { next = t } }
+        let elapsed = std.perf.now_ns() - epoch
+        if next > elapsed {
+            let _ = timer.recv_timeout(next - elapsed)
+            continue
+        }
+        for i in 0u64..pending.len() {
+            if pending[i] == next {
+                mem.slots[output.first + written] = mem.slots[src.first + i]
+                pending[i] = std.u64.MAX
+                written += 1
+            }
+        }
+    }
+    output
+}

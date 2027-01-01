@@ -1,0 +1,112 @@
+// ISO BMFF file with one primary AV1 item. The item and each box are
+// sized from the actual byte stream, including multi-byte OBU lengths.
+fn baMirBoxAppend(mut out: Vec<u8>, bytes: [u8]) {
+    for b in bytes { out.push(b) }
+}
+
+fn baMirBoxU32(mut out: Vec<u8>, n: u64) {
+    for i in 0u64..4u64 { out.push(((n >> (24 - i * 8)) % 256).to_u8()) }
+}
+
+fn baMirBoxStart(mut out: Vec<u8>, name: [u8]) -> u64 {
+    let start = out.len()
+    baMirBoxU32(mut out, 0)
+    baMirBoxAppend(mut out, name)
+    start
+}
+
+fn baMirBoxSet(mut out: Vec<u8>, at: u64, n: u64) {
+    for i in 0u64..4u64 { out[at + i] = ((n >> (24 - i * 8)) % 256).to_u8() }
+}
+
+fn baMirBoxEnd(mut out: Vec<u8>, start: u64) {
+    let size = out.len() - start
+    baMirBoxSet(mut out, start, size)
+}
+
+fn baMirAvifFile(tile: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let ftyp = baMirBoxStart(mut out, b"ftyp")
+    baMirBoxAppend(mut out, b"avif")
+    baMirBoxU32(mut out, 0)
+    baMirBoxAppend(mut out, b"mif1miaf")
+    baMirBoxEnd(mut out, ftyp)
+    let meta = baMirBoxStart(mut out, b"meta")
+    baMirBoxU32(mut out, 0)
+    let handler = baMirBoxStart(mut out, b"hdlr")
+    baMirBoxAppend(mut out, [0u8; 8])
+    baMirBoxAppend(mut out, b"pict")
+    baMirBoxAppend(mut out, [0u8; 13])
+    baMirBoxEnd(mut out, handler)
+    let primary = baMirBoxStart(mut out, b"pitm")
+    baMirBoxAppend(mut out, [0u8, 0, 0, 0, 0, 1])
+    baMirBoxEnd(mut out, primary)
+    let location = baMirBoxStart(mut out, b"iloc")
+    baMirBoxAppend(mut out, [0u8, 0, 0, 0, 68, 0, 0, 1, 0, 1, 0, 0, 0, 1])
+    let extent = out.len()
+    baMirBoxAppend(mut out, [0u8; 8])
+    baMirBoxEnd(mut out, location)
+    let info = baMirBoxStart(mut out, b"iinf")
+    baMirBoxAppend(mut out, [0u8, 0, 0, 0, 0, 1])
+    let entry = baMirBoxStart(mut out, b"infe")
+    baMirBoxAppend(mut out, [2u8, 0, 0, 0, 0, 1, 0, 0])
+    baMirBoxAppend(mut out, b"av01")
+    out.push(0)
+    baMirBoxEnd(mut out, entry)
+    baMirBoxEnd(mut out, info)
+    let properties = baMirBoxStart(mut out, b"iprp")
+    let container = baMirBoxStart(mut out, b"ipco")
+    let size = baMirBoxStart(mut out, b"ispe")
+    baMirBoxU32(mut out, 0)
+    baMirBoxU32(mut out, w)
+    baMirBoxU32(mut out, h)
+    baMirBoxEnd(mut out, size)
+    let config = baMirBoxStart(mut out, b"av1C")
+    baMirBoxAppend(mut out, [129u8, 63, 0, 0])
+    baMirBoxEnd(mut out, config)
+    let depth = baMirBoxStart(mut out, b"pixi")
+    baMirBoxAppend(mut out, [0u8, 0, 0, 0, 3, 8, 8, 8])
+    baMirBoxEnd(mut out, depth)
+    let color = baMirBoxStart(mut out, b"colr")
+    baMirBoxAppend(mut out, b"nclx")
+    baMirBoxAppend(mut out, [0u8, 1, 0, 13, 0, 0, 128])
+    baMirBoxEnd(mut out, color)
+    baMirBoxEnd(mut out, container)
+    let association = baMirBoxStart(mut out, b"ipma")
+    baMirBoxAppend(mut out, [0u8, 0, 0, 0, 0, 0, 0, 1, 0, 1, 4, 1, 130, 3, 4])
+    baMirBoxEnd(mut out, association)
+    baMirBoxEnd(mut out, properties)
+    baMirBoxEnd(mut out, meta)
+    let data = baMirBoxStart(mut out, b"mdat")
+    baMirBoxSet(mut out, extent, data + 8)
+    // Temporal delimiter, reduced still-picture sequence header with
+    // three bits per dimension, BT.709 primaries and sRGB transfer.
+    let dimensions = (128 + 8 * (w - 1) + h - 1).to_u8()
+    baMirBoxAppend(mut out, [18u8, 0, 10, 8, 63, 200, dimensions, 33, 1, 13, 0, 160])
+    out.push(50)
+    let length = 17 + tile.len()
+    while length >= 128 { out.push((128 + length % 128).to_u8()); length /= 128 }
+    out.push(length.to_u8())
+    // Frame OBU. Single tile, qindex 1, zero segment deltas and loop
+    // filters, largest transform size and a reduced transform set.
+    baMirBoxAppend(mut out, [100u8, 4, 24, 0, 4, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 64])
+    baMirBoxAppend(mut out, tile)
+    let sizeBytes = out.len() - data - 8
+    baMirBoxSet(mut out, extent + 4, sizeBytes)
+    baMirBoxEnd(mut out, data)
+    out
+}
+
+fn baMirAvifWrite(mut mem: BaMirMemory, cx: u64, encoder: BaMirValue, src: BaMirValue, width: BaMirValue, height: BaMirValue, color: BaMirValue) -> BaMirValue {
+    let dst = mem.slots[baMirField(encoder, 0)]
+    let config = mem.slots[baMirField(encoder, 1)]
+    let w = width.lo
+    let h = height.lo
+    if w == 0 || w > 8 || h == 0 || h > 8 || color.lo != 16 || src.hi != 3 * w * h || config.lo != 10 || config.hi != 100 || mem.slots[baMirAddress(dst)].count != 0 { return baMirBadData(mut mem) }
+    let pixels = baMirStream(mem, src)
+    let tile = baMirAv1Tile(pixels[..], w, h)
+    let file = baMirAvifFile(tile[..], w, h)
+    let ref = baMirBytes(mut mem, file[..], true)
+    mem.slots[dst.lo] = mem.slots[ref.lo]
+    baMirImageOk(mut mem, baMirScalar(0))
+}

@@ -259,6 +259,59 @@ impl<'tcx> Emitter<'_, 'tcx> {
                             min & mask
                         ))
                     }
+                    CastKind::PointerCoercion(..) if self.codec_cast(src, *dest) => Ok(x),
+                    CastKind::PointerCoercion(..)
+                        if self.native
+                            && self.tcx.crate_name(self.id.krate).as_str() == "image"
+                            && self
+                                .tcx
+                                .def_path_str(self.id)
+                                .starts_with("hooks::GenericReader")
+                            && src.to_string() == "std::boxed::Box<R>"
+                            && dest.to_string() == "std::boxed::Box<dyn hooks::ReadSeek>" =>
+                    {
+                        Ok(x)
+                    }
+                    CastKind::PointerCoercion(..)
+                        if self.native
+                            && self.hooks()
+                            && src
+                                .to_string()
+                                .starts_with("std::sync::Arc<std::boxed::Box<dyn ")
+                            && dest.to_string().starts_with("std::sync::Arc<dyn ") =>
+                    {
+                        Ok(x)
+                    }
+                    CastKind::PointerCoercion(..)
+                        if self.native && dest.to_string() == "&dyn std::fmt::Debug" =>
+                    {
+                        self.debug_cast(&src.to_string(), &x)
+                    }
+                    CastKind::PtrToPtr
+                        if self.native
+                            && (self.nodes() || self.list_insert() || self.codec_box())
+                            && src.is_raw_ptr()
+                            && dest.is_raw_ptr() =>
+                    {
+                        Ok(x)
+                    }
+                    CastKind::Transmute
+                        if self.native
+                            && (self.nodes() || self.list_insert() || self.codec_box())
+                            && src.is_raw_ptr()
+                            && *dest == self.tcx.types.usize =>
+                    {
+                        Ok(format!("baMirScalar({x}.lo * 8)"))
+                    }
+                    CastKind::Transmute
+                        if self.native
+                            && self.list_insert()
+                            && dest.is_raw_ptr()
+                            && src.to_string()
+                                == "std::ptr::NonNull<data_structures::linked_list::Node<T>>" =>
+                    {
+                        Ok(x)
+                    }
                     CastKind::Subtype | CastKind::BoxDerefTransmute => Ok(x),
                     CastKind::PtrToPtr if src.builtin_deref(true) == dest.builtin_deref(true) => {
                         Ok(x)

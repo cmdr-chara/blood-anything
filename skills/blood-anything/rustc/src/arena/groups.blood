@@ -1,0 +1,17 @@
+// BigUint is a normalized, least-significant-limb-first array of u32s.
+// The pinned educational example derives its scalar from the clock. This
+// is strictly for source compatibility, never a production key generator.
+fn baMirDhNew(mut mem: BaMirMemory, cx: u64, requested: BaMirValue) -> BaMirValue {
+    let group = if requested.lo == 1 { baMirUnwrap(mem, requested, 1).lo } else { 14u64 }
+    let prime = match group {
+        BA_GROUP_LIMBS
+        _ => { assert false },
+    }
+    // Replay the SystemTime observation supplied by the test. An
+    // unspecified timestamp must never silently become a default key.
+    assert cx != 0
+    let nanos = cx % 1000000000
+    let zero = baMirScalar(0)
+    let secret = if nanos == 0 { zero } else { baMirRecord(mut mem, 0, [baMirScalar(nanos)]) }
+    baMirRecord(mut mem, 0, [prime, secret, zero, baMirScalar(2)])
+}

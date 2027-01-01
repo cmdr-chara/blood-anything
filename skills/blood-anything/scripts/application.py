@@ -267,10 +267,9 @@ WebAssembly.instantiate(bytes,{}).then(({instance})=>{
 
 
 def build_linux_ui(native, run):
-    # In 0.0.23 the Linux UI emits inline assembly for its optional libraries,
-    # which Clang rejects in external packages (anomalyco/blood#6534).
-    # Build the example in the official release workspace with its local UI.
-    release = "c3b7430d145ebedb7248e0b92a86780d14c8c211"
+    # If the Linux UI hits the external-package assembly restriction
+    # (anomalyco/blood#6534), build with the same release's local UI.
+    release = "c28f09053cb2fdabfd3bd6ee6aa8222ad3614309"
     root = native.parent.parent / "blood-src"
     subprocess.run(
         ["git", "clone", "--quiet", "--depth=1", "--branch", f"v{BLOOD_VERSION}",
@@ -327,7 +326,7 @@ def generate(source, target, build_desktop, build_web, mobile=False):
         (web / "logic.blood").write_text(transitions(model, True))
 
         def run(folder, *cmd):
-            # Blood 0.0.23 otherwise keeps a global store per temporary package.
+            # Keep each temporary package's build database local to this run.
             result = subprocess.run(
                 ["blood", *cmd], cwd=folder, capture_output=True, timeout=420,
                 env={**os.environ, "BLOOD_DB": str(Path(db).resolve() / (folder.name + ".db"))},

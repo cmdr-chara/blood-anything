@@ -1,0 +1,191 @@
+// The CICP dispatch table uses RGB, RGBA, Luma, LumaA. DynamicImage uses
+// Luma, LumaA, RGB, RGBA in each of the u8, u16 and f32 groups.
+fn baMirLayoutChannels(layout: u64) -> u64 {
+    assert layout < 4
+    (layout + 2) % 4 + 1
+}
+
+fn baMirDynamicContext(mem: BaMirMemory, src: BaMirValue, dst: BaMirValue) -> u64 {
+    let a = mem.slots[baMirAddress(src)].lo
+    let b = mem.slots[baMirAddress(dst)].lo
+    assert a / 4 == b / 4
+    baMirColorContext((a + 2) % 4, (b + 2) % 4, a / 4)
+}
+
+fn baMirParameterResult(mut mem: BaMirMemory, result: BaMirValue, tag: u64) -> BaMirValue {
+    if result.lo == 0 { return result }
+    let cause = baMirUnwrap(mem, result, 1)
+    let err = baMirRecord(mut mem, tag, [cause])
+    baMirRecord(mut mem, 1, [err])
+}
+
+fn baMirFullRgb(mut mem: BaMirMemory, rgb: BaMirValue) -> BaMirValue {
+    let p = mem.slots[baMirField(rgb, 0)]
+    let t = mem.slots[baMirField(rgb, 1)]
+    baMirRecord(mut mem, 0, [p, t, baMirScalar(0), baMirScalar(1)])
+}
+
+fn baMirColorChunks(mut mem: BaMirMemory, view: BaMirValue, n: u64) -> BaMirValue {
+    assert n > 0
+    let seq = mem.slots[baMirAddress(view)]
+    let chunks: Vec<BaMirValue> = []
+    let i = 0u64
+    while i < view.hi {
+        let end = if view.hi - i < n { view.hi } else { i + n }
+        let chunk = baMirLoan(mut mem, seq, i, end)
+        chunks.push(chunk)
+        i = end
+    }
+    baMirRecord(mut mem, 0, chunks[..])
+}
+
+fn baMirNextStep(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let it = mem.slots[baMirAddress(ptr)]
+    let range = mem.slots[baMirField(it, 0)]
+    let step = mem.slots[baMirField(it, 1)].lo
+    let start = mem.slots[baMirField(range, 0)]
+    let end = mem.slots[baMirField(range, 1)].lo
+    if start.lo >= end { return baMirScalar(0) }
+    assert step != 0
+    mem.slots[range.first].lo = if end - start.lo < step { end } else { start.lo + step }
+    baMirSome(mut mem, start)
+}
+
+// sRGB uses the rational powers 12/5 and 5/12. Invert the monotone
+// polynomial on the unit interval without a platform math dependency.
+fn baMirTransfer(v: f32, transfer: u64) -> f32 {
+    if transfer == 0 { return v }
+    assert v >= 0.0f32 && v <= 1.0f32
+    let x = v.to_f64()
+    if transfer == 1 && x <= 0.04045 { return (x / 12.92).to_f32() }
+    if transfer == 2 && x <= 0.0031308 { return (x * 12.92).to_f32() }
+    let base = if transfer == 1 { (x + 0.055) / 1.055 } else { x }
+    let b2 = base * base
+    let b4 = b2 * b2
+    let goal = if transfer == 1 { b4 * b4 * b4 } else { b4 * base }
+    let low = 0.0f64
+    let high = 1.0f64
+    for i in 0u64..34u64 {
+        let mid = (low + high) * 0.5
+        let m2 = mid * mid
+        let m4 = m2 * m2
+        let value = if transfer == 1 { m4 * mid } else { m4 * m4 * m4 }
+        if value < goal { low = mid } else { high = mid }
+    }
+    if transfer == 1 { return high.to_f32() }
+    (1.055 * high - 0.055).to_f32()
+}
+
+fn baMirExpandSample(bits: u64, group: u64) -> f32 {
+    if group == 2 { return f32.from_bits(bits.to_u32()) }
+    let scale = if group == 0 { 255.0f32 } else { 65535.0f32 }
+    assert bits <= scale.to_u64()
+    bits.to_f32() * (1.0f32 / scale)
+}
+
+fn baMirClampSample(v: f32, group: u64) -> BaMirValue {
+    if group == 2 { return baMirScalar(v.to_bits().to_u64()) }
+    let scale = if group == 0 { 255.0f32 } else { 65535.0f32 }
+    if v >= 1.0f32 { return baMirScalar(scale.to_u64()) }
+    if v <= 0.0f32 || v != v { return baMirScalar(0) }
+    baMirScalar((v * scale + 0.5f32).to_u64())
+}
+
+fn baMirConvertSamples(mut mem: BaMirMemory, input: BaMirValue, output: BaMirValue, src: u64, dst: u64, transfer: u64, cicp: bool) -> BaMirValue {
+    assert src < 12 && dst < 12 && transfer <= 2
+    let nc = src % 4 + 1
+    let nd = dst % 4 + 1
+    let a = mem.slots[baMirAddress(input)]
+    let b = mem.slots[baMirAddress(output)]
+    assert input.hi <= a.count && output.hi <= b.count
+    assert input.hi % nc == 0 && input.hi / nc * nd == output.hi
+    for i in 0u64..input.hi / nc {
+        let x = a.first + i * nc
+        let y = b.first + i * nd
+        let r = mem.slots[x].lo
+        let g = if nc < 3 { r } else { mem.slots[x + 1].lo }
+        let blue = if nc < 3 { r } else { mem.slots[x + 2].lo }
+        let rr = baMirTransfer(baMirExpandSample(r, src / 4), transfer)
+        let gg = baMirTransfer(baMirExpandSample(g, src / 4), transfer)
+        let bb = baMirTransfer(baMirExpandSample(blue, src / 4), transfer)
+        if nd >= 3 {
+            mem.slots[y] = baMirClampSample(rr, dst / 4)
+            mem.slots[y + 1] = baMirClampSample(gg, dst / 4)
+            mem.slots[y + 2] = baMirClampSample(bb, dst / 4)
+        } else if !cicp && src < 8 {
+            // FromColor computes integer luminance before changing depth.
+            let bias = if src < 4 { 5000u64 } else { 0u64 }
+            let luma = (2126 * r + 7152 * g + 722 * blue + bias) / 10000
+            mem.slots[y] = baMirScalar(baMirLumaChannel(luma, src / 4 * 4, dst / 4 * 4))
+        } else {
+            let luma = if nc < 3 { rr } else { 0.2126f32 * rr + 0.7152f32 * gg + 0.0722f32 * bb }
+            mem.slots[y] = baMirClampSample(luma, dst / 4)
+        }
+        if nd % 2 == 0 {
+            let alpha = if nc % 2 == 0 { baMirExpandSample(mem.slots[x + nc - 1].lo, src / 4) } else { 1.0f32 }
+            mem.slots[y + nd - 1] = baMirClampSample(alpha, dst / 4)
+        }
+    }
+    baMirScalar(0)
+}
+
+fn baMirCastBuffer(mut mem: BaMirMemory, ptr: BaMirValue, src: u64, dst: u64, cicp: bool) -> BaMirValue {
+    let buf = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(buf, 0)]
+    let h = mem.slots[baMirField(buf, 1)]
+    let profile = mem.slots[baMirField(buf, 3)]
+    if cicp { assert mem.slots[baMirField(profile, 0)].lo == 1 }
+    let converted = baMirNewImage(mut mem, ptr, w, h, dst % 4 + 1)
+    let samples = baMirSampleLoan(mem, baMirField(buf, 4))
+    let input = baMirWords(samples.lo, w.lo * h.lo * (src % 4 + 1))
+    let output = baMirSampleLoan(mem, baMirField(converted, 4))
+    baMirConvertSamples(mut mem, input, output, src, dst, 0, cicp)
+    converted
+}
+
+fn baMirTransferCode(mem: BaMirMemory, profile: BaMirValue) -> u64 {
+    let primaries = mem.slots[baMirField(profile, 0)].lo
+    let transfer = mem.slots[baMirField(profile, 1)].lo
+    if primaries != 1 || (transfer != 8 && transfer != 13) { return 0 }
+    if mem.slots[baMirField(profile, 2)].lo != 0 || mem.slots[baMirField(profile, 3)].lo != 1 { return 0 }
+    transfer
+}
+
+// Immutable callable descriptors are shared through arena pointers, just
+// like the Arc handles consumed by the original double dispatch.
+fn baMirColorTable(mut mem: BaMirMemory, group: u64, transfer: u64) -> BaMirValue {
+    let tables: Vec<BaMirValue> = []
+    for k in 0u64..4u64 {
+        let row: Vec<BaMirValue> = []
+        for i in 0u64..4u64 {
+            let src = group * 4 + (1 - k % 2) * 2 + i / 2
+            let dst = group * 4 + (1 - k / 2) * 2 + i % 2
+            let slot = baMirAlloc(mut mem, 1)
+            mem.slots[slot] = baMirWords(src, dst)
+            row.push(baMirWords(slot, transfer))
+        }
+        let set = baMirRecord(mut mem, 0, row[..])
+        tables.push(set)
+    }
+    baMirRecord(mut mem, 0, tables[..])
+}
+
+fn baMirMakeTransform(mut mem: BaMirMemory, src: BaMirValue, dst: BaMirValue) -> BaMirValue {
+    let from = baMirTransferCode(mem, src)
+    let to = baMirTransferCode(mem, dst)
+    if from == 0 || to == 0 { return baMirScalar(0) }
+    let transfer = if from == to { 0u64 } else if from == 13 { 1u64 } else { 2u64 }
+    let a = baMirColorTable(mut mem, 0, transfer)
+    let b = baMirColorTable(mut mem, 1, transfer)
+    let c = baMirColorTable(mut mem, 2, transfer)
+    let coefs = baMirRecord(mut mem, 0, [baMirScalar(0.2126f32.to_bits().to_u64()), baMirScalar(0.7152f32.to_bits().to_u64()), baMirScalar(0.0722f32.to_bits().to_u64())])
+    let tr = baMirRecord(mut mem, 0, [src, dst, a, b, c, coefs])
+    baMirSome(mut mem, tr)
+}
+
+fn baMirColorCall(mut mem: BaMirMemory, tr: BaMirValue, pair: BaMirValue) -> BaMirValue {
+    let code = mem.slots[baMirAddress(tr)]
+    let src = mem.slots[baMirField(pair, 0)]
+    let dst = mem.slots[baMirField(pair, 1)]
+    baMirConvertSamples(mut mem, src, dst, code.lo, code.hi, tr.hi, true)
+}

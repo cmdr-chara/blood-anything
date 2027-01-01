@@ -1,0 +1,24 @@
+// The closure is stored by value in the box. Advance the same &mut self on
+// every next(), preserving the read position, metadata and allocation budget.
+pub fn baMirNextFrame(mut mem: BaMirMemory, frames: BaMirValue) -> BaMirValue {
+    let boxed = mem.slots[baMirField(frames, 0)]
+    let env = mem.slots[baMirField(boxed, 0)]
+    BA_FRAME_NEXT(mut mem, 0, env)
+}
+
+fn baMirQoiRgba(mut mem: BaMirMemory, image: BaMirValue) -> BaMirValue {
+    let buffer = mem.slots[baMirField(image, 0)]
+    if image.lo == 3 { return buffer }
+    assert image.lo == 2
+    let src = mem.slots[baMirField(buffer, 4)]
+    let pixels = mem.slots[buffer.first].lo * mem.slots[buffer.first + 1].lo
+    assert pixels * 3 <= src.count
+    let dest = baMirRepeat(mut mem, baMirScalar(255), pixels * 4)
+    for i in 0u64..pixels {
+        for j in 0u64..3u64 {
+            mem.slots[dest.first + 4 * i + j] = mem.slots[src.first + 3 * i + j]
+        }
+    }
+    mem.slots[buffer.first + 4] = dest
+    buffer
+}

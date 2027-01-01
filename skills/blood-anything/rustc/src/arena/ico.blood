@@ -1,0 +1,117 @@
+fn baMirIcoDimension(n: u64) -> u64 { if n == 0 { 256 } else { n } }
+
+fn baMirIcoNew(mut mem: BaMirMemory, cx: u64, input: BaMirValue) -> BaMirValue {
+    baMirIcoWith(mut mem, cx, input, baMirScalar(1))
+}
+
+fn baMirIcoWith(mut mem: BaMirMemory, cx: u64, input: BaMirValue, spec: BaMirValue) -> BaMirValue {
+    let bytes = baMirStream(mem, input)
+    if bytes.len() < 6 { return baMirBadData(mut mem) }
+    let count = baMirLE16(bytes[..], 4)
+    if count == 0 || count * 16 + 6 > bytes.len() { return baMirBadData(mut mem) }
+    let best = 0u64
+    let size = 0u64
+    let depth = 0u64
+    for i in 0u64..count {
+        let p = i * 16 + 6
+        let bits = baMirLE16(bytes[..], p + 6)
+        if spec.lo == 0 && (bits > 256 || baMirLE16(bytes[..], p + 4) > 256) { return baMirBadData(mut mem) }
+        if bits == 0 {
+            let colors = baMirIcoDimension(bytes[p + 2].to_u64())
+            while (1u64 << bits) < colors { bits += 1 }
+        }
+        let area = baMirIcoDimension(bytes[p].to_u64()) * baMirIcoDimension(bytes[p + 1].to_u64())
+        if area > size || (area == size && bits > depth) {
+            best = p
+            size = area
+            depth = bits
+        }
+    }
+    let entry = baMirRecord(mut mem, 0, [
+        baMirScalar(bytes[best].to_u64()), baMirScalar(bytes[best + 1].to_u64()),
+        baMirScalar(bytes[best + 2].to_u64()), baMirScalar(bytes[best + 3].to_u64()),
+        baMirScalar(baMirLE16(bytes[..], best + 4)), baMirScalar(depth),
+        baMirScalar(baMirLE32(bytes[..], best + 8)), baMirScalar(baMirLE32(bytes[..], best + 12))])
+    let slot = baMirAlloc(mut mem, 1)
+    mem.slots[slot] = entry
+    let inner = baMirIcoInner(mut mem, cx, baMirScalar(slot), input, baMirScalar(0))
+    if inner.lo == 1 { return inner }
+    let decoder = baMirUnwrap(mem, inner, 0)
+    let selected = baMirRecord(mut mem, 0, [entry, baMirScalar(0), decoder, spec])
+    baMirImageOk(mut mem, selected)
+}
+
+fn baMirIcoInner(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, input: BaMirValue, base: BaMirValue) -> BaMirValue {
+    let entry = mem.slots[baMirAddress(ptr)]
+    let pos = mem.slots[baMirField(entry, 7)].lo
+    let n = mem.slots[baMirField(entry, 6)].lo
+    if n < 8 || base.lo > input.hi || pos + n > input.hi - base.lo { return baMirBadData(mut mem) }
+    let file = mem.slots[baMirAddress(input)]
+    let start = base.lo + pos
+    let view = baMirLoan(mut mem, file, start, start + n)
+    let bytes = baMirStream(mem, view)
+    let png = baMirPngHeader(bytes[..])
+    let w = 0u64
+    let h = 0u64
+    if png {
+        w = baMirBE32(bytes[..], 16)
+        h = baMirBE32(bytes[..], 20)
+    } else {
+        if n < 40 || baMirLE32(bytes[..], 0) != 40 || baMirLE16(bytes[..], 12) != 1 || baMirLE32(bytes[..], 16) != 0 { return baMirBadData(mut mem) }
+        let bpp = baMirLE16(bytes[..], 14)
+        if bpp != 24 && bpp != 32 { return baMirBadData(mut mem) }
+        w = baMirLE32(bytes[..], 4)
+        h = baMirLE32(bytes[..], 8)
+        if h % 2 != 0 { return baMirBadData(mut mem) }
+        h /= 2
+    }
+    if w == 0 || h == 0 { return baMirBadData(mut mem) }
+    let inner = baMirRecord(mut mem, if png { 1u64 } else { 0u64 }, [view, baMirScalar(w), baMirScalar(h)])
+    baMirImageOk(mut mem, inner)
+}
+
+fn baMirIcoRead(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, dst: BaMirValue) -> BaMirValue {
+    let decoder = mem.slots[baMirAddress(ptr)]
+    let entry = mem.slots[baMirField(decoder, 0)]
+    let inner = mem.slots[baMirField(decoder, 2)]
+    let strict = mem.slots[baMirField(decoder, 3)].lo == 0
+    let view = mem.slots[baMirField(inner, 0)]
+    let w = mem.slots[baMirField(inner, 1)].lo
+    let h = mem.slots[baMirField(inner, 2)].lo
+    if strict {
+        let dw = baMirIcoDimension(mem.slots[entry.first].lo)
+        let dh = baMirIcoDimension(mem.slots[entry.first + 1].lo)
+        if dw != (if w > 256 { 256u64 } else { w }) || dh != (if h > 256 { 256u64 } else { h }) { return baMirBadData(mut mem) }
+    }
+    if inner.lo == 1 {
+        let png = baMirStreamDecoder(mut mem, view)
+        return baMirPngRead(mut mem, cx, png, dst)
+    }
+    let bytes = baMirStream(mem, view)
+    if h > dst.hi / (4 * w) || w * h * 4 != dst.hi { return baMirBadData(mut mem) }
+    let step = baMirLE16(bytes[..], 14) / 8
+    let stride = ((w * step + 3) / 4) * 4
+    let masks = 40 + stride * h
+    let rowMask = ((w + 31) / 32) * 4
+    let useMask = mem.slots[entry.first + 5].lo < 32
+    if masks > bytes.len() || (masks != bytes.len() && bytes.len() < masks + rowMask * h && (strict || useMask)) { return baMirBadData(mut mem) }
+    let pixels: Vec<u8> = []
+    for y in 0u64..h {
+        let row = h - y - 1
+        for x in 0u64..w {
+            let pos = 40 + stride * row + x * step
+            if useMask && masks < bytes.len() && (bytes[masks + rowMask * row + x / 8].to_u64() & (128u64 >> (x % 8))) != 0 {
+                for j in 0u64..4u64 { pixels.push(0) }
+            } else {
+                pixels.push(bytes[pos + 2])
+                pixels.push(bytes[pos + 1])
+                pixels.push(bytes[pos])
+                pixels.push(if step == 4 { bytes[pos + 3] } else { 255u8 })
+            }
+        }
+    }
+    baMirDeliver(mut mem, dst, pixels[..])
+    let z = baMirScalar(0)
+    let attrs = baMirAttrs(mut mem, z, z, z)
+    baMirImageOk(mut mem, attrs)
+}

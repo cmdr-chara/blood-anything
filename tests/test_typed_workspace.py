@@ -213,7 +213,7 @@ class WorkspaceTranslation(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
             report = json.loads((port / "translation.json").read_text())
-            self.assertIn('toolchain: "0.0.28"', (port / "package.blood").read_text())
+            self.assertIn('toolchain: "0.0.30"', (port / "package.blood").read_text())
             self.assertEqual(len(report["crates"]), 4)
             functions = {item["name"]: item for item in report["functions"]}
             self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")

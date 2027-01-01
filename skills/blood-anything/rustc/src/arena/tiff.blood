@@ -1,0 +1,135 @@
+// ExtendedColorType values accepted by the image TIFF encoder.
+fn baMirTiffSize(tag: u64) -> u64 {
+    match tag {
+        14 | 16 | 17 => 1,
+        18 | 20 | 21 => 2,
+        24 | 26 | 27 => 4,
+        _ => { assert false },
+    }
+}
+
+fn baMirTiffImage(mut mem: BaMirMemory, encoder: BaMirValue, w: BaMirValue, h: BaMirValue, tag: u64) -> BaMirValue {
+    let dst = mem.slots[baMirAddress(encoder)]
+    let bytes = baMirTiffSize(tag)
+    assert w.lo > 0 && h.lo > 0 && w.lo * h.lo <= 4294967295u64 / bytes
+    assert mem.slots[baMirAddress(dst)].count == 0
+    let img = baMirRecord(mut mem, 0, [dst, w, h, baMirScalar(0), baMirScalar(0)])
+    baMirRecord(mut mem, 0, [img])
+}
+
+fn baMirTiffTag(mut mem: BaMirMemory, encoder: BaMirValue, tag: BaMirValue, data: BaMirValue) -> BaMirValue {
+    let img = mem.slots[baMirAddress(encoder)]
+    let name = if tag.count == 0 { tag.lo } else { mem.slots[baMirField(tag, 0)].lo }
+    assert name == 700 || name == 34675
+    let slot = if name == 700 { 3u64 } else { 4u64 }
+    let raw = mem.slots[baMirAddress(data)]
+    let copy = baMirCopy(mut mem, raw)
+    let ptr = baMirAlloc(mut mem, 1)
+    mem.slots[ptr] = copy
+    mem.slots[baMirField(img, slot)] = baMirWords(ptr, data.hi)
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}
+
+fn baMirTiffBytes(mem: BaMirMemory, ptr: BaMirValue, tag: u64) -> BaMirValue {
+    let cow = mem.slots[baMirAddress(ptr)]
+    let slot = baMirField(cow, 0)
+    let raw = mem.slots[slot]
+    if cow.lo == 0 { return baMirWords(raw.lo, raw.hi * baMirTiffSize(tag)) }
+    baMirWords(slot, raw.count)
+}
+
+fn baMirTiffStore(mut mem: BaMirMemory, at: u64, n: u64, value: u64) {
+    let val = value
+    for i in 0u64..n {
+        mem.slots[at + i] = baMirScalar(val % 256)
+        val /= 256
+    }
+    assert val == 0
+}
+
+fn baMirTiffField(mut mem: BaMirMemory, at: u64, tag: u64, kind: u64, count: u64, value: u64) {
+    baMirTiffStore(mut mem, at, 2, tag)
+    baMirTiffStore(mut mem, at + 2, 2, kind)
+    baMirTiffStore(mut mem, at + 4, 4, count)
+    baMirTiffStore(mut mem, at + 8, 4, value)
+}
+
+fn baMirTiffExtra(v: BaMirValue) -> u64 {
+    if v.hi <= 4 { return 0 }
+    v.hi + v.hi % 2
+}
+
+// A classic TIFF uses absolute, word-aligned offsets. Keep four-byte or
+// smaller values in the directory entry itself and terminate the IFD chain.
+fn baMirTiffWrite(mut mem: BaMirMemory, img: BaMirValue, bytes: BaMirValue, tag: u64) -> BaMirValue {
+    let writer = mem.slots[baMirField(img, 0)]
+    let w = mem.slots[baMirField(img, 1)].lo
+    let h = mem.slots[baMirField(img, 2)].lo
+    let xmp = mem.slots[baMirField(img, 3)]
+    let icc = mem.slots[baMirField(img, 4)]
+    let size = baMirTiffSize(tag)
+    let channels = if size == 4 { tag - 23 } else if size == 2 { tag - 17 } else { tag - 13 }
+    let samples = mem.slots[baMirAddress(bytes)]
+    assert bytes.hi == w * h * channels * size && bytes.hi <= samples.count
+    let fields = 14u64
+    if channels == 4 { fields += 1 }
+    if xmp.lo != 0 { fields += 1 }
+    if icc.lo != 0 { fields += 1 }
+    let resolution = 8 + 2 + fields * 12 + 4
+    let bits = resolution + 8
+    let format = bits + channels * 2
+    let metadata = format + channels * 2
+    let strip = metadata + baMirTiffExtra(xmp) + baMirTiffExtra(icc)
+    assert strip + bytes.hi <= 4294967295u64
+    let out = baMirGrow(mut mem, writer, strip + bytes.hi)
+    let base = out.first
+    baMirTiffStore(mut mem, base, 2, 18761)
+    baMirTiffStore(mut mem, base + 2, 2, 42)
+    baMirTiffStore(mut mem, base + 4, 4, 8)
+    baMirTiffStore(mut mem, base + 8, 2, fields)
+    let p = base + 10
+    let valueType = if size == 4 { 3u64 } else { 1u64 }
+    baMirTiffField(mut mem, p, 256, 4, 1, w)
+    baMirTiffField(mut mem, p + 12, 257, 4, 1, h)
+    baMirTiffField(mut mem, p + 24, 258, 3, channels, if channels == 1 { size * 8 } else { bits })
+    baMirTiffField(mut mem, p + 36, 259, 3, 1, 1)
+    baMirTiffField(mut mem, p + 48, 262, 3, 1, if channels == 1 { 1 } else { 2 })
+    baMirTiffField(mut mem, p + 60, 273, 4, 1, strip)
+    baMirTiffField(mut mem, p + 72, 277, 3, 1, channels)
+    baMirTiffField(mut mem, p + 84, 278, 4, 1, h)
+    baMirTiffField(mut mem, p + 96, 279, 4, 1, bytes.hi)
+    baMirTiffField(mut mem, p + 108, 282, 5, 1, resolution)
+    baMirTiffField(mut mem, p + 120, 283, 5, 1, resolution)
+    baMirTiffField(mut mem, p + 132, 284, 3, 1, 1)
+    baMirTiffField(mut mem, p + 144, 296, 3, 1, 1)
+    let next = p + 156
+    if channels == 4 {
+        baMirTiffField(mut mem, next, 338, 3, 1, 2)
+        next += 12
+    }
+    baMirTiffField(mut mem, next, 339, 3, channels, if channels == 1 { valueType } else { format })
+    next += 12
+    baMirTiffStore(mut mem, base + resolution, 4, 1)
+    baMirTiffStore(mut mem, base + resolution + 4, 4, 1)
+    for i in 0u64..channels {
+        baMirTiffStore(mut mem, base + bits + 2 * i, 2, size * 8)
+        baMirTiffStore(mut mem, base + format + 2 * i, 2, valueType)
+    }
+    let offset = metadata
+    for k in 0u64..2u64 {
+        let v = if k == 0 { xmp } else { icc }
+        if v.lo != 0 {
+            let code = if k == 0 { 700u64 } else { 34675u64 }
+            let kind = if k == 0 { 1u64 } else { 7u64 }
+            baMirTiffField(mut mem, next, code, kind, v.hi, if v.hi <= 4 { 0u64 } else { offset })
+            let target = if v.hi <= 4 { next + 8 } else { base + offset }
+            let raw = mem.slots[v.lo]
+            for j in 0u64..v.hi { mem.slots[target + j] = mem.slots[baMirField(raw, j)] }
+            offset += baMirTiffExtra(v)
+            next += 12
+        }
+    }
+    baMirTiffStore(mut mem, next, 4, 0)
+    for i in 0u64..bytes.hi { mem.slots[base + strip + i] = mem.slots[samples.first + i] }
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}

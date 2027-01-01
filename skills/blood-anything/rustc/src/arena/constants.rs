@@ -18,6 +18,28 @@ impl<'tcx> Emitter<'_, 'tcx> {
     }
 
     pub(super) fn constant(&mut self, name: String) -> String {
+        if self.signals && name == "image_hash::phash::phash::promoted[0] as &usize" {
+            return self.borrow_env("baMirScalar(64)");
+        }
+        if let Some(value) = self.codec_constant(&name) {
+            return value;
+        }
+        if self.native
+            && ((name == "<P as image::Pixel>::CHANNEL_COUNT as u8"
+                && std::env::var_os("BA_VERIFIED_IMAGE_TRAITS").is_some())
+                || (name == "<P as traits::Pixel>::CHANNEL_COUNT as u8"
+                    && self.tcx.crate_name(self.id.krate).as_str() == "image"))
+        {
+            self.f.layout.insert("cx: pixel channel count");
+            return "baMirChannelCount(cx)".into();
+        }
+        if self.native
+            && name.starts_with("static hooks::DECODING_HOOKS + 0 as &std::sync::RwLock<")
+            && self.hooks()
+        {
+            self.f.layout.insert(hooks::REGISTRY);
+            return "baMirScalar(cx)".into();
+        }
         let target = self.f.host("BaMirConstants", &name);
         format!("BaMirConstants.load(mut mem, cx, {target})")
     }
@@ -29,12 +51,46 @@ impl<'tcx> Emitter<'_, 'tcx> {
         if ty.is_unit() {
             return Ok(words(0));
         }
-        if ty.is_primitive()
+        if (ty.is_primitive() || (self.codec && matches!(ty.kind(), ty::Pat(..))))
             && let Some(bits) = c.try_eval_bits(tcx, env)
         {
             return Ok(words(bits));
         }
+        if self.native
+            && let Some(value) = self
+                .pointer_constant(c)
+                .or_else(|| self.promoted_literal(c))
+        {
+            return Ok(value);
+        }
         if let ty::FnDef(id, args) = *ty.kind() {
+            if self.codec
+                && tiff::encoder(&tcx.def_path_str(self.id))
+                && tcx.def_path_str(id).ends_with("::from_tiff_encode")
+            {
+                // In-memory encoder operations return ImageError directly.
+                self.f.layout.insert(tiff::TIFF);
+                return Ok(words(id.index.as_u32().into()));
+            }
+            if self.codec
+                && tcx.def_path_str(self.id) == formats::ROW
+                && tcx.def_path_str(id) == "codecs::png::blend_pixel_bytes::inner"
+                && let Some(tag) = formats::pixel_tag(&args.skip_binder().type_at(0).to_string())
+            {
+                self.f.layout.insert(formats::BLEND);
+                return Ok(words(tag as u128));
+            }
+            if self.codec
+                && tcx.def_path_str(self.id) == "imageops::sample::resize"
+                && let Some(tag) = ["box", "triangle", "catmullrom", "gaussian", "lanczos3"]
+                    .iter()
+                    .position(|name| {
+                        tcx.def_path_str(id) == format!("imageops::sample::{name}_kernel")
+                    })
+            {
+                self.f.layout.insert(sampling::U8);
+                return Ok(words(tag as u128));
+            }
             if id.is_local() && tcx.trait_of_assoc(id).is_none() && tcx.def_kind(id).is_fn_like() {
                 self.local(id)?;
                 return Ok(words(id.index.as_u32().into()));
@@ -47,6 +103,15 @@ impl<'tcx> Emitter<'_, 'tcx> {
         {
             self.local(id)?;
             return Ok(words(id.index.as_u32().into()));
+        }
+        if self.native
+            && !matches!(c, Const::Val(..))
+            && !c.has_non_region_param()
+            && matches!(ty.kind(),ty::Adt(adt,_) if !adt.is_union())
+            && !c.has_escaping_bound_vars()
+            && let Ok(value) = c.eval(tcx, env, tcx.def_span(self.id))
+        {
+            return self.literal(Const::Val(value, ty));
         }
         let Const::Val(value, _) = c else {
             // Associated constants and promoted values need the caller's

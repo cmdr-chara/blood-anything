@@ -1,0 +1,13 @@
+// A box owns a slot. The pointer stored in its first field is also the
+// value transferred by Box::into_raw and restored by Box::from_raw.
+fn baMirBox(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = value
+    baMirRecord(mut mem, 0, [baMirScalar(at)])
+}
+
+fn baMirFreeBox(mut mem: BaMirMemory, owner: BaMirValue) {
+    let ptr = mem.slots[baMirField(owner, 0)]
+    assert mem.slots[baMirAddress(ptr)].count != 0
+    mem.slots[ptr.lo] = baMirScalar(0)
+}
