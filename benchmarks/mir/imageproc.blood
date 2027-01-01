@@ -1,0 +1,54 @@
+namespace baport
+
+fn mirFloat(x: f32) -> BaMirValue { baMirScalar(x.to_bits().to_u64()) }
+
+layer MirLineTypes: BaMirInstances {
+    fn bind(context: u64, target: str) -> u64 {
+        assert target == "drawing::line::clamp_point::<image::ImageBuffer<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>>"
+        context
+    }
+}
+
+layer MirLineOps: BaMirCalls {
+    fn invoke(mut mem: BaMirMemory, context: u64, symbol: str, args: [BaMirValue]) -> BaMirValue {
+        if symbol == "image::ImageBuffer::<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>::width" ||
+           symbol == "<I as image::GenericImageView>::width" {
+            return mem.slots[baMirField(mem.slots[args[0].lo], 0)]
+        }
+        if symbol == "image::ImageBuffer::<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>::height" ||
+           symbol == "<I as image::GenericImageView>::height" {
+            return mem.slots[baMirField(mem.slots[args[0].lo], 1)]
+        }
+        if symbol == "core::f32::<impl f32>::abs" {
+            return baMirScalar(args[0].lo & 2147483647u64)
+        }
+        if symbol == "core::f32::<impl f32>::clamp" {
+            let x = f32.from_bits(args[0].lo.to_u32())
+            if x < f32.from_bits(args[1].lo.to_u32()) { return args[1] }
+            if x > f32.from_bits(args[2].lo.to_u32()) { return args[2] }
+            return args[0]
+        }
+        assert symbol == "std::mem::swap::<f32>"
+        let a = mem.slots[args[0].lo]
+        let b = mem.slots[args[1].lo]
+        mem.slots[args[0].lo] = b
+        mem.slots[args[1].lo] = a
+        baMirScalar(0)
+    }
+}
+
+test "MIR clips a reversed steep line and keeps the original image reference" {
+    let mem = BaMirMemory { slots: [] }
+    let root = baMirAlloc(mut mem, 1)
+    let dimensions = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(7)])
+    mem.slots[root] = dimensions
+    let a = baMirRecord(mut mem, 0, [mirFloat(2.0), mirFloat(12.5)])
+    let b = baMirRecord(mut mem, 0, [mirFloat(-1.5), mirFloat(1.0)])
+    provide { MirLineOps, MirLineTypes } {
+        let it = drawing__line__BresenhamLinePixelIter_____P__new(mut mem, 0, baMirScalar(root), a, b)
+        assert mem.slots[it.first + 1].lo == root
+        let line = mem.slots[it.first]
+        let expected: [u64; 8] = [mirFloat(5.0).lo, mirFloat(2.0).lo, 1, 0, mirFloat(2.5).lo, 6, 1, 1]
+        for i in 0u64..8u64 { assert mem.slots[baMirField(line, i)].lo == expected[i] }
+    }
+}

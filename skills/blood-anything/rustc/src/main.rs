@@ -14,6 +14,7 @@ extern crate rustc_span;
 extern crate rustc_session;
 extern crate rustc_trait_selection;
 
+mod arena;
 mod case_tables;
 mod helpers;
 mod lower;

@@ -15470,6 +15470,17 @@ let {pair} = {value}[{at}].clone()
         let at = self.unique_local(format!("baUnitAt{n}"));
         let base_code = self.expr(base)?;
         let index_code = self.slice_bound(index)?;
+        // A returned subslice must borrow the parameter directly. Binding
+        // a temporary view here would make the loan escape that local.
+        if matches!(base_ty.kind(), ty::Slice(_))
+            && matches!(base.kind, E::Path(_))
+            && self.mutable_parameter_root(base)
+        {
+            return Ok(Some(block(&[
+                format!("let {at}: u64 = {index_code}"),
+                format!("{base_code}[{at}..{at} + 1]"),
+            ])));
+        }
         // A shared coercion to [T] loses the vector's write authority. Cut
         // the owner directly when reading the base has no side effects.
         if matches!(base_ty.kind(), ty::Adt(..)) && self.local_field_place(base) {

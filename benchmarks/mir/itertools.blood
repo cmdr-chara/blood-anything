@@ -1,0 +1,16 @@
+namespace baport
+
+test "MIR MaybeUninit slice keeps its address, length and writable storage" {
+    let mem = BaMirMemory { slots: [] }
+    let ptr = baMirAlloc(mut mem, 1)
+    let values = baMirRecord(mut mem, 0, [baMirScalar(17), baMirScalar(23)])
+    mem.slots[ptr] = values
+    let empty = slice_assume_init_mut(mut mem, 0, baMirWords(ptr, 0))
+    assert empty.lo == ptr && empty.hi == 0
+    let loan = slice_assume_init_mut(mut mem, 0, baMirWords(ptr, 2))
+    assert loan.lo == ptr && loan.hi == 2
+    let second = baMirField(mem.slots[loan.lo], 1)
+    mem.slots[second] = baMirScalar(31)
+    assert mem.slots[values.first].lo == 17
+    assert mem.slots[values.first + 1].lo == 31
+}

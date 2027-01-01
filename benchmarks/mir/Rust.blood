@@ -1,0 +1,12 @@
+namespace baport
+
+test "MIR preserves the order of owned arguments and fields unpacked from a record" {
+    let mem = BaMirMemory { slots: [] }
+    let params = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(5), baMirScalar(6)])
+    let result = general__genetic__GeneticAlgorithm_Rng__Eval__C__Selection__init(
+        mut mem, 0, baMirScalar(1), baMirScalar(2), baMirScalar(3), params, baMirScalar(7), baMirScalar(8))
+    assert result.count == 8
+    for i in 0u64..8u64 {
+        assert mem.slots[baMirField(result, i)].lo == i + 1
+    }
+}
