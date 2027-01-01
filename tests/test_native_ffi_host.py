@@ -17,7 +17,7 @@ class NativeHostTests(unittest.TestCase):
             port = root / "port"
             port.mkdir()
             (port / "package.blood").write_text(
-                'Package { name: "baport", version: "0.1.0", toolchain: "0.0.28", '
+                'Package { name: "baport", version: "0.1.0", toolchain: "0.0.30", '
                 'ffi: Ffi { symbols: ["host_twice", "roundtrip"] } }\n'
             )
             (port / "port.blood").write_text("""
@@ -61,7 +61,7 @@ fn main() {
             port = root / "port"
             port.mkdir()
             (port / "package.blood").write_text(
-                'Package { name: "baport", version: "0.1.0", toolchain: "0.0.28", '
+                'Package { name: "baport", version: "0.1.0", toolchain: "0.0.30", '
                 'ffi: Ffi { symbols: ["roundtrip"] } }\n'
             )
             (port / "port.blood").write_text("""

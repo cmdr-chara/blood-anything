@@ -1,0 +1,94 @@
+// Return the first byte of a SHORT or LONG array, whether inline or
+// referenced from the IFD. Check the entire range before dereferencing.
+fn baMirTiffArray(bytes: [u8], entry: u64, count: u64) -> u64 {
+    let kind = baMirLE16(bytes, entry + 2)
+    if kind != 3 && kind != 4 { return 0 }
+    let size = (kind - 2) * 2
+    if count == 0 || count != baMirLE32(bytes, entry + 4) { return 0 }
+    let at = if size * count <= 4 { entry + 8 } else { baMirLE32(bytes, entry + 8) }
+    if at + size * count > bytes.len() { return 0 }
+    at
+}
+
+fn baMirTiffNumber(bytes: [u8], entry: u64, at: u64, i: u64) -> u64 {
+    if baMirLE16(bytes, entry + 2) == 3 { baMirLE16(bytes, at + 2 * i) }
+    else { baMirLE32(bytes, at + 4 * i) }
+}
+
+fn baMirTiffRead(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, out: BaMirValue) -> BaMirValue {
+    let state = mem.slots[baMirAddress(ptr)]
+    let bytes = baMirStream(mem, mem.slots[baMirField(state, 0)])
+    let next = baMirField(state, 1)
+    if bytes.len() < 8 || baMirLE32(bytes[..], 0) != 2771273 { return baMirBadData(mut mem) }
+    let offset = mem.slots[next].lo
+    if offset == 0 { offset = baMirLE32(bytes[..], 4) }
+    if offset < 8 || offset + 2 > bytes.len() { return baMirBadData(mut mem) }
+    let end = offset + 2 + baMirLE16(bytes[..], offset) * 12
+    if end + 4 > bytes.len() { return baMirBadData(mut mem) }
+    let tags: [u64; 340] = [0u64; 340]
+    let at = offset + 2
+    while at < end {
+        let tag = baMirLE16(bytes[..], at)
+        if tag < 340 { tags[tag] = at }
+        at += 12
+    }
+    let w = 0u64
+    let h = 0u64
+    let channels = 1u64
+    let rows = 4294967295u64
+    let photo = 0u64
+    let orientation = baMirScalar(0)
+    for tag in [256u64, 257, 259, 262, 274, 277, 278, 284, 317] {
+        let entry = tags[tag]
+        if entry == 0 { continue }
+        let pos = baMirTiffArray(bytes[..], entry, 1)
+        if pos == 0 { return baMirBadData(mut mem) }
+        let v = baMirTiffNumber(bytes[..], entry, pos, 0)
+        match tag {
+            256 => w = v,
+            257 => h = v,
+            262 => photo = v,
+            274 => {
+                if v >= 1 && v <= 8 {
+                    let orientations: [u64; 8] = [0, 4, 2, 5, 6, 1, 7, 3]
+                    orientation = baMirSome(mut mem, baMirScalar(orientations[v - 1]))
+                }
+            },
+            277 => channels = v,
+            278 => rows = v,
+            _ => { if v != 1 { return baMirBadData(mut mem) } },
+        }
+    }
+    if w == 0 || h == 0 || rows == 0 || tags[258] == 0 || tags[273] == 0 || tags[279] == 0 { return baMirBadData(mut mem) }
+    if !((channels == 1 && photo == 1) || ((channels == 3 || channels == 4) && photo == 2)) { return baMirBadData(mut mem) }
+    let depth = baMirTiffArray(bytes[..], tags[258], channels)
+    if depth == 0 { return baMirBadData(mut mem) }
+    let bits = baMirTiffNumber(bytes[..], tags[258], depth, 0)
+    if bits != 8 && bits != 16 && bits != 32 { return baMirBadData(mut mem) }
+    let fmt = if tags[339] == 0 { 0u64 } else { baMirTiffArray(bytes[..], tags[339], channels) }
+    if tags[339] != 0 && fmt == 0 { return baMirBadData(mut mem) }
+    for i in 0u64..channels {
+        let kind = if fmt == 0 { 1u64 } else { baMirTiffNumber(bytes[..], tags[339], fmt, i) }
+        if baMirTiffNumber(bytes[..], tags[258], depth, i) != bits || kind != (if bits == 32 { 3u64 } else { 1u64 }) { return baMirBadData(mut mem) }
+    }
+    let stride = w * channels * (bits / 8)
+    if h > out.hi / stride || out.hi != stride * h { return baMirBadData(mut mem) }
+    let strips = (h + rows - 1) / rows
+    let data = baMirTiffArray(bytes[..], tags[273], strips)
+    let lengths = baMirTiffArray(bytes[..], tags[279], strips)
+    if data == 0 || lengths == 0 { return baMirBadData(mut mem) }
+    let pixels: Vec<u8> = []
+    for i in 0u64..strips {
+        let pos = baMirTiffNumber(bytes[..], tags[273], data, i)
+        let size = baMirTiffNumber(bytes[..], tags[279], lengths, i)
+        let left = h - i * rows
+        if size != stride * (if left < rows { left } else { rows }) || pos + size > bytes.len() { return baMirBadData(mut mem) }
+        for j in pos..pos + size { pixels.push(bytes[j]) }
+    }
+    baMirDeliver(mut mem, out, pixels[..])
+    let another = baMirLE32(bytes[..], end)
+    mem.slots[next] = baMirScalar(if another == 0 { bytes.len() } else { another })
+    let original = baMirSome(mut mem, baMirScalar(13 + channels + (if bits == 8 { 0u64 } else if bits == 16 { 4u64 } else { 10u64 })))
+    let attrs = baMirAttrs(mut mem, baMirScalar(0), orientation, original)
+    baMirImageOk(mut mem, attrs)
+}

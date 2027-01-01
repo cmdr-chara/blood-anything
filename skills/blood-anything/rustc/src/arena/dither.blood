@@ -1,0 +1,28 @@
+// Iterators borrow up to three error components or one grayscale channel.
+// The zipped records retain the original addresses across iterator moves.
+fn baMirChannels(mut mem: BaMirMemory, seq: BaMirValue, len: u64) -> BaMirValue {
+    assert len <= seq.count
+    let at = baMirAlloc(mut mem, len)
+    for i in 0u64..len { mem.slots[at + i] = baMirScalar(seq.first + i) }
+    BaMirValue { lo: 0, hi: 0, first: at, count: len }
+}
+
+fn baMirZipChannels(mut mem: BaMirMemory, a: BaMirValue, b: BaMirValue) -> BaMirValue {
+    let n = if a.count < b.count { a.count } else { b.count }
+    let at = baMirAlloc(mut mem, n)
+    for i in 0u64..n {
+        let x = mem.slots[a.first + i]
+        let y = mem.slots[b.first + i]
+        let pair = baMirRecord(mut mem, 0, [x, y])
+        mem.slots[at + i] = pair
+    }
+    BaMirValue { lo: 0, hi: 0, first: at, count: n }
+}
+
+fn baMirChannelNext(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    if seq.lo == seq.count { return baMirScalar(0) }
+    let pair = mem.slots[baMirField(seq, seq.lo)]
+    mem.slots[ptr.lo].lo += 1
+    baMirSome(mut mem, pair)
+}

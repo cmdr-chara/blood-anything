@@ -1,0 +1,88 @@
+fn baMirPopFront(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    if seq.count == 0 { return baMirScalar(0) }
+    let value = mem.slots[seq.first]
+    mem.slots[ptr.lo].first += 1
+    mem.slots[ptr.lo].count -= 1
+    mem.slots[ptr.lo].hi -= 1
+    baMirSome(mut mem, value)
+}
+
+fn baMirSliceNext(mut mem: BaMirMemory, ptr: BaMirValue, pairs: bool) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    if seq.count == 0 { return baMirScalar(0) }
+    let step = if pairs { 2u64 } else { 1u64 }
+    assert seq.count >= step
+    mem.slots[ptr.lo].first += step
+    mem.slots[ptr.lo].count -= step
+    let value = if pairs {
+        baMirRecord(mut mem, 0, [baMirScalar(seq.first), baMirScalar(seq.first + 1)])
+    } else { baMirScalar(seq.first) }
+    baMirSome(mut mem, value)
+}
+
+// Keys are Unicode scalars, paired with the Rc in the following slot.
+fn baMirLowerBound(mem: BaMirMemory, map: BaMirValue, key: u64) -> u64 {
+    let lo = 0u64
+    let hi = map.count / 2
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if mem.slots[map.first + 2 * mid].lo < key { lo = mid + 1 } else { hi = mid }
+    }
+    2 * lo
+}
+
+fn baMirLookup(mem: BaMirMemory, ptr: BaMirValue, key: u64) -> u64 {
+    let map = mem.slots[baMirAddress(ptr)]
+    let i = baMirLowerBound(mem, map, key)
+    if i == map.count || mem.slots[map.first + i].lo != key { return 0u64 }
+    map.first + i + 1
+}
+
+fn baMirInsertVacant(mut mem: BaMirMemory, entry: BaMirValue, value: BaMirValue) -> u64 {
+    let ptr = baMirScalar(entry.lo)
+    let index = baMirLowerBound(mem, mem.slots[entry.lo], entry.hi)
+    let map = baMirGrow(mut mem, ptr, 2)
+    let i = map.count - 2
+    while i > index {
+        i -= 1
+        let old = mem.slots[map.first + i]
+        mem.slots[map.first + i + 2] = old
+    }
+    mem.slots[map.first + index] = baMirScalar(entry.hi)
+    mem.slots[map.first + index + 1] = value
+    map.first + index + 1
+}
+
+fn baMirUtf8Width(ch: u64) -> u64 {
+    if ch < 128 { return 1u64 }
+    if ch < 2048 { return 2u64 }
+    if ch < 65536 { return 3u64 }
+    4u64
+}
+
+fn baMirCharNext(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let bytes = mem.slots[baMirAddress(ptr)]
+    if bytes.count == 0 { return baMirScalar(0) }
+    let ch = mem.slots[bytes.first].lo
+    let width = 1u64
+    if ch >= 128 {
+        assert ch >= 194 && ch <= 244
+        if ch < 224 { width = 2
+            ch = ch & 31 }
+        else if ch < 240 { width = 3
+            ch = ch & 15 }
+        else { width = 4
+            ch = ch & 7 }
+        assert width <= bytes.count
+        for i in 1u64..width {
+            let byte = mem.slots[bytes.first + i].lo
+            assert byte >= 128 && byte < 192
+            ch = ch * 64 + (byte & 63)
+        }
+        assert baMirUtf8Width(ch) == width && ch <= 1114111 && (ch < 55296 || ch > 57343)
+    }
+    mem.slots[ptr.lo].first += width
+    mem.slots[ptr.lo].count -= width
+    baMirSome(mut mem, baMirScalar(ch))
+}

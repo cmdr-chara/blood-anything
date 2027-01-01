@@ -1,0 +1,59 @@
+// Storage for ordered maps, queues and vectors. Grow geometrically and
+// keep each element's address stable until the next structural mutation.
+fn baMirGrow(mut mem: BaMirMemory, ptr: BaMirValue, extra: u64) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    let required = seq.count + extra
+    if required > seq.hi {
+        let cap = if seq.count * 2 > required { seq.count * 2 } else { required }
+        let start = baMirAlloc(mut mem, cap)
+        for i in 0u64..seq.count {
+            let item = mem.slots[seq.first + i]
+            mem.slots[start + i] = item
+        }
+        seq.first = start
+        seq.hi = cap
+    }
+    seq.count = required
+    mem.slots[ptr.lo] = seq
+    seq
+}
+
+fn baMirPush(mut mem: BaMirMemory, ptr: BaMirValue, value: BaMirValue) -> BaMirValue {
+    let seq = baMirGrow(mut mem, ptr, 1)
+    mem.slots[seq.first + seq.count - 1] = value
+    baMirScalar(0)
+}
+
+fn baMirAppend(mut mem: BaMirMemory, ptr: BaMirValue, tail: BaMirValue) -> BaMirValue {
+    let seq = baMirGrow(mut mem, ptr, tail.count)
+    let at = seq.first + seq.count - tail.count
+    for i in 0u64..tail.count {
+        let val = mem.slots[tail.first + i]
+        mem.slots[at + i] = val
+    }
+    baMirScalar(0)
+}
+
+fn baMirByteKeySlot(mem: BaMirMemory, map: BaMirValue, key: BaMirValue) -> u64 {
+    let entries = mem.slots[baMirAddress(map)]
+    for i in 0u64..entries.count {
+        let pair = mem.slots[entries.first + i]
+        let name = mem.slots[baMirField(pair, 0)]
+        if name.count == key.count {
+            let j = 0u64
+            while j < name.count && mem.slots[name.first + j].lo == mem.slots[key.first + j].lo {
+                j += 1
+            }
+            if j == name.count { return baMirField(pair, 1) }
+        }
+    }
+    0u64
+}
+
+fn baMirText(mut mem: BaMirMemory, out: BaMirValue, text: str) {
+    for ch in text.chars() {
+        let c: u32 = ch
+        assert c < 128
+        let added = baMirPush(mut mem, out, baMirScalar(c.to_u64()))
+    }
+}

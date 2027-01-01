@@ -2,53 +2,185 @@ namespace baport
 
 fn mirFloat(x: f32) -> BaMirValue { baMirScalar(x.to_bits().to_u64()) }
 
-layer MirLineTypes: BaMirInstances {
-    fn bind(context: u64, target: str) -> u64 {
-        assert target == "drawing::line::clamp_point::<image::ImageBuffer<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>>"
-        context
-    }
-}
-
-layer MirLineOps: BaMirCalls {
-    fn invoke(mut mem: BaMirMemory, context: u64, symbol: str, args: [BaMirValue]) -> BaMirValue {
-        if symbol == "image::ImageBuffer::<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>::width" ||
-           symbol == "<I as image::GenericImageView>::width" {
-            return mem.slots[baMirField(mem.slots[args[0].lo], 0)]
-        }
-        if symbol == "image::ImageBuffer::<P, std::vec::Vec<<P as image::Pixel>::Subpixel>>::height" ||
-           symbol == "<I as image::GenericImageView>::height" {
-            return mem.slots[baMirField(mem.slots[args[0].lo], 1)]
-        }
-        if symbol == "core::f32::<impl f32>::abs" {
-            return baMirScalar(args[0].lo & 2147483647u64)
-        }
-        if symbol == "core::f32::<impl f32>::clamp" {
-            let x = f32.from_bits(args[0].lo.to_u32())
-            if x < f32.from_bits(args[1].lo.to_u32()) { return args[1] }
-            if x > f32.from_bits(args[2].lo.to_u32()) { return args[2] }
-            return args[0]
-        }
-        assert symbol == "std::mem::swap::<f32>"
-        let a = mem.slots[args[0].lo]
-        let b = mem.slots[args[1].lo]
-        mem.slots[args[0].lo] = b
-        mem.slots[args[1].lo] = a
-        baMirScalar(0)
-    }
-}
-
 test "MIR clips a reversed steep line and keeps the original image reference" {
     let mem = BaMirMemory { slots: [] }
-    let root = baMirAlloc(mut mem, 1)
-    let dimensions = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(7)])
-    mem.slots[root] = dimensions
+    let root = baMirAlloc(mut mem, 3)
+    let z = baMirScalar(0)
+    let data = baMirRepeat(mut mem, z, 84)
+    let image = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(7), z, z, data])
+    mem.slots[root] = image
     let a = baMirRecord(mut mem, 0, [mirFloat(2.0), mirFloat(12.5)])
     let b = baMirRecord(mut mem, 0, [mirFloat(-1.5), mirFloat(1.0)])
-    provide { MirLineOps, MirLineTypes } {
-        let it = drawing__line__BresenhamLinePixelIter_____P__new(mut mem, 0, baMirScalar(root), a, b)
-        assert mem.slots[it.first + 1].lo == root
-        let line = mem.slots[it.first]
-        let expected: [u64; 8] = [mirFloat(5.0).lo, mirFloat(2.0).lo, 1, 0, mirFloat(2.5).lo, 6, 1, 1]
-        for i in 0u64..8u64 { assert mem.slots[baMirField(line, i)].lo == expected[i] }
+    let it = drawing__line__BresenhamLinePixelIter_____P__new(mut mem, 3, baMirScalar(root), a, b)
+    assert mem.slots[it.first + 1].lo == root
+    let line = mem.slots[it.first]
+    let expected: [u64; 8] = [mirFloat(5.0).lo, mirFloat(2.0).lo, 1, 0, mirFloat(2.5).lo, 6, 1, 1]
+    for i in 0u64..8u64 { assert mem.slots[baMirField(line, i)].lo == expected[i] }
+    mem.slots[root + 1] = it
+    let writable = drawing__line__BresenhamLinePixelIterMut_____P__new(mut mem, 3, baMirScalar(root), a, b)
+    mem.slots[root + 2] = writable
+    let xs: [u64; 6] = [0, 0, 1, 1, 2, 2]
+    for i in 0u64..6u64 {
+        let value = drawing__line__BresenhamLinePixelIter__a__P__next(mut mem, 3, baMirScalar(root + 1))
+        let ptr = baMirUnwrap(mem, value, 1)
+        let channels = mem.slots[mem.slots[ptr.lo].first]
+        let index = data.first + ((i + 1) * 4 + xs[i]) * 3
+        assert channels.first == index && channels.count == 3
+        let dest = drawing__line__BresenhamLinePixelIterMut__a__P__next(mut mem, 3, baMirScalar(root + 2))
+        let out = baMirUnwrap(mem, dest, 1)
+        let target = mem.slots[mem.slots[out.lo].first]
+        mem.slots[baMirField(target, 1)] = baMirScalar(i + 11)
+        assert mem.slots[index + 1].lo == i + 11 && mem.slots[index].lo == 0
+    }
+    assert drawing__line__BresenhamLinePixelIterMut__a__P__next(mut mem, 3, baMirScalar(root + 2)).lo == 0
+    assert drawing__line__BresenhamLinePixelIter__a__P__next(mut mem, 3, baMirScalar(root + 1)).lo == 0
+}
+
+fn mirControlPairs(mut mem: BaMirMemory, coordinates: [f32]) -> BaMirValue {
+    let points = baMirRepeat(mut mem, baMirScalar(0), 4)
+    for i in 0u64..4u64 {
+        let p = baMirRecord(mut mem, 0, [mirFloat(coordinates[i * 2]), mirFloat(coordinates[i * 2 + 1])])
+        mem.slots[points.first + i] = p
+    }
+    points
+}
+
+fn mirCheckProjection(mem: BaMirMemory, matrix: BaMirValue, expected: [f32]) {
+    assert matrix.count == 9
+    for i in 0u64..9u64 {
+        let x = f32.from_bits(mem.slots[matrix.first + i].lo.to_u32())
+        assert (x - expected[i]).abs() <= 0.00001f32 * (1.0f32 + expected[i].abs())
+    }
+}
+
+test "MIR projections agree with the Rust matrices and inverses and reject singular control points" {
+    let mem = BaMirMemory { slots: [] }
+    let square = mirControlPairs(mut mem, [0.0f32,0.0, 50.0,50.0, 50.0,0.0, 0.0,50.0])
+    let moved = mirControlPairs(mut mem, [10.0f32,15.0, 60.0,65.0, 60.0,15.0, 10.0,65.0])
+    let translated = geometric_transformations__Projection_from_control_points(mut mem, 0, square, moved)
+    let t = baMirUnwrap(mem, translated, 1)
+    assert mem.slots[t.first + 2].lo == 0
+    mirCheckProjection(mem, mem.slots[t.first], [1.0f32,0.0,10.0, 0.0,1.0,15.0, 0.0,0.0,1.0])
+    mirCheckProjection(mem, mem.slots[t.first + 1], [1.0f32,0.0,-10.0, 0.0,1.0,-15.0, 0.0,0.0,1.0])
+    let quad = mirControlPairs(mut mem, [3.0f32,5.0, 50.0,40.0, 47.0,3.0, 2.0,40.0])
+    let transform = geometric_transformations__Projection_from_control_points(mut mem, 0, square, quad)
+    let p = baMirUnwrap(mem, transform, 1)
+    assert mem.slots[p.first + 2].lo == 2
+    mirCheckProjection(mem, mem.slots[p.first], [0.8291892f32,-0.023198199,3.0, -0.043243244,0.63603604,5.0, -0.0010810811,-0.0015990991,1.0])
+    mirCheckProjection(mem, mem.slots[p.first + 1], [1.223485f32,0.034956716,-3.8452387, 0.07188162,1.5813956,-8.1226225, 0.0014376324,0.0025665993,1.0])
+    let line = mirControlPairs(mut mem, [0.0f32,5.0, 0.0,55.0, 0.0,5.0, 10.0,55.0])
+    assert geometric_transformations__Projection_from_control_points(mut mem, 0, square, line).lo == 0
+    let zero = mirControlPairs(mut mem, [0.0f32; 8])
+    assert geometric_transformations__Projection_from_control_points(mut mem, 0, zero, zero).lo == 0
+    let a = mirControlPairs(mut mem, [307.12073f32,3.2,330.89783,3.2,21.333334,248.17337,21.333334,230.34056])
+    let b = mirControlPairs(mut mem, [0.0f32,0.0,3.0,0.0,3.0,3.0,0.0,3.0])
+    let perspective = geometric_transformations__Projection_from_control_points(mut mem, 0, a, b)
+    let h = baMirUnwrap(mem, perspective, 1)
+    mirCheckProjection(mem, mem.slots[h.first], [-1.5530648f32,-1.9540603,483.23138, 0.0,-0.1422456,0.45518595, -0.039762717,-0.0474152,1.0])
+}
+
+test "MIR gradient histogram draws signed and unsigned rays into adjacent windows" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let bins = baMirRepeat(mut mem, baMirScalar(0), 8)
+    let values = [48.0f32,92.0,123.0,255.0, 0.0,11.0,22.0,33.0]
+    for i in 0u64..8u64 { mem.slots[bins.first + i] = mirFloat(values[i]) }
+    let view = baMirLoan(mut mem, bins, 0, 8)
+    let dims = baMirRecord(mut mem, 0, [baMirScalar(4),baMirScalar(2),baMirScalar(1)])
+    let grid = baMirRecord(mut mem, 0, [view,dims])
+    mem.slots[at] = grid
+    let expected = [0u64, 0, 123, 0, 0, 0, 0, 22, 0, 0,
+                    92, 92, 123, 0, 0, 11, 11, 22, 0, 0,
+                    0, 0, 255, 255, 255, 0, 0, 33, 33, 33,
+                    0, 0, 48, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 48, 0, 0, 0, 0, 0, 0, 0,
+                    255, 0, 48, 0, 0, 33, 0, 0, 0, 0,
+                    123, 255, 123, 92, 0, 22, 33, 22, 11, 0,
+                    0, 92, 255, 123, 123, 0, 11, 33, 22, 22,
+                    92, 0, 48, 255, 0, 11, 0, 0, 33, 0,
+                    0, 0, 48, 0, 0, 0, 0, 0, 0, 0]
+    for i in 0u64..2u64 {
+        let out = render_hist_grid(mut mem, 0, baMirScalar(5), baMirScalar(at), baMirBool(i == 0))
+        assert mem.slots[out.first].lo == 10 && mem.slots[out.first + 1].lo == 5
+        let data = mem.slots[out.first + 4]
+        assert data.count == 50
+        for j in 0u64..50u64 { assert mem.slots[data.first + j].lo == expected[50 * i + j] }
+    }
+}
+
+fn mirSignalImage(mut mem: BaMirMemory, w: u64, h: u64) -> BaMirValue {
+    let data = baMirRepeat(mut mem, baMirScalar(0), w * h)
+    for y in 0u64..h {
+        for x in 0u64..w {
+            let v = (x * 31 + y * 11 + x * y * 7 + 17) % 251
+            mem.slots[data.first + y * w + x] = mirFloat(v.to_f32() / 250.0f32)
+        }
+    }
+    baMirGray(mut mem, baMirScalar(w), baMirScalar(h), data)
+}
+
+test "MIR DCT matches rustdct for borrowed rectangular and owned square grayscale images" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let expected = [1.36800000000f32, -0.47804600000f32, 0.00000000000f32, -0.15273505000f32,
+                    0.03429285400f32, -0.00000000373f32, 6.12800030000f32, -2.09446950000f32,
+                    -0.00000016859f32, -0.14884931000f32, -1.08508660000f32, 0.27859288000f32,
+                    -0.00000004215f32, 0.01979900200f32, 0.00000004215f32, -0.00000001613f32,
+                    -0.00000002980f32, 0.00000003894f32, -0.07711482000f32, 0.01979903700f32,
+                    -0.00000000790f32, 0.00140706120f32]
+    for mode in 0u64..2u64 {
+        let w = if mode == 0 { 3u64 } else { 4u64 }
+        let h = if mode == 0 { 2u64 } else { 4u64 }
+        let input = mirSignalImage(mut mem, w, h)
+        mem.slots[at] = input
+        let item = if mode == 0 { baMirScalar(at) } else { input }
+        let cow = baMirRecord(mut mem, mode, [item])
+        let out = dct2d(mut mem, 1, cow)
+        assert mem.slots[out.first].lo == w && mem.slots[out.first + 1].lo == h
+        let data = mem.slots[out.first + 4]
+        assert data.count == w * h
+        for i in 0u64..data.count {
+            let v = f32.from_bits(mem.slots[data.first + i].lo.to_u32())
+            assert (v - expected[i + 6 * mode]).abs() < 0.000002f32
+        }
+        if mode == 0 {
+            let original = mem.slots[input.first + 4]
+            assert mem.slots[original.first].lo == mirFloat(17.0f32 / 250.0f32).lo
+        }
+    }
+}
+
+test "MIR image comparisons match the Rust 64-bit results before and after resampling" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let widths = [3u64,4,8,32,17,41]
+    let heights = [2u64,4,8,32,11,38]
+    let averages = [17938102233441820896u64, 17940362829347471552u64, 12841564424793503984u64, 636806261406387872u64,
+                    12499103965097113196u64, 8900417104544524048u64]
+    let hashes = [65553u64, 65541u64, 17710650670345006296u64, 13333680386814119979u64,
+                    6529824817622872640u64, 7698230837385023507u64]
+    for i in 0u64..6u64 {
+        let image = mirSignalImage(mut mem, widths[i], heights[i])
+        mem.slots[at] = image
+        let a = average_hash(mut mem, 1, baMirScalar(at))
+        assert mem.slots[mem.slots[a.first].first].lo == averages[i]
+        let p = phash(mut mem, 1, baMirScalar(at))
+        assert mem.slots[mem.slots[p.first].first].lo == hashes[i]
+    }
+}
+
+test "MIR image comparisons handle constant intensity and exact zero frequency components" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let w = baMirScalar(32)
+    let expected = [0u64,360570548998570495u64,0u64]
+    for i in 0u64..3u64 {
+        let data = baMirRepeat(mut mem, mirFloat(i.to_f32() * 0.5f32), 1024)
+        let image = baMirGray(mut mem, w, w, data)
+        mem.slots[at] = image
+        let a = average_hash(mut mem, 1, baMirScalar(at))
+        assert mem.slots[mem.slots[a.first].first].lo == expected[i]
+        let p = phash(mut mem, 1, baMirScalar(at))
+        assert mem.slots[mem.slots[p.first].first].lo == 0
     }
 }

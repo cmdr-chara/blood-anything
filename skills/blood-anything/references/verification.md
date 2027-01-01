@@ -12,7 +12,7 @@ Only recommend replacement if the measured benefit justifies the remaining cost,
 
 ## Replay a Blood port
 
-Run these commands from the repository root with Blood 0.0.28, Rust and a native linker on PATH. Use trusted, self-contained packages. The verifier copies Blood sources into a temporary directory and uses a private database and `BLOOD_NO_VERDICT_CACHE=1` for each build. Native tests must actually execute. A cached verdict, an empty test run or a skipped test fails verification.
+Run these commands from the repository root with Blood 0.0.30, Rust and a native linker on PATH. Use trusted, self-contained packages. The verifier copies Blood sources into a temporary directory and uses a private database and `BLOOD_NO_VERDICT_CACHE=1` for each build. Native tests must actually execute. A cached verdict, an empty test run or a skipped test fails verification.
 
 ```sh
 BA="$PWD/skills/blood-anything/scripts/ba.py"

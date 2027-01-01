@@ -1,0 +1,182 @@
+// OpenEXR version 2, one uncompressed scanline part. Keep the four bytes
+// of each FLOAT together so signed zeros and NaN payloads survive I/O.
+fn baMirExrInt(mut out: Vec<u8>, value: u64, size: u64) {
+    for i in 0u64..size { out.push(((value >> (i * 8)) % 256).to_u8()) }
+}
+
+fn baMirExrName(mut out: Vec<u8>, name: [u8]) {
+    for c in name { out.push(c) }
+    out.push(0)
+}
+
+fn baMirExrAttr(mut out: Vec<u8>, key: [u8], kind: [u8], size: u64) {
+    baMirExrName(mut out, key)
+    baMirExrName(mut out, kind)
+    baMirExrInt(mut out, size, 4)
+}
+
+fn baMirExrEncode(mut mem: BaMirMemory, cx: u64, enc: BaMirValue, src: BaMirValue, width: BaMirValue, height: BaMirValue, tag: BaMirValue) -> BaMirValue {
+    let dst = mem.slots[baMirField(enc, 0)]
+    return baMirExrWrite(mut mem, cx, dst, src, width, height, tag)
+}
+
+fn baMirExrWrite(mut mem: BaMirMemory, cx: u64, dst: BaMirValue, src: BaMirValue, width: BaMirValue, height: BaMirValue, tag: BaMirValue) -> BaMirValue {
+    if tag.lo != 26 && tag.lo != 27 { return baMirBadData(mut mem) }
+    let channels = tag.lo - 23
+    let w = width.lo
+    let h = height.lo
+    if w == 0 || w > 2147483647 / (channels * 4) || h == 0 || h > 2147483647 { return baMirBadData(mut mem) }
+    let stride = w * channels * 4
+    if src.hi != stride * h || mem.slots[baMirAddress(dst)].count != 0 { return baMirBadData(mut mem) }
+    let pixels = mem.slots[baMirAddress(src)]
+    assert src.hi <= pixels.count
+    let out: Vec<u8> = []
+    baMirExrInt(mut out, 20000630, 4)
+    baMirExrInt(mut out, 2, 4)
+    baMirExrAttr(mut out, b"channels", b"chlist", 18 * channels + 1)
+    let names: [u8; 4] = [65, 66, 71, 82]
+    for i in 4 - channels..4u64 {
+        out.push(names[i])
+        out.push(0)
+        baMirExrInt(mut out, 2, 4)
+        baMirExrInt(mut out, 0, 4)
+        baMirExrInt(mut out, 1, 4)
+        baMirExrInt(mut out, 1, 4)
+    }
+    out.push(0)
+    baMirExrAttr(mut out, b"compression", b"compression", 1)
+    out.push(0)
+    for window in 0u64..2u64 {
+        if window == 0 { baMirExrAttr(mut out, b"dataWindow", b"box2i", 16) }
+        else { baMirExrAttr(mut out, b"displayWindow", b"box2i", 16) }
+        baMirExrInt(mut out, 0, 8)
+        baMirExrInt(mut out, w - 1, 4)
+        baMirExrInt(mut out, h - 1, 4)
+    }
+    baMirExrAttr(mut out, b"lineOrder", b"lineOrder", 1)
+    out.push(0)
+    baMirExrAttr(mut out, b"pixelAspectRatio", b"float", 4)
+    baMirExrInt(mut out, 1065353216, 4)
+    baMirExrAttr(mut out, b"screenWindowCenter", b"v2f", 8)
+    baMirExrInt(mut out, 0, 8)
+    baMirExrAttr(mut out, b"screenWindowWidth", b"float", 4)
+    baMirExrInt(mut out, 1065353216, 4)
+    out.push(0)
+    let start = out.len() + 8 * h
+    for row in 0u64..h { baMirExrInt(mut out, start + row * (stride + 8), 8) }
+    for y in 0u64..h {
+        baMirExrInt(mut out, y, 4)
+        baMirExrInt(mut out, stride, 4)
+        for k in 0u64..channels {
+            let code = channels - 1 - k
+            for x in 0u64..w {
+                let p = pixels.first + y * stride + 4 * (channels * x + code)
+                for j in 0u64..4u64 { out.push(mem.slots[p + j].lo.to_u8()) }
+            }
+        }
+    }
+    let file = baMirBytes(mut mem, out[..], true)
+    mem.slots[dst.lo] = mem.slots[file.lo]
+    baMirImageOk(mut mem, baMirScalar(0))
+}
+
+fn baMirExrNew(mut mem: BaMirMemory, cx: u64, input: BaMirValue) -> BaMirValue {
+    baMirExrWith(mut mem, cx, input, baMirScalar(0))
+}
+
+fn baMirExrWith(mut mem: BaMirMemory, cx: u64, input: BaMirValue, alpha: BaMirValue) -> BaMirValue {
+    let file = baMirStream(mem, input)
+    if file.len() < 9 || baMirLE32(file[..], 0) != 20000630 || baMirLE32(file[..], 4) != 2 { return baMirBadData(mut mem) }
+    let at = 8u64
+    let compression = 255u8
+    let canvas = 0u64
+    let area = 0u64
+    let channels = 0u64
+    while at < file.len() && file[at] != 0 {
+        let start = at
+        while at < file.len() && file[at] != 0 { at += 1 }
+        let nameEnd = at
+        at += 1
+        let kind = at
+        while at < file.len() && file[at] != 0 { at += 1 }
+        if at + 5 > file.len() { return baMirBadData(mut mem) }
+        let name = file[start..nameEnd]
+        let ty = file[kind..at]
+        let n = baMirLE32(file[..], at + 1)
+        at += 5
+        if at + n > file.len() { return baMirBadData(mut mem) }
+        if std.bytes.eq(name, b"channels") {
+            if !std.bytes.eq(ty, b"chlist") || (n != 55 && n != 73) || file[at + n - 1] != 0 { return baMirBadData(mut mem) }
+            channels = (n - 1) / 18
+            let names: [u8; 4] = [65, 66, 71, 82]
+            for i in 0u64..channels {
+                let p = at + i * 18
+                if file[p] != names[4 - channels + i] || file[p + 1] != 0 || baMirLE32(file[..], p + 2) != 2 || baMirLE32(file[..], p + 10) != 1 || baMirLE32(file[..], p + 14) != 1 { return baMirBadData(mut mem) }
+            }
+        } else if std.bytes.eq(name, b"compression") {
+            if n != 1 || !std.bytes.eq(ty, b"compression") { return baMirBadData(mut mem) }
+            compression = file[at]
+        } else if std.bytes.eq(name, b"dataWindow") || std.bytes.eq(name, b"displayWindow") {
+            if n != 16 || !std.bytes.eq(ty, b"box2i") { return baMirBadData(mut mem) }
+            if std.bytes.eq(name, b"dataWindow") { area = at } else { canvas = at }
+        }
+        at += n
+    }
+    if at >= file.len() || area == 0 || canvas == 0 || channels == 0 || compression != 0 { return baMirBadData(mut mem) }
+    if !std.bytes.eq(file[area..area + 16], file[canvas..canvas + 16]) || std.bytes.load_u64_le(file[..], area) != 0 { return baMirBadData(mut mem) }
+    let w = baMirLE32(file[..], area + 8) + 1
+    let h = baMirLE32(file[..], area + 12) + 1
+    if w > 2147483647 / (4 * channels) || at + 1 + h * 8 > file.len() { return baMirBadData(mut mem) }
+    // Preserve the EXR metadata fields used by prepare_image.
+    let z = baMirScalar(0)
+    let size = baMirRecord(mut mem, 0, [baMirScalar(w), baMirScalar(h)])
+    let window = baMirRecord(mut mem, 0, [z, size])
+    let shared = baMirRecord(mut mem, 0, [window])
+    let header = baMirRepeat(mut mem, z, 10)
+    mem.slots[header.first + 9] = shared
+    let headers = baMirRecord(mut mem, 0, [header])
+    let metadata = baMirRecord(mut mem, 0, [z, headers])
+    let cursor = baMirRecord(mut mem, 0, [input, size, baMirScalar(at + 1)])
+    let reader = baMirRecord(mut mem, 0, [metadata, cursor])
+    let present = baMirSome(mut mem, reader)
+    let decoder = baMirRecord(mut mem, 0, [present, z, alpha, baMirBool(channels == 4)])
+    baMirImageOk(mut mem, decoder)
+}
+
+fn baMirExrRead(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, dest: BaMirValue) -> BaMirValue {
+    let dec = mem.slots[baMirAddress(ptr)]
+    let opt = mem.slots[baMirField(dec, 0)]
+    if opt.lo == 0 { return baMirBadData(mut mem) }
+    let reader = baMirUnwrap(mem, opt, 1)
+    mem.slots[dec.first] = baMirScalar(0)
+    let cursor = mem.slots[baMirField(reader, 1)]
+    let bytes = baMirStream(mem, mem.slots[cursor.first])
+    let size = mem.slots[cursor.first + 1]
+    let w = mem.slots[size.first].lo
+    let h = mem.slots[size.first + 1].lo
+    let start = mem.slots[cursor.first + 2].lo
+    let pref = mem.slots[dec.first + 2]
+    let channels = 3 + mem.slots[dec.first + 3].lo
+    let output = if pref.lo == 1 { 3 + baMirUnwrap(mem, pref, 1).lo } else { channels }
+    if dest.hi != w * h * 4 * output { return baMirBadData(mut mem) }
+    let pixels: Vec<u8> = []
+    for y in 0u64..h {
+        let p = std.bytes.load_u64_le(bytes[..], start + 8 * y)
+        if p > bytes.len() || p < start + 8 * h || p + 8 + w * channels * 4 > bytes.len() { return baMirBadData(mut mem) }
+        if baMirLE32(bytes[..], p) != y || baMirLE32(bytes[..], p + 4) != w * channels * 4 { return baMirBadData(mut mem) }
+        for x in 0u64..w {
+            for j in 0u64..output {
+                if j == channels {
+                    baMirExrInt(mut pixels, 1065353216, 4)
+                } else {
+                    let pos = p + 8 + 4 * ((channels - 1 - j) * w + x)
+                    for k in 0u64..4u64 { pixels.push(bytes[pos + k]) }
+                }
+            }
+        }
+    }
+    baMirDeliver(mut mem, dest, pixels[..])
+    let original = baMirSome(mut mem, baMirScalar(23 + channels))
+    let attrs = baMirAttrs(mut mem, baMirScalar(0), baMirScalar(0), original)
+    baMirImageOk(mut mem, attrs)
+}

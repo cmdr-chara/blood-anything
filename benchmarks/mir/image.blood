@@ -1,38 +1,1368 @@
 namespace baport
 
-// The generic parameter determines only the input pixel layout. The
-// translated code selects and borrows one of the sixteen transform slots.
-layer MirLayout: BaMirCalls {
-    fn invoke(mut mem: BaMirMemory, context: u64, symbol: str, args: [BaMirValue]) -> BaMirValue {
-        assert symbol == "<O as traits::private::SealedPixelWithColorType>::layout"
-        assert args.len() == 1
-        baMirScalar(context)
+fn mirTransforms(mut mem: BaMirMemory, at: u64) -> BaMirValue {
+    let groups: Vec<BaMirValue> = []
+    for group in 0u64..4u64 {
+        let arcs: Vec<BaMirValue> = []
+        for i in 0u64..4u64 {
+            arcs.push(baMirWords(at + 4 * group + i, 73 + group))
+        }
+        let row = baMirRecord(mut mem, 0, arcs[..])
+        groups.push(row)
     }
+    baMirRecord(mut mem, 0, groups[..])
 }
 
-test "MIR CICP transform selection returns the original slot for each layout pair" {
+test "MIR CICP dispatch selects and dereferences the original Arc for all 48 combinations" {
     let mem = BaMirMemory { slots: [] }
-    let root = baMirAlloc(mut mem, 1)
+    let root = baMirAlloc(mut mem, 49)
     let z = baMirScalar(0)
-    let a = baMirRecord(mut mem, 0, [z, z, z, z])
-    let b = baMirRecord(mut mem, 0, [z, z, z, z])
-    let c = baMirRecord(mut mem, 0, [z, z, z, z])
-    let d = baMirRecord(mut mem, 0, [z, z, z, z])
-    let transforms = baMirRecord(mut mem, 0, [a, b, c, d])
+    let a = mirTransforms(mut mem, root + 1)
+    let b = mirTransforms(mut mem, root + 17)
+    let c = mirTransforms(mut mem, root + 33)
+    let transforms = baMirRecord(mut mem, 0, [z, z, a, b, c, z])
     mem.slots[root] = transforms
-    let expected: [u64; 16] = [
-        a.first, a.first + 1, c.first, c.first + 1,
-        a.first + 2, a.first + 3, c.first + 2, c.first + 3,
-        b.first, b.first + 1, d.first, d.first + 1,
-        b.first + 2, b.first + 3, d.first + 2, d.first + 3,
-    ]
-    provide { MirLayout } {
+    let expected: [u64; 16] = [0, 1, 8, 9, 2, 3, 10, 11, 4, 5, 12, 13, 6, 7, 14, 15]
+    for channel in 0u64..3u64 {
         for src in 0u64..4u64 {
             for dst in 0u64..4u64 {
-                let ptr = metadata__cicp__RgbTransforms_P__select_transform(
-                    mut mem, src, baMirScalar(root), baMirScalar(dst))
-                assert ptr.lo == expected[src * 4 + dst]
+                let cx = baMirColorContext(src, dst, channel)
+                let offset = expected[src * 4 + dst]
+                let table = baMirScalar(transforms.first + 2 + channel)
+                let into = baMirScalar(dst)
+                let ptr = metadata__cicp__RgbTransforms_P__select_transform(mut mem, cx, table, into)
+                let arc = mem.slots[ptr.lo]
+                assert arc.lo == root + 1 + channel * 16 + offset && arc.hi == 73 + offset / 4
+                let tr = baMirScalar(root)
+                let selected = if channel == 0 { metadata__cicp__CicpTransform_select_transform_u8(mut mem, cx, tr, into) }
+                    else if channel == 1 { metadata__cicp__CicpTransform_select_transform_u16(mut mem, cx, tr, into) }
+                    else { metadata__cicp__CicpTransform_select_transform_f32(mut mem, cx, tr, into) }
+                assert selected.lo == ptr.lo
+                let op = if channel == 0 { u8_transform_on(mut mem, cx, tr, into) }
+                    else if channel == 1 { u16_transform_on(mut mem, cx, tr, into) }
+                    else { f32_transform_on(mut mem, cx, tr, into) }
+                assert baMirEq(op, arc)
+                assert baMirEq(dispatch_transform_from_sealed(mut mem, cx, tr, into), arc)
+                assert baMirEq(double_dispatch_transform_from_sealed(mut mem, cx, tr), arc)
+                assert baMirEq(metadata__cicp__CicpTransform_supported_transform_fn(mut mem, cx, tr), arc)
             }
         }
     }
+}
+
+test "MIR crop clips to the view and reader construction preserves the decoder" {
+    let mem = BaMirMemory { slots: [] }
+    let root = baMirAlloc(mut mem, 1)
+    let image = baMirRecord(mut mem, 0, [baMirScalar(7), baMirScalar(4)])
+    mem.slots[root] = image
+    let rect = baMirRecord(mut mem, 0, [baMirScalar(3), baMirScalar(7), baMirScalar(8), baMirScalar(2)])
+    let view = crop_mut(mut mem, 0, baMirScalar(root), rect)
+    let fields = mem.slots[view.first]
+    let expected: [u64; 5] = [root, 3, 4, 4, 0]
+    for i in 0u64..5u64 { assert mem.slots[baMirField(fields, i)].lo == expected[i] }
+    let decoder = baMirWords(root, 33)
+    let reader = io__image_reader_type__ImageReader__stream__from_decoder(mut mem, 0, decoder)
+    assert reader.count == 5 && baMirEq(mem.slots[reader.first], decoder)
+    let settings = mem.slots[reader.first + 1]
+    assert mem.slots[settings.first].lo == 1
+    let limits = mem.slots[reader.first + 2]
+    let maxAlloc = mem.slots[baMirField(limits, 2)]
+    assert baMirUnwrap(mem, maxAlloc, 1).lo == 536870912
+    let attributes = mem.slots[reader.first + 3]
+    for i in 0u64..attributes.count { assert mem.slots[attributes.first + i].lo == 0 }
+}
+
+test "MIR raw pixel buffer uses checked dimensions and borrows the original channels" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let bytes = baMirRepeat(mut mem, baMirScalar(5), 12)
+    mem.slots[at] = bytes
+    let loan = baMirWords(at, 12)
+    let ok = try_from_raw(mut mem, 3, loan, baMirScalar(2), baMirScalar(2))
+    let buffer = baMirUnwrap(mem, ok, 0)
+    assert buffer.count == 5 && baMirEq(mem.slots[buffer.first + 4], loan)
+    assert mem.slots[buffer.first].lo == 2 && mem.slots[buffer.first + 1].lo == 2
+    let short = try_from_raw(mut mem, 4, loan, baMirScalar(2), baMirScalar(2))
+    assert short.lo == 1
+    let max = baMirScalar(4294967295)
+    let overflow = try_from_raw(mut mem, 4, loan, max, max)
+    assert overflow.lo == 1
+    let empty = try_from_raw(mut mem, 4, loan, max, baMirScalar(0))
+    assert empty.lo == 0
+}
+
+test "MIR buffered memory reader fills without consuming and scatters a short read" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 4)
+    let data = baMirRecord(mut mem, 0, [baMirScalar(12), baMirScalar(34), baMirScalar(56)])
+    let reader = hooks__GenericReader__a__new(mut mem, 0, data)
+    mem.slots[at] = reader
+    let pos = baMirScalar(at)
+    let fill = hooks__GenericReader_____fill_buf(mut mem, 0, pos)
+    let peek = baMirUnwrap(mem, fill, 0)
+    assert peek.hi == 3 && mem.slots[mem.slots[peek.lo].first].lo == 12
+    let a = baMirRepeat(mut mem, baMirScalar(77), 2)
+    let b = baMirRepeat(mut mem, baMirScalar(88), 2)
+    mem.slots[at + 1] = a
+    mem.slots[at + 2] = b
+    let dest = baMirRecord(mut mem, 0, [baMirWords(at + 1, 2), baMirWords(at + 2, 2)])
+    mem.slots[at + 3] = dest
+    let read = hooks__GenericReader_____read_vectored(mut mem, 0, pos, baMirWords(at + 3, 2))
+    assert baMirUnwrap(mem, read, 0).lo == 3
+    assert mem.slots[a.first].lo == 12 && mem.slots[a.first + 1].lo == 34
+    assert mem.slots[b.first].lo == 56 && mem.slots[b.first + 1].lo == 88
+    let eof = hooks__GenericReader_____fill_buf(mut mem, 0, pos)
+    assert baMirUnwrap(mem, eof, 0).hi == 0
+}
+
+test "MIR read_exact_vec appends bytes and rolls back only the destination on EOF" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let data = baMirRecord(mut mem, 0, [baMirScalar(12), baMirScalar(34), baMirScalar(56)])
+    let out = baMirRecord(mut mem, 0, [baMirScalar(9)])
+    mem.slots[at] = data
+    mem.slots[at + 1] = out
+    let src = baMirScalar(at)
+    let dst = baMirScalar(at + 1)
+    let impossible = R_read_exact_vec(mut mem, 0, src, dst, baMirScalar(18446744073709551615u64))
+    assert impossible.lo == 1 && mem.slots[at].lo == 0 && mem.slots[at + 1].count == 1
+    assert R_read_exact_vec(mut mem, 0, src, dst, baMirScalar(2)).lo == 0
+    assert mem.slots[at].lo == 2 && mem.slots[at + 1].count == 3
+    let failure = R_read_exact_vec(mut mem, 0, src, dst, baMirScalar(2))
+    assert baMirUnwrap(mem, failure, 1).lo == 37
+    let output = mem.slots[at + 1]
+    assert mem.slots[at].lo == 3 && output.count == 3
+    assert mem.slots[output.first].lo == 9 && mem.slots[output.first + 1].lo == 12 && mem.slots[output.first + 2].lo == 34
+    assert R_read_exact_vec(mut mem, 0, src, dst, baMirScalar(0)).lo == 0
+}
+
+test "MIR pixel enumeration uses original positions for collect, count and split" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let data = baMirRepeat(mut mem, baMirScalar(17), 6)
+    mem.slots[at] = data
+    let iter = baMirRecord(mut mem, 0, [baMirWords(at, 6), baMirScalar(3)])
+    let collect = baMirScalar(0)
+    let count = baMirScalar(1)
+    let split = baMirWords(2, 4)
+    let rows = images__buffer_par__EnumeratePixelsPar__a__P__drive(mut mem, 0, iter, collect)
+    let writable = images__buffer_par__EnumeratePixelsMutPar__a__P__drive_unindexed(mut mem, 0, iter, collect)
+    assert rows.count == 6 && writable.count == 6
+    assert images__buffer_par__EnumeratePixelsPar__a__P__drive_unindexed(mut mem, 0, iter, count).lo == 6
+    assert images__buffer_par__EnumeratePixelsMutPar__a__P__drive(mut mem, 0, iter, count).lo == 6
+    let parts = images__buffer_par__EnumeratePixelsPar__a__P__with_producer(mut mem, 0, iter, split)
+    let mutParts = images__buffer_par__EnumeratePixelsMutPar__a__P__with_producer(mut mem, 0, iter, split)
+    assert mem.slots[parts.first].count == 4 && mem.slots[parts.first + 1].count == 2
+    assert mem.slots[mutParts.first].count == 4 && mem.slots[mutParts.first + 1].count == 2
+    for i in 0u64..6u64 {
+        let row = mem.slots[rows.first + i]
+        assert mem.slots[row.first].lo == i % 3 && mem.slots[row.first + 1].lo == i / 3
+        assert mem.slots[row.first + 2].lo == data.first + i
+        let dest = mem.slots[writable.first + i]
+        let channel = mem.slots[dest.first + 2]
+        mem.slots[channel.lo] = baMirScalar(i + 10)
+        let group = mem.slots[mutParts.first + i / 4]
+        let item = mem.slots[group.first + i % 4]
+        let pixel = mem.slots[item.first + 2]
+        assert mem.slots[pixel.lo].lo == i + 10 && mem.slots[data.first + i].lo == i + 10
+    }
+    let empty = baMirRecord(mut mem, 0, [baMirWords(at, 0), baMirScalar(0)])
+    assert images__buffer_par__EnumeratePixelsPar__a__P__drive(mut mem, 0, empty, collect).count == 0
+}
+
+test "MIR EXR preparation reads the selected display window and honors alpha preference" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let size = baMirRecord(mut mem, 0, [baMirScalar(31), baMirScalar(17)])
+    let window = baMirRecord(mut mem, 0, [z, size])
+    let shared = baMirRecord(mut mem, 0, [window])
+    let header = baMirRepeat(mut mem, z, 10)
+    mem.slots[header.first + 9] = shared
+    let headers = baMirRecord(mut mem, 0, [z, header])
+    let metadata = baMirRecord(mut mem, 0, [z, headers])
+    let reader = baMirRecord(mut mem, 0, [metadata, z])
+    let present = baMirSome(mut mem, reader)
+    let decoder = baMirRecord(mut mem, 0, [present, baMirScalar(1), z, baMirScalar(1)])
+    mem.slots[at] = decoder
+    for i in 0u64..2u64 {
+        let result = codecs__openexr__OpenExrDecoder_R__prepare_image(mut mem, 0, baMirScalar(at))
+        let prepared = baMirUnwrap(mem, result, 0)
+        let layout = mem.slots[prepared.first]
+        assert mem.slots[layout.first].lo == 11 - i
+        assert mem.slots[layout.first + 1].lo == 31 && mem.slots[layout.first + 2].lo == 17
+        let alpha = baMirSome(mut mem, z)
+        mem.slots[decoder.first + 2] = alpha
+    }
+    mem.slots[decoder.first] = z
+    assert codecs__openexr__OpenExrDecoder_R__prepare_image(mut mem, 0, baMirScalar(at)).lo == 1
+}
+
+test "MIR images and flat views copy channels across padded rows and reject out of bounds writes" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 4)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let src = baMirRecord(mut mem, 0, [one, two, baMirScalar(3), baMirScalar(4), baMirScalar(5), baMirScalar(6), baMirScalar(7), baMirScalar(8)])
+    let source = baMirRecord(mut mem, 0, [two, two, z, z, src])
+    let output = baMirRepeat(mut mem, baMirScalar(99), 24)
+    let target = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(3), z, z, output])
+    mem.slots[at] = source
+    mem.slots[at + 1] = target
+    let a = baMirScalar(at)
+    let b = baMirScalar(at + 1)
+    let packed = baMirPackedView(mut mem, a, 2)
+    let sample = baMirUnwrap(mem, packed, 1)
+    let dst = baMirPackedView(mut mem, b, 2)
+    let flat = baMirUnwrap(mem, dst, 1)
+    mem.slots[at + 2] = flat
+    let view = baMirScalar(at + 2)
+    let sub = baMirRecord(mut mem, 0, [b, one, one, two, two])
+    mem.slots[at + 3] = sub
+    let crop = baMirScalar(at + 3)
+    for k in 0u64..5u64 {
+        for i in 0u64..24u64 { mem.slots[output.first + i] = baMirScalar(99) }
+        let status = match k {
+            0 => images__buffer__ImageBuffer_P__Container__copy_from_samples(mut mem, 2, b, sample, one, one),
+            1 => copy_from(mut mem, 2, b, a, one, one),
+            2 => images__flat__ViewMut_Buffer__P__inner_copy_from_samples(mut mem, 2, view, sample, one, one),
+            3 => images__flat__ViewMut_Buffer__P__copy_from(mut mem, 2, view, a, one, one),
+            _ => images__sub_image__SubImageInner_I__copy_from(mut mem, 2, crop, a, z, z),
+        }
+        assert status.lo == 0
+        for i in 0u64..24u64 {
+            let expected = if i >= 10 && i < 14 { i - 9 } else if i >= 18 && i < 22 { i - 13 } else { 99u64 }
+            assert mem.slots[output.first + i].lo == expected
+        }
+    }
+    assert images__sub_image__SubImageInner_I__copy_from(mut mem, 2, crop, a, one, z).lo == 1
+    assert copy_from(mut mem, 2, b, a, baMirScalar(4294967295), z).lo == 1
+    assert mem.slots[output.first + 14].lo == 99
+}
+
+test "MIR subimage views retain parent strides and write through a cropped sample slice" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let storage = baMirRepeat(mut mem, baMirScalar(77), 48)
+    let image = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(4), z, z, storage])
+    mem.slots[at] = image
+    let sub = baMirRecord(mut mem, 0, [baMirScalar(at), one, one, two, two])
+    mem.slots[at + 1] = sub
+    let ptr = baMirScalar(at + 1)
+    let shared = images__sub_image__SubImageInner_I__to_pixel_view(mut mem, 3, ptr)
+    let writable = images__sub_image__SubImageInner_I__to_pixel_view_mut(mut mem, 3, ptr)
+    for result in [shared, writable] {
+        let view = baMirUnwrap(mem, result, 1)
+        let flat = mem.slots[view.first]
+        let slice = mem.slots[flat.first]
+        let layout = mem.slots[flat.first + 1]
+        assert slice.hi == 33 && mem.slots[slice.lo].first == storage.first + 15
+        let expected: [u64; 6] = [3, 1, 2, 3, 2, 12]
+        for j in 0u64..6u64 { assert mem.slots[layout.first + j].lo == expected[j] }
+    }
+    let v = baMirUnwrap(mem, writable, 1)
+    let s = mem.slots[mem.slots[v.first].first]
+    let sample = baMirField(mem.slots[s.lo], 12)
+    mem.slots[sample] = baMirScalar(42)
+    assert mem.slots[storage.first + 27].lo == 42 && mem.slots[storage.first + 26].lo == 77
+    mem.slots[sub.first + 1] = baMirScalar(4)
+    assert images__sub_image__SubImageInner_I__to_pixel_view(mut mem, 3, ptr).lo == 0
+}
+
+test "MIR hook registry folds ASCII, retains the first hook and scopes the static to its arena" {
+    let mem = BaMirMemory { slots: [] }
+    let registry = baMirHookRegistry(mut mem)
+    let other = baMirHookRegistry(mut mem)
+    let query = baMirBytes(mut mem, [80u8, 110u8, 71u8], true)
+    assert get_decoding_hook(mut mem, registry, query).lo == 0
+    let png = baMirRecord(mut mem, 0, [baMirScalar(112), baMirScalar(78), baMirScalar(71)])
+    let first = baMirWords(17, 81)
+    assert register_decoding_hook(mut mem, registry, png, first).lo == 1
+    let duplicate = baMirRecord(mut mem, 0, [baMirScalar(80), baMirScalar(78), baMirScalar(71)])
+    assert register_decoding_hook(mut mem, registry, duplicate, baMirWords(42, 3)).lo == 0
+    let key = baMirRecord(mut mem, 0, [baMirScalar(255), baMirScalar(66)])
+    let second = baMirWords(24, 9)
+    assert register_decoding_hook(mut mem, registry, key, second).lo == 1
+    let found = get_decoding_hook(mut mem, registry, query)
+    assert found.lo == 1 && baMirEq(mem.slots[baMirField(found, 0)], first)
+    let binary = baMirBytes(mut mem, [255u8, 98u8], true)
+    let found2 = get_decoding_hook(mut mem, registry, binary)
+    assert found2.lo == 1 && baMirEq(mem.slots[baMirField(found2, 0)], second)
+    assert mem.slots[mem.slots[query.lo].first].lo == 80
+    assert get_decoding_hook(mut mem, other, query).lo == 0
+    assert mem.slots[registry].lo == 0
+}
+
+test "MIR subimage materializes packed rows and copies the original color profile" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let storage = baMirRepeat(mut mem, z, 48)
+    for i in 0u64..48u64 { mem.slots[storage.first + i] = baMirScalar(i) }
+    let profile = baMirRecord(mut mem, 0, [one, baMirScalar(17)])
+    let image = baMirRecord(mut mem, 0, [baMirScalar(4), baMirScalar(4), z, profile, storage])
+    mem.slots[at] = image
+    let sub = baMirRecord(mut mem, 0, [baMirScalar(at), one, one, two, two])
+    let owner = baMirRecord(mut mem, 0, [sub])
+    mem.slots[at + 1] = owner
+    let ptr = baMirScalar(at + 1)
+    let result = images__sub_image__SubImage_I__to_image(mut mem, 3, ptr)
+    assert mem.slots[result.first].lo == 2 && mem.slots[result.first + 1].lo == 2
+    let color = mem.slots[baMirField(result, 3)]
+    assert color.first != profile.first && mem.slots[color.first + 1].lo == 17
+    let data = mem.slots[baMirField(result, 4)]
+    assert data.count == 12 && data.first != storage.first + 15
+    for i in 0u64..12u64 {
+        let shifted = if i < 6 { 15u64 } else { 21u64 }
+        assert mem.slots[data.first + i].lo == i + shifted
+    }
+    mem.slots[data.first].lo = 99
+    assert mem.slots[storage.first + 15].lo == 15
+    mem.slots[sub.first + 3] = z
+    let empty = images__sub_image__SubImage_I__to_image(mut mem, 3, ptr)
+    assert mem.slots[baMirField(empty, 4)].count == 0
+}
+
+test "MIR dynamic crop clips the rectangle and infers channels for all 12 variants" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let rect = baMirRecord(mut mem, 0, [one, z, baMirScalar(7), two])
+    for tag in 0u64..12u64 {
+        let channels = tag % 4 + 1
+        let storage = baMirRepeat(mut mem, z, channels * 6)
+        for i in 0u64..storage.count { mem.slots[storage.first + i] = baMirScalar(40 + i) }
+        let buffer = baMirRecord(mut mem, 0, [baMirScalar(3), two, z, baMirScalar(11), storage])
+        let source = baMirRecord(mut mem, tag, [buffer])
+        mem.slots[at] = source
+        let dynamic = images__dynimage__DynamicImage_crop(mut mem, 0, baMirScalar(at), rect)
+        assert dynamic.lo == tag
+        let image = mem.slots[baMirField(dynamic, 0)]
+        assert mem.slots[image.first].lo == 2 && mem.slots[image.first + 1].lo == 2
+        let data = mem.slots[baMirField(image, 4)]
+        assert data.count == 4 * channels
+        for i in 0u64..data.count {
+            let delta = if i < 2 * channels { channels } else { channels * 2 }
+            assert mem.slots[data.first + i].lo == 40 + i + delta
+        }
+    }
+}
+
+test "MIR BiLevel dithering matches Rust on empty, single pixel, thin and rectangular rasters" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    // Each low-to-high bit of the oracle is a white pixel in Rust's row-major output.
+    let widths: [u64; 7] = [0, 1, 1, 5, 2, 4, 7]
+    let heights: [u64; 7] = [2, 1, 5, 1, 3, 4, 5]
+    let oracle: [u64; 7] = [0, 0, 6, 6, 38, 45750, 1251832486]
+    for k in 0u64..7u64 {
+        let w = widths[k]
+        let h = heights[k]
+        let data = baMirRepeat(mut mem, z, w * h)
+        for i in 0u64..data.count {
+            mem.slots[data.first + i] = baMirScalar((127 + i * 31 + i * i * 7) % 256)
+        }
+        let image = baMirRecord(mut mem, 0, [baMirScalar(w), baMirScalar(h), z, z, data])
+        mem.slots[at] = image
+        let result = dither(mut mem, 1, baMirScalar(at), baMirScalar(at + 1))
+        let bits = oracle[k]
+        for i in 0u64..data.count {
+            assert mem.slots[data.first + i].lo == (bits % 2) * 255
+            bits /= 2
+        }
+        assert bits == 0
+    }
+}
+
+fn mirQoiRaw(mut mem: BaMirMemory, channels: u64) -> BaMirValue {
+    if channels == 3 { return baMirBytes(mut mem, [0u8, 0, 0, 1, 1, 1, 1, 1, 1, 19, 20, 22, 255, 0, 40, 90, 90, 90, 90, 90, 90, 1, 1, 1, 0, 0, 0, 0, 0, 0], true) }
+    baMirBytes(mut mem, [0u8, 0, 0, 255, 1, 1, 1, 255, 1, 1, 1, 255, 19, 20, 22, 255, 255, 0, 40, 255, 90, 90, 90, 3, 90, 90, 90, 3, 1, 1, 1, 255, 0, 0, 0, 0, 0, 0, 0, 255], true)
+}
+
+fn mirQoiBytes(mut mem: BaMirMemory, channels: u64) -> BaMirValue {
+    if channels == 3 { return baMirBytes(mut mem, [113u8, 111, 105, 102, 0, 0, 0, 5, 0, 0, 0, 2, 3, 0, 192, 127, 4, 179, 122, 254, 255, 0, 40, 254, 90, 90, 90, 59, 4, 85, 192, 0, 0, 0, 0, 0, 0, 0, 1], true) }
+    baMirBytes(mut mem, [113u8, 111, 105, 102, 0, 0, 0, 5, 0, 0, 0, 2, 4, 0, 192, 127, 4, 179, 122, 254, 255, 0, 40, 255, 90, 90, 90, 3, 39, 4, 0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 0, 0, 1], true)
+}
+
+fn mirQoiEqual(mem: BaMirMemory, seq: BaMirValue, bytes: BaMirValue) {
+    assert seq.count == bytes.hi
+    let expected = mem.slots[baMirAddress(bytes)]
+    for i in 0u64..seq.count { assert mem.slots[seq.first + i].lo == mem.slots[expected.first + i].lo }
+}
+
+fn mirQoiCheckImage(mem: BaMirMemory, image: BaMirValue, raw: BaMirValue, channels: u64) {
+    assert image.lo == channels - 1
+    let buffer = mem.slots[baMirField(image, 0)]
+    assert mem.slots[buffer.first].lo == 5 && mem.slots[buffer.first + 1].lo == 2
+    mirQoiEqual(mem, mem.slots[baMirField(buffer, 4)], raw)
+}
+
+fn mirQoiOptions(mut mem: BaMirMemory, bytes: BaMirValue, maxWidth: u64) -> BaMirValue {
+    let builtin = baMirRecord(mut mem, 0, [baMirQoiFormat()])
+    let fmt = baMirSome(mut mem, builtin)
+    let w = baMirSome(mut mem, baMirScalar(maxWidth))
+    let maxAlloc = baMirSome(mut mem, baMirScalar(8192))
+    let limits = baMirRecord(mut mem, 0, [w, baMirScalar(0), maxAlloc])
+    baMirRecord(mut mem, 0, [bytes, fmt, limits, baMirScalar(0)])
+}
+
+test "MIR QOI buffer and dynamic writers match Rust on RGB and RGBA data" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 5)
+    let z = baMirScalar(0)
+    let output = baMirScalar(at)
+    mem.slots[at + 1] = output
+    let writer = baMirScalar(at + 1)
+    let w = baMirScalar(5)
+    let h = baMirScalar(2)
+    let format = baMirQoiFormat()
+    for c in 3u64..5u64 {
+        let raw = mirQoiRaw(mut mem, c)
+        let expected = mirQoiBytes(mut mem, c)
+        let data = mem.slots[raw.lo]
+        let image = baMirRecord(mut mem, 0, [w, h, z, z, data])
+        let dynamic = baMirRecord(mut mem, c - 1, [image])
+        mem.slots[at + 2] = image
+        mem.slots[at + 3] = dynamic
+        let ptr = baMirScalar(at + 2)
+        let dp = baMirScalar(at + 3)
+        let color = baMirScalar(c + 13)
+        for k in 0u64..6u64 {
+            mem.slots[at] = z
+            let encoder = baMirQoiEncoder(mut mem, output)
+            let result = match k {
+                0 => write_buffer_with_format(mut mem, 0, writer, raw, w, h, color, format),
+                1 => images__buffer__ImageBuffer_P__Container__write_to(mut mem, c, ptr, writer, format),
+                2 => images__buffer__ImageBuffer_P__Container__write_with_encoder(mut mem, c, ptr, encoder),
+                3 => images__dynimage__DynamicImage_write_to(mut mem, 0, dp, output, format),
+                4 => images__dynimage__DynamicImage_write_with_encoder(mut mem, 0, dp, encoder),
+                _ => {
+                    let opened = encoder_for_format(mut mem, 0, format, writer)
+                    let boxed = baMirUnwrap(mem, opened, 0)
+                    T_write_image(mut mem, 0, boxed, raw, w, h, color)
+                },
+            }
+            assert result.lo == 0
+            mirQoiEqual(mem, mem.slots[at], expected)
+        }
+        let rejected = write_buffer_with_format(mut mem, 0, writer, raw, w, h, baMirScalar(14), format)
+        assert rejected.lo == 1 && mem.slots[rejected.first].lo == 4
+        mirQoiEqual(mem, mem.slots[at], expected)
+    }
+    let unsupported = encoder_for_format(mut mem, 0, z, writer)
+    assert unsupported.lo == 1 && mem.slots[unsupported.first].lo == 4
+}
+
+test "MIR QOI decoder populates owned images and returns the original Rust sample sequence" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    for c in 3u64..5u64 {
+        let bytes = mirQoiBytes(mut mem, c)
+        let raw = mirQoiRaw(mut mem, c)
+        let opened = baMirQoiOpen(mut mem, bytes)
+        let source = baMirUnwrap(mem, opened, 0)
+        let image = images__dynimage__DynamicImage_from_decoder(mut mem, 0, source)
+        mirQoiCheckImage(mem, baMirUnwrap(mem, image, 0), raw, c)
+        let again = baMirQoiOpen(mut mem, bytes)
+        mem.slots[at] = baMirUnwrap(mem, again, 0)
+        let dest = decoder_to_vec(mut mem, 0, baMirScalar(at))
+        let fields = baMirUnwrap(mem, dest, 0)
+        mirQoiEqual(mem, mem.slots[fields.first], raw)
+        assert mem.slots[mem.slots[at].first + 2].lo == bytes.hi
+    }
+}
+
+test "MIR QOI reader honors dimensions, allocation limits, invalid lengths and the input cursor" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let ptr = baMirScalar(at)
+    for c in 3u64..5u64 {
+        let bytes = mirQoiBytes(mut mem, c)
+        let raw = mirQoiRaw(mut mem, c)
+        let limited = mirQoiOptions(mut mem, bytes, 4)
+        let err = io__image_reader_type__ImageReaderOptions_R__into_decoder(mut mem, 0, limited)
+        assert err.lo == 1 && mem.slots[err.first].lo == 3
+        let options = mirQoiOptions(mut mem, bytes, 5)
+        let dims = io__image_reader_type__ImageReaderOptions_R__into_dimensions(mut mem, 0, options)
+        let pair = baMirUnwrap(mem, dims, 0)
+        assert mem.slots[pair.first].lo == 5 && mem.slots[pair.first + 1].lo == 2
+        let fresh = mirQoiOptions(mut mem, bytes, 5)
+        let reader = io__image_reader_type__ImageReaderOptions_R__into_reader(mut mem, 0, fresh)
+        mem.slots[at] = baMirUnwrap(mem, reader, 0)
+        let output = baMirRepeat(mut mem, baMirScalar(77), raw.hi)
+        let short = baMirLoan(mut mem, output, 0, 1)
+        let mismatch = io__image_reader_type__ImageReader__stream__decode_into(mut mem, 0, ptr, short)
+        assert mismatch.lo == 1 && mem.slots[mismatch.first].lo == 2 && mem.slots[output.first].lo == 77
+        let slice = baMirLoan(mut mem, output, 0, raw.hi)
+        let meta = io__image_reader_type__ImageReader__stream__decode_into(mut mem, 0, ptr, slice)
+        assert meta.lo == 0
+        mirQoiEqual(mem, output, raw)
+        let reread = io__image_reader_type__ImageReader__stream__skip_image(mut mem, 0, ptr)
+        assert reread.lo == 1 && mem.slots[reread.first].lo == 0
+        let fresh2 = mirQoiOptions(mut mem, bytes, 5)
+        let reader2 = io__image_reader_type__ImageReaderOptions_R__into_reader(mut mem, 0, fresh2)
+        mem.slots[at] = baMirUnwrap(mem, reader2, 0)
+        assert io__image_reader_type__ImageReader__stream__skip_image(mut mem, 0, ptr).lo == 0
+    }
+}
+
+test "MIR load QOI from memory detects format, checks truncation and validates the end marker" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    for c in 3u64..5u64 {
+        let bytes = mirQoiBytes(mut mem, c)
+        let raw = mirQoiRaw(mut mem, c)
+        let auto = load_from_memory(mut mem, 0, bytes)
+        mirQoiCheckImage(mem, baMirUnwrap(mem, auto, 0), raw, c)
+        let explicit = load_from_memory_with_format(mut mem, 0, bytes, baMirQoiFormat())
+        mirQoiCheckImage(mem, baMirUnwrap(mem, explicit, 0), raw, c)
+        let reader = io__image_reader_type__ImageReader__stream__new(mut mem, 0, bytes)
+        mem.slots[at] = baMirUnwrap(mem, reader, 0)
+        let pair = io__image_reader_type__ImageReader__stream__decode(mut mem, 0, baMirScalar(at))
+        let fields = baMirUnwrap(mem, pair, 0)
+        mirQoiCheckImage(mem, mem.slots[fields.first], raw, c)
+        for n in 0u64..bytes.hi {
+            let short = baMirWords(bytes.lo, n)
+            assert load_from_memory(mut mem, 0, short).lo == 1
+        }
+        let seq = mem.slots[bytes.lo]
+        mem.slots[seq.first + bytes.hi - 1] = baMirScalar(2)
+        assert load_from_memory(mut mem, 0, bytes).lo == 1
+    }
+}
+
+// A decoder may supply separate header blocks. QOI itself has no such tags.
+fn mirMonitorProfile(mut mem: BaMirMemory) -> BaMirValue {
+    let bytes = baMirRepeat(mut mem, baMirScalar(0), 156)
+    let header = baMirBytes(mut mem, [109u8,110,116,114,82,71,66,32,88,89,90,32], true)
+    let signature = baMirBytes(mut mem, [97u8,99,115,112], true)
+    let tag = baMirBytes(mut mem, [99u8,105,99,112,0,0,0,144,0,0,0,12,99,105,99,112,0,0,0,0,9,16,0,1], true)
+    mem.slots[bytes.first + 3] = baMirScalar(156)
+    mem.slots[bytes.first + 8] = baMirScalar(4)
+    mem.slots[bytes.first + 131] = baMirScalar(1)
+    for i in 0u64..12u64 { mem.slots[bytes.first + 12 + i] = mem.slots[mem.slots[header.lo].first + i] }
+    for i in 0u64..4u64 { mem.slots[bytes.first + 36 + i] = mem.slots[mem.slots[signature.lo].first + i] }
+    for i in 0u64..24u64 { mem.slots[bytes.first + 132 + i] = mem.slots[mem.slots[tag.lo].first + i] }
+    baMirLoan(mut mem, bytes, 0, bytes.count)
+}
+
+test "MIR parse ICC returns the Rust CICP metadata and rejects incomplete or invalid tags" {
+    let mem = BaMirMemory { slots: [] }
+    let cms = baMirScalar(baMirAlloc(mut mem, 1))
+    let profile = mirMonitorProfile(mut mem)
+    let parsed = metadata__moxcms__Moxcms_parse_icc(mut mem, 0, cms, profile)
+    let cicp = baMirUnwrap(mem, parsed, 1)
+    assert mem.slots[cicp.first].lo == 9 && mem.slots[cicp.first + 1].lo == 16
+    assert mem.slots[cicp.first + 2].lo == 0 && mem.slots[cicp.first + 3].lo == 1
+    let pos = mem.slots[profile.lo].first
+    for n in 0u64..156u64 {
+        assert metadata__moxcms__Moxcms_parse_icc(mut mem, 0, cms, baMirWords(profile.lo, n)).lo == 0
+    }
+    mem.slots[pos + 152] = baMirScalar(3)
+    assert metadata__moxcms__Moxcms_parse_icc(mut mem, 0, cms, profile).lo == 0
+    mem.slots[pos + 152] = baMirScalar(1)
+    mem.slots[pos + 139] = baMirScalar(145)
+    assert metadata__moxcms__Moxcms_parse_icc(mut mem, 0, cms, profile).lo == 0
+}
+
+test "MIR decoder header metadata applies ICC primaries and all EXIF transforms in both byte orders" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let bytes = mirQoiBytes(mut mem, 4)
+    let raw = mirQoiRaw(mut mem, 4)
+    let profile = mirMonitorProfile(mut mem)
+    let rawBytes = mem.slots[raw.lo]
+    let icc = mem.slots[profile.lo]
+    // Pixel indices returned by image::DynamicImage::apply_orientation on a 5 by 2 image.
+    let indices = [0u64,1,2,3,4,5,6,7,8,9, 4,3,2,1,0,9,8,7,6,5,
+                   9,8,7,6,5,4,3,2,1,0, 5,6,7,8,9,0,1,2,3,4,
+                   0,5,1,6,2,7,3,8,4,9, 5,0,6,1,7,2,8,3,9,4,
+                   9,4,8,3,7,2,6,1,5,0, 4,9,3,8,2,7,1,6,0,5]
+    for i in 0u64..16u64 {
+        let le = i < 8
+        let code = i % 8 + 1
+        let exif = if le {
+            baMirBytes(mut mem, [73u8,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,0,0,0,0], true)
+        } else {
+            baMirBytes(mut mem, [77u8,77,0,42,0,0,0,8,0,1,1,18,0,3,0,0,0,1,0,0,0,0], true)
+        }
+        let block = mem.slots[exif.lo]
+        let entry = if le { 18u64 } else { 19u64 }
+        mem.slots[block.first + entry] = baMirScalar(code)
+        assert baMirExif(mut mem, baMirWords(exif.lo, 21)).lo == 0
+        let opened = baMirQoiOpen(mut mem, bytes)
+        let decoder = baMirUnwrap(mem, opened, 0)
+        let flags = mem.slots[decoder.first + 3]
+        let metadata = mem.slots[decoder.first + 4]
+        mem.slots[flags.first + 2] = baMirScalar(1)
+        mem.slots[flags.first + 3] = baMirScalar(1)
+        let exifBlock = baMirSome(mut mem, block)
+        let iccBlock = baMirSome(mut mem, icc)
+        mem.slots[metadata.first] = exifBlock
+        mem.slots[metadata.first + 1] = iccBlock
+        let boxed = baMirBox(mut mem, decoder)
+        let reader = io__image_reader_type__ImageReader__stream__from_decoder(mut mem, 0, boxed)
+        mem.slots[at] = reader
+        let decoded = io__image_reader_type__ImageReader__stream__decode(mut mem, 0, baMirScalar(at))
+        let pair = baMirUnwrap(mem, decoded, 0)
+        let image = mem.slots[pair.first]
+        let buffer = mem.slots[image.first]
+        let color = mem.slots[buffer.first + 3]
+        assert mem.slots[color.first].lo == 9 && mem.slots[color.first + 1].lo == 16
+        let w = if code < 5 { 5u64 } else { 2u64 }
+        assert mem.slots[buffer.first].lo == w && mem.slots[buffer.first + 1].lo == 10 / w
+        let output = mem.slots[buffer.first + 4]
+        for j in 0u64..40u64 {
+            let from = indices[(code - 1) * 10 + j / 4] * 4 + j % 4
+            assert mem.slots[output.first + j].lo == mem.slots[rawBytes.first + from].lo
+        }
+    }
+}
+
+test "MIR writable byte slices alias all twelve packed DynamicImage layouts and exclude padding" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    for tag in 0u64..12u64 {
+        let size = if tag < 4 { 1u64 } else if tag < 8 { 2u64 } else { 4u64 }
+        let length = 6 * (tag % 4 + 1) * size
+        let bytes = baMirRepeat(mut mem, baMirScalar(7), length + 4)
+        let buffer = baMirRecord(mut mem, 0, [baMirScalar(3), baMirScalar(2), z, z, bytes])
+        let image = baMirRecord(mut mem, tag, [buffer])
+        mem.slots[at] = image
+        let output = images__dynimage__DynamicImage_as_mut_bytes(mut mem, 0, baMirScalar(at))
+        assert output.hi == length
+        let seq = mem.slots[output.lo]
+        for j in 0u64..length { mem.slots[seq.first + j] = baMirScalar(j) }
+        assert mem.slots[bytes.first].lo == 0 && mem.slots[bytes.first + length - 1].lo == length - 1
+        assert mem.slots[bytes.first + length].lo == 7
+    }
+}
+
+test "MIR QOI files support named saves, replacement, independent volumes and opening via another path handle" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 3)
+    let files = baMirVolume(mut mem)
+    let other = baMirVolume(mut mem)
+    let path = baMirPath(mut mem, files, [97u8,46,81,111,73])
+    let lookup = baMirPath(mut mem, files, [97u8,46,81,111,73])
+    let second = baMirPath(mut mem, files, [98u8,46,113,111,105])
+    let missing = baMirPath(mut mem, other, [97u8,46,81,111,73])
+    let unknown = baMirPath(mut mem, files, [97u8,46,113,111,120])
+    let w = baMirScalar(5)
+    let h = baMirScalar(2)
+    let format = baMirQoiFormat()
+    let z = baMirScalar(0)
+    let ptr = baMirScalar(at)
+    let dp = baMirScalar(at + 1)
+    let rp = baMirScalar(at + 2)
+    let failed = open(mut mem, 0, lookup)
+    assert failed.lo == 1 && mem.slots[failed.first].lo == 5
+    for c in 3u64..5u64 {
+        let raw = mirQoiRaw(mut mem, c)
+        let expected = mirQoiBytes(mut mem, c)
+        let data = mem.slots[raw.lo]
+        let image = baMirRecord(mut mem, 0, [w, h, z, z, data])
+        let dynamic = baMirRecord(mut mem, c - 1, [image])
+        mem.slots[at] = image
+        mem.slots[at + 1] = dynamic
+        let color = baMirScalar(c + 13)
+        let unsupported = save_buffer(mut mem, 0, unknown, raw, w, h, color)
+        assert unsupported.lo == 1 && mem.slots[unsupported.first].lo == 4
+        assert baMirOpenFile(mut mem, unknown).lo == 1
+        for k in 0u64..6u64 {
+            let saved = match k {
+                0 => save_buffer(mut mem, 0, path, raw, w, h, color),
+                1 => save_buffer_with_format(mut mem, 0, path, raw, w, h, color, format),
+                2 => images__buffer__ImageBuffer_P__Container__save(mut mem, c, ptr, path),
+                3 => images__buffer__ImageBuffer_P__Container__save_with_format(mut mem, c, ptr, path, format),
+                4 => images__dynimage__DynamicImage_save(mut mem, 0, dp, path),
+                _ => images__dynimage__DynamicImage_save_with_format(mut mem, 0, dp, path, format),
+            }
+            assert saved.lo == 0
+            let reopened = baMirOpenFile(mut mem, lookup)
+            let bytes = baMirUnwrap(mem, reopened, 0)
+            mirQoiEqual(mem, mem.slots[bytes.lo], expected)
+        }
+        if c == 3 { assert save_buffer(mut mem, 0, second, raw, w, h, color).lo == 0 }
+        let dims = image_dimensions(mut mem, 0, lookup)
+        let pair = baMirUnwrap(mem, dims, 0)
+        assert mem.slots[pair.first].lo == 5 && mem.slots[pair.first + 1].lo == 2
+        let loaded = open(mut mem, 0, lookup)
+        mirQoiCheckImage(mem, baMirUnwrap(mem, loaded, 0), raw, c)
+        let reader = io__image_reader_type__ImageReader__stream__open(mut mem, 0, lookup)
+        mem.slots[rp.lo] = baMirUnwrap(mem, reader, 0)
+        let decoded = io__image_reader_type__ImageReader__stream__decode(mut mem, 0, rp)
+        let fields = baMirUnwrap(mem, decoded, 0)
+        mirQoiCheckImage(mem, mem.slots[fields.first], raw, c)
+    }
+    assert open(mut mem, 0, missing).lo == 1
+    let original = open(mut mem, 0, second)
+    let rgb = mirQoiRaw(mut mem, 3)
+    mirQoiCheckImage(mem, baMirUnwrap(mem, original, 0), rgb, 3)
+}
+
+test "MIR QOI frame iteration is lazy, converts RGB to RGBA and preserves the decoder state" {
+    let mem = BaMirMemory { slots: [] }
+    for c in 3u64..5u64 {
+        let bytes = mirQoiBytes(mut mem, c)
+        let raw = mirQoiRaw(mut mem, c)
+        let samples = mem.slots[raw.lo]
+        let created = io__image_reader_type__ImageReader__stream__new(mut mem, 0, bytes)
+        let reader = baMirUnwrap(mem, created, 0)
+        let frames = io__image_reader_type__ImageReader__stream__into_frames(mut mem, 0, reader)
+        let first = baMirNextFrame(mut mem, frames)
+        let output = baMirUnwrap(mem, first, 1)
+        let frame = baMirUnwrap(mem, output, 0)
+        let delay = mem.slots[frame.first]
+        let ratio = mem.slots[delay.first]
+        let denom = mem.slots[ratio.first + 1]
+        let nonzero = mem.slots[denom.first]
+        assert mem.slots[ratio.first].lo == 0 && mem.slots[nonzero.first].lo == 1
+        assert mem.slots[frame.first + 1].lo == 0 && mem.slots[frame.first + 2].lo == 0
+        let image = mem.slots[frame.first + 3]
+        let data = mem.slots[image.first + 4]
+        assert data.count == 40
+        for i in 0u64..10u64 {
+            for j in 0u64..4u64 {
+                let v = if j < c { mem.slots[samples.first + i * c + j].lo } else { 255u64 }
+                assert mem.slots[data.first + i * 4 + j].lo == v
+            }
+        }
+        // QoiDecoder inherits MaybeMore. A second read returns Some(Err(Decoding)).
+        let second = baMirNextFrame(mut mem, frames)
+        let failure = baMirUnwrap(mem, second, 1)
+        assert failure.lo == 1 && mem.slots[failure.first].lo == 0
+    }
+}
+
+test "MIR luma masks borrow matching buffers and convert channel depth only when required" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let values = [0u64,128,255, 0,32896,65535, 0,1056997505,1065353216]
+    for i in 0u64..3u64 {
+        let data = baMirRepeat(mut mem, z, 3)
+        for k in 0u64..3u64 { mem.slots[data.first + k] = baMirScalar(values[i * 3 + k]) }
+        let buffer = baMirRecord(mut mem, 0, [baMirScalar(3), baMirScalar(1), z, z, data])
+        let image = baMirRecord(mut mem, i * 4, [buffer])
+        mem.slots[at] = image
+        for j in 0u64..3u64 {
+            let selector = baMirScalar(j * 4)
+            let result = as_cow_buf(mut mem, 0, baMirScalar(at), selector, selector)
+            if i == j {
+                assert result.lo == 0 && mem.slots[result.first].lo == image.first
+            } else {
+                let out = baMirUnwrap(mem, result, 1)
+                let converted = mem.slots[out.first + 4]
+                assert converted.first != data.first && converted.count == 3
+                for k in 0u64..3u64 { assert mem.slots[converted.first + k].lo == values[j * 3 + k] }
+            }
+        }
+    }
+}
+
+test "MIR QOI runs split at 62 and impossible compressed sizes fail before pixel allocation" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    mem.slots[at + 1] = baMirScalar(at)
+    let raw = baMirRepeat(mut mem, baMirScalar(0), 390)
+    let slice = baMirLoan(mut mem, raw, 0, 390)
+    let expected = baMirBytes(mut mem, [113u8,111,105,102,0,0,0,130,0,0,0,1,3,0,253,253,197,0,0,0,0,0,0,0,1], true)
+    let saved = write_buffer_with_format(mut mem, 0, baMirScalar(at + 1), slice, baMirScalar(130), baMirScalar(1), baMirScalar(16), baMirQoiFormat())
+    assert saved.lo == 0
+    mirQoiEqual(mem, mem.slots[at], expected)
+    let loaded = load_from_memory(mut mem, 0, expected)
+    let image = baMirUnwrap(mem, loaded, 0)
+    let buffer = mem.slots[image.first]
+    mirQoiEqual(mem, mem.slots[buffer.first + 4], slice)
+    let large = baMirBytes(mut mem, [113u8,111,105,102,0,0,16,0,0,0,16,0,4,0], true)
+    let before = mem.slots.len()
+    let err = load_from_memory(mut mem, 0, large)
+    assert err.lo == 1 && mem.slots[err.first].lo == 0
+    assert mem.slots.len() - before < 10000
+}
+
+test "MIR TIFF and AVIF cast packed samples by alignment, borrowing, copying or rejecting partial data" {
+    let mem = BaMirMemory { slots: [] }
+    let bytes = baMirBytes(mut mem, [1u8,2,3,4,5,6,7,8], true)
+    let partial = baMirWords(bytes.lo, 7)
+    for width in [1u64, 2, 4, 8] {
+        let aligned = baMirPodContext(width, 0)
+        let offset = baMirPodContext(width, 1)
+        for k in 0u64..2u64 {
+            let result = if k == 0 { cast_buffer(mut mem, aligned, bytes) } else { u8_slice_as_pod(mut mem, aligned, bytes) }
+            let cow = baMirUnwrap(mem, result, 0)
+            let borrowed = baMirUnwrap(mem, cow, 0)
+            assert borrowed.lo == bytes.lo && borrowed.hi == 8 / width
+            if width > 1 {
+                let unaligned = if k == 0 { cast_buffer(mut mem, offset, bytes) } else { u8_slice_as_pod(mut mem, offset, bytes) }
+                let copied = baMirUnwrap(mem, unaligned, 0)
+                let owned = baMirUnwrap(mem, copied, 1)
+                assert owned.first != mem.slots[bytes.lo].first
+                mirQoiEqual(mem, owned, bytes)
+                let bad = if k == 0 { cast_buffer(mut mem, aligned, partial) } else { u8_slice_as_pod(mut mem, aligned, partial) }
+                let error = baMirUnwrap(mem, bad, 1)
+                let parameter = baMirUnwrap(mem, error, 2)
+                let kind = mem.slots[parameter.first]
+                if k == 0 {
+                    assert kind.lo == 0
+                    assert cast_buffer(mut mem, offset, partial).lo == 1
+                } else {
+                    let msg = baMirUnwrap(mem, kind, 3)
+                    assert msg.count == 72 && mem.slots[msg.first].lo == 67 && mem.slots[msg.first + 71].lo == 112
+                    let padded = u8_slice_as_pod(mut mem, offset, partial)
+                    let good = baMirUnwrap(mem, padded, 0)
+                    let vec = baMirUnwrap(mem, good, 1)
+                    assert vec.count == 8 && mem.slots[vec.first + 6].lo == 7 && mem.slots[vec.first + 7].lo == 0
+                }
+            }
+        }
+    }
+}
+
+fn mirProfile(mut mem: BaMirMemory, transfer: u64) -> BaMirValue {
+    baMirRecord(mut mem, 0, [baMirScalar(1), baMirScalar(transfer), baMirScalar(0), baMirScalar(1)])
+}
+
+fn mirColorOptions(mut mem: BaMirMemory) -> BaMirValue {
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}
+
+fn mirColorBuffer(mut mem: BaMirMemory, transfer: u64, width: u64, bytes: [u8]) -> BaMirValue {
+    let color = baMirRecord(mut mem, 0, [baMirScalar(1), baMirScalar(transfer)])
+    let ptr = baMirBytes(mut mem, bytes, false)
+    let data = mem.slots[ptr.lo]
+    baMirRecord(mut mem, 0, [baMirScalar(width), baMirScalar(1), baMirScalar(0), color, data])
+}
+
+fn mirRgbaFixture(mut mem: BaMirMemory) -> BaMirValue {
+    mirColorBuffer(mut mem, 13, 2, [255u8, 128, 64, 71, 10, 11, 245, 0])
+}
+
+fn mirCheckBuffer(mem: BaMirMemory, buf: BaMirValue, transfer: u64, expected: [u8]) {
+    let color = mem.slots[baMirField(buf, 3)]
+    assert mem.slots[color.first].lo == 1 && mem.slots[color.first + 1].lo == transfer
+    let data = mem.slots[baMirField(buf, 4)]
+    assert data.count == expected.len()
+    for i in 0u64..data.count { assert mem.slots[data.first + i].lo == expected[i].to_u64() }
+}
+
+test "MIR CICP caches callable transforms and rejects incompatible profiles" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let options = mirColorOptions(mut mem)
+    mem.slots[at] = options
+    let srgb = mirProfile(mut mem, 13)
+    let linear = mirProfile(mut mem, 8)
+    let cx = baMirColorContext(1, 0, 0)
+    let cached = images__buffer__ConvertColorOptions_as_transform(mut mem, cx, baMirScalar(at), srgb, linear)
+    let ptr = baMirUnwrap(mem, cached, 0)
+    let selected = images__buffer__ConvertColorOptions_as_transform_fn(mut mem, cx, baMirScalar(at), srgb, linear)
+    let op = baMirUnwrap(mem, selected, 0)
+    assert op.hi == 1 && mem.slots[op.lo].lo == 3 && mem.slots[op.lo].hi == 2
+    let same = images__buffer__ConvertColorOptions_as_transform(mut mem, cx, baMirScalar(at), srgb, linear)
+    assert baMirUnwrap(mem, same, 0).lo == ptr.lo
+    let bad = images__buffer__ConvertColorOptions_as_transform(mut mem, cx, baMirScalar(at), linear, srgb)
+    assert baMirUnwrap(mem, bad, 1).lo == 2
+    let unknown = mirProfile(mut mem, 2)
+    assert metadata__cicp__CicpTransform_new(mut mem, cx, srgb, unknown).lo == 0
+}
+
+test "MIR ImageBuffer color conversion preserves alpha, checks dimensions and handles a short final chunk" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let input = mirRgbaFixture(mut mem)
+    let output = mirColorBuffer(mut mem, 8, 2, [0u8, 0, 0, 0, 0, 0])
+    mem.slots[at] = input
+    mem.slots[at + 1] = output
+    let src = baMirScalar(at)
+    let dst = baMirScalar(at + 1)
+    let linear = mirProfile(mut mem, 8)
+    let srgb = mirProfile(mut mem, 13)
+    let rgbaRgb = baMirColorContext(1, 0, 0)
+    let rgba = baMirColorContext(1, 1, 0)
+    let options = mirColorOptions(mut mem)
+    let result = images__buffer__ImageBuffer_SelfPixel__C__to_color_space(mut mem, rgbaRgb, src, linear, options)
+    mirCheckBuffer(mem, baMirUnwrap(mem, result, 0), 13, [255u8, 55, 13, 1, 1, 233])
+    let copy = mirColorOptions(mut mem)
+    assert images__buffer__ImageBuffer_SelfPixel__C__copy_from_color_space(mut mem, rgbaRgb, dst, src, copy).lo == 0
+    mirCheckBuffer(mem, output, 8, [255u8, 55, 13, 1, 1, 233])
+    mem.slots[output.first] = baMirScalar(1)
+    let mismatch = mirColorOptions(mut mem)
+    let err = images__buffer__ImageBuffer_SelfPixel__C__copy_from_color_space(mut mem, rgbaRgb, dst, src, mismatch)
+    assert baMirUnwrap(mem, err, 1).lo == 2
+    let forward = mirColorOptions(mut mem)
+    assert images__buffer__ImageBuffer_SelfPixel__C__apply_color_space(mut mem, rgba, src, linear, forward).lo == 0
+    mirCheckBuffer(mem, input, 8, [255u8, 55, 13, 71, 1, 1, 233, 0])
+    let inverse = mirColorOptions(mut mem)
+    assert images__buffer__ImageBuffer_SelfPixel__C__apply_color_space(mut mem, rgba, src, srgb, inverse).lo == 0
+    mirCheckBuffer(mem, input, 13, [255u8, 128, 64, 71, 13, 13, 245, 0])
+}
+
+test "MIR DynamicImage converts to RGB, linear RGBA and grayscale with alpha" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let buf = mirRgbaFixture(mut mem)
+    let img = baMirRecord(mut mem, 3, [buf])
+    mem.slots[at] = img
+    let src = baMirScalar(at)
+    let dst = baMirScalar(at + 1)
+    let rgb = images__dynimage__DynamicImage_to(mut mem, 2, src)
+    mirCheckBuffer(mem, rgb, 13, [255u8, 128, 64, 10, 11, 245])
+    let linear = mirProfile(mut mem, 8)
+    let srgb = mirProfile(mut mem, 13)
+    let transform = metadata__cicp__CicpTransform_new(mut mem, 0, srgb, linear)
+    let target = mirColorBuffer(mut mem, 8, 2, [0u8, 0, 0, 0])
+    let gray = baMirRecord(mut mem, 1, [target])
+    mem.slots[at + 1] = gray
+    metadata__cicp__CicpTransform_transform_dynamic(mut mem, 0, baMirScalar(transform.first), dst, src)
+    mirCheckBuffer(mem, target, 8, [95u8, 71, 18, 0])
+    let opts = mirColorOptions(mut mem)
+    let r = images__dynimage__DynamicImage_apply_color_space(mut mem, 0, src, linear, opts)
+    assert r.lo == 0
+    mirCheckBuffer(mem, mem.slots[mem.slots[at].first], 8, [255u8, 55, 13, 71, 1, 1, 233, 0])
+    let copy = mirColorOptions(mut mem)
+    assert images__dynimage__DynamicImage_copy_from_color_space(mut mem, 0, dst, src, copy).lo == 0
+    mirCheckBuffer(mem, mem.slots[gray.first], 8, [94u8, 71, 18, 0])
+    let options = mirColorOptions(mut mem)
+    let res = images__dynimage__DynamicImage_convert_color_space(mut mem, 0, src, linear, options, baMirScalar(2))
+    assert res.lo == 0 && mem.slots[at].lo == 2
+    mirCheckBuffer(mem, mem.slots[mem.slots[at].first], 8, [255u8, 55, 13, 1, 1, 233])
+}
+
+test "MIR hue rotation preserves the source and alpha and copies grayscale" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 3)
+    let rgba = mirRgbaFixture(mut mem)
+    let img = baMirRecord(mut mem, 3, [rgba])
+    let gray = mirColorBuffer(mut mem, 8, 2, [25u8, 110])
+    mem.slots[at] = rgba
+    mem.slots[at + 1] = img
+    mem.slots[at + 2] = gray
+    let rot = huerotate(mut mem, 4, baMirScalar(at), baMirScalar(45))
+    mirCheckBuffer(mem, rot, 13, [163u8, 160, 15, 71, 168, 0, 193, 0])
+    let negative = images__dynimage__DynamicImage_huerotate(mut mem, 0, baMirScalar(at + 1), baMirScalar(4294967236))
+    assert negative.lo == 3
+    mirCheckBuffer(mem, mem.slots[negative.first], 13, [255u8, 107, 197, 71, 0, 76, 121, 0])
+    mirCheckBuffer(mem, rgba, 13, [255u8, 128, 64, 71, 10, 11, 245, 0])
+    let copy = huerotate(mut mem, 1, baMirScalar(at + 2), baMirScalar(120))
+    mirCheckBuffer(mem, copy, 8, [25u8, 110])
+}
+
+test "MIR resizing uses all five kernels and the original channel order" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let input = mirRgbaFixture(mut mem)
+    mem.slots[at] = input
+    for filter in 0u64..5u64 {
+        let scaled = resize(mut mem, 4, baMirScalar(at), baMirScalar(3), baMirScalar(1), baMirScalar(filter))
+        assert mem.slots[scaled.first].lo == 3 && mem.slots[scaled.first + 1].lo == 1
+        match filter {
+            0 => mirCheckBuffer(mem, scaled, 13, [255u8, 128, 64, 71, 10, 11, 245, 0, 10, 11, 245, 0]),
+            1 => mirCheckBuffer(mem, scaled, 13, [255u8, 128, 64, 71, 133, 70, 155, 36, 10, 11, 245, 0]),
+            2 => mirCheckBuffer(mem, scaled, 13, [255u8, 136, 52, 76, 133, 70, 155, 36, 0, 3, 255, 0]),
+            3 => mirCheckBuffer(mem, scaled, 13, [239u8, 120, 76, 66, 133, 70, 155, 36, 26, 19, 233, 5]),
+            _ => mirCheckBuffer(mem, scaled, 13, [255u8, 143, 42, 80, 133, 70, 155, 36, 0, 0, 255, 0]),
+        }
+    }
+    let copied = resize(mut mem, 4, baMirScalar(at), baMirScalar(2), baMirScalar(1), baMirScalar(1))
+    mirCheckBuffer(mem, copied, 13, [255u8, 128, 64, 71, 10, 11, 245, 0])
+}
+
+test "MIR nearest resize to fill crops around the center" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let src = mirColorBuffer(mut mem, 8, 3, [2u8, 65, 167])
+    let img = baMirRecord(mut mem, 0, [src])
+    mem.slots[at] = img
+    images__dynimage__DynamicImage_resize_to_fill(mut mem, 0, baMirScalar(at), baMirScalar(2), baMirScalar(2), baMirScalar(0))
+    let dst = mem.slots[mem.slots[at].first]
+    assert mem.slots[dst.first].lo == 2 && mem.slots[dst.first + 1].lo == 2
+    mirCheckBuffer(mem, dst, 8, [65u8, 65, 65, 65])
+}
+
+test "MIR unsharpen uses a Gaussian mask with clamping and a signed threshold" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let src = mirRgbaFixture(mut mem)
+    mem.slots[at] = src
+    let result = unsharpen(mut mem, 4, baMirScalar(at), baMirScalar(1065353216), baMirScalar(10))
+    mirCheckBuffer(mem, result, 13, [255u8, 163, 10, 92, 0, 0, 255, 0])
+    let stable = unsharpen(mut mem, 4, baMirScalar(at), baMirScalar(1065353216), baMirScalar(255))
+    mirCheckBuffer(mem, stable, 13, [255u8, 128, 64, 71, 10, 11, 245, 0])
+}
+
+test "MIR pure coordinate generator writes disjoint pixels including wrapping byte arithmetic" {
+    let mem = BaMirMemory { slots: [] }
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let a = baMirRecord(mut mem, 0, [baMirScalar(255), one, one])
+    let b = baMirRecord(mut mem, 0, [z, z, baMirScalar(23)])
+    let coeffs = baMirRecord(mut mem, 0, [a, b])
+    let generated = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_par_fn(mut mem, 2, baMirScalar(3), baMirScalar(2), coeffs)
+    mirCheckBuffer(mem, generated, 13, [255u8, 0, 0, 0, 1, 0, 0, 23, 1, 23, 2, 23])
+}
+
+test "MIR AVIF input borrows RGB and expands grayscale and little endian samples into RGBA" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let fallback = baMirScalar(at)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let rgb = baMirBytes(mut mem, [8u8, 31, 44, 54, 59, 83], true)
+    let raw = codecs__avif__encoder__AvifEncoder_W__encode_as_img(mut mem, 0, fallback, rgb, two, one, baMirScalar(16))
+    let rgbImage = baMirUnwrap(mem, baMirUnwrap(mem, raw, 0), 0)
+    assert mem.slots[rgbImage.first].lo == rgb.lo && mem.slots[rgbImage.first].hi == 2
+    assert mem.slots[rgbImage.first + 1].lo == 2 && mem.slots[rgbImage.first + 3].lo == 1
+    let gray = mirColorBuffer(mut mem, 13, 2, [1u8, 240])
+    let rgba = convert_into(mut mem, 0, fallback, gray)
+    assert mem.slots[rgba.first].lo == at && mem.slots[rgba.first].hi == 2
+    mirCheckBuffer(mem, gray, 13, [1u8, 240])
+    let expanded = baMirBytes(mut mem, [1u8, 1, 1, 255, 240, 240, 240, 255], true)
+    mirQoiEqual(mem, mem.slots[at], expanded)
+    let wide = baMirBytes(mut mem, [255u8, 255, 128, 128, 0, 0, 1, 1], true)
+    let out = codecs__avif__encoder__AvifEncoder_W__encode_as_img(mut mem, 0, fallback, wide, two, one, baMirScalar(19))
+    assert baMirUnwrap(mem, out, 0).lo == 1
+    let expected = baMirBytes(mut mem, [255u8, 255, 255, 128, 0, 0, 0, 1], true)
+    mirQoiEqual(mem, mem.slots[at], expected)
+    let short = codecs__avif__encoder__AvifEncoder_W__encode_as_img(mut mem, 0, fallback, rgb, two, two, baMirScalar(16))
+    assert baMirUnwrap(mem, short, 1).lo == 2
+}
+
+test "MIR APNG blends strided rows with transparency and little endian samples" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let two = baMirScalar(2)
+    let layout = baMirRecord(mut mem, 0, [baMirScalar(3), two, two])
+    let rect = baMirRecord(mut mem, 0, [z, z, one, two])
+    mem.slots[at] = layout
+    mem.slots[at + 1] = rect
+    let dst = baMirBytes(mut mem, [0u8, 0, 255, 255, 1, 2, 3, 4, 1, 2, 3, 4, 7, 8, 9, 10], true)
+    let src = baMirBytes(mut mem, [255u8, 0, 0, 128, 8, 91, 22, 0], true)
+    blend_pixel_bytes(mut mem, 0, dst, baMirScalar(at), src, baMirScalar(at + 1))
+    let expected = baMirBytes(mut mem, [128u8, 0, 127, 255, 1, 2, 3, 4, 1, 2, 3, 4, 7, 8, 9, 10], true)
+    mirQoiEqual(mem, mem.slots[dst.lo], expected)
+    mem.slots[layout.first] = baMirScalar(5)
+    let la = baMirBytes(mut mem, [0u8, 0, 255, 255, 2, 2, 3, 3, 11, 0, 0, 0, 9, 0, 10, 0], true)
+    let top = baMirBytes(mut mem, [255u8, 255, 0, 128, 129, 32, 255, 255], true)
+    blend_pixel_bytes(mut mem, 0, la, baMirScalar(at), top, baMirScalar(at + 1))
+    let result = baMirBytes(mut mem, [0u8, 128, 255, 255, 2, 2, 3, 3, 129, 32, 255, 255, 9, 0, 10, 0], true)
+    mirQoiEqual(mem, mem.slots[la.lo], result)
+}
+
+test "MIR GIF loop count reads a NETSCAPE extension once and rejects a truncated stream" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    for count in 0u64..2u64 {
+        let bytes = baMirBytes(mut mem, [71u8, 73, 70, 56, 57, 97, 1, 0, 1, 0, 128, 0, 0, 0, 0, 0, 255, 255, 255, 33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 44, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 68, 1, 0, 59], true)
+        mem.slots[mem.slots[bytes.lo].first + 35] = baMirScalar(count * 7)
+        let reader = baMirSome(mut mem, bytes)
+        let gif = baMirRecord(mut mem, 0, [z, reader, z, z, z])
+        mem.slots[at] = gif
+        for pass in 0u64..2u64 {
+            let attrs = codecs__gif__GifDecoder_R__animation_attributes(mut mem, 0, baMirScalar(at))
+            let repeat = mem.slots[baMirUnwrap(mem, attrs, 1).first]
+            assert repeat.lo == count
+            if count == 1 { assert mem.slots[repeat.first].lo == 7 }
+            assert mem.slots[gif.first + 1].lo == 0 && mem.slots[gif.first + 2].lo == 1
+        }
+    }
+    let broken = baMirBytes(mut mem, [71u8, 73, 70, 56, 57, 97], true)
+    let bad = baMirSome(mut mem, broken)
+    let invalid = baMirRecord(mut mem, 0, [z, bad, z, z, z])
+    mem.slots[at] = invalid
+    assert codecs__gif__GifDecoder_R__animation_attributes(mut mem, 0, baMirScalar(at)).lo == 0
+}
+
+fn mirTiffTag(mem: BaMirMemory, file: BaMirValue, key: u64) -> u64 {
+    let dir = file.first + baMirMetaWord(mem, file.first + 4, 4, true)
+    let n = baMirMetaWord(mem, dir, 2, true)
+    for i in 0u64..n {
+        let field = dir + 2 + i * 12
+        if baMirMetaWord(mem, field, 2, true) == key { return baMirMetaWord(mem, field + 8, 4, true) }
+    }
+    assert false
+}
+
+test "MIR TIFF encodes separate sample widths, alpha, inline XMP and out of line ICC" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 3)
+    let z = baMirScalar(0)
+    let one = baMirScalar(1)
+    let profile = baMirBytes(mut mem, [8u8, 4, 1, 7, 9], true)
+    let xml = baMirBytes(mut mem, [60u8, 97, 47, 62], true)
+    let iccData = mem.slots[profile.lo]
+    let xmlData = mem.slots[xml.lo]
+    let icc = baMirSome(mut mem, iccData)
+    let xmp = baMirSome(mut mem, xmlData)
+    let writer = baMirRecord(mut mem, 0, [baMirScalar(at), icc, xmp])
+    let pixels = baMirBytes(mut mem, [1u8, 4, 9, 255, 18, 19, 20, 128], true)
+    let result = codecs__tiff__TiffEncoder_W__write_image(mut mem, 0, writer, pixels, baMirScalar(2), one, baMirScalar(17))
+    assert result.lo == 0
+    let file = mem.slots[at]
+    assert baMirMetaWord(mem, file.first, 4, true) == 2771273
+    assert mirTiffTag(mem, file, 256) == 2 && mirTiffTag(mem, file, 257) == 1
+    assert mirTiffTag(mem, file, 277) == 4 && mirTiffTag(mem, file, 338) == 2
+    assert mirTiffTag(mem, file, 700) == baMirMetaWord(mem, xmlData.first, 4, true)
+    let offset = mirTiffTag(mem, file, 34675)
+    for i in 0u64..5u64 { assert mem.slots[file.first + offset + i].lo == mem.slots[iccData.first + i].lo }
+    let strip = mirTiffTag(mem, file, 273)
+    assert strip + 8 == file.count && mirTiffTag(mem, file, 279) == 8
+    for i in 0u64..8u64 { assert mem.slots[file.first + strip + i].lo == mem.slots[mem.slots[pixels.lo].first + i].lo }
+    let gray = baMirRecord(mut mem, 0, [baMirScalar(at + 1), z, z])
+    assert codecs__tiff__TiffEncoder_W__write_tiff(mut mem, 18, gray, baMirScalar(4), one, pixels).lo == 0
+    let second = mem.slots[at + 1]
+    assert mirTiffTag(mem, second, 258) == 16 && mirTiffTag(mem, second, 339) == 1
+    let floatWriter = baMirRecord(mut mem, 0, [baMirScalar(at + 2), z, z])
+    assert codecs__tiff__TiffEncoder_W__write_image(mut mem, 0, floatWriter, pixels, baMirScalar(2), one, baMirScalar(24)).lo == 0
+    assert mirTiffTag(mem, mem.slots[at + 2], 339) == 3
+}
+
+test "MIR TIFF reads every uncompressed sample type, consumes the IFD and rejects truncated strips" {
+    let mem = BaMirMemory { slots: [] }
+    let z = baMirScalar(0)
+    for tag in [14u64, 16, 17, 18, 20, 21, 24, 26, 27] {
+        let depth = baMirTiffSize(tag)
+        let channels = tag - (if depth == 1 { 13u64 } else if depth == 2 { 17u64 } else { 23u64 })
+        let n = 6 * channels * depth
+        let payload: Vec<u8> = []
+        for i in 0u64..n { payload.push(((i * 13 + tag) % 256).to_u8()) }
+        let data = baMirBytes(mut mem, payload[..], true)
+        let at = baMirAlloc(mut mem, 1)
+        let enc = baMirRecord(mut mem, 0, [baMirScalar(at), z, z])
+        assert codecs__tiff__TiffEncoder_W__write_image(mut mem, 0, enc, data, baMirScalar(3), baMirScalar(2), baMirScalar(tag)).lo == 0
+        let len = mem.slots[at].count
+        let file = baMirStreamDecoder(mut mem, baMirWords(at, len))
+        let raw = baMirRepeat(mut mem, z, n)
+        let dest = baMirLoan(mut mem, raw, 0, n)
+        let result = codecs__tiff__TiffDecoder_R__read_image(mut mem, 0, file, dest)
+        let attrs = baMirUnwrap(mem, result, 0)
+        assert baMirUnwrap(mem, mem.slots[attrs.first + 4], 1).lo == tag
+        mirQoiEqual(mem, raw, data)
+        assert codecs__tiff__TiffDecoder_R__read_image(mut mem, 0, file, dest).lo == 1
+        let short = baMirStreamDecoder(mut mem, baMirWords(at, len - 1))
+        assert codecs__tiff__TiffDecoder_R__read_image(mut mem, 0, short, dest).lo == 1
+    }
+}
+
+test "MIR color provider builds callable tables from complete RGB executors and rejects missing entries" {
+    let mem = BaMirMemory { slots: [] }
+    let z = baMirScalar(0)
+    let from = mirProfile(mut mem, 13)
+    let to = mirProfile(mut mem, 8)
+    let profile = metadata__moxcms__Moxcms_transform(mut mem, 0, z, from, to)
+    let ctx = baMirUnwrap(mem, profile, 1)
+    let coeff = mem.slots[ctx.first + 5]
+    let fallback = mem.slots[mem.slots[ctx.first + 4].first]
+    for group in 0u64..3u64 {
+        let src = mem.slots[mem.slots[ctx.first + 2 + group].first]
+        let options = baMirRepeat(mut mem, z, 4)
+        for i in 0u64..4u64 {
+            let item = mem.slots[src.first + i]
+            let opt = baMirSome(mut mem, item)
+            mem.slots[options.first + i] = opt
+        }
+        let result = metadata__moxcms__Moxcms_build_transforms(mut mem, group, options, fallback, coeff)
+        let built = baMirUnwrap(mem, result, 1)
+        assert built.count == 4 && mem.slots[built.first].count == 4
+        if group == 0 {
+            let input = baMirBytes(mut mem, [128u8, 255, 0], true)
+            let dest = baMirBytes(mut mem, [0u8, 0, 0, 0], true)
+            let pair = baMirRecord(mut mem, 0, [input, dest])
+            let tr = mem.slots[mem.slots[built.first].first + 1]
+            let _ = baMirColorCall(mut mem, tr, pair)
+            let expected = baMirBytes(mut mem, [55u8, 255, 0, 255], true)
+            mirQoiEqual(mem, mem.slots[dest.lo], expected)
+        }
+        mem.slots[options.first + 2] = z
+        assert metadata__moxcms__Moxcms_build_transforms(mut mem, group, options, fallback, coeff).lo == 0
+    }
+    let other = mirProfile(mut mem, 14)
+    assert metadata__moxcms__Moxcms_transform(mut mem, 0, z, from, other).lo == 0
+}
+
+test "MIR APNG inflates filtered subframes and applies previous and background disposal" {
+    let mem = BaMirMemory { slots: [] }
+    let bytes = baMirBytes(mut mem, [137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 1, 8, 6, 0, 0, 0, 244, 34, 127, 138, 0, 0, 0, 8, 97, 99, 84, 76, 0, 0, 0, 4, 0, 0, 0, 0, 124, 205, 102, 208, 0, 0, 0, 26, 102, 99, 84, 76, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 25, 0, 0, 231, 73, 171, 80, 0, 0, 0, 17, 73, 68, 65, 84, 120, 156, 99, 76, 17, 145, 251, 207, 200, 196, 204, 0, 0, 9, 125, 1, 157, 43, 144, 101, 161, 0, 0, 0, 26, 102, 99, 84, 76, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 25, 2, 1, 154, 93, 149, 57, 0, 0, 0, 17, 102, 100, 65, 84, 0, 0, 0, 2, 120, 156, 99, 250, 207, 192, 240, 31, 0, 5, 10, 2, 1, 226, 223, 74, 87, 0, 0, 0, 26, 102, 99, 84, 76, 0, 0, 0, 3, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 25, 1, 0, 43, 225, 37, 133, 0, 0, 0, 17, 102, 100, 65, 84, 0, 0, 0, 4, 120, 156, 99, 102, 101, 99, 231, 0, 0, 0, 80, 0, 30, 45, 240, 167, 182, 0, 0, 0, 26, 102, 99, 84, 76, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 25, 0, 0, 30, 190, 185, 126, 0, 0, 0, 17, 102, 100, 65, 84, 0, 0, 0, 6, 120, 156, 99, 225, 96, 103, 99, 5, 0, 0, 95, 0, 31, 86, 85, 18, 47, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130], true)
+    let decoder = baMirStreamDecoder(mut mem, bytes)
+    let dest = baMirBytes(mut mem, [0u8; 8], true)
+    let results: [u8; 32] = [100, 20, 30, 255, 101, 22, 33, 255, 255, 0, 0, 255, 101, 22, 33, 255, 5, 6, 7, 8, 101, 22, 33, 255, 0, 0, 0, 0, 101, 22, 33, 255]
+    for i in 0u64..4u64 {
+        let res = codecs__png__ApngDecoder_R__read_image(mut mem, 0, decoder, dest)
+        let attrs = baMirUnwrap(mem, res, 0)
+        let delay = baMirUnwrap(mem, mem.slots[attrs.first + 2], 1)
+        let ratio = mem.slots[delay.first]
+        assert mem.slots[ratio.first].lo == 40 && mem.slots[ratio.first + 1].lo == 1
+        let expected = baMirBytes(mut mem, results[i * 8..i * 8 + 8], true)
+        mirQoiEqual(mem, mem.slots[dest.lo], expected)
+    }
+    let end = codecs__png__ApngDecoder_R__mix_next_frame(mut mem, 0, decoder, dest)
+    assert baMirUnwrap(mem, end, 0).lo == 0
+    assert codecs__png__ApngDecoder_R__read_image(mut mem, 0, decoder, dest).lo == 1
+    let bad = baMirStreamDecoder(mut mem, bytes)
+    let at = mem.slots[bytes.lo].first + 32
+    mem.slots[at].lo = mem.slots[at].lo ^ 1
+    assert codecs__png__ApngDecoder_R__mix_next_frame(mut mem, 0, bad, dest).lo == 1
+}
+
+test "MIR ICO selects the larger entry, flips padded BGR rows and applies the AND mask" {
+    let mem = BaMirMemory { slots: [] }
+    let bytes = baMirBytes(mut mem, [0u8, 0, 1, 0, 2, 0, 1, 1, 0, 0, 1, 0, 32, 0, 70, 0, 0, 0, 38, 0, 0, 0, 2, 2, 0, 0, 1, 0, 24, 0, 64, 0, 0, 0, 108, 0, 0, 0, 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 144, 55, 247, 77, 6, 0, 2, 35, 1, 7, 152, 78, 133, 98, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130, 40, 0, 0, 0, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 24, 0, 0, 0, 0, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3, 2, 1, 6, 5, 4, 0, 0, 9, 8, 7, 12, 11, 10, 0, 0, 0, 0, 0, 0, 64, 0, 0, 0], true)
+    let chosen = codecs__ico__decoder__IcoDecoder_R__new(mut mem, 0, bytes)
+    let dec = baMirUnwrap(mem, chosen, 0)
+    let entry = mem.slots[dec.first]
+    assert mem.slots[entry.first].lo == 2 && mem.slots[entry.first + 5].lo == 24
+    let inner = codecs__ico__decoder__DirEntry_decoder(mut mem, 0, baMirScalar(dec.first), bytes, baMirScalar(0))
+    assert baMirUnwrap(mem, inner, 0).lo == 0
+    let dest = baMirBytes(mut mem, [0u8; 16], true)
+    let ptr = baMirScalar(chosen.first)
+    assert codecs__ico__decoder__IcoDecoder_R__read_image(mut mem, 0, ptr, dest).lo == 0
+    let expected = baMirBytes(mut mem, [7u8, 8, 9, 255, 0, 0, 0, 0, 1, 2, 3, 255, 4, 5, 6, 255], true)
+    mirQoiEqual(mem, mem.slots[dest.lo], expected)
+    let invalid = baMirWords(bytes.lo, bytes.hi - 1)
+    assert codecs__ico__decoder__IcoDecoder_R__new(mut mem, 0, invalid).lo == 1
+}
+
+test "MIR ICO decodes embedded PNG and distinguishes strict and lenient dimensions" {
+    let mem = BaMirMemory { slots: [] }
+    let bytes = baMirBytes(mut mem, [0u8, 0, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 32, 0, 70, 0, 0, 0, 22, 0, 0, 0, 137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 156, 99, 144, 55, 247, 77, 6, 0, 2, 35, 1, 7, 152, 78, 133, 98, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130], true)
+    let at = mem.slots[bytes.lo].first
+    mem.slots[at + 6] = baMirScalar(2)
+    let dest = baMirBytes(mut mem, [0u8; 4], true)
+    for mode in 0u64..2u64 {
+        let res = codecs__ico__decoder__IcoDecoder_R__with_spec_compliance(mut mem, 0, bytes, baMirScalar(mode))
+        assert res.lo == 0
+        let read = codecs__ico__decoder__IcoDecoder_R__read_image(mut mem, 0, baMirScalar(res.first), dest)
+        assert read.lo == 1 - mode
+    }
+    let expected = baMirBytes(mut mem, [31u8, 55, 77, 99], true)
+    mirQoiEqual(mem, mem.slots[dest.lo], expected)
+}
+
+test "MIR EXR writes RGB and RGBA scanlines, prepares the header and reads planar float channels once" {
+    let mem = BaMirMemory { slots: [] }
+    let z = baMirScalar(0)
+    let two = baMirScalar(2)
+    for channels in 3u64..5u64 {
+        let data: Vec<u8> = []
+        for i in 0u64..4 * channels {
+            let f = (i.to_f32() - 3.0f32) / 8.0f32
+            baMirExrInt(mut data, f.to_bits().to_u64(), 4)
+        }
+        let src = baMirBytes(mut mem, data[..], true)
+        let at = baMirAlloc(mut mem, 1)
+        let enc = baMirRecord(mut mem, 0, [baMirScalar(at)])
+        let tag = baMirScalar(23 + channels)
+        let written = if channels == 3 { write_buffer(mut mem, 0, baMirScalar(at), src, two, two, tag) }
+            else { codecs__openexr__OpenExrEncoder_W__write_image(mut mem, 0, enc, src, two, two, tag) }
+        assert written.lo == 0
+        let file = baMirWords(at, mem.slots[at].count)
+        let opened = codecs__openexr__OpenExrDecoder_R__new(mut mem, 0, file)
+        assert opened.lo == 0
+        let ptr = baMirScalar(opened.first)
+        let prepared = codecs__openexr__OpenExrDecoder_R__prepare_image(mut mem, 0, ptr)
+        let layout = mem.slots[baMirUnwrap(mem, prepared, 0).first]
+        assert mem.slots[layout.first].lo == channels + 7
+        assert mem.slots[layout.first + 1].lo == 2 && mem.slots[layout.first + 2].lo == 2
+        let buf = baMirRepeat(mut mem, z, data.len())
+        let out = baMirLoan(mut mem, buf, 0, buf.count)
+        let read = codecs__openexr__OpenExrDecoder_R__read_image(mut mem, 0, ptr, out)
+        let attrs = baMirUnwrap(mem, read, 0)
+        assert baMirUnwrap(mem, mem.slots[attrs.first + 4], 1).lo == tag.lo
+        mirQoiEqual(mem, buf, src)
+        assert codecs__openexr__OpenExrDecoder_R__read_image(mut mem, 0, ptr, out).lo == 1
+        let pref = baMirSome(mut mem, baMirBool(channels == 3))
+        let alternate = codecs__openexr__OpenExrDecoder_R__with_alpha_preference(mut mem, 0, file, pref)
+        let other = 7 - channels
+        let changed = baMirRepeat(mut mem, z, other * 16)
+        let output = baMirLoan(mut mem, changed, 0, changed.count)
+        assert codecs__openexr__OpenExrDecoder_R__read_image(mut mem, 0, baMirScalar(alternate.first), output).lo == 0
+        for i in 0u64..4u64 {
+            for j in 0u64..12u64 { assert mem.slots[changed.first + i * other * 4 + j].lo == data[i * channels * 4 + j].to_u64() }
+            if other == 4 { assert baMirMetaWord(mem, changed.first + i * 16 + 12, 4, true) == 1065353216 }
+        }
+        let corrupt = baMirWords(at, 15)
+        assert codecs__openexr__OpenExrDecoder_R__new(mut mem, 0, corrupt).lo == 1
+    }
+}
+
+test "MIR GIF decodes two LZW frames and retains the previous colors for transparent indices" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let bytes = baMirBytes(mut mem, [71u8, 73, 70, 56, 57, 97, 4, 0, 2, 0, 145, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 33, 255, 11, 78, 69, 84, 83, 67, 65, 80, 69, 50, 46, 48, 3, 1, 0, 0, 0, 33, 249, 4, 4, 5, 0, 0, 0, 44, 0, 0, 0, 0, 4, 0, 2, 0, 0, 2, 4, 4, 18, 134, 5, 0, 33, 249, 4, 13, 7, 0, 3, 0, 44, 1, 0, 0, 0, 2, 0, 2, 0, 0, 2, 3, 212, 38, 5, 0, 59], true)
+    let reader = baMirSome(mut mem, bytes)
+    let gif = baMirRecord(mut mem, 0, [z, reader, z, z, z])
+    mem.slots[at] = gif
+    let dest = baMirBytes(mut mem, [0u8; 32], true)
+    let ptr = baMirScalar(at)
+    assert codecs__gif__GifDecoder_R__animation_attributes(mut mem, 0, ptr).lo == 1
+    let a = baMirBytes(mut mem, [255u8, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255], true)
+    let b = baMirBytes(mut mem, [255u8, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255, 0, 255, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 0, 255, 255, 0, 255, 0, 255], true)
+    for i in 0u64..2u64 {
+        let res = codecs__gif__GifDecoder_R__read_image(mut mem, 0, ptr, dest)
+        let attrs = baMirUnwrap(mem, res, 0)
+        let delay = baMirUnwrap(mem, mem.slots[attrs.first + 2], 1)
+        let ratio = mem.slots[delay.first]
+        assert mem.slots[ratio.first].lo == 50 + i * 20
+        mirQoiEqual(mem, mem.slots[dest.lo], if i == 0 { a } else { b })
+    }
+    assert codecs__gif__GifDecoder_R__read_image(mut mem, 0, ptr, dest).lo == 1
+    assert baMirGifIndices([255u8, 255], 2, 1).len() == 0
+}
+
+test "MIR AVIF writes AV1 coefficients and a sized item with the pinned RGB8 settings" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let w = baMirScalar(8)
+    let tag = baMirScalar(16)
+    let enc = baMirRecord(mut mem, 0, [baMirScalar(at), baMirWords(10, 100)])
+    let data: Vec<u8> = []
+    for i in 0u64..64u64 {
+        data.push(180)
+        data.push(170)
+        data.push(160)
+    }
+    let rgb = baMirBytes(mut mem, data[..], true)
+    assert codecs__avif__encoder__AvifEncoder_W__write_image(mut mem, 0, enc, rgb, w, w, tag).lo == 0
+    let size = mem.slots[at].count
+    let file = baMirStream(mem, baMirWords(at, size))
+    // Same file as image's sRGB AvifEncoder with speed 10 and quality 100.
+    assert size == 307 && std.hash.crc32(file[..]) == 542161963
+    mem.slots[at] = baMirScalar(0)
+    assert codecs__avif__encoder__AvifEncoder_W__write_image(mut mem, 0, enc, rgb, baMirScalar(9), w, tag).lo == 1
+    assert mem.slots[at].count == 0
+}
+
+test "MIR AVIF encodes a nonuniform block with a multi-byte OBU length" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let enc = baMirRecord(mut mem, 0, [baMirScalar(at), baMirWords(10, 100)])
+    let seed = 127u64
+    let data: Vec<u8> = []
+    for i in 0u64..192u64 {
+        seed = (1664525 * seed + 1013904223) % 4294967296
+        data.push((seed >> 24).to_u8())
+    }
+    let input = baMirBytes(mut mem, data[..], true)
+    let w = baMirScalar(8)
+    assert codecs__avif__encoder__AvifEncoder_W__write_image(mut mem, 0, enc, input, w, w, baMirScalar(16)).lo == 0
+    let size = mem.slots[at].count
+    let file = baMirStream(mem, baMirWords(at, size))
+    assert std.bytes.eq(file[4..12], b"ftypavif") && std.bytes.eq(file[258..262], b"mdat")
+    assert baMirBE32(file[..], 105) == 262 && baMirBE32(file[..], 109) == size - 262
+    assert file[275] >= 128 && 277 + file[275].to_u64() % 128 + file[276].to_u64() * 128 == size
 }

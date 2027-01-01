@@ -1,0 +1,131 @@
+// Grayscale images keep the standard five-field ImageBuffer layout.
+fn baMirGray(mut mem: BaMirMemory, w: BaMirValue, h: BaMirValue, data: BaMirValue) -> BaMirValue {
+    assert w.lo * h.lo <= data.count
+    let color = baMirRecord(mut mem, 0, [baMirScalar(1), baMirScalar(13)])
+    baMirRecord(mut mem, 0, [w, h, baMirScalar(0), color, data])
+}
+
+fn baMirGrayRef(mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let cow = mem.slots[baMirAddress(ptr)]
+    let at = baMirField(cow, 0)
+    if cow.lo == 0 { return mem.slots[at] }
+    baMirScalar(at)
+}
+
+fn baMirGrayOwned(mut mem: BaMirMemory, cow: BaMirValue) -> BaMirValue {
+    let field = mem.slots[baMirField(cow, 0)]
+    if cow.lo == 1 { return field }
+    let source = mem.slots[baMirAddress(field)]
+    baMirCopy(mut mem, source)
+}
+
+fn baMirGrayVec(mut mem: BaMirMemory, n: u64) -> BaMirValue {
+    let start = baMirAlloc(mut mem, n)
+    BaMirValue { lo: 0, hi: n, first: start, count: 0 }
+}
+
+fn baMirGraySum(mem: BaMirMemory, values: BaMirValue) -> BaMirValue {
+    let sum = 0.0f32
+    for i in 0u64..values.count { sum += f32.from_bits(mem.slots[values.first + i].lo.to_u32()) }
+    baMirScalar(sum.to_bits().to_u64())
+}
+
+fn baMirLumaRef(mut mem: BaMirMemory, slot: u64) -> BaMirValue {
+    let samples = BaMirValue { lo: 0, hi: 0, first: slot, count: 1 }
+    let pixel = baMirRecord(mut mem, 0, [samples])
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = pixel
+    baMirScalar(at)
+}
+
+fn baMirSplitGray(mut mem: BaMirMemory, ptr: BaMirValue, n: u64) -> BaMirValue {
+    let seq = mem.slots[baMirAddress(ptr)]
+    assert n <= ptr.hi
+    let a = baMirLoan(mut mem, seq, 0, n)
+    let b = baMirLoan(mut mem, seq, n, ptr.hi)
+    baMirRecord(mut mem, 0, [a, b])
+}
+
+fn baMirZipSample(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let iter = mem.slots[baMirAddress(ptr)]
+    let dst = mem.slots[baMirField(iter, 0)]
+    let src = mem.slots[baMirField(iter, 1)]
+    if iter.lo >= dst.hi || iter.lo >= src.count { return baMirScalar(0) }
+    let slot = baMirField(mem.slots[baMirAddress(dst)], iter.lo)
+    let val = mem.slots[src.first + iter.lo]
+    mem.slots[ptr.lo].lo += 1
+    let pair = baMirRecord(mut mem, 0, [baMirScalar(slot), val])
+    baMirSome(mut mem, pair)
+}
+
+fn baMirGridEq(mem: BaMirMemory, p: BaMirValue, q: BaMirValue) -> BaMirValue {
+    let x = mem.slots[baMirAddress(p)]
+    let y = mem.slots[baMirAddress(q)]
+    baMirBool(mem.slots[baMirField(x, 0)].lo == mem.slots[baMirField(y, 0)].lo &&
+        mem.slots[baMirField(x, 1)].lo == mem.slots[baMirField(y, 1)].lo)
+}
+
+fn baMirGridSize(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let view = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(view, 3)]
+    let h = mem.slots[baMirField(view, 4)]
+    baMirRecord(mut mem, 0, [w, h])
+}
+
+fn baMirGridPixel(mut mem: BaMirMemory, ptr: BaMirValue, x: u64, y: u64, pixel: BaMirValue) -> BaMirValue {
+    let view = mem.slots[baMirAddress(ptr)]
+    let image = mem.slots[baMirAddress(mem.slots[baMirField(view, 0)])]
+    let xx = mem.slots[view.first + 1].lo + x
+    let yy = mem.slots[view.first + 2].lo + y
+    assert x < mem.slots[view.first + 3].lo && y < mem.slots[view.first + 4].lo
+    let w = mem.slots[baMirField(image, 0)].lo
+    assert xx < w && yy < mem.slots[baMirField(image, 1)].lo
+    let data = mem.slots[baMirField(image, 4)]
+    let channels = mem.slots[baMirField(pixel, 0)]
+    mem.slots[baMirField(data, yy * w + xx)] = mem.slots[baMirField(channels, 0)]
+    baMirScalar(0)
+}
+
+fn baMirTrig(angle: BaMirValue, cosine: bool) -> BaMirValue {
+    let a = f32.from_bits(angle.lo.to_u32()).to_f64()
+    let x = if cosine { a + 1.5707963267948966f64 } else { a }
+    baMirScalar(baMirSinAngle(x).to_f32().to_bits().to_u64())
+}
+
+// DCT-II with rustdct's unnormalized convention. A length-n scratch
+// buffer preserves the input while the output overwrites the original row.
+fn baMirDctRow(mut mem: BaMirMemory, plan: BaMirValue, row: BaMirValue, scratch: BaMirValue) -> BaMirValue {
+    let n = mem.slots[baMirAddress(plan)].lo
+    assert n == row.hi && n == scratch.hi && n > 0
+    let data = mem.slots[baMirAddress(row)]
+    let temp = mem.slots[baMirAddress(scratch)]
+    assert data.count >= n && temp.count >= n
+    for i in 0u64..n { mem.slots[temp.first + i] = mem.slots[data.first + i] }
+    // Every non-DC basis vector sums to zero. Remove a constant before
+    // projection so uniform inputs retain exact zeros even near a threshold.
+    let first = f32.from_bits(mem.slots[temp.first].lo.to_u32()).to_f64()
+    for k in 0u64..n {
+        let bias = if k == 0 { 0.0f64 } else { first }
+        let sum = 0.0f64
+        for i in 0u64..n {
+            let phase = ((2 * i + 1) * k) % (4 * n)
+            let arg = 1.5707963267948966f64 * phase.to_f64() / n.to_f64()
+            let sample = f32.from_bits(mem.slots[temp.first + i].lo.to_u32())
+            sum += (sample.to_f64() - bias) * baMirSinAngle(1.5707963267948966f64 + arg)
+        }
+        mem.slots[data.first + k] = baMirScalar(sum.to_f32().to_bits().to_u64())
+    }
+    baMirScalar(0)
+}
+
+fn baMirLanczos(mut mem: BaMirMemory, ptr: BaMirValue, width: BaMirValue, height: BaMirValue, filter: BaMirValue) -> BaMirValue {
+    assert filter.lo == 4
+    let image = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(image, 0)].lo
+    let h = mem.slots[baMirField(image, 1)].lo
+    if w == width.lo && h == height.lo { return baMirCopy(mut mem, image) }
+    let src = mem.slots[baMirField(image, 4)]
+    let tmp = baMirFilterAxis(mut mem, src, w, h, height.lo, true, 1, 4, false)
+    let data = baMirFilterAxis(mut mem, tmp, w, height.lo, width.lo, false, 1, 4, false)
+    baMirGray(mut mem, width, height, data)
+}

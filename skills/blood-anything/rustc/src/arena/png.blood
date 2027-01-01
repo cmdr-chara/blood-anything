@@ -1,0 +1,163 @@
+// The ICO and APNG readers share the RFC 1950 decoder and PNG row filters.
+// Restrict the input to noninterlaced RGBA8. Bound inflation by the caller's
+// output size even for a frame with corrupt dimensions.
+fn baMirPaeth(a: i64, b: i64, c: i64) -> i64 {
+    let x = (b - c).abs()
+    let y = (a - c).abs()
+    let z = (a + b - 2 * c).abs()
+    if x <= y && x <= z { a } else if y <= z { b } else { c }
+}
+
+fn baMirPngRows(data: [u8], w: u64, h: u64) -> Vec<u8> {
+    let n = 4 * w
+    let empty: Vec<u8> = []
+    let raw = match (try std.compress.deflate.inflate_into_exact(data, (n + 1) * h, 1000000)) {
+        .Ok(bytes) => bytes,
+        .Err(_) => { return empty },
+    }
+    let pixels: Vec<u8> = []
+    for y in 0u64..h {
+        let at = (n + 1) * y
+        let filter = raw[at]
+        if filter > 4 { return empty }
+        for x in 0u64..n {
+            let i = pixels.len()
+            let a = if x < 4 { 0i64 } else { pixels[i - 4].to_i64() }
+            let b = if y == 0 { 0i64 } else { pixels[i - n].to_i64() }
+            let c = if y == 0 || x < 4 { 0i64 } else { pixels[i - n - 4].to_i64() }
+            let predict = match filter {
+                0 => 0i64, 1 => a, 2 => b, 3 => (a + b) / 2,
+                _ => baMirPaeth(a, b, c),
+            }
+            pixels.push(((raw[at + 1 + x].to_i64() + predict) % 256).to_u8())
+        }
+    }
+    pixels
+}
+
+fn baMirPngHeader(bytes: [u8]) -> bool {
+    bytes.len() >= 33 && std.bytes.eq(bytes[0..8], [137u8, 80, 78, 71, 13, 10, 26, 10])
+        && baMirBE32(bytes, 8) == 13 && std.bytes.eq(bytes[12..16], b"IHDR")
+        && std.bytes.eq(bytes[24..29], [8u8, 6, 0, 0, 0])
+        && std.hash.crc32(bytes[12..29]) == std.bytes.load_u32_be(bytes, 29)
+}
+
+// Cursor fields are the input, next chunk, base canvas, next sequence
+// number and remaining frame count. Only completed frames are committed.
+fn baMirPngMix(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, dst: BaMirValue) -> BaMirValue {
+    let state = mem.slots[baMirAddress(ptr)]
+    let bytes = baMirStream(mem, mem.slots[baMirField(state, 0)])
+    let z = baMirScalar(0)
+    if !baMirPngHeader(bytes[..]) { return baMirBadData(mut mem) }
+    let width = baMirBE32(bytes[..], 16)
+    let height = baMirBE32(bytes[..], 20)
+    if width == 0 || height == 0 || height > dst.hi / (4 * width) || 4 * width * height != dst.hi { return baMirBadData(mut mem) }
+    let next = baMirField(state, 1)
+    let at = mem.slots[next].lo
+    let remaining = mem.slots[state.first + 4].lo
+    let sequence = mem.slots[state.first + 3].lo
+    if at != 0 && remaining == 0 { return baMirImageOk(mut mem, z) }
+    if at == 0 { at = 33 }
+    let w = width
+    let h = height
+    let x = 0u64
+    let y = 0u64
+    let delay = z
+    let disposal = 0u8
+    let over = false
+    let controlled = false
+    let ended = false
+    let pieces: Vec<u8> = []
+    while at + 12 <= bytes.len() {
+        let size = baMirBE32(bytes[..], at)
+        let p = at + 8
+        let end = p + size
+        if end + 4 > bytes.len() || std.hash.crc32(bytes[at + 4..end]) != std.bytes.load_u32_be(bytes[..], end) { return baMirBadData(mut mem) }
+        let kind = bytes[at + 4..p]
+        if std.bytes.eq(kind, b"acTL") {
+            if size != 8 || remaining != 0 || pieces.len() != 0 { return baMirBadData(mut mem) }
+            remaining = baMirBE32(bytes[..], p)
+            if remaining == 0 { return baMirBadData(mut mem) }
+        } else if std.bytes.eq(kind, b"fcTL") {
+            if controlled { break }
+            if remaining == 0 || size != 26 || baMirBE32(bytes[..], p) != sequence { return baMirBadData(mut mem) }
+            sequence += 1
+            controlled = true
+            w = baMirBE32(bytes[..], p + 4)
+            h = baMirBE32(bytes[..], p + 8)
+            x = baMirBE32(bytes[..], p + 12)
+            y = baMirBE32(bytes[..], p + 16)
+            if w == 0 || h == 0 || x + w > width || y + h > height || bytes[p + 24] > 2 || bytes[p + 25] > 1 { return baMirBadData(mut mem) }
+            disposal = bytes[p + 24]
+            over = bytes[p + 25] == 1
+            let den = std.bytes.load_u16_be(bytes[..], p + 22).to_u64()
+            let num = std.bytes.load_u16_be(bytes[..], p + 20).to_u64()
+            delay = baMirDelay(mut mem, num * 1000, if den == 0 { 100u64 } else { den })
+        } else if std.bytes.eq(kind, b"IDAT") {
+            // With acTL but no preceding fcTL, IDAT is the thumbnail.
+            if remaining == 0 || controlled {
+                for j in p..end { pieces.push(bytes[j]) }
+            }
+        } else if std.bytes.eq(kind, b"fdAT") {
+            if !controlled || size < 4 || baMirBE32(bytes[..], p) != sequence { return baMirBadData(mut mem) }
+            sequence += 1
+            for j in p + 4..end { pieces.push(bytes[j]) }
+        } else if std.bytes.eq(kind, b"IEND") {
+            ended = true
+            break
+        } else if kind[0] < 97 && !std.bytes.eq(kind, b"PLTE") { return baMirBadData(mut mem) }
+        at = end + 4
+    }
+    if (!controlled && remaining != 0) || ended != (remaining <= 1) { return baMirBadData(mut mem) }
+    let raw = baMirPngRows(pieces[..], w, h)
+    if raw.len() != 4 * w * h { return baMirBadData(mut mem) }
+    let base = mem.slots[state.first + 2]
+    let output = mem.slots[baMirAddress(dst)]
+    assert output.count >= dst.hi
+    if base.count == 0 { base = baMirRepeat(mut mem, z, dst.hi) }
+    for i in 0u64..dst.hi { mem.slots[output.first + i] = mem.slots[base.first + i] }
+    let source = baMirBytes(mut mem, raw[..], true)
+    let pixels = mem.slots[source.lo]
+    for row in 0u64..h {
+        let start = ((y + row) * width + x) * 4
+        let local = row * w * 4
+        // The pinned copy_pixel_bytes and blend_pixel_bytes both call
+        // chunks_exact_mut(canvas_stride) on bytes[start..]. In particular
+        // a nonzero x leaves a partial last row which they do not visit.
+        if start + width * 4 > dst.hi {
+            if disposal == 1 {
+                for j in 0u64..4 * w { mem.slots[base.first + start + j] = z }
+            }
+            continue
+        }
+        if over {
+            let from = baMirLoan(mut mem, pixels, local, local + 4 * w)
+            let to = baMirLoan(mut mem, output, start, start + 4 * w)
+            let _ = baMirBlendRow(mut mem, 3, to, from)
+        } else {
+            for j in 0u64..4 * w { mem.slots[output.first + start + j] = mem.slots[pixels.first + local + j] }
+        }
+        if disposal != 2 {
+            for j in 0u64..4 * w {
+                let v = if disposal == 1 { z } else { mem.slots[output.first + start + j] }
+                mem.slots[base.first + start + j] = v
+            }
+        }
+    }
+    mem.slots[next] = baMirScalar(at)
+    mem.slots[state.first + 2] = base
+    mem.slots[state.first + 3] = baMirScalar(sequence)
+    mem.slots[state.first + 4] = baMirScalar(if remaining == 0 { 0u64 } else { remaining - 1 })
+    let attrs = baMirAttrs(mut mem, delay, z, z)
+    let some = baMirSome(mut mem, attrs)
+    baMirImageOk(mut mem, some)
+}
+
+fn baMirPngRead(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, dst: BaMirValue) -> BaMirValue {
+    let res = baMirPngMix(mut mem, cx, ptr, dst)
+    if res.lo != 0 { return res }
+    let opt = baMirUnwrap(mem, res, 0)
+    if opt.lo != 1 { return baMirBadData(mut mem) }
+    let attrs = baMirUnwrap(mem, opt, 1)
+    baMirImageOk(mut mem, attrs)
+}

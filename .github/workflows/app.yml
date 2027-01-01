@@ -28,8 +28,8 @@ jobs:
           echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
           python -m pip install -r skills/blood-anything/requirements-ast.txt
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-linux-x86_64.tar.gz -o blood.tgz
-          echo "6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b  blood.tgz" | sha256sum -c -
+          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-linux-x86_64.tar.gz -o blood.tgz
+          echo "634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab  blood.tgz" | sha256sum -c -
           mkdir tools
           tar xzf blood.tgz -C tools
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"

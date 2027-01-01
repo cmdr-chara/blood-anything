@@ -21,6 +21,11 @@ TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").r
 
 # Audited releases and archive checksums from the pinned Cargo lockfiles.
 INTRINSICS = {
+    "rav1e": [("0.8.1", "43b6dd56e85d9483277cde964fd1bdb0428de4fec5ebba7540995639a21cb32b", "src/token_cdfs.rs")],
+    "png": [("0.18.1", "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61", "src/lib.rs")],
+    "exr": [("1.74.3", "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6", "src/lib.rs")],
+    "smallvec": [("1.16.8", "b6aa7f1a21ff270100763253ce249fb77ec7838eb9cf1607f9ce5c900478484e", "src/lib.rs")],
+    "rayon": [("1.12.0", "fb39b166781f92d482534ef4b4b1b2568f42613b53e5b6c160e24cfbfa30926d", "src/lib.rs")],
     "ab_glyph": [("0.2.33", "b197ad61b81eb8cd7e6feaab2e6c3bbca6c3a6f0ab37555c193658a7ff2bffe9", "src/scale.rs")],
     "rand_core": [("0.10.1", "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69", "src/seedable_rng.rs")],
     "chacha20": [("0.10.2", "65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06", "src/lib.rs")],
@@ -41,6 +46,12 @@ INTRINSICS = {
     "itertools": [("0.15.0", "8b4baf93f58d4425749ca49a51c50ebab072c5df6994d08fed93541c331481dc", "src/lib.rs")],
     "itoa": [("1.0.19", "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4", "src/lib.rs")],
     "zmij": [("1.0.23", "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b", "src/lib.rs")],
+    "rustdct": [("0.7.1", "8b61555105d6a9bf98797c063c362a1d24ed8ab0431655e38f1cf51e52089551", "src/lib.rs")],
+    "approx": [("0.5.1", "cab112f0a86d568ea0e627cc1d6be74a1e9cd55214684db5561995f6dad897c6", "src/lib.rs")],
+    "nalgebra": [("0.35.0", "adc43a60c217b0c6ff46e47f26911015ad8d2e5a8be1af668c67e370d99a4346", "src/linalg/svd.rs")],
+    "tiff": [("0.11.3", "b63feaf3343d35b6ca4d50483f94843803b0f51634937cc2ec519fc32232bc52", "src/encoder/mod.rs")],
+    "gif": [("0.14.2", "ee8cfcc411d9adbbaba82fb72661cc1bcca13e8bba98b364e62b2dba8f960159", "src/reader/mod.rs")],
+    "pic-scale-safe": [("0.1.13", "c1de1a006e728c2a1fd167eb7147d84b8d44ec9178d187d73d6875212489d1c0", "src/resize_nearest.rs")],
     "moxcms": [("0.8.2", "c43bc72de2af4ccf9054523f29f90a5d5358c7fa55b10cbed92de2208ba71191", "src/profile.rs")],
     "jpeg-encoder": [("0.7.1", "a0370574b86f7eca156b9f298392b5e69a23f8c86f3f865add60bbc2e79467a6", "src/encoder.rs")],
     "image-webp": [("0.2.5", "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f", "src/encoder.rs")],
@@ -107,6 +118,8 @@ def verify_intrinsics(command, cwd, env):
     except (OSError, ValueError, KeyError, subprocess.SubprocessError):
         return
     for name, releases in INTRINSICS.items():
+        if name in {"rav1e", "png", "exr", "smallvec", "rayon", "gif", "tiff", "pic-scale-safe"} and "BA_MIR_FALLBACK" not in env:
+            continue
         for release in releases:
             try:
                 candidates = units
@@ -143,6 +156,7 @@ def verify_intrinsics(command, cwd, env):
                     env["BA_VERIFIED_BYTEMUCK_ALLOCATION"] = str(Path(verified).with_name("allocation.rs"))
                 if name == "image":
                     env["BA_VERIFIED_IMAGE_BUFFER"] = str(Path(verified).with_name("buffer.rs"))
+                    env["BA_VERIFIED_IMAGE_VIEW"] = str(Path(verified).with_name("generic_image.rs"))
                     env["BA_VERIFIED_IMAGE_BUFFER_PAR"] = str(Path(verified).with_name("buffer_par.rs"))
                     env["BA_VERIFIED_IMAGE_TRAITS"] = str(Path(verified).parents[1] / "traits.rs")
                 break
@@ -180,6 +194,7 @@ def analyze(source, stage, edition, workspace=False, mir_fallback=False):
     for name in INTRINSICS:
         env.pop("BA_VERIFIED_" + name.upper().replace("-", "_"), None)
     env.pop("BA_VERIFIED_IMAGE_BUFFER", None)
+    env.pop("BA_VERIFIED_IMAGE_VIEW", None)
     env.pop("BA_VERIFIED_IMAGE_BUFFER_PAR", None)
     env.pop("BA_VERIFIED_IMAGE_TRAITS", None)
     env.pop("BA_RAND_0_10_5_BIASED", None)
@@ -247,6 +262,10 @@ def translate(args, verify):
             arena = [item for item in translated if "mir" in item]
             result["mir_translated"] = len(arena)
             result["mir_requires_host"] = sum(bool(item["needs"]) for item in arena)
+            result["mir_host_free"] = len(arena) - result["mir_requires_host"]
+            result["mir_specialized"] = sum(
+                not item["needs"] and bool(item["mir"]["layout"]) for item in arena
+            )
             result["direct_translated"] = len(translated) - result["mir_translated"]
         header = "namespace baport\n\n"
         definitions = result.pop("definitions")

@@ -1,0 +1,84 @@
+// Orthogonalize A's columns in place by right Jacobi rotations. Keeping
+// B = A V avoids forming A^T A and squaring its condition number. The
+// solver below consumes B and V directly, so no sorting of columns is needed.
+fn baMirSvd8(mut mem: BaMirMemory, matrix: BaMirValue, eps: f64) -> BaMirValue {
+    assert matrix.count == 64 && eps > 0.0
+    let b: [f64; 64] = [0.0f64; 64]
+    let v: [f64; 64] = [0.0f64; 64]
+    for i in 0u64..64u64 { b[i] = f64.from_bits(mem.slots[matrix.first + i].lo) }
+    for i in 0u64..8u64 { v[i * 9] = 1.0 }
+    for sweep in 0u64..64u64 {
+        let rotated = false
+        for p in 0u64..7u64 {
+            for q in (p + 1)..8u64 {
+                let pp = 0.0f64
+                let pq = 0.0f64
+                let qq = 0.0f64
+                for r in 0u64..8u64 {
+                    let x = b[r * 8 + p]
+                    let y = b[r * 8 + q]
+                    pp += x * x
+                    pq += x * y
+                    qq += y * y
+                }
+                if pq.abs() > eps * pp.sqrt() * qq.sqrt() && pp > 0.0 && qq > 0.0 {
+                    let tau = (qq - pp) / (2.0 * pq)
+                    let sign = if tau < 0.0 { -1.0f64 } else { 1.0f64 }
+                    let t = sign / (tau.abs() + (1.0 + tau * tau).sqrt())
+                    let c = 1.0 / (1.0 + t * t).sqrt()
+                    let s = t * c
+                    for r in 0u64..8u64 {
+                        let i = r * 8 + p
+                        let j = r * 8 + q
+                        let x = b[i]
+                        let y = b[j]
+                        b[i] = c * x - s * y
+                        b[j] = s * x + c * y
+                        let a = v[i]
+                        let d = v[j]
+                        v[i] = c * a - s * d
+                        v[j] = s * a + c * d
+                    }
+                    rotated = true
+                }
+            }
+        }
+        if !rotated {
+            let svd = baMirRepeat(mut mem, baMirScalar(0), 128)
+            for i in 0u64..64u64 {
+                mem.slots[svd.first + i] = baMirScalar(b[i].to_bits())
+                mem.slots[svd.first + 64 + i] = baMirScalar(v[i].to_bits())
+            }
+            return baMirSome(mut mem, svd)
+        }
+    }
+    baMirScalar(0)
+}
+
+// Each column of B is sigma_i * U_i. Drop components below the original
+// absolute tolerance and accumulate V_i * (B_i^T rhs) / sigma_i^2.
+fn baMirSvdSolve8(mut mem: BaMirMemory, ptr: BaMirValue, rhs: BaMirValue, eps: f64) -> BaMirValue {
+    let svd = mem.slots[baMirAddress(ptr)]
+    let y = mem.slots[baMirAddress(rhs)]
+    assert svd.count == 128 && y.count == 8
+    let solution: [f64; 8] = [0.0f64; 8]
+    for j in 0u64..8u64 {
+        let norm = 0.0f64
+        let dot = 0.0f64
+        for i in 0u64..8u64 {
+            let x = f64.from_bits(mem.slots[svd.first + i * 8 + j].lo)
+            norm += x * x
+            dot += x * f64.from_bits(mem.slots[y.first + i].lo)
+        }
+        if norm.sqrt() > eps {
+            let weight = dot / norm
+            for i in 0u64..8u64 {
+                let v = f64.from_bits(mem.slots[svd.first + 64 + i * 8 + j].lo)
+                solution[i] += v * weight
+            }
+        }
+    }
+    let out = baMirRepeat(mut mem, baMirScalar(0), 8)
+    for i in 0u64..8u64 { mem.slots[out.first + i] = baMirScalar(solution[i].to_bits()) }
+    baMirRecord(mut mem, 0, [out])
+}

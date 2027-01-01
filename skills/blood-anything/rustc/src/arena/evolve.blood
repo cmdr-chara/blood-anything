@@ -1,0 +1,99 @@
+// Specialize the generic callbacks to an ordinary bit-string chromosome.
+// Keep the two independent StdRngs, including partially consumed blocks,
+// across calls to solve. A scalar is the seed of an untouched engine.
+fn baMirGenomeRng(mem: BaMirMemory, saved: BaMirValue) -> BaStdRng {
+    let rng = baStdSeed(saved.lo)
+    if saved.count != 0 {
+        assert saved.count == 32 && saved.hi <= 16
+        rng.at = saved.hi
+        for i in 0u64..16u64 {
+            rng.state[i] = mem.slots[saved.first + i].lo.to_u32()
+            rng.words[i] = mem.slots[saved.first + i + 16].lo.to_u32()
+        }
+    }
+    rng
+}
+
+fn baMirSaveGenomeRng(mut mem: BaMirMemory, at: u64, rng: BaStdRng) {
+    let state = mem.slots[at]
+    if state.count == 0 {
+        state.first = baMirAlloc(mut mem, 32)
+        state.count = 32
+    }
+    for i in 0u64..16u64 {
+        mem.slots[state.first + i] = baMirScalar(rng.state[i].to_u64())
+        mem.slots[state.first + i + 16] = baMirScalar(rng.words[i].to_u64())
+    }
+    state.hi = rng.at
+    mem.slots[at] = state
+}
+
+fn baMirGenomeCoin(mut rng: BaStdRng) -> f64 {
+    (baStdPair(mut rng) >> 11).to_f64() / 9007199254740992.0f64
+}
+
+fn baMirEvolve(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue) -> BaMirValue {
+    let solver = mem.slots[baMirAddress(ptr)]
+    assert solver.count == 8
+    let at = solver.first
+    let population = mem.slots[at + 1]
+    let n = population.count
+    let threshold = mem.slots[at + 2].lo
+    let generations = mem.slots[at + 3].lo
+    let mutation = f64.from_bits(mem.slots[at + 4].lo)
+    let crossover = f64.from_bits(mem.slots[at + 5].lo)
+    assert mem.slots[at + 6].lo == 0
+    let rng = baMirGenomeRng(mem, mem.slots[at])
+    let selection = baMirGenomeRng(mem, mem.slots[at + 7])
+    let bounds = (0u32, n.to_u32())
+    let result = baMirScalar(0)
+    for generation in 0u64..generations {
+        // Stable ordering on fitness, including equal scores.
+        for i in 0u64..n {
+            let item = mem.slots[population.first + i]
+            assert item.lo <= 4294967295
+            let j = i
+            while j > 0 && mem.slots[population.first + j - 1].lo.popcount() > item.lo.popcount() {
+                mem.slots[population.first + j] = mem.slots[population.first + j - 1]
+                j -= 1
+            }
+            mem.slots[population.first + j] = item
+        }
+        if n != 0 && mem.slots[population.first].lo.popcount() <= threshold {
+            let best = mem.slots[population.first]
+            result = baMirSome(mut mem, best)
+            break
+        }
+        assert n != 1
+        for i in 0u64..n {
+            if baMirGenomeCoin(mut rng) <= mutation {
+                let bit = baStdRangeU32((0u32, 32u32), mut rng)
+                let slot = population.first + i
+                mem.slots[slot].lo = mem.slots[slot].lo ^ (1u64 << bit.to_u64())
+            }
+        }
+        let children: Vec<u64> = []
+        while children.len() < n {
+            let x = baStdRangeU32(bounds, mut selection).to_u64()
+            let y = baStdRangeU32(bounds, mut selection).to_u64()
+            while y == x { y = baStdRangeU32(bounds, mut selection).to_u64() }
+            let left = mem.slots[population.first + (if x < y { x } else { y })].lo
+            let right = mem.slots[population.first + (if x < y { y } else { x })].lo
+            if baMirGenomeCoin(mut rng) <= crossover {
+                let cut = baStdRangeU32((1u32, 32u32), mut rng)
+                let mask = (1u64 << cut.to_u64()) - 1
+                children.push((left & mask) | (right & (4294967295 ^ mask)))
+            } else {
+                children.push(left)
+                children.push(right)
+            }
+        }
+        // Keep exactly n items when the last pair would add one too many.
+        for i in 0u64..n { mem.slots[population.first + i] = baMirScalar(children[i]) }
+    }
+    if generations != 0 {
+        baMirSaveGenomeRng(mut mem, at, rng)
+        baMirSaveGenomeRng(mut mem, at + 7, selection)
+    }
+    result
+}

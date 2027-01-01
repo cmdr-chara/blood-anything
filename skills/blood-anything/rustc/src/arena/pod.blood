@@ -1,0 +1,53 @@
+// The bytes in a borrowed slice always alias the source. Store the length
+// of the view in channels and keep backing storage in byte slots.
+pub fn baMirPodContext(width: u64, offset: u64) -> u64 {
+    assert width == 1 || width == 2 || width == 4 || width == 8
+    width + (offset % width) * 256
+}
+
+fn baMirTryPod(mut mem: BaMirMemory, cx: u64, input: BaMirValue) -> BaMirValue {
+    let width = cx % 256
+    assert cx == baMirPodContext(width, cx / 256)
+    assert input.hi <= mem.slots[baMirAddress(input)].count
+    if cx / 256 != 0 { return baMirRecord(mut mem, 1, [baMirScalar(0)]) }
+    if input.hi % width != 0 { return baMirRecord(mut mem, 1, [baMirScalar(1)]) }
+    baMirRecord(mut mem, 0, [baMirWords(input.lo, input.hi / width)])
+}
+
+fn baMirBorrowPod(mut mem: BaMirMemory, result: BaMirValue) -> BaMirValue {
+    if result.lo != 0 { return result }
+    let loan = mem.slots[baMirField(result, 0)]
+    let cow = baMirRecord(mut mem, 0, [loan])
+    baMirRecord(mut mem, 0, [cow])
+}
+
+fn baMirCopyPod(mut mem: BaMirMemory, to: BaMirValue, from: BaMirValue) -> BaMirValue {
+    let dst = mem.slots[baMirAddress(to)]
+    let src = mem.slots[baMirAddress(from)]
+    assert to.hi == from.hi && to.hi <= dst.count && from.hi <= src.count
+    for i in 0u64..from.hi { mem.slots[dst.first + i] = mem.slots[src.first + i] }
+    baMirScalar(0)
+}
+
+fn baMirCollectPod(mut mem: BaMirMemory, cx: u64, input: BaMirValue) -> BaMirValue {
+    let width = cx % 256
+    let padded = (input.hi + width - 1) / width * width
+    let out = baMirRepeat(mut mem, baMirScalar(0), padded)
+    let view = baMirLoan(mut mem, out, 0, input.hi)
+    let copied = baMirCopyPod(mut mem, view, input)
+    out
+}
+
+fn baMirPodMessage(mut mem: BaMirMemory, args: BaMirValue, tiff: bool) -> BaMirValue {
+    let fields = mem.slots[baMirAddress(args)]
+    let err = mem.slots[baMirField(fields, 0)].lo
+    let out = baMirScalar(baMirAlloc(mut mem, 1))
+    if tiff { baMirText(mut mem, out, "Casting samples to their representation failed: ") }
+    match err {
+        0 => { baMirText(mut mem, out, "TargetAlignmentGreaterAndInputNotAligned") },
+        1 => { baMirText(mut mem, out, "OutputSliceWouldHaveSlop") },
+        2 => { baMirText(mut mem, out, "SizeMismatch") },
+        _ => { baMirText(mut mem, out, "AlignmentMismatch") },
+    }
+    mem.slots[out.lo]
+}

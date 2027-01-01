@@ -1,0 +1,77 @@
+// The pinned educational iterator first emits infinity, then visits
+// (x, y) in field order. Its cursor can be advanced without materializing
+// a Cartesian product. The coefficients are signed scalar slots.
+fn baMirSmallMod(bits: u64, p: u64) -> u64 {
+    let v = bits.to_i64() % p.to_i64()
+    if v < 0 { (v + p.to_i64()).to_u64() } else { v.to_u64() }
+}
+
+fn baMirSmallParams(mem: BaMirMemory, cx: u64) -> (u64, u64, u64) {
+    let params = mem.slots[cx]
+    let p = mem.slots[baMirField(params, 0)].lo
+    assert p >= 5 && p <= 65521
+    let a = baMirSmallMod(mem.slots[baMirField(params, 1)].lo, p)
+    let b = baMirSmallMod(mem.slots[baMirField(params, 2)].lo, p)
+    assert (4 * a * a * a + 27 * b * b) % p != 0
+    (p, a, b)
+}
+
+fn baMirCurvePoints(mut mem: BaMirMemory, cx: u64) -> BaMirValue {
+    let params = baMirSmallParams(mem, cx)
+    baMirRecord(mut mem, 0, [baMirScalar(params.0), baMirScalar(params.1), baMirScalar(params.2), baMirScalar(0)])
+}
+
+pub fn baMirPointNext(mut mem: BaMirMemory, iter: BaMirValue) -> BaMirValue {
+    let p = mem.slots[baMirField(iter, 0)].lo
+    let a = mem.slots[baMirField(iter, 1)].lo
+    let b = mem.slots[baMirField(iter, 2)].lo
+    let at = baMirField(iter, 3)
+    let i = mem.slots[at].lo
+    if i == 0 {
+        mem.slots[at] = baMirScalar(1)
+        let point = baMirRecord(mut mem, 0, [baMirScalar(1), baMirScalar(0), baMirScalar(0)])
+        return baMirSome(mut mem, point)
+    }
+    while i <= p * p {
+        let x = (i - 1) / p
+        let y = (i - 1) % p
+        i += 1
+        if y * y % p == (x * x * x + a * x + b) % p {
+            mem.slots[at] = baMirScalar(i)
+            let point = baMirRecord(mut mem, 0, [baMirScalar(0), baMirScalar(x), baMirScalar(y)])
+            return baMirSome(mut mem, point)
+        }
+    }
+    mem.slots[at] = baMirScalar(i)
+    baMirScalar(0)
+}
+
+fn baMirCurveCount(mut mem: BaMirMemory, cx: u64) -> BaMirValue {
+    let params = baMirSmallParams(mem, cx)
+    let p = params.0
+    let squares: Vec<bool> = []
+    for i in 0u64..p { squares.push(false) }
+    for i in 0u64..p { squares[(i * i) % p] = true }
+    let count = 1u64
+    for x in 0u64..p {
+        let value = (x * x * x + x * params.1 + params.2) % p
+        if value == 0 { count += 1 } else if squares[value] { count += 2 }
+    }
+    baMirScalar(count)
+}
+
+// H is a recording Hasher with write_u8 and little-endian write_i64.
+fn baMirCurveHash(mut mem: BaMirMemory, cx: u64, ptr: BaMirValue, state: BaMirValue) -> BaMirValue {
+    let params = baMirSmallParams(mem, cx)
+    let point = mem.slots[baMirAddress(ptr)]
+    let infinity = mem.slots[baMirField(point, 0)].lo != 0
+    let _ = baMirPush(mut mem, state, baMirBool(infinity))
+    for k in 1u64..3u64 {
+        let v = if infinity { 0u64 } else { baMirSmallMod(mem.slots[baMirField(point, k)].lo, params.0) }
+        for j in 0u64..8u64 {
+            let _ = baMirPush(mut mem, state, baMirScalar(v % 256))
+            v /= 256
+        }
+    }
+    baMirScalar(0)
+}

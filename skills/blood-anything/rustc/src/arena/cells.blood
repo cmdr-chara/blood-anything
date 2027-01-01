@@ -1,0 +1,50 @@
+// Shared pointers refer to a stable cell. Its descriptor stores the
+// strong count in hi and the borrow state in lo. Weak pointers can outlive
+// the last strong holder because the arena keeps their slots allocated.
+fn baMirShared(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    let at = baMirAlloc(mut mem, 1)
+    let cell = baMirRecord(mut mem, 0, [value])
+    cell.hi = 1
+    mem.slots[at] = cell
+    baMirScalar(at)
+}
+
+fn baMirRetain(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    assert mem.slots[baMirAddress(ptr)].hi != 0
+    mem.slots[ptr.lo].hi += 1
+    ptr
+}
+
+fn baMirRelease(mut mem: BaMirMemory, ptr: BaMirValue) {
+    assert mem.slots[baMirAddress(ptr)].hi != 0
+    mem.slots[ptr.lo].hi -= 1
+}
+
+fn baMirUpgrade(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    if ptr.lo == 0 || mem.slots[ptr.lo].hi == 0 { return baMirScalar(0) }
+    let live = baMirRetain(mut mem, ptr)
+    baMirSome(mut mem, live)
+}
+
+fn baMirBorrow(mut mem: BaMirMemory, ptr: BaMirValue, exclusive: bool) -> BaMirValue {
+    let cell = mem.slots[baMirAddress(ptr)]
+    assert cell.hi > 0
+    if exclusive {
+        assert cell.lo == 0
+        mem.slots[ptr.lo].lo = 18446744073709551615u64
+    } else {
+        assert cell.lo < 18446744073709551614u64
+        mem.slots[ptr.lo].lo += 1
+    }
+    baMirWords(baMirField(cell, 0), ptr.lo)
+}
+
+fn baMirUnborrow(mut mem: BaMirMemory, guard: BaMirValue, exclusive: bool) {
+    if exclusive {
+        assert mem.slots[guard.hi].lo == 18446744073709551615u64
+        mem.slots[guard.hi].lo = 0
+    } else {
+        assert mem.slots[guard.hi].lo > 0
+        mem.slots[guard.hi].lo -= 1
+    }
+}

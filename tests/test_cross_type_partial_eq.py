@@ -323,7 +323,7 @@ test "empty never probes" {
         with tf.TemporaryDirectory() as td:
             root = Path(td)
             (root / "package.blood").write_text(
-                'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.28"\n}\n'
+                'Package {\n    name: "baport"\n    version: "0.1.0"\n    toolchain: "0.0.30"\n}\n'
             )
             (root / "port.blood").write_text("namespace baport\n")
             (root / "fn_test.blood").write_text(

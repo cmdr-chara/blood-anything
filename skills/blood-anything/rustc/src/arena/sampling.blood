@@ -1,0 +1,173 @@
+fn baMirByteChannels(mem: BaMirMemory, ptr: BaMirValue) -> u64 {
+    let tag = mem.slots[baMirAddress(ptr)].lo
+    assert tag < 4
+    tag + 1
+}
+
+fn baMirReadPixel(mut mem: BaMirMemory, ptr: BaMirValue, x: u64, y: u64, channels: u64) -> BaMirValue {
+    let image = mem.slots[baMirAddress(ptr)]
+    let loan = baMirPixel(mut mem, image, x, y, channels)
+    let pixel = mem.slots[loan.lo]
+    baMirCopy(mut mem, pixel)
+}
+
+fn baMirNextPixel(mut mem: BaMirMemory, ptr: BaMirValue, channels: u64) -> BaMirValue {
+    let it = mem.slots[baMirAddress(ptr)]
+    let buf = mem.slots[baMirAddress(mem.slots[baMirField(it, 0)])]
+    let i = mem.slots[baMirField(it, 1)].lo
+    let w = mem.slots[baMirField(buf, 0)].lo
+    let h = mem.slots[baMirField(buf, 1)].lo
+    if i == w * h { return baMirScalar(0) }
+    mem.slots[it.first + 1].lo += 1
+    let pixel = baMirPixel(mut mem, buf, i % w, i / w, channels)
+    let tuple = baMirRecord(mut mem, 0, [baMirScalar(i % w), baMirScalar(i / w), pixel])
+    baMirSome(mut mem, tuple)
+}
+
+fn baMirAffinePixel(mut mem: BaMirMemory, ptr: BaMirValue, xy: BaMirValue, channels: u64) -> BaMirValue {
+    let coeffs = mem.slots[baMirAddress(ptr)]
+    let x = mem.slots[baMirField(xy, 0)].lo % 256
+    let y = mem.slots[baMirField(xy, 1)].lo % 256
+    assert channels > 0 && channels <= 4 && coeffs.count == channels
+    let values = baMirRepeat(mut mem, baMirScalar(0), channels)
+    for c in 0u64..channels {
+        let row = mem.slots[coeffs.first + c]
+        let bias = mem.slots[baMirField(row, 0)].lo
+        let dx = mem.slots[baMirField(row, 1)].lo
+        let dy = mem.slots[baMirField(row, 2)].lo
+        assert bias <= 255 && dx <= 255 && dy <= 255
+        mem.slots[values.first + c] = baMirScalar((bias + dx * x + dy * y) % 256)
+    }
+    baMirRecord(mut mem, 0, [values])
+}
+
+fn baMirCopyWhole(mut mem: BaMirMemory, dst: BaMirValue, src: BaMirValue, x: u64, y: u64) -> BaMirValue {
+    let a = mem.slots[baMirAddress(dst)]
+    let b = mem.slots[baMirAddress(src)]
+    assert x == 0 && y == 0 && baMirDimensionsMatch(mem, a, b)
+    let to = baMirSampleLoan(mem, baMirField(a, 4))
+    let from = baMirSampleLoan(mem, baMirField(b, 4))
+    assert to.hi <= from.hi
+    baMirCopySamples(mut mem, to, baMirWords(from.lo, to.hi))
+    baMirRecord(mut mem, 0, [baMirScalar(0)])
+}
+
+fn baMirAngle(value: BaMirValue) -> BaMirValue {
+    let x = f64.from_bits(value.lo)
+    let turns = (x / 360.0).round()
+    baMirScalar(((x - turns * 360.0) * 0.017453292519943295).to_bits())
+}
+
+fn baMirClamp64(x: BaMirValue, a: BaMirValue, b: BaMirValue) -> BaMirValue {
+    let v = f64.from_bits(x.lo)
+    if v < f64.from_bits(a.lo) { return a }
+    if v > f64.from_bits(b.lo) { return b }
+    x
+}
+
+fn baMirClampInt(x: BaMirValue, a: BaMirValue, b: BaMirValue) -> BaMirValue {
+    let v = x.lo.to_u32().to_i32()
+    if v < a.lo.to_u32().to_i32() { return a }
+    if v > b.lo.to_u32().to_i32() { return b }
+    x
+}
+
+fn baMirScaleAxis(mut mem: BaMirMemory, ptr: BaMirValue, n: BaMirValue, filter: BaMirValue, channels: u64, vertical: bool) -> BaMirValue {
+    let img = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(img, 0)]
+    let h = mem.slots[baMirField(img, 1)]
+    let color = mem.slots[baMirField(img, 3)]
+    let profile = baMirCopy(mut mem, color)
+    let samples = baMirSampleLoan(mem, baMirField(img, 4))
+    let src = mem.slots[baMirAddress(samples)]
+    let method = mem.slots[baMirAddress(filter)]
+    let kernel = mem.slots[baMirField(method, 0)].lo
+    let data = baMirFilterAxis(mut mem, src, w.lo, h.lo, n.lo, vertical, channels, kernel, true)
+    let width = if vertical { w } else { n }
+    let height = if vertical { n } else { h }
+    baMirRecord(mut mem, 0, [width, height, baMirScalar(0), profile, data])
+}
+
+fn baMirBlurAxis(mut mem: BaMirMemory, data: BaMirValue, w: u64, h: u64, channels: u64, size: u64, sigma: f32, horizontal: bool) -> BaMirValue {
+    assert sigma > 0.0f32 && size > 0 && size % 2 == 1
+    let weights: Vec<f32> = []
+    let sum = 0.0f32
+    let radius = size / 2
+    for i in 0u64..size {
+        let x = (i.to_f32() - radius.to_f32()) / sigma
+        let weight = baMirGaussian(0.5f32 * x * x) / (2.5066283f32 * sigma)
+        weights.push(weight)
+        sum += weight
+    }
+    let n = if horizontal { w } else { h }
+    let stride = if horizontal { channels } else { w * channels }
+    let out = baMirRepeat(mut mem, baMirScalar(0), w * h * channels)
+    for i in 0u64..out.count {
+        let pos = i / stride % n
+        let v = 0.0f32
+        for k in 0u64..size {
+            let p = if pos + k < radius { 0u64 } else if pos + k >= n + radius { n - 1 } else { pos + k - radius }
+            let at = i - pos * stride + p * stride
+            let bits = mem.slots[baMirField(data, at)].lo
+            let sample = if horizontal { bits.to_f32() } else { f32.from_bits(bits.to_u32()) }
+            v += sample * (weights[k] * (1.0f32 / sum))
+        }
+        let value = if horizontal { v.to_bits().to_u64() } else { (v + 0.5f32).to_u64() }
+        mem.slots[out.first + i] = baMirScalar(value)
+    }
+    out
+}
+
+fn baMirBlur(mut mem: BaMirMemory, ptr: BaMirValue, params: BaMirValue, channels: u64) -> BaMirValue {
+    let buf = mem.slots[baMirAddress(ptr)]
+    let w = mem.slots[baMirField(buf, 0)]
+    let h = mem.slots[baMirField(buf, 1)]
+    let color = mem.slots[baMirField(buf, 3)]
+    let profile = baMirCopy(mut mem, color)
+    let src = mem.slots[baMirAddress(baMirSampleLoan(mem, baMirField(buf, 4)))]
+    let nx = mem.slots[baMirField(params, 0)].lo
+    let sx = f32.from_bits(mem.slots[baMirField(params, 1)].lo.to_u32())
+    let ny = mem.slots[baMirField(params, 2)].lo
+    let sy = f32.from_bits(mem.slots[baMirField(params, 3)].lo.to_u32())
+    assert channels > 0 && channels <= 4 && w.lo * h.lo <= src.count / channels
+    let mid = baMirBlurAxis(mut mem, src, w.lo, h.lo, channels, nx, sx, true)
+    let dst = baMirBlurAxis(mut mem, mid, w.lo, h.lo, channels, ny, sy, false)
+    baMirRecord(mut mem, 0, [w, h, baMirScalar(0), profile, dst])
+}
+
+fn baMirRangesRect(mut mem: BaMirMemory, xs: BaMirValue, ys: BaMirValue) -> BaMirValue {
+    let x = mem.slots[baMirField(xs, 0)]
+    let y = mem.slots[baMirField(ys, 0)]
+    let w = mem.slots[baMirField(xs, 1)].lo - x.lo
+    let h = mem.slots[baMirField(ys, 1)].lo - y.lo
+    baMirRecord(mut mem, 0, [x, y, baMirScalar(w), baMirScalar(h)])
+}
+
+// Match the fixed-point center sampling used by pic-scale-safe. Nearest
+// bypasses premultiplication and copies the original channels bit for bit.
+fn baMirNearestImage(mut mem: BaMirMemory, ptr: BaMirValue, w: BaMirValue, h: BaMirValue, method: BaMirValue) -> BaMirValue {
+    let img = mem.slots[baMirAddress(ptr)]
+    let owner = baMirField(img, 0)
+    let buf = mem.slots[owner]
+    let width = mem.slots[baMirField(buf, 0)].lo
+    let height = mem.slots[baMirField(buf, 1)].lo
+    assert method.lo == 0 && width > 0 && height > 0 && w.lo > 0 && h.lo > 0
+    let stepX = (width << 32) / w.lo
+    let stepY = (height << 32) / h.lo
+    let channels = img.lo % 4 + 1
+    let out = baMirNewImage(mut mem, baMirScalar(owner), w, h, channels)
+    let src = mem.slots[baMirField(buf, 4)]
+    let dst = mem.slots[baMirField(out, 4)]
+    for y in 0u64..h.lo {
+        let sy = (stepY * y + stepY / 2) >> 32
+        for x in 0u64..w.lo {
+            let sx = (stepX * x + stepX / 2) >> 32
+            for c in 0u64..channels {
+                let sample = mem.slots[baMirField(src, (sy * width + sx) * channels + c)]
+                mem.slots[dst.first + (y * w.lo + x) * channels + c] = sample
+            }
+        }
+    }
+    mem.slots[owner] = out
+    baMirScalar(0)
+}

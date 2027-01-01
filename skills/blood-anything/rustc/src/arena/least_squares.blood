@@ -1,0 +1,95 @@
+fn baMirFitNext(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let range = mem.slots[baMirAddress(ptr)]
+    let i = mem.slots[baMirField(range, 0)].lo
+    let end = mem.slots[baMirField(range, 1)].lo
+    assert end < 2147483648u64
+    if i > end { return baMirScalar(0) }
+    mem.slots[range.first].lo += 1
+    baMirSome(mut mem, baMirScalar(i))
+}
+
+fn baMirFitPower(base: BaMirValue, degree: u64) -> BaMirValue {
+    assert degree < 2147483648u64
+    let n = degree
+    let x = f64.from_bits(base.lo)
+    let y = 1.0f64
+    while n > 0 {
+        if n % 2 == 1 { y *= x }
+        n /= 2
+        if n > 0 { x *= x }
+    }
+    baMirScalar(y.to_bits())
+}
+
+fn baMirFitSum(mem: BaMirMemory, terms: BaMirValue) -> BaMirValue {
+    let sum = 0.0f64
+    for i in 0u64..terms.count { sum += f64.from_bits(mem.slots[terms.first + i].lo) }
+    baMirScalar(sum.to_bits())
+}
+
+// Givens rotations form R and Q transpose in row-major order. Both factors
+// are internal to this function and consumed immediately by QR::solve.
+fn baMirFitQr(mut mem: BaMirMemory, matrix: BaMirValue) -> BaMirValue {
+    let n = matrix.hi
+    assert matrix.count == n * n
+    let r: Vec<f64> = []
+    let qt: Vec<f64> = []
+    for i in 0u64..matrix.count {
+        r.push(f64.from_bits(mem.slots[matrix.first + i].lo))
+        qt.push(if i % (n + 1) == 0 { 1.0f64 } else { 0.0f64 })
+    }
+    for k in 0u64..n {
+        for j in (k + 1)..n {
+            let a = r[k * n + k]
+            let b = r[j * n + k]
+            if b != 0.0 {
+                let scale = if a.abs() > b.abs() { a.abs() } else { b.abs() }
+                let x = a / scale
+                let y = b / scale
+                let norm = (x * x + y * y).sqrt()
+                let c = x / norm
+                let s = y / norm
+                for i in 0u64..n {
+                    let p = k * n + i
+                    let q = j * n + i
+                    let rp = r[p]
+                    let rq = r[q]
+                    let tp = qt[p]
+                    let tq = qt[q]
+                    r[p] = c * rp + s * rq
+                    r[q] = c * rq - s * rp
+                    qt[p] = c * tp + s * tq
+                    qt[q] = c * tq - s * tp
+                }
+            }
+        }
+    }
+    let at = baMirAlloc(mut mem, matrix.count)
+    for i in 0u64..matrix.count { mem.slots[at + i] = baMirWords(r[i].to_bits(), qt[i].to_bits()) }
+    BaMirValue { lo: 0, hi: n, first: at, count: matrix.count }
+}
+
+fn baMirFitSolve(mut mem: BaMirMemory, ptr: BaMirValue, rhs: BaMirValue) -> BaMirValue {
+    let qr = mem.slots[baMirAddress(ptr)]
+    let b = mem.slots[baMirAddress(rhs)]
+    let n = qr.hi
+    assert b.count == n && qr.count == n * n
+    let x = baMirRepeat(mut mem, baMirScalar(0), n)
+    let row = n
+    while row > 0 {
+        row -= 1
+        let diagonal = f64.from_bits(mem.slots[qr.first + row * n + row].lo)
+        if diagonal == 0.0 { return baMirScalar(0) }
+        let v = 0.0f64
+        for i in 0u64..n {
+            let qt = f64.from_bits(mem.slots[qr.first + row * n + i].hi)
+            v += qt * f64.from_bits(mem.slots[b.first + i].lo)
+        }
+        for i in (row + 1)..n {
+            let r = f64.from_bits(mem.slots[qr.first + row * n + i].lo)
+            v -= r * f64.from_bits(mem.slots[x.first + i].lo)
+        }
+        mem.slots[x.first + row] = baMirScalar((v / diagonal).to_bits())
+    }
+    baMirSome(mut mem, x)
+}

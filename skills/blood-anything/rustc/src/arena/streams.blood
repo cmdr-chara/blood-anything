@@ -1,0 +1,57 @@
+// Memory streams use a borrowed byte slice, exactly like Cursor<&[u8]>.
+// Parse into bounded scratch storage before changing the caller's buffer.
+fn baMirStream(mem: BaMirMemory, src: BaMirValue) -> Vec<u8> {
+    let buf = mem.slots[baMirAddress(src)]
+    assert src.hi <= buf.count
+    let bytes: Vec<u8> = []
+    for i in 0u64..src.hi { bytes.push(mem.slots[buf.first + i].lo.to_u8()) }
+    bytes
+}
+
+fn baMirDeliver(mut mem: BaMirMemory, dst: BaMirValue, bytes: [u8]) {
+    let out = mem.slots[baMirAddress(dst)]
+    assert dst.hi == bytes.len() && dst.hi <= out.count
+    for i in 0u64..bytes.len() { mem.slots[out.first + i] = baMirScalar(bytes[i].to_u64()) }
+}
+
+fn baMirLE16(bytes: [u8], at: u64) -> u64 { std.bytes.load_u16_le(bytes, at).to_u64() }
+fn baMirLE32(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_le(bytes, at).to_u64() }
+fn baMirBE32(bytes: [u8], at: u64) -> u64 { std.bytes.load_u32_be(bytes, at).to_u64() }
+
+fn baMirImageOk(mut mem: BaMirMemory, data: BaMirValue) -> BaMirValue {
+    baMirRecord(mut mem, 0, [data])
+}
+
+// Error payloads are opaque in this ABI. Keep the error discriminant
+// distinct from successful empty frames.
+fn baMirBadData(mut mem: BaMirMemory) -> BaMirValue {
+    baMirRecord(mut mem, 1, [baMirScalar(0)])
+}
+
+fn baMirAttrs(mut mem: BaMirMemory, delay: BaMirValue, orientation: BaMirValue, original: BaMirValue) -> BaMirValue {
+    let z = baMirScalar(0)
+    baMirRecord(mut mem, 0, [z, z, delay, orientation, original])
+}
+
+// Shared state for memory decoders: source, next byte/directory and
+// optional compositing canvas. Status is local to this decoder instance.
+pub fn baMirStreamDecoder(mut mem: BaMirMemory, src: BaMirValue) -> BaMirValue {
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let state = baMirRecord(mut mem, 0, [src, z, z, z, z])
+    mem.slots[at] = state
+    baMirScalar(at)
+}
+
+fn baMirDelay(mut mem: BaMirMemory, num: u64, den: u64) -> BaMirValue {
+    let a = num
+    let b = den
+    while b != 0 {
+        let r = a % b
+        a = b
+        b = r
+    }
+    let ratio = baMirRecord(mut mem, 0, [baMirScalar(num / a), baMirScalar(den / a)])
+    let delay = baMirRecord(mut mem, 0, [ratio])
+    baMirSome(mut mem, delay)
+}

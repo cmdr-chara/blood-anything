@@ -42,6 +42,13 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y clang-19 lld-19 libjemalloc2
           echo '/usr/lib/llvm-19/bin' >> "$GITHUB_PATH"
+      - name: Use Clang 18 or newer on Apple silicon
+        if: runner.os == 'macOS'
+        run: |
+          if ! clang --version | grep -Eq 'Apple clang version (1[7-9]|[2-9][0-9])\.'; then
+            brew install llvm@20
+            echo "$(brew --prefix llvm@20)/bin" >> "$GITHUB_PATH"
+          fi
       - name: Install verified Blood toolchain (Unix)
         if: runner.os != 'Windows'
         shell: bash
@@ -50,14 +57,14 @@ jobs:
           case "$(uname -s)-$(uname -m)" in
             Linux-x86_64)
               platform=linux-x86_64
-              digest=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+              digest=634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab ;;
             Darwin-arm64)
               platform=macos-arm64
-              digest=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+              digest=302e8fa1c7cdf15822870f8c4577eb7fd1f4796f06beedba6f545f2ac55007ed ;;
             *) exit 1 ;;
           esac
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-$platform.tar.gz" -o blood.tgz
+          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-$platform.tar.gz" -o blood.tgz
           echo "$digest  blood.tgz" | shasum -a 256 -c -
           mkdir blood-tools
           tar xzf blood.tgz -C blood-tools
@@ -68,8 +75,8 @@ jobs:
         run: |
           $archive = Join-Path $env:RUNNER_TEMP 'blood.zip'
           $dest = Join-Path $env:RUNNER_TEMP 'blood-tools'
-          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.28/blood-0.0.28-windows-x86_64.zip' -OutFile $archive
-          $expected = '096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b'
+          Invoke-WebRequest 'https://github.com/anomalyco/blood/releases/download/v0.0.30/blood-0.0.30-windows-x86_64.zip' -OutFile $archive
+          $expected = 'cd2afe5aeeb4a63d72cf7800b27bb349a99b069ddbae7592852778dbf9fddbec'
           if ((Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expected) { throw 'Blood checksum mismatch' }
           Expand-Archive $archive -DestinationPath $dest
           $compiler = @(Get-ChildItem -Path $dest -Recurse -Filter 'blood.exe')

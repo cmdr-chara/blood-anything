@@ -1,0 +1,86 @@
+// Arena representation of Cursor<Vec<u8>> and BufReader<Cursor<_>>.
+// lo is the logical position and hi the end of the current read window.
+// The descriptor owns the bytes. A new window borrows a range of them.
+fn baMirFillWindow(mut mem: BaMirMemory, at: u64) -> BaMirValue {
+    let source = mem.slots[at]
+    assert source.lo <= source.count
+    if source.hi <= source.lo {
+        let n = source.count - source.lo
+        source.hi = source.lo + (if n < 8192 { n } else { 8192u64 })
+        mem.slots[at] = source
+    }
+    source
+}
+
+fn baMirFillBuf(mut mem: BaMirMemory, reader: BaMirValue) -> BaMirValue {
+    let boxPtr = mem.slots[baMirAddress(reader)]
+    let source = baMirFillWindow(mut mem, baMirAddress(boxPtr))
+    let slice = baMirLoan(mut mem, source, source.lo, source.hi)
+    baMirRecord(mut mem, 0, [slice])
+}
+
+fn baMirReadVectored(mut mem: BaMirMemory, reader: BaMirValue, dest: BaMirValue) -> BaMirValue {
+    let boxPtr = mem.slots[baMirAddress(reader)]
+    let source = mem.slots[baMirAddress(boxPtr)]
+    let buffers = mem.slots[baMirAddress(dest)]
+    let total = 0u64
+    for i in 0u64..dest.hi { total += mem.slots[baMirField(buffers, i)].hi }
+    let limit = source.hi
+    if source.hi <= source.lo {
+        if total >= 8192 {
+            limit = source.count
+        } else {
+            source = baMirFillWindow(mut mem, boxPtr.lo)
+            limit = source.hi
+        }
+    }
+    let start = source.lo
+    for i in 0u64..dest.hi {
+        if source.lo == limit { break }
+        let buf = mem.slots[buffers.first + i]
+        let bytes = mem.slots[baMirAddress(buf)]
+        for j in 0u64..buf.hi {
+            if source.lo == limit { break }
+            let byte = mem.slots[baMirField(source, source.lo)]
+            mem.slots[baMirField(bytes, j)] = byte
+            source.lo += 1
+        }
+    }
+    mem.slots[boxPtr.lo] = source
+    baMirRecord(mut mem, 0, [baMirScalar(source.lo - start)])
+}
+
+// The vector grows when bytes are appended. Reject impossible capacities
+// before reading anything, including when the stream is already empty.
+fn baMirReserveBytes(mut mem: BaMirMemory, vec: BaMirValue, n: u64) -> BaMirValue {
+    let current = mem.slots[baMirAddress(vec)].count
+    let overflow = n > 9223372036854775807u64 - current
+    baMirRecord(mut mem, if overflow { 1u64 } else { 0u64 }, [baMirScalar(0)])
+}
+
+fn baMirReadToEnd(mut mem: BaMirMemory, take: BaMirValue, ptr: BaMirValue) -> BaMirValue {
+    let source = mem.slots[baMirAddress(take)]
+    let output = mem.slots[baMirAddress(ptr)]
+    assert source.lo <= source.count
+    let available = source.count - source.lo
+    let n = if take.hi < available { take.hi } else { available }
+    if n > 0 {
+        let at = baMirAlloc(mut mem, output.count + n)
+        for i in 0u64..output.count {
+            let item = mem.slots[output.first + i]
+            mem.slots[at + i] = item
+        }
+        for i in 0u64..n {
+            let item = mem.slots[source.first + source.lo + i]
+            mem.slots[at + output.count + i] = item
+        }
+        mem.slots[ptr.lo] = BaMirValue { lo: 0, hi: 0, first: at, count: output.count + n }
+        mem.slots[take.lo].lo += n
+    }
+    baMirRecord(mut mem, 0, [baMirScalar(n)])
+}
+
+fn baMirTruncate(mut mem: BaMirMemory, ptr: BaMirValue, n: u64) -> BaMirValue {
+    if n < mem.slots[baMirAddress(ptr)].count { mem.slots[ptr.lo].count = n }
+    baMirScalar(0)
+}

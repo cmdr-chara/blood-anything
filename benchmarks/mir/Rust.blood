@@ -10,3 +10,255 @@ test "MIR preserves the order of owned arguments and fields unpacked from a reco
         assert mem.slots[baMirField(result, i)].lo == i + 1
     }
 }
+
+test "MIR Aho-Corasick preserves duplicate patterns, suffix links and UTF-8 byte ranges" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    // ["she", "he", "hers", "é", "🦊", "é🦊", "he", "世", "世界"]
+    let she = baMirBytes(mut mem, [115, 104, 101], true)
+    let he = baMirBytes(mut mem, [104, 101], true)
+    let hers = baMirBytes(mut mem, [104, 101, 114, 115], true)
+    let accent = baMirBytes(mut mem, [195, 169], true)
+    let fox = baMirBytes(mut mem, [240, 159, 166, 138], true)
+    let both = baMirBytes(mut mem, [195, 169, 240, 159, 166, 138], true)
+    let prefix = baMirBytes(mut mem, [228, 184, 150], true)
+    let world = baMirBytes(mut mem, [228, 184, 150, 231, 149, 140], true)
+    let words = baMirRecord(mut mem, 0, [she, he, hers, accent, fox, both, he, prefix, world])
+    mem.slots[at] = words
+    // new calls the generated build_suffix on the live root.
+    let tree = string__aho_corasick__AhoCorasick_new(mut mem, 0, baMirWords(at, words.count))
+    mem.slots[at + 1] = tree
+    let ptr = baMirScalar(at + 1)
+    // Byte offsets and lengths from Rust search("ushersé🦊世界!").
+    let text = baMirBytes(mut mem, [117, 115, 104, 101, 114, 115, 195, 169, 240, 159, 166, 138, 228, 184, 150, 231, 149, 140, 33], true)
+    let offsets: [u64; 9] = [1, 2, 2, 2, 6, 6, 8, 12, 12]
+    let lengths: [u64; 9] = [3, 2, 2, 4, 2, 6, 4, 3, 6]
+    let hits = string__aho_corasick__AhoCorasick_search(mut mem, 0, ptr, text)
+    assert hits.count == 9
+    for i in 0u64..9u64 {
+        let hit = mem.slots[hits.first + i]
+        assert hit.hi == lengths[i]
+        assert mem.slots[hit.lo].first == mem.slots[text.lo].first + offsets[i]
+    }
+    let again = string__aho_corasick__AhoCorasick_search(mut mem, 0, ptr, he)
+    assert again.count == 2
+    let miss = baMirBytes(mut mem, [122, 122, 122], true)
+    assert string__aho_corasick__AhoCorasick_search(mut mem, 0, ptr, miss).count == 0
+    let empty = baMirLoan(mut mem, words, 0, 0)
+    assert string__aho_corasick__AhoCorasick_search(mut mem, 0, ptr, empty).count == 0
+}
+
+test "MIR linked list uses the recursive Display implementation and writes to the same buffer" {
+    let mem = BaMirMemory { slots: [] }
+    let base = baMirAlloc(mut mem, 4)
+    let z = baMirScalar(0)
+    let next = baMirSome(mut mem, baMirScalar(base + 1))
+    let head = baMirSome(mut mem, baMirScalar(base))
+    let a = baMirRecord(mut mem, 0, [baMirScalar(3), next, z])
+    let b = baMirRecord(mut mem, 0, [baMirScalar(18446744073709551604u64), z, head])
+    let list = baMirRecord(mut mem, 0, [baMirScalar(2), head, next, z])
+    mem.slots[base] = a
+    mem.slots[base + 1] = b
+    mem.slots[base + 2] = list
+    let out = baMirScalar(base + 3)
+    let result = data_structures__linked_list__LinkedList_T__fmt(mut mem, 1, baMirScalar(base + 2), out)
+    assert result.lo == 0
+    let written = mem.slots[out.lo]
+    let expected: [u64; 6] = [51, 44, 32, 45, 49, 50]
+    assert written.count == 6
+    for i in 0u64..6u64 { assert mem.slots[written.first + i].lo == expected[i] }
+    let tail = data_structures__linked_list__Node_T__fmt(mut mem, 1, baMirScalar(base + 1), out)
+    assert tail.lo == 0 && mem.slots[out.lo].count == 9
+    let finalText = mem.slots[out.lo]
+    for i in 0u64..3u64 { assert mem.slots[finalText.first + 6 + i].lo == expected[3 + i] }
+}
+
+test "MIR skip list inserts, overwrites, deletes and releases all reachable nodes" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let list = data_structures__skip_list__SkipList_K__V__new(mut mem, 0, baMirScalar(5))
+    mem.slots[at] = list
+    let ptr = baMirScalar(at)
+    let header = mem.slots[list.first].lo
+    assert header != 0 && mem.slots[list.first + 1].lo == 0
+    assert data_structures__skip_list__SkipList_K__V__delete(mut mem, 0, ptr, baMirScalar(5)).lo == 0
+    let keys: [u64; 6] = [8, 2, 4, 1, 7, 4]
+    for i in 0u64..6u64 {
+        let added = data_structures__skip_list__SkipList_K__V__insert(mut mem, i + 17, ptr, baMirScalar(keys[i]), baMirScalar(i + 10))
+        assert added.lo == 1
+    }
+    let height = mem.slots[list.first + 1].lo
+    assert height > 0 && height <= 5
+    let sorted: [u64; 5] = [1, 2, 4, 7, 8]
+    let values: [u64; 5] = [13, 11, 15, 14, 10]
+    let nodes: Vec<u64> = []
+    let current = header
+    for i in 0u64..5u64 {
+        let links = mem.slots[baMirField(mem.slots[current], 2)]
+        current = mem.slots[baMirField(links, 0)].lo
+        nodes.push(current)
+        let node = mem.slots[current]
+        assert baMirUnwrap(mem, mem.slots[node.first], 1).lo == sorted[i]
+        assert baMirUnwrap(mem, mem.slots[node.first + 1], 1).lo == values[i]
+    }
+    assert data_structures__skip_list__SkipList_K__V__delete(mut mem, 0, ptr, baMirScalar(4)).lo == 1
+    assert mem.slots[nodes[2]].count == 0
+    assert data_structures__skip_list__SkipList_K__V__delete(mut mem, 0, ptr, baMirScalar(4)).lo == 0
+    let dropped = data_structures__skip_list__SkipList_K__V__drop(mut mem, 0, ptr)
+    assert mem.slots[header].count == 0
+    for address in nodes { assert mem.slots[address].count == 0 }
+}
+
+fn mirFitPoint(mut mem: BaMirMemory, x: f64, y: f64) -> BaMirValue {
+    baMirRecord(mut mem, 0, [baMirScalar(x.to_bits()), baMirScalar(y.to_bits())])
+}
+
+test "MIR least squares solves a quadratic and a noisy line and rejects a zero column" {
+    let mem = BaMirMemory { slots: [] }
+    let a = mirFitPoint(mut mem, -1.0, 6.0)
+    let b = mirFitPoint(mut mem, 0.0, 1.0)
+    let c = mirFitPoint(mut mem, 1.0, 0.0)
+    let d = mirFitPoint(mut mem, 2.0, 3.0)
+    let points = baMirRecord(mut mem, 0, [a, b, c, d])
+    let view = baMirLoan(mut mem, points, 0, 4)
+    let parabola = least_square_approx(mut mem, 0, view, baMirScalar(2))
+    let coeffs = baMirUnwrap(mem, parabola, 1)
+    assert coeffs.count == 3 && f64.from_bits(mem.slots[coeffs.first].lo) == 2.0
+    assert f64.from_bits(mem.slots[coeffs.first + 1].lo) == -3.0
+    assert f64.from_bits(mem.slots[coeffs.first + 2].lo) == 1.0
+    let subset = baMirLoan(mut mem, points, 1, 4)
+    let line = least_square_approx(mut mem, 0, subset, baMirScalar(1))
+    let fit = baMirUnwrap(mem, line, 1)
+    assert fit.count == 2 && f64.from_bits(mem.slots[fit.first].lo) == 1.0
+    assert f64.from_bits(mem.slots[fit.first + 1].lo) == 0.33333
+    let zero = baMirLoan(mut mem, points, 1, 2)
+    assert least_square_approx(mut mem, 0, zero, baMirScalar(1)).lo == 0
+}
+
+test "MIR linked list inserts at both ends and rewires both neighbors while printing the old link" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    let list = baMirRecord(mut mem, 0, [z, z, z, z])
+    mem.slots[at] = list
+    let ptr = baMirScalar(at)
+    let out = at + 1
+    data_structures__linked_list__LinkedList_T__insert_at_ith(mut mem, out, ptr, z, baMirScalar(30))
+    data_structures__linked_list__LinkedList_T__insert_at_ith(mut mem, out, ptr, z, baMirScalar(10))
+    data_structures__linked_list__LinkedList_T__insert_at_ith(mut mem, out, ptr, baMirScalar(2), baMirScalar(40))
+    assert mem.slots[out].count == 0
+    data_structures__linked_list__LinkedList_T__insert_at_ith(mut mem, out, ptr, baMirScalar(1), baMirScalar(20))
+    assert mem.slots[list.first].lo == 4
+    let next = mem.slots[list.first + 1]
+    let prev = z
+    let successor = 0u64
+    for i in 1u64..5u64 {
+        let address = baMirUnwrap(mem, next, 1)
+        if i == 3 { successor = address.lo }
+        let node = mem.slots[address.lo]
+        assert mem.slots[node.first].lo == i * 10
+        let back = mem.slots[node.first + 2]
+        if i == 1 { assert back.lo == 0 } else { assert baMirUnwrap(mem, back, 1).lo == prev.lo }
+        next = mem.slots[node.first + 1]
+        prev = address
+    }
+    assert next.lo == 0 && prev.lo == baMirUnwrap(mem, mem.slots[list.first + 2], 1).lo
+    let text = mem.slots[out]
+    let prefix: [u64; 7] = [83, 111, 109, 101, 40, 48, 120]
+    assert text.count >= 10 && mem.slots[text.first + text.count - 1].lo == 10
+    for i in 0u64..7u64 { assert mem.slots[text.first + i].lo == prefix[i] }
+    let hex = 0u64
+    for i in 7u64..(text.count - 2) {
+        let ch = mem.slots[text.first + i].lo
+        hex = hex * 16 + (if ch <= 57 { ch - 48 } else { ch - 87 })
+    }
+    assert hex == successor * 8
+}
+
+test "MIR educational constructor replays a captured timestamp with the source group constants" {
+    let mem = BaMirMemory { slots: [] }
+    let z = baMirScalar(0)
+    let groups: [u64; 7] = [14, 5, 14, 15, 16, 17, 18]
+    let limbs: [u64; 7] = [64, 48, 64, 96, 128, 192, 256]
+    for i in 0u64..7u64 {
+        let group = if i == 0 { z } else { baMirSome(mut mem, baMirScalar(groups[i])) }
+        let state = ciphers__diffie_hellman__DiffieHellman_new(mut mem, 1700000000123456789, group)
+        let prime = mem.slots[state.first]
+        assert prime.count == limbs[i] && mem.slots[prime.first].lo == 4294967295
+        assert mem.slots[prime.first + prime.count - 3].lo == 3373259426
+        let scalar = mem.slots[state.first + 1]
+        assert scalar.count == 1 && mem.slots[scalar.first].lo == 123456789
+        assert mem.slots[state.first + 2].count == 0 && mem.slots[state.first + 3].lo == 2
+    }
+}
+
+test "MIR small field iterator, counted table and recording hasher match the Rust example" {
+    let mem = BaMirMemory { slots: [] }
+    let cx = baMirAlloc(mut mem, 2)
+    let z = baMirScalar(0)
+    let config = baMirRecord(mut mem, 0, [baMirScalar(7), baMirScalar(1), z])
+    mem.slots[cx] = config
+    let count = math__elliptic_curve__EllipticCurve_math__field__PrimeField_P___A__B__cardinality_counted_table(mut mem, cx)
+    assert count.lo == 8
+    let points = math__elliptic_curve__EllipticCurve_math__field__PrimeField_P___A__B__points(mut mem, cx)
+    let xs: [u64; 8] = [0, 0, 1, 1, 3, 3, 5, 5]
+    let ys: [u64; 8] = [0, 0, 3, 4, 3, 4, 2, 5]
+    for i in 0u64..8u64 {
+        let item = baMirPointNext(mut mem, points)
+        let point = baMirUnwrap(mem, item, 1)
+        assert mem.slots[point.first].lo == baMirBool(i == 0).lo
+        assert mem.slots[point.first + 1].lo == xs[i] && mem.slots[point.first + 2].lo == ys[i]
+        let _ = math__elliptic_curve__EllipticCurve_F__A__B__hash(mut mem, cx, baMirScalar(item.first), baMirScalar(cx + 1))
+        let log = mem.slots[cx + 1]
+        let at = log.first + i * 17
+        assert log.count == 17 * (i + 1)
+        assert mem.slots[at].lo == baMirBool(i == 0).lo && mem.slots[at + 1].lo == xs[i] && mem.slots[at + 9].lo == ys[i]
+    }
+    assert baMirPointNext(mut mem, points).lo == 0 && baMirPointNext(mut mem, points).lo == 0
+}
+
+test "MIR small prime residue examples accept either Rust root and return None for non-residues" {
+    let mem = BaMirMemory { slots: [] }
+    let vs: [u64; 4] = [1, 2, 17, 18446744073709551615]
+    let ps: [u64; 4] = [43, 23, 83, 17]
+    let roots: [u64; 4] = [1, 5, 10, 4]
+    for i in 0u64..4u64 {
+        let opt = tonelli_shanks(mut mem, 19, baMirScalar(vs[i]), baMirScalar(ps[i]))
+        let value = baMirUnwrap(mem, opt, 1)
+        assert value.lo == roots[i] || value.lo == ps[i] - roots[i]
+    }
+    assert tonelli_shanks(mut mem, 77, baMirScalar(3), baMirScalar(7)).lo == 0
+}
+
+test "MIR sleep sort honors real deadlines, duplicates and an empty slice" {
+    let mem = BaMirMemory { slots: [] }
+    let data = baMirBytes(mut mem, [3u8, 0, 1, 1], true)
+    assert sleep_sort(mut mem, 0, baMirWords(data.lo, 0)).count == 0
+    let start = std.perf.now_ns()
+    let sorted = sleep_sort(mut mem, 0, data)
+    assert std.perf.now_ns() - start >= 60000000
+    let expected: [u64; 4] = [0, 1, 1, 3]
+    assert sorted.count == 4
+    for i in 0u64..sorted.count { assert mem.slots[sorted.first + i].lo == expected[i] }
+}
+
+test "MIR genetic solver retains both random streams across repeated odd-sized generations" {
+    let mem = BaMirMemory { slots: [] }
+    let at = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let population = baMirRecord(mut mem, 0, [baMirScalar(321), baMirScalar(123), baMirScalar(1248), baMirScalar(99), baMirScalar(777)])
+    let options = baMirRecord(mut mem, 0, [baMirScalar(3), baMirScalar(0.75f64.to_bits()), baMirScalar(0.5f64.to_bits())])
+    let solver = general__genetic__GeneticAlgorithm_Rng__Eval__C__Selection__init(mut mem, 0, baMirScalar(42), population, z, options, z, baMirScalar(19))
+    mem.slots[at] = solver
+    let expected: [u64; 10] = [37749513, 37748835, 611, 449, 97, 37752841, 34079331, 1107821155, 1111499529, 1111491171]
+    for j in 0u64..2u64 {
+        let result = general__genetic__GeneticAlgorithm_Rng__Eval__C__Selection__solve(mut mem, 0, baMirScalar(at))
+        assert result.lo == 0
+        let now = mem.slots[solver.first + 1]
+        for i in 0u64..5u64 { assert mem.slots[now.first + i].lo == expected[5 * j + i] }
+    }
+    mem.slots[solver.first + 2] = baMirScalar(32)
+    let result = general__genetic__GeneticAlgorithm_Rng__Eval__C__Selection__solve(mut mem, 0, baMirScalar(at))
+    let best = baMirUnwrap(mem, result, 1)
+    assert best.lo == 37752841
+}

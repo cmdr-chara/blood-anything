@@ -1,0 +1,178 @@
+// The same slots back owned vectors, array fields and borrowed slice views.
+// A slice points to a descriptor, so a write is visible through its owner.
+fn baMirLoan(mut mem: BaMirMemory, owner: BaMirValue, start: u64, end: u64) -> BaMirValue {
+    let at = baMirSlice(mut mem, owner, start, end)
+    baMirWords(at, end - start)
+}
+
+fn baMirUnwrap(mem: BaMirMemory, value: BaMirValue, tag: u64) -> BaMirValue {
+    assert value.lo == tag
+    mem.slots[baMirField(value, 0)]
+}
+
+fn baMirSome(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    baMirRecord(mut mem, 1, [value])
+}
+
+fn baMirGet(mut mem: BaMirMemory, seq: BaMirValue, index: u64) -> BaMirValue {
+    if index >= seq.count { return baMirScalar(0) }
+    baMirSome(mut mem, baMirScalar(seq.first + index))
+}
+
+fn baMirSwap(mut mem: BaMirMemory, a: BaMirValue, b: BaMirValue) -> BaMirValue {
+    let temp = mem.slots[baMirAddress(a)]
+    let value = mem.slots[baMirAddress(b)]
+    mem.slots[a.lo] = value
+    mem.slots[b.lo] = temp
+    baMirScalar(0)
+}
+
+fn baMirClamp32(x: BaMirValue, low: BaMirValue, high: BaMirValue) -> BaMirValue {
+    let a = f32.from_bits(low.lo.to_u32())
+    let b = f32.from_bits(high.lo.to_u32())
+    assert a <= b
+    let value = f32.from_bits(x.lo.to_u32())
+    if value < a { return low }
+    if value > b { return high }
+    x
+}
+
+// A fused, finite input is represented by its unconsumed suffix. Take is
+// lazy and keeps a pointer to that suffix, even when the limit is zero.
+fn baMirExtendTake(mut mem: BaMirMemory, dst: BaMirValue, take: BaMirValue) -> BaMirValue {
+    let buffer = mem.slots[baMirAddress(dst)]
+    let rest = mem.slots[baMirAddress(take)]
+    let n = if take.hi < rest.count { take.hi } else { rest.count }
+    if n == 0 { return baMirScalar(0) }
+    let at = baMirAlloc(mut mem, buffer.count + n)
+    for i in 0u64..buffer.count {
+        let old = mem.slots[buffer.first + i]
+        mem.slots[at + i] = old
+    }
+    for i in 0u64..n {
+        let val = mem.slots[rest.first + i]
+        mem.slots[at + buffer.count + i] = val
+    }
+    mem.slots[dst.lo] = BaMirValue { lo: 0, hi: 0, first: at, count: buffer.count + n }
+    mem.slots[take.lo] = BaMirValue { lo: 0, hi: 0, first: rest.first + n, count: rest.count - n }
+    baMirScalar(0)
+}
+
+// Generic SliceIndex. The context selects usize, Range, RangeFrom,
+// RangeTo, RangeFull, RangeInclusive or RangeToInclusive respectively.
+fn baMirIndex(mut mem: BaMirMemory, seq: BaMirValue, index: BaMirValue, kind: u64) -> BaMirValue {
+    if kind == 0 { return baMirScalar(baMirField(seq, index.lo)) }
+    assert kind <= 6
+    let start = 0u64
+    let end = seq.count
+    if kind == 1 || kind == 2 || kind == 5 {
+        start = mem.slots[baMirField(index, 0)].lo
+    }
+    if kind == 1 || kind == 5 {
+        end = mem.slots[baMirField(index, 1)].lo
+    }
+    if kind == 3 || kind == 6 { end = mem.slots[baMirField(index, 0)].lo }
+    if kind == 5 || kind == 6 {
+        assert end < seq.count
+        end += 1
+        if kind == 5 && mem.slots[baMirField(index, 2)].lo != 0 { start = end }
+    }
+    baMirLoan(mut mem, seq, start, end)
+}
+
+// CICP has four layouts and three component types. Low bits are the
+// source and destination LayoutWithColor discriminants. The upper bits
+// choose the actual local HelpDispatchTransform implementation.
+pub fn baMirColorContext(src: u64, dst: u64, component: u64) -> u64 {
+    assert src < 4 && dst < 4 && component < 3
+    src + dst * 4 + component * 16
+}
+
+fn baMirDimensions(mut mem: BaMirMemory, image: BaMirValue) -> BaMirValue {
+    let w = mem.slots[baMirField(image, 0)]
+    let h = mem.slots[baMirField(image, 1)]
+    baMirRecord(mut mem, 0, [w, h])
+}
+
+fn baMirChannelCount(channels: u64) -> BaMirValue {
+    assert channels <= 255
+    baMirScalar(channels)
+}
+
+// The pinned ImageBuffer stores its channel vector in field four. A
+// tuple-struct pixel contains an array whose slots alias that vector.
+fn baMirPixel(mut mem: BaMirMemory, image: BaMirValue, x: u64, y: u64, channels: u64) -> BaMirValue {
+    let w = mem.slots[baMirField(image, 0)].lo
+    let h = mem.slots[baMirField(image, 1)].lo
+    let storage = mem.slots[baMirField(image, 4)]
+    let data = if storage.lo != 0 { mem.slots[storage.lo] } else { storage }
+    assert x < w && y < h && channels > 0 && channels <= 255
+    let index = y * w + x
+    assert index < data.count / channels
+    let array = BaMirValue { lo: 0, hi: 0, first: data.first + index * channels, count: channels }
+    let pixel = baMirRecord(mut mem, 0, [array])
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = pixel
+    baMirScalar(at)
+}
+
+fn baMirCheckedMul(mut mem: BaMirMemory, x: u64, y: u64) -> BaMirValue {
+    if x != 0 && y > 18446744073709551615u64 / x { return baMirScalar(0) }
+    baMirSome(mut mem, baMirScalar(x * y))
+}
+
+// These concrete consumers all traverse the full iterator, so the mapped
+// sequence may be built once, in index order, without worker threads.
+fn baMirConsume(mut mem: BaMirMemory, mapped: BaMirValue, consumer: BaMirValue) -> BaMirValue {
+    if consumer.lo == 0 { return mapped }
+    if consumer.lo == 1 { return baMirScalar(mapped.count) }
+    assert consumer.lo == 2 && consumer.hi <= mapped.count
+    let left = BaMirValue { lo: 0, hi: 0, first: mapped.first, count: consumer.hi }
+    let right = BaMirValue { lo: 0, hi: 0, first: mapped.first + consumer.hi, count: mapped.count - consumer.hi }
+    baMirRecord(mut mem, 0, [left, right])
+}
+
+fn baMirBranchResult(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    if value.lo == 0 { return value }
+    baMirRecord(mut mem, 1, [value])
+}
+
+fn baMirTakeSlots(seq: BaMirValue, n: u64, skip: bool) -> BaMirValue {
+    let k = if n < seq.count { n } else { seq.count }
+    if skip {
+        return BaMirValue { lo: 0, hi: 0, first: seq.first + k, count: seq.count - k }
+    }
+    BaMirValue { lo: 0, hi: 0, first: seq.first, count: k }
+}
+
+fn baMirOptionalRef(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    if value.lo == 0 { return baMirScalar(0) }
+    baMirSome(mut mem, baMirScalar(baMirField(value, 0)))
+}
+
+fn baMirSampleLoan(mem: BaMirMemory, slot: u64) -> BaMirValue {
+    let owner = mem.slots[slot]
+    if owner.lo != 0 { return owner }
+    baMirWords(slot, owner.count)
+}
+
+fn baMirNextItem(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let rows = mem.slots[baMirAddress(ptr)]
+    if rows.lo == rows.count { return baMirScalar(0) }
+    let row = mem.slots[baMirField(rows, rows.lo)]
+    mem.slots[ptr.lo].lo += 1
+    baMirSome(mut mem, row)
+}
+
+fn baMirRangeNext(mut mem: BaMirMemory, ptr: BaMirValue) -> BaMirValue {
+    let range = mem.slots[baMirAddress(ptr)]
+    let n = mem.slots[baMirField(range, 0)]
+    if n.lo >= mem.slots[baMirField(range, 1)].lo { return baMirScalar(0) }
+    mem.slots[range.first].lo += 1
+    baMirSome(mut mem, n)
+}
+
+fn baMirDimensionsMatch(mem: BaMirMemory, a: BaMirValue, b: BaMirValue) -> bool {
+    mem.slots[baMirField(a, 0)].lo == mem.slots[baMirField(b, 0)].lo &&
+        mem.slots[baMirField(a, 1)].lo == mem.slots[baMirField(b, 1)].lo
+}

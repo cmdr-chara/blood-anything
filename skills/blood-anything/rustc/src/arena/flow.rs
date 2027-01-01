@@ -7,7 +7,17 @@ impl<'tcx> Emitter<'_, 'tcx> {
     fn store(&mut self, place: mir::Place<'tcx>, expr: String) -> Result<(), String> {
         let value = self.bind(expr);
         let at = self.place(place)?;
-        self.lines.push(format!("mem.slots[{at}] = {value}"));
+        if self.native
+            && matches!(place.projection.as_slice(), [mir::ProjectionElem::Deref])
+            && (self.tcx.def_path_str(self.id)
+                == "images::flat::ViewMut::<Buffer, P>::inner_copy_from"
+                || (self.codec && sampling::writes_pixel(&self.tcx.def_path_str(self.id))))
+            && self.place_ty(place).to_string() == "P"
+        {
+            self.bind(format!("baMirWritePixel(mut mem, {at}, {value})"));
+        } else {
+            self.lines.push(format!("mem.slots[{at}] = {value}"));
+        }
         Ok(())
     }
 
@@ -111,12 +121,79 @@ impl<'tcx> Emitter<'_, 'tcx> {
                     params = instance.args;
                 }
                 let path = self.tcx.def_path_str_with_args(id, params);
+                if self.native
+                    && let Some(expr) = self.builtin(id, params, &path, &args)?
+                {
+                    return Ok(expr);
+                }
                 if id.is_local() && self.tcx.trait_of_assoc(id).is_none() {
                     let name = self.local(id)?;
-                    let cx = if params.types().next().is_some() || params.consts().next().is_some()
+                    let cx = if !self.native
+                        && (params.types().next().is_some() || params.consts().next().is_some())
                     {
                         let key = self.f.host("BaMirInstances", &path);
                         self.bind(format!("BaMirInstances.bind(cx, {key})"))
+                    } else if self.codec
+                        && path.starts_with("imageops::colorops::huerotate::<")
+                        && self
+                            .tcx
+                            .def_path_str(self.id)
+                            .ends_with("DynamicImage::huerotate")
+                    {
+                        self.f.layout.insert(sampling::U8);
+                        "baMirByteChannels(mem, a1)".to_owned()
+                    } else if self.codec
+                        && let Some(cx) = self.tiff_context(&path)
+                    {
+                        cx
+                    } else if self.codec
+                        && let Some(cx) = self.format_context(&path)
+                    {
+                        cx
+                    } else if self.codec
+                        && let Some(cx) = self.color_context(&path)
+                    {
+                        cx
+                    } else if self.codec
+                        && path.starts_with("images::buffer::ImageBuffer::<color::")
+                        && (path.ends_with("::from_raw") || path.ends_with("::new"))
+                    {
+                        match path
+                            .split("color::")
+                            .nth(1)
+                            .and_then(|s| s.split_once('<'))
+                            .map(|(k, _)| k)
+                        {
+                            Some("Luma") => "1u64",
+                            Some("LumaA") => "2u64",
+                            Some("Rgb") => "3u64",
+                            Some("Rgba") => "4u64",
+                            _ => return Err("unknown image pixel".into()),
+                        }
+                        .into()
+                    } else if self.native
+                        && self.tcx.crate_name(self.id.krate).as_str() == "image"
+                        && self.tcx.def_path_str(self.id) == "images::dynimage::DynamicImage::crop"
+                        && path.ends_with("::to_image")
+                    {
+                        // Each match arm instantiates the view with its own pixel type.
+                        // Derive channels from the concrete substitution even when cx is zero.
+                        let kind = path.strip_prefix("images::sub_image::SubImage::<&images::buffer::ImageBuffer<color::")
+                            .and_then(|s| s.split_once('<')).ok_or("unknown crop buffer")?.0;
+                        match kind {
+                            "Luma" => "1u64",
+                            "LumaA" => "2u64",
+                            "Rgb" => "3u64",
+                            "Rgba" => "4u64",
+                            _ => return Err(format!("unknown pixel type {kind}")),
+                        }
+                        .into()
+                    } else if self.native
+                        && path
+                            == "math::rect::Rect::test_in_bounds_of::<images::sub_image::SubImageInner<I>>"
+                    {
+                        // This instance reads the view dimensions, not the backing buffer.
+                        "cx | 256u64".into()
                     } else {
                         "cx".to_owned()
                     };
@@ -126,6 +203,21 @@ impl<'tcx> Emitter<'_, 'tcx> {
                 path
             }
             ty::FnPtr(..) => {
+                if self.native
+                    && self.metadata_getter()
+                    && let [decoder] = &args[..]
+                {
+                    let getter = self.operand(func)?;
+                    return Ok(format!("baMirMetadataGet(mut mem, {decoder}, {getter}.lo)"));
+                }
+                if self.codec
+                    && self.tcx.def_path_str(self.id) == formats::ROW
+                    && let [to, from] = &args[..]
+                {
+                    let kernel = self.operand(func)?;
+                    self.f.layout.insert(formats::BLEND);
+                    return Ok(format!("baMirBlendRow(mut mem, {kernel}.lo, {to}, {from})"));
+                }
                 args.insert(0, self.operand(func)?);
                 format!("indirect {ty}")
             }
@@ -182,8 +274,19 @@ impl<'tcx> Emitter<'_, 'tcx> {
             T::Drop { place, target, .. } => {
                 let ty = self.place_ty(*place);
                 let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                if ty.needs_drop(self.tcx, env) {
+                if ty.needs_drop(self.tcx, env) && !(self.native && self.arena_owned(ty)) {
                     let at = self.place(*place)?;
+                    if self.native
+                        && (self.shared_drop(ty, &at)
+                            || self.fit_drop(ty, &at)
+                            || self.pointer_drop(ty, &at)
+                            || self.hook_drop(ty, &at)
+                            || self.codec_drop(ty, &at)
+                            || self.signal_drop(ty, &at))
+                    {
+                        self.lines.push(jump(*target));
+                        return Ok(());
+                    }
                     let key = self.f.host("BaMirDrops", &ty.to_string());
                     self.lines
                         .push(format!("BaMirDrops.destroy(mut mem, cx, {key}, {at})"));
@@ -232,17 +335,42 @@ impl<'tcx> Emitter<'_, 'tcx> {
             let i = arg.as_u32();
             writeln!(code, "    mem.slots[frame + {i}u64] = a{i}").unwrap();
         }
+        let setup = code.len();
         code.push_str("    let pc = 0u32\n    while true {\n        match pc {\n");
+        let mut active = HashSet::new();
+        let mut pending = vec![mir::START_BLOCK];
+        while let Some(bb) = pending.pop() {
+            let block = &self.body.basic_blocks[bb];
+            if block.is_cleanup || !active.insert(bb) {
+                continue;
+            }
+            if let Some((_, target)) = self.codec_switch(block) {
+                pending.push(target);
+            } else {
+                pending.extend(block.terminator().successors());
+            }
+        }
         for (bb, block) in self.body.basic_blocks.iter_enumerated() {
             // As in the existing MIR backend, Blood traps on panic. Rust
             // unwinding and cleanup edges do not run on the success path.
-            if block.is_cleanup {
+            if !active.contains(&bb) {
                 continue;
             }
             for statement in &block.statements {
                 self.statement(&statement.kind)?;
             }
-            self.terminator(&block.terminator().kind)?;
+            if let Some((tag, target)) = self.codec_switch(block)
+                && let T::SwitchInt { discr, .. } = &block.terminator().kind
+            {
+                self.f.layout.insert(codec::QOI);
+                let value = self.operand(discr)?;
+                self.lines.push(format!(
+                    "if {value}.lo != {tag}u64 {{ return baMirUnsupported(mut mem, 3, {value}) }}"
+                ));
+                self.lines.push(format!("pc = {}u32", target.as_u32()));
+            } else {
+                self.terminator(&block.terminator().kind)?;
+            }
             writeln!(code, "            {} => {{", bb.as_u32()).unwrap();
             for line in self.lines.drain(..) {
                 writeln!(code, "                {line}").unwrap();
@@ -250,6 +378,9 @@ impl<'tcx> Emitter<'_, 'tcx> {
             code.push_str("            },\n");
         }
         code.push_str("            _ => { assert false },\n        }\n    }\n    assert false");
+        if self.f.layout.contains(pointers::SEED) {
+            code.insert_str(setup, "    let baMirRng = baStdSeed(cx)\n");
+        }
         Ok(code)
     }
 }
