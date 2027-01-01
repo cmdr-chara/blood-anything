@@ -1,0 +1,100 @@
+// Keep Rust scalars in their declared number of low bits. Extend before
+// signed operations and truncate at the destination, including for casts.
+fn baMirNarrow(x: BaMirValue, width: u64) -> BaMirValue {
+    if width == 128 { return x }
+    if width == 64 { return baMirScalar(x.lo) }
+    baMirScalar(x.lo & ((1u64 << width) - 1))
+}
+
+fn baMirExtend(x: BaMirValue, width: u64, signed: bool) -> BaMirValue {
+    if !signed || width == 128 || (x.lo >> (width - 1)) == 0 { return x }
+    let top = 18446744073709551615u64
+    if width == 64 { return baMirWords(x.lo, top) }
+    baMirWords(x.lo | (top << width), top)
+}
+
+fn baMirEq(a: BaMirValue, b: BaMirValue) -> bool {
+    a.lo == b.lo && a.hi == b.hi
+}
+
+fn baMirLess(a: BaMirValue, b: BaMirValue, signed: bool) -> bool {
+    if a.hi == b.hi { return a.lo < b.lo }
+    if signed { a.hi.to_i64() < b.hi.to_i64() } else { a.hi < b.hi }
+}
+
+fn baMirSum(a: BaMirValue, b: BaMirValue, signed: bool) -> (BaMirValue, bool) {
+    let low = a.lo.wrapping_add(b.lo)
+    let carry = if low < a.lo { 1u64 } else { 0u64 }
+    let high = a.hi.wrapping_add(b.hi).wrapping_add(carry)
+    let overflow = if signed {
+        (((a.hi ^ high) & (b.hi ^ high)) >> 63) != 0
+    } else { high < a.hi || (high == a.hi && carry != 0) }
+    (baMirWords(low, high), overflow)
+}
+
+fn baMirDiff(a: BaMirValue, b: BaMirValue, signed: bool) -> (BaMirValue, bool) {
+    let low = a.lo.wrapping_sub(b.lo)
+    let borrow = if a.lo < b.lo { 1u64 } else { 0u64 }
+    let high = a.hi.wrapping_sub(b.hi).wrapping_sub(borrow)
+    let overflow = if signed {
+        (((a.hi ^ b.hi) & (a.hi ^ high)) >> 63) != 0
+    } else { baMirLess(a, b, false) }
+    (baMirWords(low, high), overflow)
+}
+
+fn baMirProduct(a: BaMirValue, b: BaMirValue, signed: bool) -> (BaMirValue, bool) {
+    let product = if signed {
+        baWideMulI128((a.lo, a.hi), (b.lo, b.hi))
+    } else { baWideMulU128((a.lo, a.hi), (b.lo, b.hi)) }
+    (baMirWords(product.0.0, product.0.1), product.1)
+}
+
+fn baMirChecked(mut mem: BaMirMemory, result: (BaMirValue, bool), width: u64, signed: bool) -> BaMirValue {
+    let narrowed = baMirNarrow(result.0, width)
+    let overflow = result.1 || !baMirEq(baMirExtend(narrowed, width, signed), result.0)
+    baMirRecord(mut mem, 0, [narrowed, baMirBool(overflow)])
+}
+
+fn baMirShift(a: BaMirValue, distance: u64, left: bool, signed: bool) -> BaMirValue {
+    if distance == 0 { return a }
+    if left {
+        if distance >= 64 { return baMirWords(0, a.lo << (distance - 64)) }
+        return baMirWords(a.lo << distance, (a.hi << distance) | (a.lo >> (64 - distance)))
+    }
+    let fill = if signed && (a.hi >> 63) != 0 { 18446744073709551615u64 } else { 0u64 }
+    if distance == 64 { return baMirWords(a.hi, fill) }
+    if distance > 64 { return baMirWords((a.hi >> (distance - 64)) | (fill << (128 - distance)), fill) }
+    baMirWords((a.lo >> distance) | (a.hi << (64 - distance)), (a.hi >> distance) | (fill << (64 - distance)))
+}
+
+fn baMirQuotient(a: BaMirValue, b: BaMirValue, signed: bool, remainder: bool) -> BaMirValue {
+    assert b.lo != 0 || b.hi != 0
+    let negA = signed && (a.hi >> 63) != 0
+    let negB = signed && (b.hi >> 63) != 0
+    let zero = baMirScalar(0)
+    let x = if negA { baMirDiff(zero, a, false).0 } else { a }
+    let y = if negB { baMirDiff(zero, b, false).0 } else { b }
+    let q = zero
+    let r = zero
+    if x.hi == 0 && y.hi == 0 {
+        q = baMirScalar(x.lo / y.lo)
+        r = baMirScalar(x.lo % y.lo)
+    } else {
+        let i = 128u64
+        while i > 0 {
+            i -= 1
+            r = baMirShift(r, 1, true, false)
+            r.lo = r.lo | (baMirShift(x, i, false, false).lo & 1)
+            q = baMirShift(q, 1, true, false)
+            if !baMirLess(r, y, false) {
+                r = baMirDiff(r, y, false).0
+                q.lo = q.lo | 1
+            }
+        }
+    }
+    if remainder {
+        if negA { baMirDiff(zero, r, false).0 } else { r }
+    } else {
+        if negA != negB { baMirDiff(zero, q, false).0 } else { q }
+    }
+}

@@ -1,0 +1,38 @@
+namespace baport
+
+// The generic parameter determines only the input pixel layout. The
+// translated code selects and borrows one of the sixteen transform slots.
+layer MirLayout: BaMirCalls {
+    fn invoke(mut mem: BaMirMemory, context: u64, symbol: str, args: [BaMirValue]) -> BaMirValue {
+        assert symbol == "<O as traits::private::SealedPixelWithColorType>::layout"
+        assert args.len() == 1
+        baMirScalar(context)
+    }
+}
+
+test "MIR CICP transform selection returns the original slot for each layout pair" {
+    let mem = BaMirMemory { slots: [] }
+    let root = baMirAlloc(mut mem, 1)
+    let z = baMirScalar(0)
+    let a = baMirRecord(mut mem, 0, [z, z, z, z])
+    let b = baMirRecord(mut mem, 0, [z, z, z, z])
+    let c = baMirRecord(mut mem, 0, [z, z, z, z])
+    let d = baMirRecord(mut mem, 0, [z, z, z, z])
+    let transforms = baMirRecord(mut mem, 0, [a, b, c, d])
+    mem.slots[root] = transforms
+    let expected: [u64; 16] = [
+        a.first, a.first + 1, c.first, c.first + 1,
+        a.first + 2, a.first + 3, c.first + 2, c.first + 3,
+        b.first, b.first + 1, d.first, d.first + 1,
+        b.first + 2, b.first + 3, d.first + 2, d.first + 3,
+    ]
+    provide { MirLayout } {
+        for src in 0u64..4u64 {
+            for dst in 0u64..4u64 {
+                let ptr = metadata__cicp__RgbTransforms_P__select_transform(
+                    mut mem, src, baMirScalar(root), baMirScalar(dst))
+                assert ptr.lo == expected[src * 4 + dst]
+            }
+        }
+    }
+}

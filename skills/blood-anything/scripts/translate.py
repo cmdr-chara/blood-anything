@@ -253,6 +253,10 @@ def main():
         "--rustc", action="store_true", help="translate a trusted crate using typed, expanded HIR"
     )
     p.add_argument(
+        "--mir-fallback", action="store_true",
+        help="with --rustc, lower remaining bodies using Blood arena values and explicit host services",
+    )
+    p.add_argument(
         "--workspace", action="store_true",
         help="with --rustc, link Cargo workspace libraries and binaries into one Blood package",
     )
@@ -266,6 +270,8 @@ def main():
     try:
         require(not a.target.exists() and not a.target.is_symlink(), "target exists")
         require(not a.workspace or a.rustc, "--workspace requires --rustc")
+        require(not a.mir_fallback or a.rustc, "--mir-fallback requires --rustc")
+        require(not a.mir_fallback or not a.workspace, "--mir-fallback requires a single crate")
         if a.rustc:
             import typed
 

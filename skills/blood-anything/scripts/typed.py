@@ -149,7 +149,7 @@ def verify_intrinsics(command, cwd, env):
     verify_rand_config(units, env)
 
 
-def analyze(source, stage, edition, workspace=False):
+def analyze(source, stage, edition, workspace=False, mir_fallback=False):
     rustup = ["rustup", "run", TOOLCHAIN]
     sysroot = subprocess.check_output(
         [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
@@ -170,6 +170,9 @@ def analyze(source, stage, edition, workspace=False):
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
     env.pop("BA_WORKSPACE", None)
+    env.pop("BA_MIR_FALLBACK", None)
+    if mir_fallback:
+        env["BA_MIR_FALLBACK"] = "1"
     env.pop("BA_VERIFIED_IMAGE_WEBP_DECODER", None)
     env.pop("BA_VERIFIED_IMAGE_WEBP_PARAMS", None)
     env.pop("BA_VERIFIED_QOI_ENCODE", None)
@@ -231,7 +234,7 @@ def translate(args, verify):
         pkg = stage / "port"
         original = source.read_bytes()
         digest = hashlib.sha256(original).hexdigest()
-        result = analyze(source, stage, args.edition, args.workspace)
+        result = analyze(source, stage, args.edition, args.workspace, args.mir_fallback)
         require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
         items = result["functions"]
         # Derived implementations are emitted so callers can use them, but
@@ -240,6 +243,11 @@ def translate(args, verify):
         if not args.workspace:
             result["tokens"] = cargo_workspace.token_estimate({**result, "derived": derived})
         translated = [item for item in items if not item["todo"]]
+        if args.mir_fallback:
+            arena = [item for item in translated if "mir" in item]
+            result["mir_translated"] = len(arena)
+            result["mir_requires_host"] = sum(bool(item["needs"]) for item in arena)
+            result["direct_translated"] = len(translated) - result["mir_translated"]
         header = "namespace baport\n\n"
         definitions = result.pop("definitions")
         exports = {}
@@ -308,11 +316,11 @@ def translate(args, verify):
             directory=str(args.target), symbols=[item["name"] for item in translated],
             translated=len(translated), blocked=len(items) - len(translated),
             needs_port=bool(len(items) != len(translated) or result["diagnostics"]
-                            or result.get("skipped_packages")),
+                            or result.get("skipped_packages") or result.get("mir_requires_host")),
             verified_symbols=list(exports), verified_samples=args.count * len(exports),
             seed=args.seed, edges=args.edges, edition=args.edition if source.suffix == ".rs" else None,
         )
         (pkg / "translation.json").write_text(json.dumps(result, indent=2) + "\n")
         require(not args.target.exists() and not args.target.is_symlink(), "target exists")
         pkg.rename(args.target)
-        print(json.dumps({key: value for key, value in result.items() if key != "functions"}))
+        print(json.dumps({key: value for key, value in result.items() if key not in ("functions", "mir_helpers")}))

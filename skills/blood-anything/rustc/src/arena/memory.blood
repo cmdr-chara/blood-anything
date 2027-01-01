@@ -1,0 +1,89 @@
+// Values are independent of the target's byte layout. Only references alias
+// another slot. A record's children occupy a contiguous range in slots.
+@derive(Copy)
+pub struct BaMirValue { lo: u64, hi: u64, first: u64, count: u64 }
+
+pub struct BaMirMemory { slots: Vec<BaMirValue> }
+
+pub fn baMirWords(lo: u64, hi: u64) -> BaMirValue {
+    BaMirValue { lo: lo, hi: hi, first: 0, count: 0 }
+}
+
+pub fn baMirScalar(x: u64) -> BaMirValue { baMirWords(x, 0) }
+
+pub fn baMirBool(x: bool) -> BaMirValue { baMirScalar(if x { 1u64 } else { 0u64 }) }
+
+// Keep zero out of the address space, including for empty allocations.
+pub fn baMirAlloc(mut mem: BaMirMemory, size: u64) -> u64 {
+    if mem.slots.len() == 0 { mem.slots.push(baMirScalar(0)) }
+    let start = mem.slots.len()
+    let i = 0u64
+    while i < size {
+        mem.slots.push(baMirScalar(0))
+        i += 1
+    }
+    start
+}
+
+pub fn baMirField(owner: BaMirValue, index: u64) -> u64 {
+    assert index < owner.count
+    owner.first + index
+}
+
+pub fn baMirAddress(ptr: BaMirValue) -> u64 {
+    assert ptr.lo != 0
+    ptr.lo
+}
+
+pub fn baMirRecord(mut mem: BaMirMemory, tag: u64, fields: [BaMirValue]) -> BaMirValue {
+    let start = baMirAlloc(mut mem, 0)
+    for field in fields { mem.slots.push(field) }
+    BaMirValue { lo: tag, hi: 0, first: start, count: fields.len() }
+}
+
+// Copy duplicates the fields of a by-value aggregate, never the objects
+// addressed by references inside it. A move can reuse the original range.
+pub fn baMirCopy(mut mem: BaMirMemory, value: BaMirValue) -> BaMirValue {
+    if value.count == 0 { return value }
+    let start = baMirAlloc(mut mem, value.count)
+    let i = 0u64
+    while i < value.count {
+        let field = mem.slots[value.first + i]
+        let copied = baMirCopy(mut mem, field)
+        mem.slots[start + i] = copied
+        i += 1
+    }
+    BaMirValue { lo: value.lo, hi: value.hi, first: start, count: value.count }
+}
+
+fn baMirRepeat(mut mem: BaMirMemory, value: BaMirValue, count: u64) -> BaMirValue {
+    let start = baMirAlloc(mut mem, count)
+    let i = 0u64
+    while i < count {
+        let copied = baMirCopy(mut mem, value)
+        mem.slots[start + i] = copied
+        i += 1
+    }
+    BaMirValue { lo: 0, hi: 0, first: start, count: count }
+}
+
+fn baMirSlice(mut mem: BaMirMemory, source: BaMirValue, start: u64, end: u64) -> u64 {
+    assert start <= end && end <= source.count
+    let at = baMirAlloc(mut mem, 1)
+    mem.slots[at] = BaMirValue { lo: 0, hi: 0, first: source.first + start, count: end - start }
+    at
+}
+
+// A borrowed byte string and a borrowed fixed-size byte array share
+// storage. Only the slice carries length in the reference itself.
+fn baMirBytes(mut mem: BaMirMemory, data: [u8], slice: bool) -> BaMirValue {
+    let at = baMirAlloc(mut mem, 1)
+    let start = baMirAlloc(mut mem, data.len())
+    let i = 0u64
+    for byte in data {
+        mem.slots[start + i] = baMirScalar(byte.to_u64())
+        i += 1
+    }
+    mem.slots[at] = BaMirValue { lo: 0, hi: 0, first: start, count: data.len() }
+    baMirWords(at, if slice { data.len() } else { 0u64 })
+}

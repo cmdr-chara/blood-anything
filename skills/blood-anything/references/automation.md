@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-On Linux x86-64 with Blood 0.0.28, the experimental `translate --rustc` driver generated 6,538 of 6,692 active function bodies (97.70%) across ten Rust libraries. The other 154 bodies have TODOs. All ten packages passed `blood check`. All 2,603 native tests in the main fixtures passed on these packages. See the [per-library inventory](../../../docs/status.md#typed-library-inventory).
+On Linux x86-64 with Blood 0.0.28, the experimental `translate --rustc` driver generated 6,538 of 6,692 active function bodies (97.70%) across ten Rust libraries. With [`--mir-fallback`](#mir-fallback) it generated all 6,692 bodies, including 152 additional functions that need a host. All ten packages passed `blood check`. The main fixtures passed 2,603 native tests. Four more tests exercise the MIR output. See the [per-library inventory](../../../docs/status.md#typed-library-inventory).
 
 The `tokens` estimate sums Rust input tokens and Blood output tokens for translated functions. It counts shared Rust source locations once and excludes TODOs, generated helpers, extra specializations and retries. It uses a local heuristic. Actual model tokenization varies.
 
@@ -118,6 +118,29 @@ The driver resolves concrete array lengths and direct `&str` constants through r
 Expect manual work for complex aliasing, escaping references, open trait objects, borrowed or non-Copy type arguments, async, unsafe code, indirect calls and external APIs. Review ownership, casts, overflow and iterator semantics for the target program. The current integer mapping assumes a 64-bit host.
 
 Without `--verify`, run `blood check` in the generated package. With `--verify`, use a self-contained Rust file. The harness builds the package and compares eligible numeric public functions at the crate root. Helpers and TODO comments go into `module.blood`. Only `verified_symbols` and `verified_samples` count toward differential coverage. A partial port can pass these comparisons.
+
+### MIR fallback
+
+For a single crate, add `--mir-fallback` to translate bodies that the default typed backend cannot represent. This option leaves the existing direct translations in place. It uses rustc's optimized mid-level intermediate representation (MIR) to generate Blood control flow, scalar operations, aggregate construction, calls and mutable projections.
+
+~~~sh
+python3 "$BA" translate ../my-library/Cargo.toml library-mir --rustc --mir-fallback
+(cd library-mir && blood check --json --all-errors)
+~~~
+
+The report separates `direct_translated`, `mir_translated` and `mir_requires_host`. The last count is a subset of `mir_translated`. Each added function retains its original diagnostic in `mir.direct_blocker`. Read `mir.params`, `mir.result` and `mir.imports` for the Rust signature and direct service operations. The `needs` list also includes requirements inherited from callees. Look up generated support functions and closure tags in `mir_helpers`. They never increase the source body count. If a body or a required local callee cannot be lowered, its TODO remains and `mir_error` explains the failure when available.
+
+An arena function takes `mut mem: BaMirMemory`, a host context `cx: u64`, then one `BaMirValue` per Rust argument. It returns a `BaMirValue`. Use a fresh `BaMirMemory { slots: [] }` for a call tree and keep it alive while using returned references. Slots grow until the caller discards the arena. Use `baMirScalar` for low bits and `baMirWords` for two 64-bit limbs or an address and slice length. Floating-point inputs use their bit patterns. Use `baMirRecord` for arrays, tuples, closures and structs. Its first numeric argument is zero for records, the Rust discriminant for enum variants or the generated tag for a closure. Fields follow Rust declaration order. Allocate a slot with `baMirAlloc(mut mem, 1)` and write the value there before passing its address. Slot zero is reserved. The [mutable slice test](../../../benchmarks/mir/itertools.blood) shows how to follow a returned loan.
+
+| Required service | Host responsibility |
+| --- | --- |
+| `BaMirCalls` | Dispatch external calls, unresolved trait operations and indirect calls by the supplied symbol. Preserve side effects on the referenced slots. |
+| `BaMirInstances` | Bind the caller context to a local callee's generic arguments. |
+| `BaMirConstants` | Supply named statics, promoted values, generic constants and external function items. |
+| `BaMirCasts` | Implement layout-dependent conversions and pointer or trait object coercions. |
+| `BaMirDrops` | Run destructor glue for the specified type and place on normal control-flow edges. |
+
+The [line iterator test](../../../benchmarks/mir/imageproc.blood) supplies operations for image dimensions, clamping, absolute value and swapping. Reject unknown operations in a provider. The caller must uphold Rust's lifetime, initialization, aliasing and unsafe preconditions. Arena addresses are indices scoped to one memory object. Do not pass them to native code as pointers. Assertions trap without Rust unwinding. Arbitrary union projections, inline assembly and unsupported coroutine operations stay blocked. Automatic `--verify` comparisons cover eligible direct functions only. Use separate native tests for the arena interface.
 
 ## Translation contract
 

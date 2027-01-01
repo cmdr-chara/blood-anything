@@ -331,25 +331,27 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.28 the experimental driver generated 97.70% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in six libraries, `itoa`, `ryu`, `regex`, `log`, `serde_json` and `libm`.** It left 154 bodies (2.30%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.28 the driver generated all 6,692 active source bodies across the ten [pinned libraries](../benchmarks/sources.json) with `--rustc --mir-fallback`.** The default `--rustc` mode generated 6,538 (97.70%). The optional [MIR fallback](../skills/blood-anything/references/automation.md#mir-fallback) generated the remaining 154, of which 152 require host services. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) passed on these packages with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
+All ten packages passed `blood check --json --all-errors`. The checker ignores TODO comments, so the inventory also checks each original entry in `translation.json`. All 2,603 [generated native tests](#runtime-comparisons-in-cargo-packages) and four [MIR tests](../benchmarks/mir) passed with Clang 20.1.8. No test was skipped or refused. The current inventory used Python 3.14.10 and rustc 1.101.0-nightly (`nightly-2026-10-01`). In the earlier Blood 0.0.23 run, separate fixtures passed 120 tests covering iterators (63), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding plus iterator formatting (4), matrix indexing (1) and JSON reader construction (1). Ten negative cases trapped as expected, including integer overflow, out-of-bounds pixel access and a rectangular matrix transpose.
 
-| Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
+| Library | Active bodies | Default | Added by MIR | Still blocked | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 1,318 | 19 | 98.58% | 486 |
-| imageproc | 504 | 494 | 10 | 98.02% | 93 |
-| itertools | 914 | 906 | 8 | 99.12% | 63 |
-| itoa | 26 | 26 | 0 | 100% | 304 |
-| ryu | 40 | 40 | 0 | 100% | 66 |
-| regex | 311 | 311 | 0 | 100% | 73 |
-| log | 81 | 81 | 0 | 100% | 26 |
-| json | 1,009 | 1,009 | 0 | 100% | 621 |
-| image | 1,441 | 1,324 | 117 | 91.88% | 229 |
-| libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **6,538** | **154** | **97.70%** | **2,603** |
+| Rust | 1,337 | 1,318 | 19 | 0 | 487 |
+| imageproc | 504 | 494 | 10 | 0 | 94 |
+| itertools | 914 | 906 | 8 | 0 | 64 |
+| itoa | 26 | 26 | 0 | 0 | 304 |
+| ryu | 40 | 40 | 0 | 0 | 66 |
+| regex | 311 | 311 | 0 | 0 | 73 |
+| log | 81 | 81 | 0 | 0 | 26 |
+| json | 1,009 | 1,009 | 0 | 0 | 621 |
+| image | 1,441 | 1,324 | 117 | 0 | 230 |
+| libm | 1,029 | 1,029 | 0 | 0 | 642 |
+| **Total** | **6,692** | **6,538** | **154** | **0** | **2,607** |
 
-Compared with `8e87d53e`, the driver emits 367 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
+The four additional native tests check field order in the genetic algorithm constructor, a mutable slice of initialized elements, a clipped steep line and all 16 color layout pairs. The [standalone tests](../tests/test_mir_fallback.py) compare a captured loop and 128-bit arithmetic with Rust. They also check mutation through a returned reference, independent copies, a host trait call, an out-of-bounds trap and rejection of an overlapping union and its caller. These checks cover selected behavior. The 100% figure measures source body translation and static checking.
+
+Compared with `8e87d53e`, the default mode emits 367 more source bodies. Each previously translated body is still present. A [text range test](../tests/test_string_sort_last.py) also checks the ownership fix that lets the Burrows–Wheeler transform in TheAlgorithms/Rust pass Blood checking.
 
 The [metadata comparisons](../tests/test_image_metadata_blocks.py) check 192 successive reads across EXIF, ICC, IPTC and XMP. The driver replaces a borrowed enum payload at the original call site. A second read sees the cached bytes, the retained format hint or the replacement error. The caller lends the metadata buffers and decoder separately. A [shared attribute view](../tests/test_object_callback.py) borrows a one-element slice of the original record. Different receivers for the query and callback and repeated uses of the same function pointer remain unsupported.
 
@@ -849,10 +851,16 @@ export RUSTUP_TOOLCHAIN=nightly-2026-10-01 BLOOD_NO_VERDICT_CACHE=1 CARGO_PROFIL
 for name in Rust image imageproc itertools itoa ryu regex log json libm; do
     crate="../clones/$name"
     if [ "$name" = libm ]; then crate="$crate/libm"; fi
-    python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc
+    python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc --mir-fallback
     (cd "port-$name" && blood check --json --all-errors)
+    if [ -f "benchmarks/mir/$name.blood" ]; then
+        cp "benchmarks/mir/$name.blood" "port-$name/mir_test.blood"
+    fi
 done
+PYTHONPATH=tests python3 -m unittest test_mir_fallback
 ~~~
+
+For the default run, omit `--mir-fallback` and the copy of the four MIR tests. Use fresh output directories for each run. The [native test loop](#runtime-comparisons-in-cargo-packages) below executes all test files in each package.
 
 To repeat the focused comparisons from the repository root with the same checkouts and toolchain, run the following commands.
 
@@ -901,7 +909,7 @@ PYTHONPATH=tests python3 -m unittest test_tree_insert test_tree_delete test_tree
 
 An earlier run recorded 91,886 Rust/Blood comparisons on 1,873 functions across all ten partial Cargo packages. In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes. Three tests call the generic linked list constructor `Node::new` directly and compare its visible value with Rust.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the Blood packages generated above. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes. Three tests call the generic linked list constructor `Node::new` directly and compare its visible value with Rust.
 
 The immutable snapshot cases cover checked slice indexing in `kth_factor`, the private JSON digit test, JSON string and number accessors, four optional PNM header views, the PNM decoder header, the flat descriptors of both image views and all twelve immutable dynamic image accessors. They use the pinned Rust implementations as oracles, including public constructors for the PNM values and an extracted private body for `starts_with_digit`. Recursive JSON values cover object and array snapshots, numeric indexing, and owned and borrowed `IntoDeserializer` identity implementations. Borrowed textual keys cover `Map::get`, `contains_key`, `get_key_value` and `remove`, plus full-string indexing through both `str` and `String`; the fixtures include hits, misses, nested arrays and objects, removal and absent-key behavior.
 

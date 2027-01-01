@@ -17583,6 +17583,14 @@ impl<R: BaPoll_{wrapper}> {name}<{item}> for {wrapper}<R> {{
         .map(|(_, f)| f.name.clone())
         .collect();
     normalize_storage(&mut output, &lenders, program.types.imported_cow.as_deref());
+    if workspace.is_none() && std::env::var_os("BA_MIR_FALLBACK").is_some() {
+        let originals = ids
+            .iter()
+            .filter(|k| k.is_original())
+            .map(|&k| (program.functions[&k].name.clone(), k.id))
+            .collect();
+        crate::arena::translate(tcx, originals, &mut output);
+    }
     output
 }
 

@@ -1,0 +1,19 @@
+pub service BaMirCalls {
+    fn invoke(mut mem: BaMirMemory, context: u64, symbol: str, args: [BaMirValue]) -> BaMirValue
+}
+
+pub service BaMirConstants {
+    fn load(mut mem: BaMirMemory, context: u64, symbol: str) -> BaMirValue
+}
+
+pub service BaMirCasts {
+    fn cast(mut mem: BaMirMemory, context: u64, conversion: str, value: BaMirValue) -> BaMirValue
+}
+
+pub service BaMirDrops {
+    fn destroy(mut mem: BaMirMemory, context: u64, rustType: str, place: u64)
+}
+
+pub service BaMirInstances {
+    fn bind(context: u64, target: str) -> u64
+}
