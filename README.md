@@ -1,8 +1,10 @@
-# Blood Anything
+# Blood Anything (Tetanus) — Rust to Blood translator
 
-**Blood Anything** (Tetanus) is a [Blood](https://blood-lang.org/) development and migration toolkit: a compiler-backed Rust translator, a CLI, a coding agent skill and an MCP server.
+**[Blood Anything](https://cmdr-chara.github.io/blood-anything/)** by [@cmdr-chara](https://github.com/cmdr-chara) translates Rust into readable [Blood](https://blood-lang.org/) and helps you compare the results with the original code. Also known as **Tetanus**, it includes a compiler-backed translator, CLI, coding agent skill and MCP server.
 
-Port an existing function, library or app, or build something new in Blood. Compare behavior before switching callers.
+With MIR fallback enabled, Blood Anything translated and checked **6,692 of 6,692 active functions** across [ten Rust libraries](docs/status.md#typed-library-inventory). This measures translation coverage on those versions. [See the runtime tests and limits](#how-much-rust-can-it-translate).
+
+[Try the interactive demo](https://cmdr-chara.github.io/blood-anything/#demo) · [Watch REDLINE](https://cmdr-chara.github.io/blood-anything/#redline) · [Explore the results](https://cmdr-chara.github.io/blood-anything/#results)
 
 [Features](#features) · [Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent) · [Sponsor](https://github.com/sponsors/cmdr-chara)
 
