@@ -43,7 +43,8 @@ h2 em { color:var(--red); font-style:normal }
   visibility:hidden; position:fixed; z-index:0; top:0; left:0;
   width:100%; height:100%; pointer-events:none;
 }
-.with-stage #reactor { visibility:visible }
+.rendering #reactor { visibility:visible }
+.rendering:not(.with-stage) #reactor { position:absolute }
 /* REDLINE. The stage occupies the opening, including the space behind the type. */
 .showcase {
   --heat:255 109 22; --phase:0%; --words:1; --gene:0;
@@ -64,7 +65,7 @@ nav a:hover, .watch:hover { text-decoration:underline }
   height:auto; top:50%; left:50%; transform:translate(-50%,-50%);
 }
 .live .still { display:none }
-.live .projection { cursor:grab; touch-action:pan-y pinch-zoom }
+.live .projection { cursor:grab; touch-action:pan-y pinch-zoom; opacity:var(--release,1) }
 .live .projection:active { cursor:grabbing }
 .projection::after {
   content:""; position:absolute; inset:0; pointer-events:none;
@@ -72,7 +73,8 @@ nav a:hover, .watch:hover { text-decoration:underline }
     radial-gradient(ellipse at center,transparent 37%,#08070780 78%,#080707d6);
 }
 .scene-title,.splice { position:absolute; inset:50% 0 auto; transform:translateY(-50%); pointer-events:none }
-.scene-title { opacity:var(--words) }
+.scene-title { opacity:calc(var(--words) * var(--release,1)) }
+.scrolling .screenbar:not(:focus-within,:hover) { opacity:var(--release,1) }
 h1,.expressions,.controls-film,.transport,#animate { display:flex; align-items:center }
 h1,.expressions,.controls-film { justify-content:space-between }
 h1 {
@@ -200,18 +202,25 @@ h1 i { position:absolute; width:1px; height:1px; overflow:hidden; clip-path:inse
 .with-stage .strip { margin-right:calc(-1 * var(--side)); height:clamp(380px,44vw,800px) }
 .with-stage .strip code { display:block; font-size:clamp(24px,3vw,60px); color:#fff9ed; letter-spacing:-.06em; font-weight:650; text-shadow:0 2px 6px #000 }
 .expanded code span { display:none }
-.with-stage .strip::before,.with-stage .frame::before,.with-stage .tunnel::before,.with-stage .metric::before {
-  content:""; position:absolute; inset:-1px; pointer-events:none;
-  background:linear-gradient(to right,#080707,transparent 17%),linear-gradient(to bottom,#080707,transparent 15% 85%,#080707);
+/* Keep the figures transparent. The same object travels through the margins. */
+.with-stage :is(.macro,.lead,.sources,.controls,.check,.note,.about,.metric,.evidence,.runtime,.start,.paths,.screenbar) {
+  text-shadow:0 1px 3px #080707,0 1px 10px #080707,0 0 24px #080707;
 }
+.with-stage :is(.lead,.answers,.chart,.macro,.sources,.verdict,.runtime>div,.key,.resources,.note,.about h2,.about p,.evidence h3,.evidence p) {
+  position:relative; isolation:isolate;
+}
+.with-stage :is(.lead,.answers,.chart,.macro,.sources,.verdict,.runtime>div,.key,.resources,.note,.about h2,.about p,.evidence h3,.evidence p)::before {
+  content:""; position:absolute; pointer-events:none; z-index:-1; inset:0;
+  background:#08070785; box-shadow:0 0 28px 14px #08070785;
+}
+.with-stage .verdict::before { border-radius:50%; inset:4px; box-shadow:none }
+.with-stage .minor,.with-stage .switch button { text-shadow:none }
 .with-stage .strip code,.metric>* { position:relative }
 .story,.runtime { min-height:min(94svh,1050px) }
 .with-stage .frame { aspect-ratio:1; margin-left:calc(-1 * var(--side)) }
-.with-stage .frame::before { transform:scaleX(-1) }
 .runtime h2 em { display:block; font-size:1.55em }
 .runtime p,.about p,.lead p,.fallback p { color:var(--soft) }
 .with-stage .assembly { position:relative; height:clamp(190px,23vw,430px) }
-.with-stage .assembly::after { content:""; position:absolute; inset:0; background:linear-gradient(transparent 72%,var(--paper)) }
 .about h2 em { color:var(--orange) }
 .lead { margin-bottom:clamp(26px,3.2vw,54px); align-items:end }
 .note { max-width:88ch; font-size:16px }
@@ -282,7 +291,6 @@ pre em { font-style:normal; color:#ffbe8e }
 .results .lead { align-items:center; margin-bottom:22px }
 .metric { text-align:center; padding:52px 0; position:relative }
 .with-stage .metric { height:clamp(420px,39vw,720px); display:grid; justify-items:center; align-content:center }
-.with-stage .metric::before { background:linear-gradient(to bottom,#080707,transparent 21% 79%,#080707) }
 #ratio { display:block; font-size:clamp(48px,8.35vw,160px); text-shadow:0 3px 22px #080707; font-variant-numeric:tabular-nums }
 .metric #count { font-size:clamp(16px,1.28vw,22px); margin-inline:auto; max-width:29ch; text-shadow:0 2px 5px #080707 }
 .evidence { display:grid; grid-template-columns:minmax(0,1.2fr) minmax(0,.8fr); gap:var(--gap); align-items:start; padding-top:clamp(35px,5vw,85px) }
@@ -334,7 +342,6 @@ summary:hover { text-decoration:underline; text-underline-offset:.2em }
 #start { position:relative; overflow:hidden }
 .tunnel { display:none }
 .with-stage .tunnel { display:block; position:absolute; inset:0 }
-.with-stage .tunnel::before { background:linear-gradient(to bottom,#080707,transparent 35% 64%,#080707),linear-gradient(90deg,#080707c4,#08070757 72%,#08070777) }
 .start { position:relative; align-items:center; min-height:min(88svh,950px) }
 .start h2 { font-size:clamp(45px,6.2vw,108px); text-shadow:0 3px 20px #000 }
 .start h2 em { display:block; color:var(--orange) }
@@ -414,7 +421,6 @@ video { width:100%; height:auto; aspect-ratio:16/9; background:black }
   .with-stage .lab.ready #detail { font-size:13px }
   .with-stage .strip { height:clamp(270px,83vw,440px); margin-inline:calc(-1 * var(--side)) }
   .with-stage .strip code { font-size:clamp(22px,6.1vw,36px) }
-  .with-stage .strip::before,.with-stage .frame::before { background:linear-gradient(to bottom,#080707,transparent 15% 85%,#080707) }
   .with-stage .frame { margin-inline:calc(-1 * var(--side)) }
   .with-stage .assembly { height:58vw }
   .story,.runtime { min-height:0 }

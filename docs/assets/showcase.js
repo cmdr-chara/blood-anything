@@ -168,8 +168,9 @@ function fallback() {
   scene?.dispose();
   scene=null;
   enableScroll(false);
+  track.style.removeProperty("--release");
   surface.removeAttribute("title");
-  document.documentElement.classList.remove("with-stage");
+  document.documentElement.classList.remove("with-stage","rendering");
   stage.classList.remove("live","converted");
   stage.removeAttribute("style");
   cue.textContent=intro;
@@ -179,10 +180,11 @@ async function init() {
   if(loading || scene)return;
   loading=true;
   try {
-    const {makeScene}=await import("./three/scene.js?v=5");
+    const {makeScene}=await import("./three/scene.js?v=6");
     scene=await makeScene(canvas);
     surface.title="Drag left or right to control the 3D transformation";
-    document.documentElement.classList.add("with-stage");
+    document.documentElement.classList.add("rendering");
+    document.documentElement.classList.toggle("with-stage",!reduced.matches);
     stage.classList.add("live");
     transport.hidden=false;
     render();
@@ -238,14 +240,16 @@ canvas.addEventListener("webglcontextlost",fallback);
 enableScroll(!reduced.matches);
 window.addEventListener("scroll",followPage,{passive:true});
 window.addEventListener("pageshow",followPage);
-new ResizeObserver(()=>{
+const viewportObserver=new ResizeObserver(()=>{
   const pinned=distance && window.scrollY>start && window.scrollY<=start+distance;
   measureTrack();
   if(pinned)alignPage();
   else followPage();
   scene?.size();
   requestFrame();
-}).observe(surface);
+});
+viewportObserver.observe(surface);
+viewportObserver.observe(canvas);
 // These native controls also drive the instruments further down the page.
 new ResizeObserver(requestFrame).observe(document.querySelector("main"));
 document.addEventListener("input",requestFrame);
@@ -257,6 +261,7 @@ document.addEventListener("visibilitychange",resume);
 new MutationObserver(resume).observe(dialog,{attributes:true,attributeFilter:["open"]});
 reduced.addEventListener("change",()=>{
   pause();
+  document.documentElement.classList.toggle("with-stage",!!scene && !reduced.matches);
   enableScroll(!reduced.matches && !unavailable);
   resume();
 });

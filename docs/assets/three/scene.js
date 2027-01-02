@@ -1,6 +1,6 @@
 // REDLINE / Shift. The film pairs the 18 corners of each of 578 plates.
 // redline.bin stores its (center + outline) for Rust then Blood, little-endian i16 / 30000.
-import { makeChapters } from "./chapters.js";
+import { makeInstruments, makePath } from "./chapters.js?v=6";
 import * as THREE from "./three.module.min.js";
 
 const TAU = Math.PI * 2;
@@ -20,7 +20,7 @@ function geometry(arrays, indices) {
 }
 
 function facets(data) {
-  const position = [], blood = [], centers = [], detail = [], indices = [];
+  const position = [], blood = [], centers = [], detail = [], serial = [], indices = [];
   if (data.byteLength !== count*stride*4) throw Error("Incomplete REDLINE mesh");
   const file = new DataView(data);
   const read = index => file.getInt16(index*2,true) / 30000;
@@ -37,6 +37,7 @@ function facets(data) {
       blood.push(u,v,z-u*bx*.64-v*(by+.1)*.41);
       centers.push(ax,ay,bx,by);
       detail.push(seed,other,edge,i%2);
+      serial.push((i+.5)/count);
     }
     put(0,0,.002+seed*.003,1);
     for(let n=0; n<sides; n++) {
@@ -47,7 +48,9 @@ function facets(data) {
       indices.push(base,b,a, a,b,b+1, a,b+1,a+1, a+1,b+1,b+2, a+1,b+2,a+2);
     }
   }
-  return geometry({position:[position,3],blood:[blood,3],centers:[centers,4],detail:[detail,4]},indices);
+  const shape=geometry({position:[position,3],blood:[blood,3],centers:[centers,4],detail:[detail,4],serial:[serial,1]},indices);
+  shape.userData.verticesPerPlate=1+sides*3;
+  return shape;
 }
 
 // Sweep bevelled steel, copper, recessed vanes and lamps around a common axis.
@@ -113,6 +116,7 @@ function housing(layer) {
 const shared = `
 uniform float t, time, pulse, phase, journey, viewport, portrait;
 uniform vec3 tint;
+uniform float flow, bend, aspect, bankSize, extra, fallback;
 float sat(float s){return clamp(s,0.,1.);}
 float peak(float s){return exp(-s*s);}
 float rand(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
@@ -120,14 +124,150 @@ vec3 thread(float x, float arm){
   float a=3.141593*arm+x*(.22+1.88*smoothstep(1.05,2.83,abs(x)))+.08*sin(2.*x+time*3.)+
           3.6*(phase-.5)*smoothstep(1.15,2.25,abs(x));
   float r=.67+.11*portrait+.064*cos(x*2.+time*3.);
-  return vec3(x,sin(1.7*x)*.075+cos(a)*r,-.22+sin(a)*r);
+  float stage=smoothstep(.04,.75,flow);
+  float shrink=mix(1.,.452,stage);
+  r*=mix(1.,1.-.84*smoothstep(3.55,5.,abs(x)),stage);
+  return vec3(x*shrink,sin(1.7*x)*.075+cos(a)*r,-.22+sin(a)*r);
 }
 mat2 turn(float a){float c=cos(a),s=sin(a);return mat2(c,s,-s,c);}
 `;
 
+// Beyond the film each plate retains its own outline, seed and two
+// centroids. Moving the playhead backwards retraces the same 3D curves.
+const passage = `
+float sweepTo(float start, float seed, float at) {
+  return smoothstep(.01,.84,at-start-seed*.15);
+}
+vec3 heartbeat(float t,float seed) {
+  // Distribute facets along the steep slopes as well as the flat segments.
+  vec2 path[10]=vec2[10](
+    vec2(-2.,0.),vec2(-1.22,0.),vec2(-.99,.18),vec2(-.71,0.),
+    vec2(-.37,0.),vec2(-.12,.84),vec2(.15,-.83),vec2(.42,.27),
+    vec2(.72,0.),vec2(2.,0.)
+  );
+  int j=min(int(t*9.),8);
+  vec2 p=mix(path[j],path[j+1],fract(t*9.));
+  return vec3(p.x,p.y+(seed-.5)*.045,-seed*.51);
+}
+void transformPlate(inout vec3 c,inout vec3 local,inout vec3 pigment,inout vec4 polish,float at) {
+  vec2 a=centers.xy,b=centers.zw;
+  float r=detail.x,k=detail.y;
+  float n=serial;
+  float u=sweepTo(0.,r,at), wheel=sweepTo(1.,k,at), rust=sweepTo(2.,r,at);
+  float open=sweepTo(3.,k,at), returnToDrop=sweepTo(5.,r,at);
+  float iris=sweepTo(6.,k,at), signal=sweepTo(7.,r,at);
+  float turnIndex=u+wheel+rust+open+returnToDrop+iris+signal;
+  float swing=sin(turnIndex*3.14159265);
+  float angle=6.2831853*n;
+  vec2 spoke=vec2(sin(angle),cos(angle));
+  vec3 helix=thread((k-.5)*9.25,detail.w);
+  helix+=vec3(cos(r*60.),sin(r*60.),sin(k*27.))*(.03+r*.09);
+  vec3 bezel=vec3(spoke*(.955+.018*(r-.5)),-.02);
+  vec3 gear=vec3(a,.255-.032*length(a)+.012*r);
+  vec3 hatch=vec3(spoke*(1.09+.025*cos(12.*angle)),.1+.19*sin(6.*angle));
+  vec3 trace=heartbeat(n,r);
+  vec3 pos=mix(c,helix,u);
+  pos=mix(pos,bezel,wheel);
+  pos=mix(pos,gear,rust);
+  vec3 bank=vec3(a*1.52,-.65);
+  vec3 grid=vec3((mod(n*154.,22.)-10.5)*.151,(3.-floor(n*154./22.))*.18,.19);
+  pos=mix(pos,mix(bank,grid,sweepTo(4.,k,at)),open);
+  pos=mix(pos,c,returnToDrop);
+  pos=mix(pos,hatch,iris);
+  pos=mix(pos,trace,signal);
+  pos.xy=turn(swing*(.4+k*.95))*pos.xy;
+  pos.xy+=swing*spoke*(.14+.27*r);
+  pos.z+=swing*(r-.38)*1.69;
+  c=pos;
+  vec3 tube=position*vec3(.69,.69,.46);
+  vec3 tick=position*vec3(.135,r>.8?.55:.24,.23);
+  tick.xy=turn(-angle)*tick.xy;
+  vec3 fragment=mix(local,tube,u);
+  fragment=mix(fragment,tick,wheel);
+  fragment=mix(fragment,position,rust);
+  fragment=mix(fragment,vec3(0.),open);
+  fragment=mix(fragment,local,returnToDrop);
+  fragment=mix(fragment,position*vec3(.28,.65,.51),iris);
+  fragment=mix(fragment,position*vec3(.65,.61,.8),signal);
+  fragment.xz=turn(swing*(r-.5)*6.2)*fragment.xz;
+  fragment.xy=turn(swing*k*4.2)*fragment.xy;
+  local=fragment;
+  vec3 original=pigment;
+  vec3 strand=mix(vec3(1.,.013,.071),vec3(.17,1.,.51),smoothstep(.41,.6,k));
+  pigment=mix(pigment,strand,u);
+  pigment=mix(pigment,vec3(1.,.7,.45),wheel);
+  pigment=mix(pigment,mix(vec3(.96,.218,.001),vec3(1.09,.575,.035),r*.78+.11-.1*a.y),rust);
+  pigment=mix(pigment,original,returnToDrop);
+  pigment=mix(pigment,tint*(.48+.38*k),iris);
+  pigment=mix(pigment,mix(vec3(1.,.023,.07),vec3(1.,.89,.59),pow(1.-r,4.)),signal);
+  polish.z+=abs(swing)*(.35+peak((r-.7)*7.)*.6);
+  polish.w=mix(polish.w,.75*(1.-wheel)+.24*signal,u);
+}
+`;
+
+// Sample the same path as the leading facets, at slightly earlier scroll
+// positions. These thin ribbons have no history buffer or wall-clock lag.
+function trails(plates) {
+  const shape=new THREE.InstancedBufferGeometry();
+  const pos=[],indices=[];
+  for(let j=0;j<=16;j++) {
+    pos.push(j/16,-1,0,j/16,1,0);
+    const k=j*2;
+    if(j)indices.push(k-2,k-1,k,k,k-1,k+1);
+  }
+  shape.setAttribute("position",new THREE.Float32BufferAttribute(pos,3));
+  shape.setIndex(indices);
+  const every=6;
+  shape.instanceCount=Math.floor(count/every);
+  for(const name of ["serial","centers","detail"]) {
+    const attr=plates.getAttribute(name);
+    const data=new Float32Array(shape.instanceCount*attr.itemSize);
+    for(let i=0;i<shape.instanceCount;i++) {
+      const first=plates.userData.verticesPerPlate*i*every*attr.itemSize;
+      data.set(attr.array.subarray(first,first+attr.itemSize),i*attr.itemSize);
+    }
+    shape.setAttribute(name,new THREE.InstancedBufferAttribute(data,attr.itemSize));
+  }
+  return shape;
+}
+const trailVertex=`
+attribute vec4 centers,detail;
+attribute float serial;
+varying vec3 shade;
+varying float intensity;
+${passage}
+vec3 pathAt(float step) {
+  vec2 b=centers.zw;
+  float dome=.37*sqrt(max(0.,1.-pow(abs(b.x/(.636-.158*b.y)),2.)-pow(abs((b.y+.047)*1.038),2.)));
+  vec3 c=vec3(b,dome+.012*detail.x+.2);
+  vec3 local=vec3(0.),pigment=vec3(1.);
+  vec4 polish=vec4(0.);
+  transformPlate(c,local,pigment,polish,step);
+  return (modelViewMatrix*vec4(c,1.)).xyz;
+}
+void main() {
+  float tail=position.x;
+  float step=flow-tail*(.13+.14*detail.x);
+  vec3 v=pathAt(step);
+  vec3 d=pathAt(step+.007)-v;
+  float width=(.0015+.007*detail.y)*(1.-tail);
+  v.xy+=vec2(-d.y,d.x)*width*position.y/max(.0001,length(d.xy));
+  shade=tint+vec3(.69,.66,.54)*pow(1.-tail,6.);
+  intensity=bend*(1.-tail)*min(.86,length(d)*14.);
+  gl_Position=projectionMatrix*vec4(v,1.);
+}`;
+const trailFragment=`
+varying vec3 shade;
+varying float intensity;
+void main(){
+  gl_FragColor=vec4(shade,intensity);
+}`;
+
 const plateVertex = `
 attribute vec3 blood;
 attribute vec4 centers,detail;
+attribute float serial;
+${passage}
 varying vec3 world, pigment;
 varying vec4 polish;
 void main(){
@@ -163,8 +303,6 @@ void main(){
   local.xy=turn((k-.5)*spin)*local.xy;
   local.xz=turn((r-.56)*spin)*local.xz;
   local.yz=turn((k-.46)*spin)*local.yz;
-  vec4 v=modelViewMatrix*vec4(C+local,1.);
-  world=v.xyz;
   float fire=smoothstep(4.64,4.98,t-x*.11);
   vec3 copper=mix(vec3(.96,.218,.001),vec3(1.09,.575,.035),r*.78+.11-.1*a.y);
   vec3 ruby=mix(vec3(.52,.001,.038),vec3(1.18,.022,.092),r*.43+.33*length(b)+.26*sat(.28-b.x+b.y*.6));
@@ -172,8 +310,13 @@ void main(){
   pigment=mix(copper,fuel,charge);
   float sweep=peak((a.x+.53*a.y+1.48-5.3*(t-3.1))*6.)+peak((b.y-.48*b.x+3.05*(t-6.28)-.92)*10.);
   polish=vec4(detail.z,r,.85*flare+.55*heat+.32*sweep+.15*lift,drift);
+  if(flow>0.)transformPlate(C,local,pigment,polish,flow);
+  vec4 v=modelViewMatrix*vec4(C+local,1.);
+  world=v.xyz;
   gl_Position=projectionMatrix*v;
-  gl_PointSize=clamp(viewport*(.125+.10*r+.16*polish.z),12.,155.);
+  float flareSize=1.-.8*smoothstep(1.2,2.,flow)*(1.-smoothstep(2.,2.8,flow));
+  flareSize*=1.-smoothstep(3.25,3.98,flow)*(1.-smoothstep(5.,5.73,flow));
+  gl_PointSize=clamp(viewport*(.125+.10*r+.16*polish.z)*flareSize,1.,155.);
 }`;
 const plateFragment = `
 varying vec3 world, pigment;
@@ -255,10 +398,12 @@ void main(){
   vec3 e=normalize(thread(x+.005,arm)-c);
   vec3 u=normalize(cross(e,vec3(.1,.275,1.))),v=cross(e,u);
   vec3 n=u*cos(position.z)+v*sin(position.z);
-  float q=t-4.81-.11*x;
-  vec4 point=modelViewMatrix*vec4(c+n*(.067+.04*peak(q*16.)),1.);
+  float q=mix(t-4.81,.06,smoothstep(.04,.65,flow))-.11*x;
+  float power=flow>0.?smoothstep(.08,.84,1.-abs(flow-1.)):1.;
+  vec4 point=modelViewMatrix*vec4(c+n*(.067+.04*peak(q*16.))*power,1.);
   world=point.xyz;
-  paint=mix(vec3(.37,1.,.04),vec3(1.,.02,.08),smoothstep(-.17,.17,q));
+  vec3 endColor=mix(vec3(.37,1.,.04),vec3(.12,.95,.6),smoothstep(.04,.77,flow));
+  paint=mix(endColor,vec3(1.,.02,.08),smoothstep(-.17,.17,q));
   paint+=.6*vec3(1.,.8,.6)*peak(q*18.);
   gl_Position=projectionMatrix*point;
 }`;
@@ -293,11 +438,13 @@ void main(){
   vec3 start=thread(x,0.),end=thread(x,1.);
   vec3 axis=normalize(end-start);
   vec3 n=vec3(1.,0.,0.)*cos(position.z)+cross(vec3(1.,0.,0.),axis)*sin(position.z);
-  float q=t-4.81-.11*x;
-  float radius=.019+.044*peak((min(s,1.-s)-.025)*50.);
+  float q=mix(t-4.81,.06,smoothstep(.04,.65,flow))-.11*x;
+  float power=flow>0.?smoothstep(.08,.84,1.-abs(flow-1.)):1.;
+  float radius=(.019+.044*peak((min(s,1.-s)-.025)*50.))*power;
   vec4 point=modelViewMatrix*vec4(mix(start,end,s)+n*radius,1.);
   world=point.xyz;
-  paint=mix(vec3(.30,.74,.1),vec3(.88,.02,.08),smoothstep(-.17,.17,q));
+  vec3 endColor=mix(vec3(.30,.74,.1),vec3(.08,.81,.56),smoothstep(.04,.77,flow));
+  paint=mix(endColor,vec3(.88,.02,.08),smoothstep(-.17,.17,q));
   paint+=.5*vec3(1.,.8,.6)*peak(q*16.);
   gl_Position=projectionMatrix*point;
 }`;
@@ -325,12 +472,13 @@ void main(){
   float m=position.z;
   float life=fract(p+phase*1.25+.012*time);
   float radius=1.04+3.07*life;
+  a+=bend*(life-.5)*5.8;
   float depth=.2+m*1.7;
   vec3 v=vec3(cos(a)*radius,sin(a)*radius,depth);
   v.z+=pulse*p*.91;
   vec4 view=modelViewMatrix*vec4(v,1.);
   gl_Position=projectionMatrix*view;
-  gl_PointSize=1.65+pow(m,8.)*7.5+pulse*2.;
+  gl_PointSize=1.65+pow(m,8.)*7.5+pulse*2.+bend*1.35;
   light=(tint+.18)*(.54+1.09*pulse+.52*p)*sin(life*3.14159);
 }`;
 const dustFragment=`
@@ -368,7 +516,7 @@ export async function makeScene(canvas) {
   const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(40,1,.1,35);
   const white=rgb([1,1,.85]);
   const orange=rgb([1,.325,.025]), green=rgb([.42,1,.08]), red=rgb([1,.015,.068]);
-  const uniforms={t:{value:0},time:{value:0},journey:{value:0},portrait:{value:0},viewport:{value:0},phase:{value:0},pulse:{value:0},tint:{value:orange.clone()}};
+  const uniforms={flow:{value:0},bend:{value:0},aspect:{value:1},t:{value:0},time:{value:0},journey:{value:0},portrait:{value:0},viewport:{value:0},phase:{value:0},pulse:{value:0},tint:{value:orange.clone()}};
   const device=new THREE.Group(),shell=new THREE.Group();
   scene.add(device); device.add(shell);
   function mesh(parent,shape,vert,frag,kind=THREE.Mesh,extras={}) {
@@ -387,6 +535,8 @@ export async function makeScene(canvas) {
   halos.setIndex(Array.from({length:count},(_,i)=>i*(1+sides*3)));
   const glow=mesh(device,halos,plateVertex,glowFragment,THREE.Points,
     {depthWrite:false,depthTest:false,transparent:true,blending:THREE.AdditiveBlending});
+  const ribbons=mesh(device,trails(logo.geometry),trailVertex,trailFragment,THREE.Mesh,
+    {depthWrite:false,transparent:true,blending:THREE.AdditiveBlending,forceSinglePass:true});
   const bonds=mesh(device,rungs(),rungVertex,spineFragment);
   const helix=mesh(device,strands(),spineVertex,spineFragment);
   const dust=mesh(scene,motes(),dustVertex,dustFragment,THREE.Points,
@@ -414,7 +564,7 @@ export async function makeScene(canvas) {
     quality=fraction;
     size();
   }
-  function film(p,elapsed,x,y,mode,progress) {
+  function film(p,elapsed,x,y) {
     device.position.y=0;
     rim.position.z=logo.position.z=glow.position.z=0;
     logo.visible=glow.visible=true;
@@ -451,90 +601,114 @@ export async function makeScene(canvas) {
     arc.material.opacity=flash*.74;
     arc.visible=flash>.07;
     dust.rotation.z=-elapsed*.012;
-    if(mode==="parts") {
-      const selected=answers.indexOf(answer);
-      const accent=[orange,green,red,white][Math.max(selected,0)];
-      uniforms.tint.value.copy(accent);
-      device.rotation.set(-1.06,.16+.55*(progress-.5),-.37+progress*.62);
-      device.position.y=.12;
-      shell.position.z=-.42;
-      rotor.rotation.z=progress*1.72;
-      rim.rotation.z=-progress*1.93;
-      rim.position.z=.42+.14*Math.max(0,selected);
-      logo.position.z=.14+.25*progress;
-      glow.position.copy(logo.position);
-    }
-    if(mode==="pulse") {
-      shell.visible=false;
-      device.rotation.set(-.18,1.12*(progress-.5),-.29+.48*progress);
-      arc.visible=true;
-      arc.material.opacity=.35;
-    }
-    if(mode==="tunnel") {
-      const selected=document.querySelector('[data-example][aria-pressed=true]')?.dataset.example;
-      uniforms.tint.value.copy(selected==="file"?orange:selected==="crate"?green:red);
-      logo.visible=glow.visible=arc.visible=false;
-      device.rotation.set(.55-.63*progress,.33+.38*progress,.7);
-      rotor.rotation.z=progress*3.1;
-      rim.rotation.z=-progress*4;
-      rim.position.z=.64;
-      shell.position.z=progress*.8;
-    }
-
-    renderer.render(scene,camera);
   }
-  // Page sections are viewports into one WebGL context. Only draw visible
-  // rectangles, even when two chapters share the screen during a transition.
-  const views=Array.from(document.querySelectorAll("[data-view]"));
-  const charts=makeChapters(THREE);
+  const track=makePath();
+  const instruments=makeInstruments(THREE,device,camera,canvas,logo.geometry,mesh,uniforms);
   const reduced=matchMedia("(prefers-reduced-motion: reduce)");
-  renderer.autoClear=false;
+  const trackElement=document.querySelector(".redline-track");
+  const macroLabel=document.querySelector(".strip code");
+  const button=document.querySelector('[data-example="file"]').parentElement;
+  const ice=rgb([.14,.91,.74]);
+  const copper=rgb([1,.39,.066]);
+  const heat=[red,red,ice,orange,copper,red,red,red,red];
+  const tilt=[
+    [0,0,0],[-.2,.06,-.13],[-.14,0,0],[-1.01,.12,-.12],
+    [.24,.10,0],[-.8,.12,-.12],[-.19,.06,-.055],[.21,.49,.7],[-.3,0,-.015]
+  ];
+  const casing=[1,0,0,1,0,0,0,1,0];
+  const mix=THREE.MathUtils.lerp;
+  // The lens is shifted toward the live DOM anchor. A single projection
+  // covers the full window, including the space between neighbouring anchors.
   function draw(p,elapsed,x=0,y=0) {
-    const screen=canvas.getBoundingClientRect();
-    const dpr=renderer.getPixelRatio();
-    renderer.setScissorTest(false);
-    renderer.clear();
-    renderer.setScissorTest(true);
-    for(const slot of views) {
-      const area=slot.getBoundingClientRect();
-      if(!area.width || !area.height || area.bottom<=0 || area.top>=screen.height)continue;
-      const mode=slot.dataset.view;
-      const {width:w,height:h}=area;
-      const progress=reduced.matches ? .5 : Math.max(0,Math.min(1,(screen.height-area.top)/(screen.height+h)));
-      const bottom=screen.height-area.bottom;
-      renderer.setViewport(area.left,bottom,w,h);
-      renderer.setScissor(area.left,bottom,w,h);
-      renderer.clearDepth();
-      if(["inventory","remaining","signal","inputs"].includes(mode)) {
-        charts.draw(renderer,mode,w/h,progress);
-        continue;
-      }
-      camera.aspect=w/h;
-      camera.updateProjectionMatrix();
-      narrow=mode==="hero" && w<790;
-      uniforms.portrait.value=Number(narrow);
-      let diameter=Math.min(w*(narrow ? .68 : .296),h*(narrow ? .314 : .5));
-      if(mode==="macro")diameter=Math.min(.57*w,.85*h);
-      if(mode==="parts")diameter=Math.min(.45*w,.67*h);
-      if(mode==="pulse")diameter=Math.min(.93*w,.86*h);
-      if(mode==="tunnel")diameter=Math.max(.56*w,.8*h);
-      base=h/(Math.tan(Math.PI/9)*diameter)+.22;
-      uniforms.viewport.value=diameter*dpr;
-      if(mode==="hero")film(p,elapsed,x,y,mode,progress);
-      if(mode==="macro") {
-        const moment=.35+.26*progress;
-        slot.classList.toggle("expanded",moment>=.465);
-        film(moment,moment*7.6,0,0,mode,progress);
-      }
-      if(mode==="parts")film(.043,progress*8,0,0,mode,progress);
-      if(mode==="pulse")film(.815+.18*progress,progress*6,0,0,mode,progress);
-      if(mode==="tunnel")film(.982,progress*9,0,0,mode,progress);
+    const w=canvas.clientWidth,h=canvas.clientHeight;
+    if(!w||!h)return;
+    const still=reduced.matches;
+    const path=track(w,h,still);
+    const {step,bend,focus,radius,depth,aspect,turn}=path;
+    const i=Math.min(7,Math.floor(step)),f=step-i;
+    const between=seq=>mix(seq[i],seq[i+1],f);
+    const hero=step===0;
+    const broad=w>=701;
+    const depart=smooth(0,.66,step);
+    const flightTime=elapsed+step*2.35+focus*depart;
+    const pulse=Math.abs(step-6);
+    const lens=depth*radius;
+    const screenX=path.x,screenY=path.y-(still?canvas.getBoundingClientRect().top:0);
+    camera.fov=360/Math.PI*Math.atan(h/(2*lens));
+    camera.setViewOffset(w,h,w/2-screenX,h/2-screenY,w,h);
+    narrow=hero && w<790;
+    uniforms.portrait.value=Number(narrow);
+    base=depth+.22;
+    uniforms.viewport.value=2*radius*renderer.getPixelRatio();
+    uniforms.flow.value=step;
+    uniforms.aspect.value=aspect;
+    uniforms.bend.value=bend;
+    film(p,elapsed,x*(1-depart),y*(1-depart));
+    if(!hero) {
+      const current=Math.max(0,answers.indexOf(answer));
+      const recipe=button.querySelector('[aria-pressed=true]')?.dataset.example;
+      heat[3]=[orange,green,red,white][current];
+      heat[7]=recipe==="file"?orange:recipe==="crate"?ice:red;
+      uniforms.tint.value.copy(heat[i]).lerp(heat[i+1],f);
+      uniforms.time.value=flightTime;
+      uniforms.phase.value=1-.5*depart;
+      uniforms.journey.value=bend*.42;
+      uniforms.pulse.value=bend*.24;
+      const rotorWeight=between(casing);
+      const parts=Math.max(0,1-Math.abs(step-3));
+      const tunnel=Math.max(0,1-Math.abs(step-7));
+      const crown=parts+tunnel;
+      const heart=Math.max(0,1-pulse);
+      const field=Math.max(0,1-Math.abs(step-4));
+      const helixPose=Math.max(0,1-Math.abs(step-1));
+      const axis=k=>mix(tilt[i][k],tilt[i+1][k],f);
+      const pitch=axis(0)-.16*field*Number(aspect<1.38);
+      device.rotation.set(
+        pitch+turn*.35+focus*(.32*tunnel+.09*field),
+        axis(1)+turn*.56+focus*(.54*parts+.46*heart+.28*tunnel+.61*helixPose),
+        axis(2)+bend*(i%2?.56:-.56)+focus*(parts*.62+heart*.56+field*.18)
+      );
+      device.position.y=.12*parts-.085*Math.max(0,1-Math.abs(step-5));
+      const speed=step*2.4+focus*.85*depart;
+      shell.visible=rotorWeight>.001;
+      shell.scale.setScalar(Math.max(.001,rotorWeight));
+      shell.rotation.z=3.26+speed*.28;
+      shell.position.z=-.42*parts+.22*tunnel-(1-rotorWeight)*1.12;
+      rim.position.z=(.47+.13*current)*parts+.64*tunnel;
+      rotor.rotation.z=.19+elapsed*.034+speed;
+      rim.rotation.z=-elapsed*.071-speed*1.56;
+      logo.position.z=(.24+focus*.22)*parts;
+      glow.position.copy(logo.position);
+      logo.visible=glow.visible=step<4 || step>5;
+      const beat=1+.026*heart*Math.sin(focus*16);
+      logo.scale.setScalar(mix(logo.scale.x,beat,depart));
+      glow.scale.copy(logo.scale);
+      helix.visible=bonds.visible=helixPose>.08;
+      helix.scale.setScalar(1);
+      bonds.scale.setScalar(1);
+      arc.rotation.z=elapsed*.1+step*1.4;
+      arc.material.opacity=.22*bend+.18*heart;
+      arc.material.color.copy(uniforms.tint.value).lerp(white,.38);
+      arc.visible=arc.material.opacity>.001;
+      dust.rotation.z=-elapsed*.012-step*.48;
+      camera.position.z=depth+.22*mix(1,0,depart)+.22*parts+.18*heart;
+    } else {
+      shell.scale.setScalar(1);
     }
-    renderer.setScissorTest(false);
+    ribbons.visible=bend>.025;
+    instruments.pose(step);
+    const travel=1-Math.abs(step-7);
+    const dusk=1-bend*(broad?.24:.42);
+    const opacity=dusk*(1-.58*Math.max(0,travel));
+    canvas.style.opacity=opacity;
+    trackElement.style.setProperty("--release",1-smooth(0,.20,step));
+    macroLabel.style.opacity=1-smooth(.015,.21,Math.abs(step-1));
+    macroLabel.style.transform=Math.abs(step-1)<.21 ? `translate(${path.wordX}px,${path.wordY}px)` : "none";
+    renderer.render(scene,camera);
   }
   function dispose() {
     for(const item of answers)item.removeEventListener("toggle",chooseAnswer);
-    charts.dispose();
+    instruments.dispose();
     scene.traverse(obj=>{obj.geometry?.dispose();obj.material?.dispose()});
     renderer.dispose();
   }
