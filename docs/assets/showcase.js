@@ -17,6 +17,7 @@ const captions = [
   [.96, "6,692 of 6,692 functions translated across ten Rust libraries."]
 ];
 const dialog = document.querySelector("dialog");
+const encore = document.querySelector("#encore");
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = x => Math.max(0, Math.min(1,x));
 
@@ -24,6 +25,7 @@ let scene, loading, unavailable=false, playing=false, handle=0;
 const duration = 7.6;
 let p=0, last=0, slow=0, quality=1;
 let x=0, y=0, aimX=0, aimY=0, drag;
+let overEncore=false, playIcon=0;
 let start=0, distance=0, playerScroll=null, settling=0, requestedAt=0;
 
 // Leave a short hold at Blood before the next section pushes the stage away.
@@ -107,7 +109,7 @@ function render() {
     lastDistance=distance;
   }
   scene.resolution(playing || settling ? quality : 1);
-  scene.draw(p,p*duration,x,y);
+  scene.draw(p,p*duration,x,y,playIcon*playIcon*(3-2*playIcon));
 }
 
 function active() {
@@ -139,8 +141,11 @@ function frame(now) {
   }
   x+=(aimX-x)*.12;
   y+=(aimY-y)*.12;
+  const icon=Number(!reduced.matches && (overEncore || encore.matches(":focus-visible")));
+  const move=Math.min(.09,dt || .016)/.42;
+  playIcon+=Math.max(-move,Math.min(move,icon-playIcon));
   render();
-  if(playing || Math.abs(aimX-x)+Math.abs(aimY-y)>.004)requestFrame();
+  if(playing || playIcon!==icon || Math.abs(aimX-x)+Math.abs(aimY-y)>.004)requestFrame();
 }
 function pause() {
   playing=false;
@@ -180,7 +185,7 @@ async function init() {
   if(loading || scene)return;
   loading=true;
   try {
-    const {makeScene}=await import("./three/scene.js?v=6");
+    const {makeScene}=await import("./three/scene.js?v=7");
     scene=await makeScene(canvas);
     surface.title="Drag left or right to control the 3D transformation";
     document.documentElement.classList.add("rendering");
@@ -237,6 +242,16 @@ surface.addEventListener("pointerleave",()=>{
   requestFrame();
 });
 canvas.addEventListener("webglcontextlost",fallback);
+encore.addEventListener("pointerenter",event=>{
+  overEncore=event.pointerType!=="touch";
+  requestFrame();
+});
+encore.addEventListener("pointerleave",()=>{
+  overEncore=false;
+  requestFrame();
+});
+encore.addEventListener("focus",requestFrame);
+encore.addEventListener("blur",requestFrame);
 enableScroll(!reduced.matches);
 window.addEventListener("scroll",followPage,{passive:true});
 window.addEventListener("pageshow",followPage);

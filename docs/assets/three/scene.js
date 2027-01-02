@@ -1,6 +1,6 @@
 // REDLINE / Shift. The film pairs the 18 corners of each of 578 plates.
 // redline.bin stores its (center + outline) for Rust then Blood, little-endian i16 / 30000.
-import { makeInstruments, makePath } from "./chapters.js?v=6";
+import { makeInstruments, makePath } from "./chapters.js?v=7";
 import * as THREE from "./three.module.min.js";
 
 const TAU = Math.PI * 2;
@@ -116,7 +116,7 @@ function housing(layer) {
 const shared = `
 uniform float t, time, pulse, phase, journey, viewport, portrait;
 uniform vec3 tint;
-uniform float flow, bend, aspect, bankSize, extra, fallback;
+uniform float flow, bend, aspect, bankSize, extra, fallback, playIcon;
 float sat(float s){return clamp(s,0.,1.);}
 float peak(float s){return exp(-s*s);}
 float rand(vec2 p){return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453);}
@@ -166,6 +166,14 @@ void transformPlate(inout vec3 c,inout vec3 local,inout vec3 pigment,inout vec4 
   vec3 gear=vec3(a,.255-.032*length(a)+.012*r);
   vec3 hatch=vec3(spoke*(1.09+.025*cos(12.*angle)),.1+.19*sin(6.*angle));
   vec3 trace=heartbeat(n,r);
+  // The signal folds into the play glyph. Area sampling keeps the tip and
+  // the base equally dense, with a bevel on the three sides.
+  float play=smoothstep(.0,.82,playIcon-.18*k);
+  float s=sqrt(n),v=fract(n*357.);
+  float edge=min(1.-s,s*min(v,1.-v));
+  vec3 glyph=vec3(1.11-s*1.89,(v-.5)*s*2.12,.21*smoothstep(.0,.09,edge));
+  trace=mix(trace,glyph,play);
+  trace.z+=sin(play*3.141593)*r*.85;
   vec3 pos=mix(c,helix,u);
   pos=mix(pos,bezel,wheel);
   pos=mix(pos,gear,rust);
@@ -199,7 +207,8 @@ void transformPlate(inout vec3 c,inout vec3 local,inout vec3 pigment,inout vec4 
   pigment=mix(pigment,mix(vec3(.96,.218,.001),vec3(1.09,.575,.035),r*.78+.11-.1*a.y),rust);
   pigment=mix(pigment,original,returnToDrop);
   pigment=mix(pigment,tint*(.48+.38*k),iris);
-  pigment=mix(pigment,mix(vec3(1.,.023,.07),vec3(1.,.89,.59),pow(1.-r,4.)),signal);
+  vec3 light=mix(vec3(1.,.023,.07),vec3(1.,.89,.59),pow(1.-r,4.));
+  pigment=mix(pigment,mix(light,vec3(1.,.16+.42*r,.006),play),signal);
   polish.z+=abs(swing)*(.35+peak((r-.7)*7.)*.6);
   polish.w=mix(polish.w,.75*(1.-wheel)+.24*signal,u);
 }
@@ -480,6 +489,7 @@ void main(){
   gl_Position=projectionMatrix*view;
   gl_PointSize=1.65+pow(m,8.)*7.5+pulse*2.+bend*1.35;
   light=(tint+.18)*(.54+1.09*pulse+.52*p)*sin(life*3.14159);
+  light*=1.-.77*smoothstep(7.5,8.,flow);
 }`;
 const dustFragment=`
 varying vec3 light;
@@ -516,7 +526,7 @@ export async function makeScene(canvas) {
   const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera(40,1,.1,35);
   const white=rgb([1,1,.85]);
   const orange=rgb([1,.325,.025]), green=rgb([.42,1,.08]), red=rgb([1,.015,.068]);
-  const uniforms={flow:{value:0},bend:{value:0},aspect:{value:1},t:{value:0},time:{value:0},journey:{value:0},portrait:{value:0},viewport:{value:0},phase:{value:0},pulse:{value:0},tint:{value:orange.clone()}};
+  const uniforms={flow:{value:0},bend:{value:0},aspect:{value:1},playIcon:{value:0},t:{value:0},time:{value:0},journey:{value:0},portrait:{value:0},viewport:{value:0},phase:{value:0},pulse:{value:0},tint:{value:orange.clone()}};
   const device=new THREE.Group(),shell=new THREE.Group();
   scene.add(device); device.add(shell);
   function mesh(parent,shape,vert,frag,kind=THREE.Mesh,extras={}) {
@@ -619,7 +629,7 @@ export async function makeScene(canvas) {
   const mix=THREE.MathUtils.lerp;
   // The lens is shifted toward the live DOM anchor. A single projection
   // covers the full window, including the space between neighbouring anchors.
-  function draw(p,elapsed,x=0,y=0) {
+  function draw(p,elapsed,x=0,y=0,playIcon=0) {
     const w=canvas.clientWidth,h=canvas.clientHeight;
     if(!w||!h)return;
     const still=reduced.matches;
@@ -641,6 +651,7 @@ export async function makeScene(canvas) {
     base=depth+.22;
     uniforms.viewport.value=2*radius*renderer.getPixelRatio();
     uniforms.flow.value=step;
+    uniforms.playIcon.value=playIcon*smooth(7.7,8,step);
     uniforms.aspect.value=aspect;
     uniforms.bend.value=bend;
     film(p,elapsed,x*(1-depart),y*(1-depart));
@@ -669,6 +680,8 @@ export async function makeScene(canvas) {
         axis(2)+bend*(i%2?.56:-.56)+focus*(parts*.62+heart*.56+field*.18)
       );
       device.position.y=.12*parts-.085*Math.max(0,1-Math.abs(step-5));
+      // Compensate for the depth of the tilted trace on the wordmark's cap line.
+      device.position.y+=Math.max(0,step-7)*mix(broad?.105:.066,.04,uniforms.playIcon.value);
       const speed=step*2.4+focus*.85*depart;
       shell.visible=rotorWeight>.001;
       shell.scale.setScalar(Math.max(.001,rotorWeight));

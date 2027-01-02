@@ -33,9 +33,9 @@
     "image": "https://cmdr-chara.github.io/blood-anything/assets/redline.jpg"
   }
   </script>
-  <link rel="stylesheet" href="assets/site.css?v=6">
-  <script defer src="assets/site.js?v=5"></script>
-  <script type="module" src="assets/showcase.js?v=6"></script>
+  <link rel="stylesheet" href="assets/site.css?v=7">
+  <script defer src="assets/site.js?v=7"></script>
+  <script type="module" src="assets/showcase.js?v=7"></script>
 </head>
 <body>
   <a class="skip" href="#demo">Skip to content</a>
@@ -267,10 +267,15 @@ python3 examples/translate/demo.py</code></pre>
         </div>
       </div>
     </section>
-    <section class="wrap paths duo">
+    <section class="wrap paths duo" aria-labelledby="own-code">
       <div class="outro">
-        <h2>Use your <em>own code.</em></h2>
-        <div class="signal" data-view="signal" aria-hidden="true"></div>
+        <h2 id="own-code">Use your <em>own code.</em></h2>
+        <a class="source" href="https://github.com/cmdr-chara/blood-anything">
+          <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M6 8v8m12-8c0 7-12 1-12 8"/><circle cx="6" cy="5.5" r="2.5"/><circle cx="6" cy="18.5" r="2.5"/><circle cx="18" cy="5.5" r="2.5"/>
+          </svg>
+          View source on GitHub
+        </a>
       </div>
       <div class="resources">
         <a href="https://github.com/cmdr-chara/blood-anything#translate-your-code"><b>Translate a Cargo library</b><span>Resolve Rust types and expand macros before translation.</span></a>
@@ -279,11 +284,29 @@ python3 examples/translate/demo.py</code></pre>
       </div>
     </section>
   </main>
-  <footer>
-    <div class="wrap foot">
-      <a class="brand" href="#main"><img src="assets/pulse.svg" alt="" width="24" height="29">Blood Anything</a>
-      <p>Also known as Tetanus. Built by <a href="https://github.com/cmdr-chara">cmdr-chara</a>.</p>
-      <a href="https://github.com/cmdr-chara/blood-anything">Source on GitHub</a>
+  <footer class="wrap" aria-label="Blood Anything">
+    <div class="foot">
+      <span class="signature first" aria-hidden="true">Blood</span>
+      <span class="signature last" aria-hidden="true">Anything</span>
+      <a id="encore" href="assets/redline.mp4" aria-label="Watch REDLINE, 21 seconds">
+        <span class="signal" data-view="signal" aria-hidden="true">
+          <svg viewBox="0 0 220 100" fill="none" stroke="currentColor" stroke-linejoin="round" stroke-width="4">
+            <path class="pulse-mark" d="M2 50h41l13-10 15 10h19l14-44 15 88 15-58 14 14h70"/>
+            <path class="play-mark" d="M79 5 159 50 79 95Z"/>
+          </svg>
+        </span>
+        <span class="reel">
+          <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="10" cy="10" r="9" stroke="currentColor" stroke-width="1.5"/>
+            <path d="M8 5.9 14.3 10 8 14.1Z" fill="currentColor"/>
+          </svg>
+          Watch REDLINE <span>0:21</span>
+        </span>
+      </a>
+      <a class="creator" href="https://github.com/cmdr-chara"><span>Built by</span> cmdr-chara</a>
+      <a class="return" href="#main">Back to top
+        <svg width="20" height="20" viewBox="0 0 20 20" stroke="currentColor" stroke-width="1.7" fill="none" aria-hidden="true"><path d="M10 18V2.5M3 9.5l7-7 7 7"/></svg>
+      </a>
     </div>
   </footer>
   <dialog aria-labelledby="movie">

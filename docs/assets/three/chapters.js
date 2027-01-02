@@ -10,7 +10,7 @@ export function makePath() {
   const track = document.querySelector(".redline-track");
   const macro = anchors.find(n=>n.dataset.view==="macro");
   const dial = anchors.find(n=>n.dataset.view==="inputs");
-  const holds = {hero:0,macro:.22,inputs:.30,parts:.19,inventory:.18,remaining:.19,pulse:.21,tunnel:.12,signal:.10};
+  const holds = {hero:0,macro:.22,inputs:.30,parts:.19,inventory:.18,remaining:.19,pulse:.21,tunnel:.12,signal:.19};
 
   function measure(element,height) {
     const {width:w,height:h,left,top}=element.getBoundingClientRect();

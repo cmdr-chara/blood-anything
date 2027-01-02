@@ -7,20 +7,25 @@ function setUpTrailer() {
   const dialog = $("dialog");
   const movie = $("video");
   const trigger = $("#redline");
+  const triggers = [trigger, $("#encore")];
+  let returnTo = trigger;
   if (!dialog.showModal) return;
-  trigger.setAttribute("aria-haspopup", "dialog");
-  function open(autoplay) {
+  function open(autoplay, from = trigger) {
     if (dialog.open) return;
+    returnTo = from;
     dialog.showModal();
     if (autoplay) movie.play().catch(() => {
       if (movie.error) $("#media-failure").hidden = false;
     });
   }
-  trigger.onclick = event => {
-    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    event.preventDefault();
-    open(true);
-  };
+  for (const link of triggers) {
+    link.setAttribute("aria-haspopup", "dialog");
+    link.onclick = event => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      event.preventDefault();
+      open(true, link);
+    };
+  }
   $(".dismiss").onclick = () => dialog.close();
   dialog.onclick = event => {
     if (event.target === dialog) dialog.close();
@@ -31,7 +36,7 @@ function setUpTrailer() {
   dialog.onclose = () => {
     movie.pause();
     movie.load();
-    trigger.focus({ preventScroll: true });
+    returnTo.focus({ preventScroll: true });
     if (location.hash === "#redline") history.replaceState(null, "", location.pathname + location.search);
   };
   function syncTrailerLink() {
