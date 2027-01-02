@@ -1,4 +1,5 @@
-// The poster, the player and the native film link also work without WebGL.
+// The still and the original film remain available without WebGL.
+const track = document.querySelector(".redline-track");
 const stage = document.querySelector(".showcase");
 const surface = stage.querySelector(".projection");
 const canvas = stage.querySelector("#reactor");
@@ -6,8 +7,9 @@ const transport = stage.querySelector(".transport");
 const seek = stage.querySelector("#seek");
 const button = stage.querySelector("#animate");
 const cue = stage.querySelector("#cue");
+const intro = cue.textContent;
 const captions = [
-  [0, cue.textContent],
+  [0, "Scroll to see how Blood Anything translates Rust."],
   [.14, "Rust’s matches! checks whether the pulse is zero."],
   [.36, "Rust expands the macro into a match expression."],
   [.57, "Blood keeps both outcomes. Only zero returns true."],
@@ -18,10 +20,56 @@ const dialog = document.querySelector("dialog");
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = x => Math.max(0, Math.min(1,x));
 
-let scene, loading, visible=false, playing=false, handle=0;
+let scene, loading, unavailable=false, visible=false, playing=false, handle=0;
 const duration = 7.6;
-let p=0, last=0, delay=1.2, slow=0, quality=1;
+let p=0, last=0, slow=0, quality=1;
 let x=0, y=0, aimX=0, aimY=0, drag;
+let start=0, distance=0, playerScroll=null, settling=0, requestedAt=0;
+
+// Leave a short hold at Blood before the next section pushes the stage away.
+function measureTrack() {
+  const bounds=track.getBoundingClientRect();
+  start=bounds.top+window.scrollY;
+  distance=Math.max(0,bounds.height-stage.getBoundingClientRect().height)*.91;
+}
+
+function enableScroll(enabled) {
+  const before=track.getBoundingClientRect();
+  track.classList.toggle("scrolling",enabled);
+  measureTrack();
+  // Keep the content below the scene in place on mode changes or context loss.
+  if(before.bottom<=0) {
+    const shift=track.getBoundingClientRect().bottom-before.bottom;
+    if(shift)window.scrollBy({top:shift,behavior:"instant"});
+  } else if(!enabled && before.top<0) {
+    window.scrollTo({top:start,behavior:"instant"});
+  }
+  if(distance) p=clamp((window.scrollY-start)/distance);
+}
+
+// Only explicit player actions write to the page. A wheel, touch or keyboard
+// scroll takes over from playback immediately, with no competing timer.
+function alignPage() {
+  if(!distance)return;
+  window.scrollTo({top:start+p*distance,behavior:"instant"});
+  playerScroll=window.scrollY;
+}
+
+function followPage() {
+  if(!distance || dialog.open || window.scrollY===playerScroll)return;
+  playerScroll=null;
+  const next=clamp((window.scrollY-start)/distance);
+  if(next===p)return;
+  p=next;
+  playing=false;
+  if(!active())return;
+  clearTimeout(settling);
+  settling=setTimeout(()=>{
+    settling=0;
+    if(!playing && quality<1)requestFrame();
+  },150);
+  requestFrame();
+}
 
 function render() {
   const splice = Math.min(clamp((p-.13)*9),clamp((.79-p)*9));
@@ -33,7 +81,7 @@ function render() {
   stage.style.setProperty("--words",1-splice);
   stage.style.setProperty("--gene",code);
   stage.classList.toggle("converted",p>=.465);
-  const caption = captions.findLast(([start]) => p >= start)[1];
+  const caption = !distance && p===0 ? intro : captions.findLast(([start]) => p >= start)[1];
   if (cue.textContent !== caption) cue.textContent = caption;
   const macro = p<.465 ? "matches!" : "match";
   stage.style.setProperty("--tail",clamp((.495-p)/.06));
@@ -42,7 +90,7 @@ function render() {
   const state = playing?"pause":p===1?"replay":"play";
   button.dataset.state=state;
   button.setAttribute("aria-label",state.charAt(0).toUpperCase()+state.slice(1)+" transformation");
-  scene.resolution(playing ? quality : 1);
+  scene.resolution(playing || settling ? quality : 1);
   scene.draw(p,p*duration,x,y);
 }
 
@@ -50,22 +98,27 @@ function active() {
   return scene && visible && !document.hidden && !dialog.open;
 }
 function requestFrame() {
-  if(!handle && active()) handle=requestAnimationFrame(frame);
+  if(handle || !active())return;
+  requestedAt=performance.now();
+  handle=requestAnimationFrame(frame);
 }
 function frame(now) {
   handle=0;
   if(!active())return;
   const dt=last?Math.min(.28,(now-last)/1000):0;
   last=now;
-  if(playing) {
-    // Slow rasterizers can run the moving scene at a lower resolution.
-    slow=dt>.052 ? slow+1 : 0;
+  if(playing || settling) {
+    // Measure frame latency, not the time between separate wheel ticks.
+    const latency=playing ? dt : (performance.now()-requestedAt)/1000;
+    slow=latency>.052 ? slow+1 : 0;
     if(slow>=4 && quality>.48) {
-      quality=dt>.105 ? .45 : Math.max(.45,quality*.72);
+      quality=latency>.105 ? .45 : Math.max(.45,quality*.72);
       slow=0;
     }
-    if(delay>0) delay-=dt;
-    else p=clamp(p+dt/duration);
+  }
+  if(playing) {
+    p=clamp(p+dt/duration);
+    alignPage();
     if(p===1)playing=false;
   }
   x+=(aimX-x)*.12;
@@ -74,32 +127,35 @@ function frame(now) {
   if(playing || Math.abs(aimX-x)+Math.abs(aimY-y)>.004)requestFrame();
 }
 function pause() {
-  delay=0;
   playing=false;
   last=0;
 }
 function setProgress(next) {
   pause();
   p=clamp(next);
+  alignPage();
   if(!scene)init();
   requestFrame();
 }
 function resume() {
   last=0;
-  if(!scene && visible && !dialog.open && !document.hidden) {
+  if(!scene && !unavailable && visible && !dialog.open && !document.hidden) {
     if(!reduced.matches)init();
     else if(!loading)transport.hidden=false;
   }
   requestFrame();
 }
 function fallback() {
+  unavailable=true;
   if(handle)cancelAnimationFrame(handle);
+  clearTimeout(settling);
   scene?.dispose();
   scene=null;
+  enableScroll(false);
   surface.removeAttribute("title");
   stage.classList.remove("live","converted");
   stage.removeAttribute("style");
-  cue.textContent=captions[0][1];
+  cue.textContent=intro;
   transport.hidden=true;
 }
 async function init() {
@@ -108,7 +164,6 @@ async function init() {
   try {
     const {makeScene}=await import("./three/scene.js");
     scene=await makeScene(canvas);
-    playing=playing || (!reduced.matches && p===0);
     render();
     surface.title="Drag left or right to control the 3D transformation";
     stage.classList.add("live");
@@ -125,7 +180,6 @@ button.addEventListener("click",()=>{
   else {
     if(p===1)p=0;
     playing=true;
-    delay=0;
     last=0;
     if(!scene)init();
   }
@@ -139,13 +193,14 @@ seek.addEventListener("keydown",event=>{
 surface.addEventListener("pointerdown",e=>{
   if(!scene || !e.isPrimary || e.button!==0)return;
   surface.setPointerCapture(e.pointerId);
-  drag={id:e.pointerId,x:e.clientX,from:p};
+  drag={id:e.pointerId,x:e.clientX,y:e.clientY,from:p};
 });
 surface.addEventListener("pointermove",e=>{
   if(!scene || !e.isPrimary)return;
   if(drag && drag.id===e.pointerId){
     const dx=e.clientX-drag.x;
-    if(Math.abs(dx)>3 || drag.moved){
+    if(!drag.moved && Math.abs(e.clientY-drag.y)>Math.abs(dx))return;
+    if(Math.abs(dx)>6 || drag.moved){
       drag.moved=true;
       setProgress(drag.from+dx/(surface.clientWidth*.44));
     }
@@ -162,7 +217,17 @@ surface.addEventListener("pointerleave",()=>{
   requestFrame();
 });
 canvas.addEventListener("webglcontextlost",fallback);
-new ResizeObserver(()=>{scene?.size();requestFrame()}).observe(surface);
+enableScroll(!reduced.matches);
+window.addEventListener("scroll",followPage,{passive:true});
+window.addEventListener("pageshow",followPage);
+new ResizeObserver(()=>{
+  const pinned=distance && window.scrollY>start && window.scrollY<=start+distance;
+  measureTrack();
+  if(pinned)alignPage();
+  else followPage();
+  scene?.size();
+  requestFrame();
+}).observe(surface);
 new IntersectionObserver(entries=>{
   visible=entries[0].isIntersecting;
   resume();
@@ -170,6 +235,7 @@ new IntersectionObserver(entries=>{
 document.addEventListener("visibilitychange",resume);
 new MutationObserver(resume).observe(dialog,{attributes:true,attributeFilter:["open"]});
 reduced.addEventListener("change",()=>{
-  if(reduced.matches)pause();
+  pause();
+  enableScroll(!reduced.matches && !unavailable);
   resume();
 });
