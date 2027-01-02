@@ -33,12 +33,13 @@
     "image": "https://cmdr-chara.github.io/blood-anything/assets/redline.jpg"
   }
   </script>
-  <link rel="stylesheet" href="assets/site.css?v=4">
-  <script defer src="assets/site.js?v=3"></script>
-  <script type="module" src="assets/showcase.js?v=4"></script>
+  <link rel="stylesheet" href="assets/site.css?v=5">
+  <script defer src="assets/site.js?v=5"></script>
+  <script type="module" src="assets/showcase.js?v=5"></script>
 </head>
 <body>
   <a class="skip" href="#demo">Skip to content</a>
+  <canvas id="reactor" aria-hidden="true"></canvas>
   <main id="main">
     <div class="redline-track">
       <section class="showcase" aria-labelledby="headline">
@@ -52,9 +53,8 @@
             <a href="https://github.com/cmdr-chara/blood-anything">GitHub</a>
           </nav>
         </header>
-        <div class="projection" aria-hidden="true">
-          <img class="still" src="assets/three/gear.webp" fetchpriority="high" alt="">
-          <canvas id="reactor"></canvas>
+        <div data-view="hero" class="projection" aria-hidden="true">
+          <img class="still" src="assets/three/gear.webp?v=5" fetchpriority="high" alt="">
         </div>
         <div class="scene-title wrap">
           <h1 id="headline"><span>Rust</span> <i>to</i> <span>Blood</span></h1>
@@ -89,22 +89,23 @@
     <div class="dark">
       <section class="wrap story" aria-labelledby="macro">
         <div class="macro">
-          <h2 id="macro">One macro,<br>two branches.</h2>
+          <h2 id="macro">One macro,<br><em>two branches.</em></h2>
           <p>The function in REDLINE, <code>flatline</code>, checks whether a pulse is zero. Blood Anything reads the code after Rust expands <code>matches!</code> and writes a <code>match</code> with two possible answers.</p>
           <p>Zero returns <code>true</code>. Every other byte returns <code>false</code>.</p>
           <details class="behind">
             <summary>How the 3D scene works</summary>
-            <p>The Rust gear and the Blood drop share 578 pieces from the original REDLINE film. Each piece follows a path through the helix. With motion enabled, scroll down to turn Rust into Blood or back up to reverse the transformation. You can also drag the timeline to inspect the moment <code>matches!</code> becomes <code>match</code>.</p>
+            <p>Three.js draws the Rust gear and the Blood drop with the same 578 pieces from the REDLINE film. Each piece follows a path through the helix. With motion enabled, scroll down to turn Rust into Blood or back up to reverse the transformation. You can also drag the timeline to inspect the moment <code>matches!</code> becomes <code>match</code>.</p>
             <a href="#main">Back to the 3D scene</a>
           </details>
         </div>
-        <figure class="strip">
+        <figure class="strip" data-view="macro">
+          <code aria-hidden="true">match<span>es!</span></code>
           <img src="assets/redline-305.webp" alt="The Rust macro in the middle of the transformation" width="1920" height="1080" loading="lazy">
         </figure>
       </section>
       <section class="wrap demo" id="demo" aria-labelledby="compare">
         <div class="lead">
-          <h2 id="compare">Test the translation.</h2>
+          <h2 id="compare">Test the <em>translation.</em></h2>
           <p>Move the slider to test a single input. Introduce a bug to see which of the 256 possible values catch it.</p>
         </div>
         <div class="lab">
@@ -131,6 +132,7 @@
             <button class="minor" id="mutate" disabled>Introduce a bug</button>
           </div>
           <div class="check">
+            <div class="dial" data-view="inputs" aria-hidden="true"></div>
             <div class="verdict" role="status" aria-live="polite" aria-atomic="true">
               <strong id="score">WebAssembly demo</strong>
               <p id="detail">Enable JavaScript to compare the two functions.</p>
@@ -138,7 +140,7 @@
             </div>
             <div class="samples" hidden>
               <div id="matrix" aria-hidden="true"></div>
-              <p>One mark per input, from 0 to 255. The outline follows your selection.</p>
+              <p><span class="grid-hint">One light per input, from 0 to 255.</span><span class="scene-hint">Pick a light to test its value.</span> White marks input <span class="value">72</span>.</p>
             </div>
           </div>
         </div>
@@ -147,9 +149,9 @@
     </div>
     <section class="wrap duo about" id="about" aria-labelledby="about-title">
       <div>
-        <h2 id="about-title">What can I translate?</h2>
+        <h2 id="about-title">What can I <em>translate?</em></h2>
         <p>Start with a single Rust function or a Cargo project. Blood Anything, also known as Tetanus, writes <a href="https://blood-lang.org/">Blood</a> source files you can read, edit and compile.</p>
-        <p>For a gradual migration, keep the rest of your app running and switch one function at a time.</p>
+        <div class="assembly" data-view="parts" aria-hidden="true"></div>
         <a href="#start">Try it on your machine</a>
       </div>
       <div class="answers">
@@ -176,21 +178,22 @@
       </div>
     </section>
 
-    <section class="wrap results" id="results" aria-labelledby="results-title">
-      <div class="lead">
-        <h2 id="results-title">Ten Rust libraries.</h2>
-        <p>Blood Anything translated and checked all 6,692 active functions across ten pinned versions with MIR fallback enabled. Compare that with the default translator.</p>
+    <section class="results" id="results" aria-labelledby="results-title">
+      <div class="wrap lead">
+        <h2 id="results-title">Ten Rust <em>libraries.</em></h2>
+        <p>The default translator covers 6,538 functions. Reading Rust’s MIR adds the last 154.<span class="scene-hint"> Switch modes to see those lights turn on and off.</span></p>
       </div>
-      <div class="chart">
-        <div class="metric">
+      <div class="metric" data-view="inventory">
           <strong id="ratio" class="ts-title">100%</strong>
           <p id="count" aria-live="polite">6,692 of 6,692 functions translated</p>
           <div class="switch" role="group" aria-label="Translation mode" hidden>
             <button data-fallback="false" aria-pressed="false">Default</button>
             <button data-fallback="true" aria-pressed="true">MIR fallback</button>
           </div>
-        </div>
-        <table>
+      </div>
+      <div class="wrap evidence">
+        <div class="chart">
+          <table>
           <caption class="sr">Generated function bodies checked with Blood 0.0.30</caption>
           <thead><tr><th scope="col">Library</th><th scope="col">Translated</th><th scope="col">Coverage</th></tr></thead>
           <tbody>
@@ -206,31 +209,28 @@
             <tr data-base="1029" data-total="1029"><th scope="row">libm</th><td>1,029 / 1,029</td><td><span>100%</span></td></tr>
           </tbody>
         </table>
-      </div>
-      <p class="note">Linux x86-64, Blood 0.0.30, default library features. Coverage counts generated function bodies that passed <code>blood check</code>. <a href="https://github.com/cmdr-chara/blood-anything/blob/determination/docs/status.md#typed-library-inventory">Reproduce the benchmark</a></p>
-    </section>
-    <section class="fallback">
-      <div class="wrap duo">
-        <div>
-          <h2>The last 154 functions.</h2>
-          <p>When the default translator gets stuck, the fallback reads Rust’s mid-level intermediate representation (MIR). It uses the compiler’s description of branches, calls and values to write Blood.</p>
+
         </div>
-        <figure>
-          <div class="breakdown" aria-hidden="true"></div>
-          <figcaption>Each square is one more translated function.</figcaption>
+        <section class="fallback">
+          <h3>The last 154 functions.</h3>
+          <p>When direct translation stops, Blood Anything reads the compiler’s mid-level intermediate representation (MIR). It uses the branches, calls and values there to write Blood.</p>
+          <div class="breakdown" data-view="remaining" aria-hidden="true"></div>
           <dl class="key">
             <div><dt>image</dt><dd>117</dd></div>
             <div><dt>TheAlgorithms/Rust</dt><dd>19</dd></div>
             <div><dt>imageproc</dt><dd>10</dd></div>
             <div><dt>itertools</dt><dd>8</dd></div>
           </dl>
-        </figure>
+        </section>
+      </div>
+      <div class="wrap">
+        <p class="note">Linux x86-64, Blood 0.0.30, default library features. Coverage counts generated function bodies that passed <code>blood check</code>. <a href="https://github.com/cmdr-chara/blood-anything/blob/determination/docs/status.md#typed-library-inventory">Reproduce the benchmark</a></p>
       </div>
     </section>
     <section class="wrap runtime duo">
-      <figure class="frame"><img src="assets/redline-319.webp" width="1920" height="1080" alt="The double helix from REDLINE splits into red fragments" loading="lazy"></figure>
+      <figure class="frame" data-view="pulse"><img src="assets/redline-319.webp" width="1920" height="1080" alt="The double helix from REDLINE splits into red fragments" loading="lazy"></figure>
       <div>
-        <h2>What ran in Blood?</h2>
+        <h2><em>2,670</em> tests passed.</h2>
         <p>The 2,670 passing native tests include 2,603 generated cases and 67 targeted MIR cases. They check specific behavior. The 100% figure above counts translated functions.</p>
         <p>All 154 fallback functions ran without a host provider on the tested inputs. Of these, 150 require specific layouts, arguments or other conditions.</p>
         <p>For example, the AVIF encoder handles RGB8 sRGB images from 1 to 8 pixels on each side. Larger images fall outside this test.</p>
@@ -238,9 +238,10 @@
       </div>
     </section>
     <section class="dark" id="start">
+      <div data-view="tunnel" class="tunnel" aria-hidden="true"></div>
       <div class="wrap start duo">
         <div>
-          <h2>Run it locally.</h2>
+          <h2>Run it <em>locally.</em></h2>
           <p>On Linux or macOS, install Python 3.10+, Rust, Blood 0.0.30 and a native linker. The demo compares 128 results. Then try the Rust file or Cargo command to keep a copy of the translated code.</p>
           <a href="https://github.com/cmdr-chara/blood-anything#run-the-demo">Setup instructions</a>
         </div>
@@ -266,7 +267,10 @@ python3 examples/translate/demo.py</code></pre>
       </div>
     </section>
     <section class="wrap paths duo">
-      <h2>Use your own code.</h2>
+      <div class="outro">
+        <h2>Use your <em>own code.</em></h2>
+        <div class="signal" data-view="signal" aria-hidden="true"></div>
+      </div>
       <div class="resources">
         <a href="https://github.com/cmdr-chara/blood-anything#translate-your-code"><b>Translate a Cargo library</b><span>Resolve Rust types and expand macros before translation.</span></a>
         <a href="https://github.com/cmdr-chara/blood-anything/blob/determination/skills/blood-anything/references/verification.md"><b>Compare behavior</b><span>Record test cases and replay them against the port.</span></a>

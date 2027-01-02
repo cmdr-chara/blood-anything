@@ -1,5 +1,6 @@
 // REDLINE / Shift. The film pairs the 18 corners of each of 578 plates.
 // redline.bin stores its (center + outline) for Rust then Blood, little-endian i16 / 30000.
+import { makeChapters } from "./chapters.js";
 import * as THREE from "./three.module.min.js";
 
 const TAU = Math.PI * 2;
@@ -395,25 +396,28 @@ export async function makeScene(canvas) {
   }));
   scene.add(arc);
   let base=6, narrow=false, quality=1;
+  const answers=Array.from(document.querySelectorAll(".answers details"));
+  let answer=answers.find(n=>n.open);
+  function chooseAnswer({target}) {
+    if(target.open)answer=target;
+    else if(target===answer)answer=answers.find(n=>n.open);
+  }
+  for(const item of answers)item.addEventListener("toggle",chooseAnswer);
   function size() {
     const w=canvas.clientWidth,h=canvas.clientHeight;
     if(!w||!h)return;
-    narrow=w<790;
-    const diameter=Math.min(w*(narrow ? .68 : .296),h*(narrow ? .314 : .5));
-    base=h/(Math.tan(Math.PI/9)*diameter)+.22;
-    camera.aspect=w/h;
-    camera.updateProjectionMatrix();
     renderer.setPixelRatio(quality*Math.min(1.5,devicePixelRatio,Math.sqrt(2350000/(w*h))));
     renderer.setSize(w,h,false);
-    uniforms.viewport.value=diameter*renderer.getPixelRatio();
-    uniforms.portrait.value=Number(narrow);
   }
   function resolution(fraction) {
     if (fraction===quality) return;
     quality=fraction;
     size();
   }
-  function draw(p,elapsed,x=0,y=0) {
+  function film(p,elapsed,x,y,mode,progress) {
+    device.position.y=0;
+    rim.position.z=logo.position.z=glow.position.z=0;
+    logo.visible=glow.visible=true;
     const t=3.19+3.48*p;
     const lift=smooth(3.43,4.23,t), land=smooth(5.36,6.42,t);
     const flight=lift-land;
@@ -425,9 +429,11 @@ export async function makeScene(canvas) {
     uniforms.t.value=t; uniforms.phase.value=p; uniforms.time.value=elapsed; uniforms.pulse.value=flash;
     const zoom=bump((t-4.06)/.32)+.86*bump((t-5.62)/.37);
     camera.position.z=base/(1+.43*zoom+.09*flight);
-    device.rotation.set(.078+Math.sin(spin)*.04+y*.21+.21*zoom,
-      -.13+.22*land+x*.34+.045*Math.sin(spin*1.26)-.38*zoom,
-      -.024+Math.sin(spin)*.023+.2*flight*Math.sin(t*3.5));
+    // Keep the resting silhouettes face-on. Tilt the device during the flight.
+    const action=smooth(.03,.24,p)*(1-smooth(.79,.97,p));
+    device.rotation.set((.078+Math.sin(spin)*.04)*action+y*.12+.21*zoom,
+      (-.13+.22*land+.045*Math.sin(spin*1.26))*action+x*.16-.38*zoom,
+      (-.024+Math.sin(spin)*.023)*action+.2*flight*Math.sin(t*3.5));
     if(narrow)device.rotation.z-=1.4*flight;
     logo.scale.setScalar(1+beat);
     glow.scale.copy(logo.scale);
@@ -445,9 +451,90 @@ export async function makeScene(canvas) {
     arc.material.opacity=flash*.74;
     arc.visible=flash>.07;
     dust.rotation.z=-elapsed*.012;
+    if(mode==="parts") {
+      const selected=answers.indexOf(answer);
+      const accent=[orange,green,red,white][Math.max(selected,0)];
+      uniforms.tint.value.copy(accent);
+      device.rotation.set(-1.06,.16+.55*(progress-.5),-.37+progress*.62);
+      device.position.y=.12;
+      shell.position.z=-.42;
+      rotor.rotation.z=progress*1.72;
+      rim.rotation.z=-progress*1.93;
+      rim.position.z=.42+.14*Math.max(0,selected);
+      logo.position.z=.14+.25*progress;
+      glow.position.copy(logo.position);
+    }
+    if(mode==="pulse") {
+      shell.visible=false;
+      device.rotation.set(-.18,1.12*(progress-.5),-.29+.48*progress);
+      arc.visible=true;
+      arc.material.opacity=.35;
+    }
+    if(mode==="tunnel") {
+      const selected=document.querySelector('[data-example][aria-pressed=true]')?.dataset.example;
+      uniforms.tint.value.copy(selected==="file"?orange:selected==="crate"?green:red);
+      logo.visible=glow.visible=arc.visible=false;
+      device.rotation.set(.55-.63*progress,.33+.38*progress,.7);
+      rotor.rotation.z=progress*3.1;
+      rim.rotation.z=-progress*4;
+      rim.position.z=.64;
+      shell.position.z=progress*.8;
+    }
+
     renderer.render(scene,camera);
   }
+  // Page sections are viewports into one WebGL context. Only draw visible
+  // rectangles, even when two chapters share the screen during a transition.
+  const views=Array.from(document.querySelectorAll("[data-view]"));
+  const charts=makeChapters(THREE);
+  const reduced=matchMedia("(prefers-reduced-motion: reduce)");
+  renderer.autoClear=false;
+  function draw(p,elapsed,x=0,y=0) {
+    const screen=canvas.getBoundingClientRect();
+    const dpr=renderer.getPixelRatio();
+    renderer.setScissorTest(false);
+    renderer.clear();
+    renderer.setScissorTest(true);
+    for(const slot of views) {
+      const area=slot.getBoundingClientRect();
+      if(!area.width || !area.height || area.bottom<=0 || area.top>=screen.height)continue;
+      const mode=slot.dataset.view;
+      const {width:w,height:h}=area;
+      const progress=reduced.matches ? .5 : Math.max(0,Math.min(1,(screen.height-area.top)/(screen.height+h)));
+      const bottom=screen.height-area.bottom;
+      renderer.setViewport(area.left,bottom,w,h);
+      renderer.setScissor(area.left,bottom,w,h);
+      renderer.clearDepth();
+      if(["inventory","remaining","signal","inputs"].includes(mode)) {
+        charts.draw(renderer,mode,w/h,progress);
+        continue;
+      }
+      camera.aspect=w/h;
+      camera.updateProjectionMatrix();
+      narrow=mode==="hero" && w<790;
+      uniforms.portrait.value=Number(narrow);
+      let diameter=Math.min(w*(narrow ? .68 : .296),h*(narrow ? .314 : .5));
+      if(mode==="macro")diameter=Math.min(.57*w,.85*h);
+      if(mode==="parts")diameter=Math.min(.45*w,.67*h);
+      if(mode==="pulse")diameter=Math.min(.93*w,.86*h);
+      if(mode==="tunnel")diameter=Math.max(.56*w,.8*h);
+      base=h/(Math.tan(Math.PI/9)*diameter)+.22;
+      uniforms.viewport.value=diameter*dpr;
+      if(mode==="hero")film(p,elapsed,x,y,mode,progress);
+      if(mode==="macro") {
+        const moment=.35+.26*progress;
+        slot.classList.toggle("expanded",moment>=.465);
+        film(moment,moment*7.6,0,0,mode,progress);
+      }
+      if(mode==="parts")film(.043,progress*8,0,0,mode,progress);
+      if(mode==="pulse")film(.815+.18*progress,progress*6,0,0,mode,progress);
+      if(mode==="tunnel")film(.982,progress*9,0,0,mode,progress);
+    }
+    renderer.setScissorTest(false);
+  }
   function dispose() {
+    for(const item of answers)item.removeEventListener("toggle",chooseAnswer);
+    charts.dispose();
     scene.traverse(obj=>{obj.geometry?.dispose();obj.material?.dispose()});
     renderer.dispose();
   }

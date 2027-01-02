@@ -2,7 +2,7 @@
 const track = document.querySelector(".redline-track");
 const stage = document.querySelector(".showcase");
 const surface = stage.querySelector(".projection");
-const canvas = stage.querySelector("#reactor");
+const canvas = document.getElementById("reactor");
 const transport = stage.querySelector(".transport");
 const seek = stage.querySelector("#seek");
 const button = stage.querySelector("#animate");
@@ -20,7 +20,7 @@ const dialog = document.querySelector("dialog");
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const clamp = x => Math.max(0, Math.min(1,x));
 
-let scene, loading, unavailable=false, visible=false, playing=false, handle=0;
+let scene, loading, unavailable=false, playing=false, handle=0;
 const duration = 7.6;
 let p=0, last=0, slow=0, quality=1;
 let x=0, y=0, aimX=0, aimY=0, drag;
@@ -56,10 +56,14 @@ function alignPage() {
 }
 
 function followPage() {
-  if(!distance || dialog.open || window.scrollY===playerScroll)return;
+  if(dialog.open || window.scrollY===playerScroll)return;
+  if(!distance) {
+    requestFrame();
+    return;
+  }
   playerScroll=null;
   const next=clamp((window.scrollY-start)/distance);
-  if(next===p)return;
+  if(next===p && playing)return;
   p=next;
   playing=false;
   if(!active())return;
@@ -71,7 +75,7 @@ function followPage() {
   requestFrame();
 }
 
-function render() {
+function updatePlayer() {
   const splice = Math.min(clamp((p-.13)*9),clamp((.79-p)*9));
   const code = Math.min(clamp((p-.306)*17),clamp((.61-p)*17));
   const mix = (a,b,t) => a.map((v,i)=>Math.round(v+(b[i]-v)*clamp(t)));
@@ -90,12 +94,24 @@ function render() {
   const state = playing?"pause":p===1?"replay":"play";
   button.dataset.state=state;
   button.setAttribute("aria-label",state.charAt(0).toUpperCase()+state.slice(1)+" transformation");
+}
+
+let lastProgress, lastPlaying, lastDistance;
+function render() {
+  // Scrolling through the rest of the site leaves the player at the last
+  // frame. Don't write styles and measure layout again for unchanged labels.
+  if(p!==lastProgress || playing!==lastPlaying || distance!==lastDistance) {
+    updatePlayer();
+    lastProgress=p;
+    lastPlaying=playing;
+    lastDistance=distance;
+  }
   scene.resolution(playing || settling ? quality : 1);
   scene.draw(p,p*duration,x,y);
 }
 
 function active() {
-  return scene && visible && !document.hidden && !dialog.open;
+  return scene && !document.hidden && !dialog.open;
 }
 function requestFrame() {
   if(handle || !active())return;
@@ -139,7 +155,7 @@ function setProgress(next) {
 }
 function resume() {
   last=0;
-  if(!scene && !unavailable && visible && !dialog.open && !document.hidden) {
+  if(!scene && !unavailable && !dialog.open && !document.hidden) {
     if(!reduced.matches)init();
     else if(!loading)transport.hidden=false;
   }
@@ -153,6 +169,7 @@ function fallback() {
   scene=null;
   enableScroll(false);
   surface.removeAttribute("title");
+  document.documentElement.classList.remove("with-stage");
   stage.classList.remove("live","converted");
   stage.removeAttribute("style");
   cue.textContent=intro;
@@ -162,12 +179,13 @@ async function init() {
   if(loading || scene)return;
   loading=true;
   try {
-    const {makeScene}=await import("./three/scene.js");
+    const {makeScene}=await import("./three/scene.js?v=5");
     scene=await makeScene(canvas);
-    render();
     surface.title="Drag left or right to control the 3D transformation";
+    document.documentElement.classList.add("with-stage");
     stage.classList.add("live");
     transport.hidden=false;
+    render();
     requestFrame();
   } catch(error) {
     console.warn("Using the REDLINE still.",error);
@@ -228,10 +246,13 @@ new ResizeObserver(()=>{
   scene?.size();
   requestFrame();
 }).observe(surface);
-new IntersectionObserver(entries=>{
-  visible=entries[0].isIntersecting;
-  resume();
-}).observe(stage);
+// These native controls also drive the instruments further down the page.
+new ResizeObserver(requestFrame).observe(document.querySelector("main"));
+document.addEventListener("input",requestFrame);
+document.addEventListener("click",requestFrame);
+document.addEventListener("toggle",requestFrame,true);
+new MutationObserver(requestFrame).observe(document.querySelector("#score"),{childList:true});
+resume();
 document.addEventListener("visibilitychange",resume);
 new MutationObserver(resume).observe(dialog,{attributes:true,attributeFilter:["open"]});
 reduced.addEventListener("change",()=>{
